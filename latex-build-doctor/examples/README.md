@@ -21,14 +21,14 @@ output/   用 `--no-build`（静态模式）跑出来的示意输出
 | `paper/sections/method.tex:35` | `$E = 3.2 J$` 单位排在数学斜体里 | `M-UNIT-ITALIC` |
 | `paper/sections/method.tex:40` | `align` 里没有 `&` | `M-ALIGN-NO-AMP` |
 | `paper/sections/results.tex:8` | `\includegraphics` 指向不存在的图 | `G-GRAPHIC-MISSING` |
-| `paper/sections/results.tex:9` | 浮动体里 `\label` 在 `\caption` 之前 | `X-LABEL-BEFORE-CAPTION`（唯一可自动修的一类） |
+| `paper/sections/results.tex:9` | 浮动体里 `\label` 在 `\caption` 之前 | `X-LABEL-BEFORE-CAPTION`（需人确认图表位置后移动） |
 | `paper/sections/results.tex:13` | `\ref{tab:param}`，实际标签是 `tab:params` | `X-REF-WITHOUT-LABEL` |
 
 ## 怎么跑出来的
 
 ```bash
-python3 scripts/doctor.py --input examples/input --out examples/output \
-    --work .example-work --no-build
+python3 "$SKILL_DIR/scripts/doctor.py" --input examples/input --out examples/output \
+    --work /tmp/lbd-example-work --no-build
 ```
 
 `--no-build` 是因为**编写这个 Skill 的机器没有 TeX 发行版**（`probe_engines()` 报
@@ -39,7 +39,9 @@ python3 scripts/doctor.py --input examples/input --out examples/output \
 - 没有任何页数、耗时、分数——**这些数字在被真实编译之前不存在**。
 
 在有 `pdflatex` 的镜像里去掉 `--no-build` 重跑，就会多出 `main.pdf`、`preview/`、
-`build/pass-*.log` 与 `fixes/` 里被 `verified: true` 标过的补丁。
+`build/pass-*.log` 与 `fixes/` 里被 `verified: true` 标过的补丁；并可在交付目录根下运行 `python3 repro/build.py` 复编。
+
+> 注：为满足平台 Skill 静态资源扩展名校验，本静态示例包中将 `fixes/changes.diff` 与 `repro/latexmkrc` 分别归档为 `fixes/changes_diff.txt` 与 `repro/latexmkrc.txt`；实际运行时 `doctor.py` 仍会按 `result.json` 契约在输出目录生成 `fixes/changes.diff` 与 `repro/latexmkrc`。
 
 ## 示例输出里值得看的三处
 

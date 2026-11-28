@@ -1,25 +1,24 @@
 {
   "case_id": "example-01",
   "status": "partial",
-  "status_reason": "没有可用的 TeX 引擎，本次只做了静态诊断与结构审计，未实际编译。 静态检查仍有 6 条 error 级问题（多为无法自动修的引用/表格/字体问题）。",
-  "generated_at": "2026-11-26T00:54:57+08:00",
+  "status_reason": "已选择静态检查。本次只做了静态诊断与结构审计。 静态检查仍有 6 条 error 级问题（多为无法自动修的引用/表格/字体问题）。",
+  "generated_at": "2026-11-28T20:20:39+08:00",
   "skill": {
     "name": "latex-build-doctor",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "scope": "LaTeX 源码诊断—修复—编译验证—可复现构建留档"
   },
   "inputs": {
     "input_dir": "examples/input",
-    "case_json": "examples/input\\case.json",
+    "case_json": "examples/input/case.json",
     "task_files": [
-      "examples/input\\task.md",
-      "examples/input\\TASK.md"
+      "examples/input/task.md"
     ],
     "task_excerpt": "任务：这个 LaTeX 工程在模板下编不过，请修好并交付可编译、可继续编辑的源码。\n\n要求：\n1. 定位所有编译错误的根因（不是停在第一条报错），修到能出 PDF。\n2. 公式、表格、交叉引用、参考文献要与原文意图一致；不许靠删内容或缩放表格让它编过。\n3. 交付修好的 .tex 源码、PDF、改动记录，并写清环境版本让别人能复现。\n\n材料：paper/ 目录下的 main.tex、sections/、refs.bib。\n",
     "notes": []
   },
   "project": {
-    "root": "D:\\DSH default\\latex13-skill\\submission\\examples\\input\\paper",
+    "root": "examples/input/paper",
     "main": "main.tex",
     "main_candidates": [
       {
@@ -147,10 +146,10 @@
       "reason": "\\bibliography present"
     },
     "plan_steps": [
-      "pdflatex -interaction=nonstopmode -file-line-error -halt-on-error -synctex=1 main.tex",
+      "pdflatex -interaction=nonstopmode -file-line-error -synctex=1 ./main.tex",
       "bibtex main",
-      "pdflatex -interaction=nonstopmode -file-line-error -halt-on-error -synctex=1 main.tex",
-      "pdflatex -interaction=nonstopmode -file-line-error -halt-on-error -synctex=1 main.tex"
+      "pdflatex -interaction=nonstopmode -file-line-error -synctex=1 ./main.tex",
+      "pdflatex -interaction=nonstopmode -file-line-error -synctex=1 ./main.tex"
     ],
     "iterations": [],
     "final_stats": {},
@@ -158,9 +157,11 @@
     "pages": null,
     "pdf": null,
     "pdf_sha256": null,
-    "timed_out": null,
+    "timed_out": false,
     "budget_seconds": 420.0,
-    "spent_seconds": 0.0
+    "spent_seconds": 0.02,
+    "final_commands": [],
+    "bibliography_run": null
   },
   "diagnostics": {
     "summary": {
@@ -242,7 +243,7 @@
         "suggestion": null,
         "context": null,
         "raw": [
-          "{\"kind\": \"graphics\", \"rule\": \"G-GRAPHIC-MISSING\", \"severity\": \"error\", \"file\": \"sections/results.tex\", \"line\": 8, \"target\": \"figures/conductivity-vs-thickness\", \"searched\": [\"sections\\\\figures/conductivity-vs-thickness\", \"sections\\\\figures/conductivity-vs-thickness.pdf\", \"sections\\\\figures/conductiv"
+          "{\"kind\": \"graphics\", \"rule\": \"G-GRAPHIC-MISSING\", \"severity\": \"error\", \"file\": \"sections/results.tex\", \"line\": 8, \"target\": \"figures/conductivity-vs-thickness\", \"searched\": [\"figures/conductivity-vs-thickness\", \"sections/figures/conductivity-vs-thickness\", \"figures/conductivity-vs-thickness.pdf\", \"s"
         ],
         "root_cause": {
           "category": "graphics",
@@ -499,12 +500,12 @@
         "line": 8,
         "target": "figures/conductivity-vs-thickness",
         "searched": [
-          "sections\\figures/conductivity-vs-thickness",
-          "sections\\figures/conductivity-vs-thickness.pdf",
-          "sections\\figures/conductivity-vs-thickness.png",
-          "sections\\figures/conductivity-vs-thickness.jpg",
-          "sections\\figures/conductivity-vs-thickness.jpeg",
-          "sections\\figures/conductivity-vs-thickness.eps"
+          "figures/conductivity-vs-thickness",
+          "sections/figures/conductivity-vs-thickness",
+          "figures/conductivity-vs-thickness.pdf",
+          "sections/figures/conductivity-vs-thickness.pdf",
+          "figures/conductivity-vs-thickness.png",
+          "sections/figures/conductivity-vs-thickness.png"
         ],
         "explanation": "\\includegraphics{figures/conductivity-vs-thickness} resolves to no file; pdfTeX stops with 'File not found'",
         "auto_fixable": false
@@ -537,7 +538,7 @@
         "file": "sections/results.tex",
         "line": 9,
         "explanation": "\\label comes before \\caption inside a float, so it captures the enclosing section counter and every \\ref to the figure prints the wrong number",
-        "auto_fixable": true,
+        "auto_fixable": false,
         "fix": "move \\label after \\caption"
       },
       {
@@ -644,9 +645,9 @@
     "rejected": [],
     "unresolved": [
       {
-        "rule": "ENV-NO-ENGINE",
-        "severity": "error",
-        "detail": "No TeX engine is installed in this environment, so the compile loop could not run. Everything below is static analysis on the sources; the diagnostics are what a compiler would report, derived from the source structure, not from a run."
+        "rule": "STATIC-ONLY",
+        "severity": "info",
+        "detail": "已选择静态检查。"
       }
     ],
     "files_modified": [],
@@ -669,9 +670,16 @@
       "sections/method.tex": "34fe75417d83f869eff19cdcb5988be697f6c256abcfe53e8066ab9592265acd",
       "sections/results.tex": "e38722fc1ee0515e1716c01046f79a9f28e1012f739833dd2bf989f93bf7642b"
     },
+    "source_hashes": {
+      "main.tex": "59399a595583bbc11563a0b910fd3f8c10c2ff89c794395911029fefdc3675e5",
+      "refs.bib": "f8b7f91f00ce1bef433cd96f600d239d3bbecfdb63a0e696e1b47105c2e78833",
+      "sections/intro.tex": "d91ffea46e13cef0b1a88282907c014d385fecbb9e7bf9c7287f8e90aa3e6b52",
+      "sections/method.tex": "34fe75417d83f869eff19cdcb5988be697f6c256abcfe53e8066ab9592265acd",
+      "sections/results.tex": "e38722fc1ee0515e1716c01046f79a9f28e1012f739833dd2bf989f93bf7642b"
+    },
     "pdf_sha256": null,
     "repro_dir": "repro",
-    "note": "同版本引擎与宏包 + 同输入哈希 → 版面可复现；PDF 字节级哈希不保证相同（时间戳与字体子集顺序会变）。"
+    "note": "复编时核对源码、工具与字体版本、页数及页面版式。TeX 时间戳可能改变 PDF 哈希。"
   },
   "deliverables": {
     "fixed_sources": "fixed",
@@ -722,17 +730,23 @@
       "file": "sections/results.tex",
       "line": 13,
       "why": "\\ref{tab:param} has no \\label{tab:param} anywhere in the project, so the compiled PDF prints '??'"
+    },
+    {
+      "item": "S-BRACE-UNCLOSED",
+      "file": "sections/intro.tex",
+      "line": 10,
+      "why": "1 '{' never closed. TeX reports this at end of file, not here."
     }
   ],
   "uncertainties": [
-    "本机没有 TeX 引擎，编译结论未经实际运行验证；静态诊断基于源码结构与 TeX 日志语法。",
+    "本次未运行编译器，诊断仅来自静态源码检查。",
     "有 1 个 \\cite 键在任何 .bib 里都找不到：wang2021。这需要作者或文献库补齐，Skill 不会凭空生成条目。",
-    "ENV-NO-ENGINE: No TeX engine is installed in this environment, so the compile loop could not run. Everything below is static analysis on the sources; the diagnostics are what a compiler would report, derived from th"
+    "STATIC-ONLY: 已选择静态检查。"
   ],
   "change_log": [
     {
       "step": "snapshot",
-      "what": "输入工程快照到 work/snapshots，用于逐条回溯"
+      "what": "本次在临时工作目录保留输入快照，并记录输入哈希"
     },
     {
       "step": "discover",
@@ -765,18 +779,16 @@
   ],
   "log": [
     "case_id=example-01  output_contract=['status', 'diagnostics', 'build', 'fixes', 'sources', 'uncertainties']",
-    "project root=D:\\DSH default\\latex13-skill\\submission\\examples\\input\\paper main=main.tex files=5",
-    "snapshot -> .example-work\\snapshots",
+    "project root=.\\examples\\input\\paper main=main.tex files=5",
     "engines: ",
     "engine=pdflatex (default for Latin-script documents)  bib=bibtex",
     "static: 13 findings (6 errors), 1 structural",
-    "no engine: static-only mode",
-    "preview: False"
+    "已选择静态检查。"
   ],
   "sources": [
     {
       "claim": "S-BRACE-UNCLOSED at 1 '{' never closed. TeX reports this at end of file, not here.",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/intro.tex",
       "line": 10,
       "rule": "S-BRACE-UNCLOSED",
@@ -785,7 +797,7 @@
     },
     {
       "claim": "C-CITE-NO-ENTRY at \\cite{wang2021} but no .bib entry has that key; BibTeX leaves it as [?]",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/intro.tex",
       "line": 8,
       "rule": "C-CITE-NO-ENTRY",
@@ -794,7 +806,7 @@
     },
     {
       "claim": "G-GRAPHIC-MISSING at \\includegraphics{figures/conductivity-vs-thickness} resolves to no file; pdfTeX stops with 'File not found'",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/results.tex",
       "line": 8,
       "rule": "G-GRAPHIC-MISSING",
@@ -803,7 +815,7 @@
     },
     {
       "claim": "I-INCLUDE-MISSING at \\input/\\include{sections/discussion-missing} names a file that is neither in the project nor on the TeX search",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "main.tex",
       "line": null,
       "rule": "I-INCLUDE-MISSING",
@@ -812,7 +824,7 @@
     },
     {
       "claim": "T-CELL-MISMATCH at row 3 has 5 cells but the preamble declares 4 columns; the extra '&' shifts every later column and usually pus",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/method.tex",
       "line": 17,
       "rule": "T-CELL-MISMATCH",
@@ -821,7 +833,7 @@
     },
     {
       "claim": "X-LABEL-BEFORE-CAPTION at \\label comes before \\caption inside a float, so it captures the enclosing section counter and every \\ref to th",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/results.tex",
       "line": 9,
       "rule": "X-LABEL-BEFORE-CAPTION",
@@ -830,7 +842,7 @@
     },
     {
       "claim": "X-REF-WITHOUT-LABEL at \\ref{tab:param} has no \\label{tab:param} anywhere in the project, so the compiled PDF prints '??'",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/results.tex",
       "line": 13,
       "rule": "X-REF-WITHOUT-LABEL",
@@ -839,7 +851,7 @@
     },
     {
       "claim": "M-ALIGN-NO-AMP at align without '&' produces one right-aligned column instead of aligned relations",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/method.tex",
       "line": 40,
       "rule": "M-ALIGN-NO-AMP",
@@ -848,7 +860,7 @@
     },
     {
       "claim": "M-UNIT-ITALIC at a number-with-unit appears inside math mode, so the unit is typeset in italic math font and the spacing is wro",
-      "evidence": "compiler log",
+      "evidence": "static",
       "file": "sections/method.tex",
       "line": 35,
       "rule": "M-UNIT-ITALIC",

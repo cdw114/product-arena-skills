@@ -86,12 +86,12 @@
       "line": 8,
       "target": "figures/conductivity-vs-thickness",
       "searched": [
-        "sections\\figures/conductivity-vs-thickness",
-        "sections\\figures/conductivity-vs-thickness.pdf",
-        "sections\\figures/conductivity-vs-thickness.png",
-        "sections\\figures/conductivity-vs-thickness.jpg",
-        "sections\\figures/conductivity-vs-thickness.jpeg",
-        "sections\\figures/conductivity-vs-thickness.eps"
+        "figures/conductivity-vs-thickness",
+        "sections/figures/conductivity-vs-thickness",
+        "figures/conductivity-vs-thickness.pdf",
+        "sections/figures/conductivity-vs-thickness.pdf",
+        "figures/conductivity-vs-thickness.png",
+        "sections/figures/conductivity-vs-thickness.png"
       ],
       "explanation": "\\includegraphics{figures/conductivity-vs-thickness} resolves to no file; pdfTeX stops with 'File not found'",
       "auto_fixable": false
@@ -124,7 +124,7 @@
       "file": "sections/results.tex",
       "line": 9,
       "explanation": "\\label comes before \\caption inside a float, so it captures the enclosing section counter and every \\ref to the figure prints the wrong number",
-      "auto_fixable": true,
+      "auto_fixable": false,
       "fix": "move \\label after \\caption"
     },
     {

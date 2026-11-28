@@ -26,9 +26,13 @@ TABULAR_BEGIN_RE = re.compile(
     r"\s*(?:\[[^\]]*\])?\s*")
 RESIZE_WRAP_RE = re.compile(
     r"\\(resizebox|scalebox|adjustbox)\s*[{\[(]")
-CAPTION_RE = re.compile(r"\\caption\s*(?:\[[^\]]*\])?\s*\{")
+CAPTION_RE = re.compile(r"\\(?:sub)?caption(?:of)?\*?\s*(?:\[[^\]]*\])?\s*\{")
 LABEL_RE = re.compile(r"\\label\s*\{([^}]*)\}")
 SECTION_RE = re.compile(r"\\(?:section|subsection|subsubsection|chapter|paragraph)\*?\s*(?:\[[^\]]*\])?\s*\{")
+NESTED_TABLE_RE = re.compile(
+    r"\\(begin|end)\s*\{(tabular\*?|tabularx|longtable|tabu|longtabu|array|supertabular|"
+    r"matrix|pmatrix|bmatrix|vmatrix|Bmatrix|smallmatrix|cases|aligned|split)\}"
+)
 
 
 def read_brace_group(text, pos):
@@ -55,13 +59,41 @@ def read_brace_group(text, pos):
     return text[i + 1:j - 1], j
 
 
-def parse_column_spec(spec):
-    """Count the columns a tabular preamble declares. Handles p{..}, *{n}{..}, @{}, >{..}."""
+def _skip_brace_group(text, pos):
+    _content, end_pos = read_brace_group(text, pos)
+    return end_pos if _content is not None else pos
+
+
+def _collect_custom_column_types(proj):
+    """Scan .tex/.cls/.sty files for \\newcolumntype{X}[nargs]{...} declarations."""
+    custom = {}
+    pat = re.compile(r"\\(?:new|renew)columntype\s*\{([^\s{}])\}\s*(?:\[(\d+)\])?")
+    for rel in proj.files:
+        if not rel.lower().endswith((".tex", ".ltx", ".cls", ".sty")):
+            continue
+        if not proj.exists(rel):
+            continue
+        try:
+            txt = T.strip_comments(proj.text(rel))
+        except OSError:
+            continue
+        for m in pat.finditer(txt):
+            custom[m.group(1)] = int(m.group(2) or 0)
+    return custom
+
+
+def parse_column_spec_info(spec, custom_cols=None):
+    """Return (cols, has_unknown) for a tabular column preamble."""
     cols = 0
+    has_unknown = False
     i = 0
     n = len(spec)
+    custom_cols = custom_cols or {}
     while i < n:
         ch = spec[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
         if ch == "[":
             # an option list such as S[table-format=2.1]: its letters are not column types
             depth = 1
@@ -73,21 +105,27 @@ def parse_column_spec(spec):
                     depth -= 1
                 i += 1
             continue
+        if ch in custom_cols:
+            cols += 1
+            i += 1
+            for _ in range(custom_cols[ch]):
+                i = _skip_brace_group(spec, i)
+            continue
         if ch in "lcrXSYs":
             cols += 1
             i += 1
         elif ch in "pmb":
-            i += 1
-            if i < n and spec[i] == "{":
-                depth, i = 1, i + 1
-                while i < n and depth:
-                    if spec[i] == "{":
-                        depth += 1
-                    elif spec[i] == "}":
-                        depth -= 1
-                    i += 1
-            if ch in "pmb":
-                cols += 1
+            i = _skip_brace_group(spec, i + 1)
+            cols += 1
+        elif ch in "wW":
+            i = _skip_brace_group(spec, i + 1)
+            i = _skip_brace_group(spec, i)
+            cols += 1
+        elif ch == "D":
+            i = _skip_brace_group(spec, i + 1)
+            i = _skip_brace_group(spec, i)
+            i = _skip_brace_group(spec, i)
+            cols += 1
         elif ch == "*":
             m = re.match(r"\*\{(\d+)\}\{", spec[i:])
             if m:
@@ -102,52 +140,91 @@ def parse_column_spec(spec):
                         depth -= 1
                     k += 1
                 inner = spec[j:k - 1]
-                cols += times * parse_column_spec(inner)
+                sub_cols, sub_unk = parse_column_spec_info(inner, custom_cols=custom_cols)
+                cols += times * sub_cols
+                has_unknown = has_unknown or sub_unk
                 i = k
             else:
                 i += 1
         elif ch in "|[]":
             i += 1
-        elif ch == "@":
+        elif ch in "@!><":
+            i = _skip_brace_group(spec, i + 1)
+        elif ch.isalpha():
+            has_unknown = True
             i += 1
-            if i < n and spec[i] == "{":
-                depth, i = 1, i + 1
-                while i < n and depth:
-                    if spec[i] == "{":
-                        depth += 1
-                    elif spec[i] == "}":
-                        depth -= 1
-                    i += 1
-        elif ch in "!><":
-            i += 1
-            if i < n and spec[i] == "{":
-                depth, i = 1, i + 1
-                while i < n and depth:
-                    if spec[i] == "{":
-                        depth += 1
-                    elif spec[i] == "}":
-                        depth -= 1
-                    i += 1
         else:
             i += 1
+    return cols, has_unknown
+
+
+def parse_column_spec(spec, custom_cols=None):
+    """Count the columns a tabular preamble declares. Handles p{..}, *{n}{..}, @{}, >{..}."""
+    cols, _ = parse_column_spec_info(spec, custom_cols=custom_cols)
     return cols
 
 
+def _find_matching_end(txt, env, body_start):
+    """Find matching \\end{env} allowing nested instances of the same environment."""
+    pat = re.compile(r"\\(begin|end)\s*\{" + re.escape(env) + r"\}")
+    depth = 1
+    for m in pat.finditer(txt, body_start):
+        if m.group(1) == "begin":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return m.start()
+    return -1
+
+
 def _split_rows(body):
-    """Split a tabular body on unescaped \\\\ at brace depth 0."""
-    rows, cur, depth, i = [], [], 0, 0
+    """Split a tabular body on unescaped \\\\ or \\tabularnewline outside braces and nested envs."""
+    rows, cur, depth, env_depth, i = [], [], 0, 0, 0
     n = len(body)
     while i < n:
-        ch = body[i]
-        if ch == "\\":
-            if i + 1 < n and body[i + 1] == "\\" and depth == 0:
-                rows.append("".join(cur))
-                cur = []
-                i += 2
-                continue
+        if body[i] == "\\":
+            if body.startswith("\\begin", i) or body.startswith("\\end", i):
+                nm = NESTED_TABLE_RE.match(body, i)
+                if nm:
+                    env_depth += 1 if nm.group(1) == "begin" else -1
+                    if env_depth < 0:
+                        env_depth = 0
+                    cur.append(nm.group(0))
+                    i = nm.end()
+                    continue
+            if depth == 0 and env_depth == 0:
+                sep_end = None
+                if i + 1 < n and body[i + 1] == "\\":
+                    sep_end = i + 2
+                elif body.startswith("\\tabularnewline", i) and (
+                    i + 15 == n or not body[i + 15].isalpha()
+                ):
+                    sep_end = i + 15
+                if sep_end is not None:
+                    j = sep_end
+                    if j < n and body[j] == "*":
+                        j += 1
+                    while j < n and body[j] in " \t":
+                        j += 1
+                    if j < n and body[j] == "[":
+                        k = j + 1
+                        bdepth = 1
+                        while k < n and bdepth:
+                            if body[k] == "[":
+                                bdepth += 1
+                            elif body[k] == "]":
+                                bdepth -= 1
+                            k += 1
+                        j = k
+                    rows.append("".join(cur))
+                    cur = []
+                    i = j
+                    continue
             cur.append(body[i:i + 2])
             i += 2
             continue
+        ch = body[i]
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -159,16 +236,109 @@ def _split_rows(body):
     return rows
 
 
+_DIRECTIVE_NO_ARG = (
+    "toprule", "midrule", "bottomrule", "hline", "endfirsthead", "endhead",
+    "endfoot", "endlastfoot", "centering", "small", "footnotesize",
+    "scriptsize", "tiny", "normalsize",
+)
+_DIRECTIVE_ONE_BRACE = (
+    "cline", "noalign", "label", "arraystretch",
+)
+
+
+def _strip_leading_table_directives(row):
+    """Remove leading rule/formatting macros so header/data rows are checked accurately."""
+    s = row.strip()
+    while s:
+        if not s.startswith("\\"):
+            break
+        m = re.match(r"^\\([A-Za-z@]+\*?)", s)
+        if not m:
+            break
+        cmd = m.group(1)
+        pos = m.end()
+        if cmd in _DIRECTIVE_NO_ARG:
+            s = s[pos:].lstrip()
+            continue
+        if cmd in _DIRECTIVE_ONE_BRACE:
+            c, endp = read_brace_group(s, pos)
+            if c is not None:
+                s = s[endp:].lstrip()
+                continue
+        if cmd in ("cmidrule",):
+            p = pos
+            while p < len(s) and s[p] in " \t":
+                p += 1
+            if p < len(s) and s[p] == "(":
+                q = s.find(")", p)
+                if q != -1:
+                    p = q + 1
+            c, endp = read_brace_group(s, p)
+            if c is not None:
+                s = s[endp:].lstrip()
+                continue
+        if cmd == "addlinespace":
+            p = pos
+            while p < len(s) and s[p] in " \t":
+                p += 1
+            if p < len(s) and s[p] == "[":
+                q = s.find("]", p)
+                if q != -1:
+                    p = q + 1
+            s = s[p:].lstrip()
+            continue
+        if cmd in ("rowcolor", "caption", "caption*"):
+            p = pos
+            while p < len(s) and s[p] in " \t":
+                p += 1
+            if p < len(s) and s[p] == "[":
+                q = s.find("]", p)
+                if q != -1:
+                    p = q + 1
+            c, endp = read_brace_group(s, p)
+            if c is not None:
+                s = s[endp:].lstrip()
+                continue
+        if cmd in ("setlength", "renewcommand"):
+            c1, end1 = read_brace_group(s, pos)
+            c2, end2 = read_brace_group(s, end1) if c1 is not None else (None, pos)
+            if c2 is not None:
+                s = s[end2:].lstrip()
+                continue
+        if cmd == "specialrule":
+            p = pos
+            ok = True
+            for _ in range(3):
+                c, p = read_brace_group(s, p)
+                if c is None:
+                    ok = False
+                    break
+            if ok:
+                s = s[p:].lstrip()
+                continue
+        break
+    return s
+
+
 def _count_cells(row, base_cols):
     """Cells in one row: '&' separators plus the extra columns each \\multicolumn claims."""
     depth = 0
+    env_depth = 0
     cells = 1
     i = 0
     n = len(row)
     while i < n:
         ch = row[i]
         if ch == "\\":
-            if row.startswith("\\multicolumn", i):
+            if row.startswith("\\begin", i) or row.startswith("\\end", i):
+                nm = NESTED_TABLE_RE.match(row, i)
+                if nm:
+                    env_depth += 1 if nm.group(1) == "begin" else -1
+                    if env_depth < 0:
+                        env_depth = 0
+                    i = nm.end()
+                    continue
+            if depth == 0 and env_depth == 0 and row.startswith("\\multicolumn", i):
                 m = re.match(r"\\multicolumn\s*\{(\d+)\}", row[i:])
                 if m:
                     cells += max(int(m.group(1)) - 1, 0)
@@ -178,7 +348,7 @@ def _count_cells(row, base_cols):
             depth += 1
         elif ch == "}":
             depth -= 1
-        elif ch == "&" and depth == 0:
+        elif ch == "&" and depth == 0 and env_depth == 0:
             cells += 1
         i += 1
     return cells
@@ -186,11 +356,12 @@ def _count_cells(row, base_cols):
 
 def check_tables(proj):
     findings = []
+    custom_cols = _collect_custom_column_types(proj)
     for rel in proj.tex_files():
         if not proj.exists(rel):
             continue
         try:
-            txt = T.strip_comments(proj.text(rel))
+            txt = T.strip_comments(T.mask_verbatim(proj.text(rel)))
         except OSError:
             continue
         for m in TABULAR_BEGIN_RE.finditer(txt):
@@ -198,10 +369,7 @@ def check_tables(proj):
             # column preamble: tabularx/tabu take a width first, everything else does not
             pos = m.end()
             spec_inner = ""
-            if env in ("tabularx", "tabu", "longtabu"):
-                _width, pos = read_brace_group(txt, pos)
-                spec_inner, pos = read_brace_group(txt, pos)
-            elif env == "tabular*":
+            if env in ("tabularx", "tabu", "longtabu", "tabular*"):
                 _width, pos = read_brace_group(txt, pos)
                 spec_inner, pos = read_brace_group(txt, pos)
             else:
@@ -210,9 +378,9 @@ def check_tables(proj):
                 spec_inner = ""
             body_start = pos if pos else m.end()
             endtok = "\\end{%s}" % env
-            end_idx = txt.find(endtok, body_start)
+            end_idx = _find_matching_end(txt, env, body_start)
             body = txt[body_start:end_idx] if end_idx != -1 else txt[body_start:body_start + 20000]
-            ncols = parse_column_spec(spec_inner)
+            ncols, has_unknown = parse_column_spec_info(spec_inner, custom_cols=custom_cols)
             begin_line = T.line_of_offset(txt, m.start())
             if end_idx == -1:
                 findings.append({
@@ -222,28 +390,26 @@ def check_tables(proj):
                     "auto_fixable": True,
                 })
                 continue
-            if ncols == 0:
+            if ncols == 0 or has_unknown:
                 findings.append({
                     "kind": "table", "rule": "T-NO-COLSPEC", "severity": "warning",
                     "file": rel, "line": begin_line, "spec": spec_inner[:80],
-                    "explanation": "column preamble could not be read, so cell counts cannot be verified",
+                    "explanation": "column preamble could not be fully parsed, so cell counts cannot be verified",
                     "auto_fixable": False,
                 })
                 continue
             # row-by-row cell count
-            for ri, row in enumerate(_split_rows(body)):
-                stripped = row.strip()
+            split_rows = _split_rows(body)
+            for ri, row in enumerate(split_rows):
+                stripped = _strip_leading_table_directives(row)
                 if not stripped:
-                    continue
-                if re.match(r"^\\(toprule|midrule|bottomrule|hline|cline|cmidrule|"
-                            r"endfirsthead|endhead|endfoot|endlastfoot|addlinespace|"
-                            r"caption|caption\*|label|centering|small|footnotesize|"
-                            r"scriptsize|tiny|normalsize|arraystretch|setlength|"
-                            r"renewcommand)", stripped):
                     continue
                 cells = _count_cells(stripped, ncols)
                 if cells != ncols:
-                    row_line = begin_line + body[:body.find(row) + 1].count("\n") if row in body else begin_line
+                    row_off = body.find(stripped)
+                    if row_off == -1:
+                        row_off = body.find(row)
+                    row_line = begin_line + body[:max(row_off, 0) + 1].count("\n") if row_off != -1 else begin_line
                     findings.append({
                         "kind": "table", "rule": "T-CELL-MISMATCH", "severity": "error",
                         "file": rel, "line": row_line,
@@ -255,7 +421,7 @@ def check_tables(proj):
                         "auto_fixable": False,
                     })
             # width risk
-            longest = max([len(r) for r in _split_rows(body)] or [0])
+            longest = max([len(r) for r in split_rows] or [0])
             if ncols >= 9 or (ncols >= 5 and longest > 260):
                 findings.append({
                     "kind": "table", "rule": "T-WIDTH-RISK", "severity": "warning",
@@ -280,7 +446,7 @@ def check_tables(proj):
         if not proj.exists(rel):
             continue
         try:
-            txt = T.strip_comments(proj.text(rel))
+            txt = T.strip_comments(T.mask_verbatim(proj.text(rel)))
         except OSError:
             continue
         for m in RESIZE_WRAP_RE.finditer(txt):
@@ -322,7 +488,7 @@ def check_math(proj):
             raw = proj.text(rel)
         except OSError:
             continue
-        txt = T.strip_comments(raw)
+        txt = T.strip_comments(T.mask_verbatim(raw))
         n_left = len(re.findall(r"\\left(?![A-Za-z])", txt))
         n_right = len(re.findall(r"\\right(?![A-Za-z])", txt))
         if n_left != n_right:
@@ -419,27 +585,29 @@ def check_references(proj, scan, aux=None):
                 "auto_fixable": False,
             })
     # a \label before its \caption takes the section number instead of the float number
+    subfloat_re = re.compile(r"\\begin\s*\{(subfigure|subtable|minipage)\*?\}.*?\\end\{\1\*?\}", re.S)
     for rel in proj.tex_files():
         if not proj.exists(rel):
             continue
         try:
-            txt = T.strip_comments(proj.text(rel))
+            txt = T.strip_comments(T.mask_verbatim(proj.text(rel)))
         except OSError:
             continue
         for m in re.finditer(r"\\begin\s*\{(figure|table)\*?\}", txt):
             end = txt.find("\\end{%s" % m.group(1), m.end())
             body = txt[m.end():end if end != -1 else m.end() + 4000]
-            cap = CAPTION_RE.search(body)
-            lab = LABEL_RE.search(body)
+            outer_body = subfloat_re.sub(lambda sm: "\n" * sm.group(0).count("\n"), body)
+            cap = CAPTION_RE.search(outer_body)
+            lab = LABEL_RE.search(outer_body)
             if cap and lab and lab.start() < cap.start():
                 findings.append({
                     "kind": "reference", "rule": "X-LABEL-BEFORE-CAPTION", "severity": "error",
                     "file": rel,
-                    "line": T.line_of_offset(txt, m.start()) + body[:lab.start()].count("\n"),
+                    "line": T.line_of_offset(txt, m.start()) + outer_body[:lab.start()].count("\n"),
                     "explanation": "\\label comes before \\caption inside a float, so it captures "
                                    "the enclosing section counter and every \\ref to the figure "
                                    "prints the wrong number",
-                    "auto_fixable": True,
+                    "auto_fixable": False,
                     "fix": "move \\label after \\caption",
                 })
     return findings
@@ -480,7 +648,12 @@ def check_citations(proj, closure, bibs, scan=None):
                         "book": ("author", "title", "publisher", "year"),
                         "phdthesis": ("author", "title", "school", "year"),
                         "misc": ("title",)}.get(entry["type"], ())
-            missing = [f for f in required if f not in entry["fields"]]
+            fields_set = set(entry["fields"])
+            if "date" in fields_set:
+                fields_set.add("year")
+            if "journaltitle" in fields_set:
+                fields_set.add("journal")
+            missing = [f for f in required if f not in fields_set]
             if missing:
                 findings.append({
                     "kind": "citation", "rule": "C-BIB-FIELD-MISSING", "severity": "warning",
@@ -502,30 +675,51 @@ GRAPHIC_EXTS = ("", ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".PDF", ".PNG", ".J
 def check_graphics(proj):
     findings = []
     search_dirs = [""]
+    tex_texts = []
     for rel in proj.tex_files():
         if not proj.exists(rel):
             continue
         try:
-            txt = T.strip_comments(proj.text(rel))
+            txt = T.strip_comments(T.mask_verbatim(proj.text(rel)))
         except OSError:
             continue
+        tex_texts.append((rel, txt))
         gp = re.search(r"\\graphicspath\s*\{((?:\s*\{[^{}]*\})+)\s*\}", txt)
         if gp:
             for d in re.findall(r"\{([^{}]*)\}", gp.group(1)):
                 if d.strip() and d.strip() not in search_dirs:
                     search_dirs.append(d.strip())
+    main_dir = os.path.dirname(proj.main) if proj.main else ""
+    for rel, txt in tex_texts:
+        base_dir = os.path.dirname(rel)
         for m in GRAPHICS_RE.finditer(txt):
             name = m.group(1).strip()
-            if not name:
+            if not name or "\\" in name or "#" in name:
                 continue
-            base_dir = os.path.dirname(rel)
             candidates = []
+            seen = set()
+
+            def _add(p):
+                norm = p.replace("\\", "/")
+                if norm not in seen:
+                    seen.add(norm)
+                    candidates.append(norm)
+
             for ext in GRAPHIC_EXTS:
-                candidates.append(os.path.join(base_dir, name + ext))
+                _add(name + ext)
+                if main_dir:
+                    _add(os.path.join(main_dir, name + ext))
+                if base_dir:
+                    _add(os.path.join(base_dir, name + ext))
                 for d in search_dirs:
-                    if d:
-                        candidates.append(os.path.join(base_dir, d.rstrip("/\\"), name + ext))
-                        candidates.append(os.path.join(d.rstrip("/\\"), name + ext))
+                    if not d:
+                        continue
+                    sd = d.rstrip("/\\")
+                    _add(os.path.join(sd, name + ext))
+                    if main_dir:
+                        _add(os.path.join(main_dir, sd, name + ext))
+                    if base_dir:
+                        _add(os.path.join(base_dir, sd, name + ext))
             if not any(os.path.isfile(proj.abs(c)) for c in candidates):
                 findings.append({
                     "kind": "graphics", "rule": "G-GRAPHIC-MISSING", "severity": "error",
@@ -587,7 +781,15 @@ def check_template(proj, engines=None):
             "explanation": "no LaTeX entry point found (no file with \\documentclass)",
             "auto_fixable": False,
         }]
-    main_text = T.strip_comments(proj.text(proj.main))
+    main_text = T.strip_comments(T.mask_verbatim(proj.text(proj.main)))
+    all_parts = [main_text]
+    for rel in proj.tex_files():
+        if rel != proj.main and proj.exists(rel):
+            try:
+                all_parts.append(T.strip_comments(T.mask_verbatim(proj.text(rel))))
+            except OSError:
+                continue
+    all_tex_text = "\n".join(all_parts)
     for label, pattern in CORE_REQUIRED:
         if not re.search(pattern, main_text):
             findings.append({
@@ -596,39 +798,53 @@ def check_template(proj, engines=None):
                 "explanation": "the main file has no %s" % label,
                 "auto_fixable": label != "\\documentclass",
             })
-    # title block
-    has_maketitle = bool(re.search(r"\\maketitle", main_text))
+    # title block (may be set in an \input preamble/frontmatter file)
+    has_maketitle = bool(re.search(r"\\maketitle", all_tex_text))
     for cmd, rule, sev in (("\\title", "P-TITLE-MISSING", "error"),
                            ("\\author", "P-AUTHOR-MISSING", "error")):
-        if has_maketitle and not re.search(re.escape(cmd) + r"\s*(?:\[[^\]]*\])?\s*\{", main_text):
+        if has_maketitle and not re.search(re.escape(cmd) + r"\s*(?:\[[^\]]*\])?\s*\{", all_tex_text):
             findings.append({
                 "kind": "template", "rule": rule, "severity": sev, "file": proj.main,
                 "explanation": "\\maketitle is used but %s is never set, so the title block is empty"
                                % cmd,
                 "auto_fixable": False,
             })
-    if not re.search(r"\\begin\s*\{abstract\}", main_text) and "abstract" in main_text.lower():
+    if not re.search(r"\\begin\s*\{abstract\}", all_tex_text) and "abstract" in all_tex_text.lower():
         findings.append({
             "kind": "template", "rule": "P-ABSTRACT-NOT-ENV", "severity": "warning",
             "file": proj.main,
             "explanation": "the word 'abstract' appears but there is no abstract environment",
             "auto_fixable": False,
         })
-    # bibliography wiring
-    has_bib_cmd = bool(re.search(r"\\(bibliography|printbibliography)\b", main_text))
-    if re.search(r"\\(cite[A-Za-z]*)\s*[\[{]", main_text) and not has_bib_cmd:
+    # bibliography wiring (supports \bibliography, \printbibliography, or inline thebibliography)
+    has_bib_cmd = bool(re.search(r"\\(bibliography|printbibliography)\b|\\begin\s*\{thebibliography\}", all_tex_text))
+    has_cite = False
+    for cm in T.CITE_CMD_RE.finditer(all_tex_text):
+        line_start = all_tex_text.rfind("\n", 0, cm.start()) + 1
+        if not re.search(r"\\(?:re|provide)?command\*?\s*\{\s*$|\\def\s*$", all_tex_text[line_start:cm.start()]):
+            has_cite = True
+            break
+    if has_cite and not has_bib_cmd:
         findings.append({
             "kind": "template", "rule": "P-BIB-NOT-WIRED", "severity": "error",
             "file": proj.main,
-            "explanation": "\\cite is used but there is no \\bibliography or \\printbibliography, "
-                           "so no bibliography is generated",
+            "explanation": "\\cite is used but there is no \\bibliography, \\printbibliography, or "
+                           "thebibliography environment, so no bibliography is generated",
             "auto_fixable": False,
         })
     # class availability
     cls = proj.documentclass
     if cls:
         local = None
-        for cand in (proj.abs(cls + ".cls"), proj.abs(os.path.join("tex", cls + ".cls"))):
+        main_dir = os.path.dirname(proj.main) if proj.main else ""
+        cands = [proj.abs(cls + ".cls")]
+        if main_dir:
+            cands.append(proj.abs(os.path.join(main_dir, cls + ".cls")))
+        cands.append(proj.abs(os.path.join("tex", cls + ".cls")))
+        for f in proj.files:
+            if os.path.basename(f).lower() == (cls + ".cls").lower():
+                cands.append(proj.abs(f))
+        for cand in cands:
             if os.path.isfile(cand):
                 local = cand
                 break
@@ -759,25 +975,57 @@ def anti_cheat(proj_before, proj_after, rel_list=None):
 # overfull boxes: reported by the compiler, interpreted here
 # --------------------------------------------------------------------------------------
 
-def analyse_overfull(diags, max_items=25):
+def analyse_overfull(diags, max_items=25, proj=None):
     """Turn over/underfull warnings into an actionable list, worst first."""
     items = []
+    file_cache = {}
+
+    def _context_kind(file_rel, line_no, line_end):
+        if proj is None or not file_rel or not isinstance(line_no, int) or line_no < 1:
+            return None
+        if file_rel not in file_cache:
+            try:
+                file_cache[file_rel] = proj.text(file_rel).replace("\r\n", "\n").split("\n")
+            except OSError:
+                file_cache[file_rel] = None
+        lines = file_cache[file_rel]
+        if not lines:
+            return None
+        lo = max(0, line_no - 4)
+        hi = min(len(lines), (line_end or line_no) + 2)
+        snippet = "\n".join(lines[lo:hi])
+        if re.search(r"\\begin\s*\{(tabular\*?|tabularx|longtable|tabu|array|table\*?)\}", snippet):
+            return "table-or-alignment"
+        if re.search(r"\\begin\s*\{(equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?)\}", snippet):
+            return "math"
+        return None
+
     for d in diags:
         if d.kind != "overfull":
             continue
         ctx = d.context or {}
         amount = ctx.get("amount_pt") or 0.0
         where = (ctx.get("where") or "").lower()
-        kind = "table-or-alignment" if "alignment" in where or "longtable" in where else "paragraph"
+        if "alignment" in where or "longtable" in where:
+            kind = "table-or-alignment"
+        else:
+            kind = _context_kind(d.file, d.line, ctx.get("line_end")) or "paragraph"
+        where_suffix = ""
+        if where:
+            where_suffix = (" " + where) if where.startswith(("in ", "at ")) else (" in " + where)
+        if kind == "table-or-alignment":
+            sugg = "reduce column count, use tabularx/p{} or rotate the table"
+        elif kind == "math":
+            sugg = "break the long equation across lines using split/aligned/multline"
+        else:
+            sugg = "rewrite the sentence or add a hyphenation point; do not scale the box"
         items.append({
             "severity": "error" if amount > 10 else "warning",
             "file": d.file, "line": d.line, "amount_pt": amount, "kind": kind,
             "box": ctx.get("box"), "type": ctx.get("type"),
             "explanation": ("%s \\%s by %.1fpt%s" % (ctx.get("type"), ctx.get("box"), amount,
-                                                    " in " + where if where else "")),
-            "suggestion": ("reduce column count, use tabularx/p{} or rotate the table"
-                           if kind == "table-or-alignment" else
-                           "rewrite the sentence or add a hyphenation point; do not scale the box"),
+                                                    where_suffix)),
+            "suggestion": sugg,
         })
     items.sort(key=lambda x: -x["amount_pt"])
     return items[:max_items]

@@ -3,14 +3,14 @@
 """
 doctor — LaTeX build doctor: diagnose, repair, verify, and record a reproducible build.
 
-Run it as the first thing you do on any LaTeX writing/compilation case:
+Run it to diagnose a failed build, or with --max-iter 0 to verify an edited project:
 
     python3 scripts/doctor.py --input /input --out /app/output --work /app/work
 
 It will (1) find the project and its main file, (2) audit the sources statically, (3) build
 with the right engine and bibliography backend, (4) read the log past the first error to the
-root causes, (5) apply one minimal patch at a time and keep it only if a rebuild proves the
-diagnostic set got smaller, (6) write the repaired sources, the PDF, the diffs, the
+root causes, (5) apply one minimal patch at a time and verify it in a fresh build,
+(6) write the repaired sources, the PDF, the diffs, the
 reproducibility record, and result.json.
 
 Nothing here paraphrases the author's text: patches are limited to declarations, delimiters
@@ -19,18 +19,23 @@ and escapes, and every patch that removes content is refused by the guard in tex
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
 import sys
+import tempfile
+import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import texlib as T
 import checks as C
+from build_workspace import has_pdf, stage_sources
 
 SKILL_NAME = "latex-build-doctor"
-SKILL_VERSION = "1.0.0"
+SKILL_VERSION = "1.1.0"
 DEFAULT_BUDGET_S = 420.0
 
 
@@ -45,7 +50,11 @@ def load_case(input_dir):
     if os.path.isfile(cj):
         try:
             raw, enc = T.read_text(cj)
-            info["case"] = json.loads(raw)
+            parsed = json.loads(raw)
+            if (isinstance(parsed, dict) and isinstance(parsed.get("content"), dict)
+                    and "case_id" not in parsed and "output_contract" not in parsed):
+                parsed = parsed["content"]
+            info["case"] = parsed if isinstance(parsed, dict) else {}
             info["case_json"] = cj
             info["case_encoding"] = enc
         except Exception as exc:  # noqa: BLE001
@@ -55,10 +64,14 @@ def load_case(input_dir):
             p = os.path.join(input_dir, name)
             if os.path.isfile(p):
                 info["notes"].append("found %s; only JSON is parsed" % name)
+    seen_task = set()
     for name in ("task.md", "task.txt", "TASK.md", "instruction.md", "prompt.md"):
         p = os.path.join(input_dir, name)
         if os.path.isfile(p):
-            info["task_files"].append(p)
+            rp = os.path.realpath(p)
+            if rp not in seen_task:
+                seen_task.add(rp)
+                info["task_files"].append(p)
     if info["task_files"]:
         info["task"] = T.read_text(info["task_files"][0])[0]
     if not info["task"]:
@@ -70,36 +83,64 @@ def load_case(input_dir):
     return info
 
 
-def find_project(input_dir, case):
+def _extract_case_paths(val):
+    paths = []
+    if isinstance(val, str) and val.strip():
+        paths.append(val.strip())
+    elif isinstance(val, dict):
+        for k in ("local_path", "path", "file", "dir", "directory", "name"):
+            v = val.get(k)
+            if isinstance(v, str) and v.strip():
+                paths.append(v.strip())
+                break
+    elif isinstance(val, list):
+        for item in val:
+            paths.extend(_extract_case_paths(item))
+    return paths
+
+
+def _narrow_project_dir(root_dir, exclude_paths=()):
+    """Narrow a wrapper directory (e.g. /input) to its single common source subdirectory."""
+    proj = T.discover(root_dir, exclude_paths=exclude_paths)
+    if not proj.tex_files():
+        return None
+    src_files = [
+        f for f in proj.files
+        if f.lower().endswith((".tex", ".ltx", ".bib", ".cls", ".sty"))
+    ]
+    if src_files and all("/" in f for f in src_files):
+        dirs = [os.path.dirname(f) for f in src_files]
+        common = os.path.commonpath(dirs).replace("\\", "/")
+        if common and common != "." and os.path.isdir(os.path.join(root_dir, common)):
+            return os.path.abspath(os.path.join(root_dir, common)), common
+    return proj.root, None
+
+
+def find_project(input_dir, case, exclude_paths=()):
     """Locate the LaTeX project: an explicit path in case.json, else the first tree with .tex."""
     candidates = []
     if isinstance(case, dict):
         for key in ("project", "project_dir", "source_dir", "tex_dir", "root", "path",
-                    "manuscript", "manuscript_dir", "files"):
+                    "manuscript", "manuscript_dir", "files", "materials", "inputs",
+                    "attachments", "documents"):
             val = case.get(key)
-            if isinstance(val, str):
-                p = val if os.path.isabs(val) else os.path.join(input_dir, val)
+            for raw in _extract_case_paths(val):
+                p = raw if os.path.isabs(raw) else os.path.join(input_dir, raw)
                 candidates.append(p)
-            elif isinstance(val, list):
-                for v in val:
-                    if isinstance(v, str):
-                        p = v if os.path.isabs(v) else os.path.join(input_dir, v)
-                        candidates.append(p)
     candidates.append(input_dir)
+    excluded = {os.path.realpath(path) for path in exclude_paths}
     for p in candidates:
+        if os.path.realpath(p) in excluded:
+            continue
         if os.path.isfile(p) and p.lower().endswith((".tex", ".ltx")):
             return os.path.dirname(os.path.abspath(p)), "case.json points at a single .tex file"
         if os.path.isdir(p):
-            proj = T.discover(p)
-            if proj.tex_files():
-                return proj.root, "directory contains .tex sources"
-    # last resort: walk down one level
-    for entry in sorted(os.listdir(input_dir)):
-        p = os.path.join(input_dir, entry)
-        if os.path.isdir(p):
-            proj = T.discover(p)
-            if proj.tex_files():
-                return proj.root, "subdirectory %s contains .tex sources" % entry
+            narrowed = _narrow_project_dir(p, exclude_paths=excluded)
+            if narrowed:
+                found_root, common = narrowed
+                if os.path.realpath(p) == os.path.realpath(input_dir) and common:
+                    return found_root, "narrowed to common source subdirectory %s" % common
+                return os.path.abspath(p), "directory contains .tex sources"
     return None, "no .tex file found under %s" % input_dir
 
 
@@ -107,28 +148,70 @@ def find_project(input_dir, case):
 # patch planning
 # --------------------------------------------------------------------------------------
 
-def preamble_insert_line(proj):
-    """Line number after which a new \\usepackage belongs (after the last existing one)."""
+def _statement_end_line(lines, start_idx):
+    """Find the ending 1-based line of a possibly multi-line \\usepackage[...]{...} command."""
+    b_depth = 0
+    c_depth = 0
+    seen_brace = False
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "[" and not seen_brace and c_depth == 0:
+                b_depth += 1
+            elif ch == "]" and not seen_brace and c_depth == 0 and b_depth > 0:
+                b_depth -= 1
+            elif ch == "{" and b_depth == 0:
+                c_depth += 1
+                seen_brace = True
+            elif ch == "}" and c_depth > 0:
+                c_depth -= 1
+                if c_depth == 0 and seen_brace:
+                    return idx + 1
+            i += 1
+        if seen_brace and c_depth == 0:
+            return idx + 1
+    return start_idx + 1
+
+
+def preamble_insert_line(proj, package=None):
+    """Return (line, op) where a new \\usepackage belongs inside the preamble."""
     try:
         text = T.strip_comments(proj.text(proj.main))
     except OSError:
-        return 2
+        return 2, "insert_after"
     lines = text.split("\n")
-    last_usepackage = None
+    last_pkg_end = None
     docclass = None
-    begin_doc = None
+    hyperref_start = None
+    hyperref_end = None
     for idx, line in enumerate(lines, 1):
+        if re.search(r"\\begin\s*\{document\}", line):
+            break
         if re.search(r"\\documentclass", line) and docclass is None:
             docclass = idx
-        if re.search(r"\\usepackage|\\RequirePackage", line):
-            last_usepackage = idx
-        if re.search(r"\\begin\s*\{document\}", line) and begin_doc is None:
-            begin_doc = idx
-    if last_usepackage:
-        return last_usepackage
+        pm = re.search(r"\\(?:usepackage|RequirePackage)\b", line)
+        if pm:
+            end_ln = _statement_end_line(lines, idx - 1)
+            last_pkg_end = max(last_pkg_end or 0, end_ln)
+            stmt = "\n".join(lines[idx - 1:end_ln])
+            if re.search(r"\{[^}]*\bhyperref\b[^}]*\}", stmt):
+                hyperref_start = idx
+                hyperref_end = end_ln
+    if package == "cleveref" and hyperref_end:
+        return hyperref_end, "insert_after"
+    if (package and package not in ("hyperref", "cleveref", "glossaries", "glossaries-extra")
+            and hyperref_start and last_pkg_end and last_pkg_end >= hyperref_start):
+        return hyperref_start, "insert_before"
+    if last_pkg_end:
+        return last_pkg_end, "insert_after"
     if docclass:
-        return docclass
-    return 1
+        return docclass, "insert_after"
+    return 1, "insert_after"
 
 
 def already_loaded(proj, package):
@@ -147,9 +230,9 @@ def plan_missing_package(proj, diag, package, engines):
     kq = {"checked": False, "found": None}
     if engines and engines.get("kpsewhich", {}).get("available"):
         kq = T.kpsewhich(package + ".sty")
-    line = preamble_insert_line(proj)
+    line, op = preamble_insert_line(proj, package=package)
     patch = T.Patch(
-        rule="R-ADD-PACKAGE", file=proj.main, op="insert_after", line=line,
+        rule="R-ADD-PACKAGE", file=proj.main, op=op, line=line,
         old=None, new="\\usepackage{%s}" % package,
         reason="%s is required by %s and is not loaded" % (package, diag.rule),
         diag_id=diag.id, confidence="high" if kq.get("found") else "medium",
@@ -161,16 +244,12 @@ def plan_missing_package(proj, diag, package, engines):
     return patch, "ok"
 
 
-def plan_brace_repair(proj, diag, tree_dir):
-    """Turn 'File ended while scanning' into the brace that is actually missing."""
-    rel = diag.file or proj.main
-    path = os.path.join(tree_dir, rel.replace("/", os.sep))
-    if not os.path.isfile(path):
-        return None, "cannot locate %s in the working tree" % rel
+def _brace_patch_for_file(rel, path, diag):
     text, _ = T.read_text(path)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     depth, unclosed = T.brace_balance(text)
     if depth > 0 and unclosed:
-        line, _off, snippet = unclosed[0]
+        line, _off, _snippet = unclosed[0]
         lines = text.split("\n")
         target = lines[line - 1] if line - 1 < len(lines) else ""
         new = target.rstrip() + "}"
@@ -194,6 +273,36 @@ def plan_brace_repair(proj, diag, tree_dir):
                     old=target, new=new,
                     reason="this '}' closes a group that was never opened",
                     diag_id=diag.id, confidence="medium", risk="medium"), "ok"
+    return None, None
+
+
+def plan_brace_repair(proj, diag, tree_dir):
+    """Turn 'File ended while scanning' into the brace that is actually missing."""
+    rel = diag.file or proj.main
+    path = os.path.join(tree_dir, rel.replace("/", os.sep))
+    if not os.path.isfile(path):
+        return None, "cannot locate %s in the working tree" % rel
+    patch, status = _brace_patch_for_file(rel, path, diag)
+    if patch:
+        return patch, status
+    # When TeX reports EOF at an \input{child} line in main.tex, check the included child file(s)
+    cand_rels = []
+    src_line = (diag.context or {}).get("source_line") or ""
+    inc_m = T.INCLUDE_RE.search(src_line)
+    if inc_m:
+        resolved = proj.resolve_include(inc_m.group(2), rel)
+        if resolved:
+            cand_rels.append(resolved)
+    for child in proj.includes.get(rel, []) + proj.tex_files():
+        if child != rel and child not in cand_rels:
+            cand_rels.append(child)
+    for cand_rel in cand_rels:
+        cand_path = os.path.join(tree_dir, cand_rel.replace("/", os.sep))
+        if not os.path.isfile(cand_path):
+            continue
+        cpatch, cstatus = _brace_patch_for_file(cand_rel, cand_path, diag)
+        if cpatch:
+            return cpatch, cstatus
     return None, "no unbalanced brace found in %s, so the cause is elsewhere" % rel
 
 
@@ -235,9 +344,27 @@ def _last_unescaped_close(line):
     return idx
 
 
+MATH_ONLY_MACROS = (
+    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta",
+    "vartheta", "iota", "kappa", "lambda", "mu", "nu", "xi", "pi", "varpi", "rho",
+    "varrho", "sigma", "varsigma", "tau", "upsilon", "phi", "varphi", "chi", "psi", "omega",
+    "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega",
+    "partial", "nabla", "infty", "sum", "prod", "int", "oint", "frac", "dfrac", "tfrac", "sqrt",
+    "pm", "mp", "times", "cdot", "div", "leq", "geq", "neq", "approx", "equiv", "sim", "simeq",
+    "propto", "to", "rightarrow", "leftarrow", "Rightarrow", "Leftarrow", "leftrightarrow",
+    "in", "notin", "subset", "subseteq", "cup", "cap", "forall", "exists",
+    "vec", "hat", "bar", "tilde", "dot", "ddot", "mathbb", "mathcal", "mathbf", "mathrm",
+)
 MATHISH_RE = re.compile(
     r"(?:[A-Za-z0-9\}\]]\s*[_^]\s*(?:\{[^{}]*\}|[A-Za-z0-9]))|"
-    r"(?:\\[A-Za-z]+\s*)")
+    r"(?:\\(?:" + "|".join(MATH_ONLY_MACROS) + r")\b(?:\s*[_^]\s*(?:\{[^{}]*\}|[A-Za-z0-9]))?)"
+)
+ALIGN_TABLE_ENVS = {
+    "tabular", "tabular*", "tabularx", "longtable", "tabu", "longtabu", "array", "supertabular",
+    "align", "align*", "aligned", "alignedat", "alignat", "alignat*", "flalign", "flalign*",
+    "gather", "gather*", "split", "cases", "matrix", "pmatrix", "bmatrix", "vmatrix", "Bmatrix",
+    "smallmatrix", "eqnarray", "eqnarray*",
+}
 
 
 def plan_math_shift(proj, diag, tree_dir):
@@ -247,6 +374,7 @@ def plan_math_shift(proj, diag, tree_dir):
     if not os.path.isfile(path) or not diag.line:
         return None, "no line to repair"
     text, _ = T.read_text(path)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     if diag.line - 1 >= len(lines):
         return None, "line out of range"
@@ -269,16 +397,43 @@ def plan_math_shift(proj, diag, tree_dir):
                    diag_id=diag.id, confidence="low", risk="medium"), "ok"
 
 
+def _enclosing_align_env(text, line_no):
+    """Return the enclosing table/align environment name at 1-based line_no, or None."""
+    src = T.strip_comments(T.mask_verbatim(text))
+    lines = src.split("\n")
+    prefix = "\n".join(lines[:max(0, min(line_no, len(lines)))])
+    stack = []
+    for m in re.finditer(r"\\(begin|end)\s*\{([^}]+)\}", prefix):
+        kind, env = m.group(1), m.group(2).strip()
+        if kind == "begin":
+            stack.append(env)
+        elif stack:
+            for k in range(len(stack) - 1, -1, -1):
+                if stack[k] == env:
+                    del stack[k:]
+                    break
+    for env in reversed(stack):
+        if env in ALIGN_TABLE_ENVS:
+            return env
+    return None
+
+
 def plan_alignment_tab(proj, diag, tree_dir):
-    """Escape a stray '&' when the reported line is not inside a tabular."""
+    """Escape a stray '&' when the reported line is not inside a tabular/align environment."""
     rel = diag.file or proj.main
     path = os.path.join(tree_dir, rel.replace("/", os.sep))
     if not os.path.isfile(path) or not diag.line:
         return None, "no line to repair"
     text, _ = T.read_text(path)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     if diag.line - 1 >= len(lines):
         return None, "line out of range"
+    enclosing = _enclosing_align_env(text, diag.line)
+    if enclosing:
+        return None, "line %d is inside a %s environment; the '&' may be a legitimate alignment tab" % (
+            diag.line, enclosing
+        )
     target = lines[diag.line - 1]
     if "tabular" in target or "align" in target:
         return None, "the '&' may be a legitimate alignment tab; hand this to a human"
@@ -293,48 +448,7 @@ def plan_alignment_tab(proj, diag, tree_dir):
                    diag_id=diag.id, confidence="medium", risk="low"), "ok"
 
 
-def plan_label_after_caption(proj, finding, tree_dir):
-    """Move a \\label that sits before its \\caption to after it."""
-    rel = finding.get("file")
-    path = os.path.join(tree_dir, (rel or "").replace("/", os.sep))
-    if not rel or not os.path.isfile(path):
-        return None, "file not found"
-    text, _ = T.read_text(path)
-    m = re.search(r"\\begin\s*\{(figure|table)\*?\}", text)
-    while m:
-        end = text.find("\\end{%s" % m.group(1), m.end())
-        body = text[m.end():end if end != -1 else len(text)]
-        cap = C.CAPTION_RE.search(body)
-        lab = C.LABEL_RE.search(body)
-        if cap and lab and lab.start() < cap.start():
-            # find the caption's closing brace
-            j = cap.end()
-            depth = 1
-            while j < len(body) and depth:
-                if body[j] == "{":
-                    depth += 1
-                elif body[j] == "}":
-                    depth -= 1
-                j += 1
-            lab_text = lab.group(0)
-            new_body = body[:lab.start()] + body[lab.end():]
-            shift = len(lab_text)
-            insert_at = j - shift
-            new_body = new_body[:insert_at] + "\n  " + lab_text + new_body[insert_at:]
-            new_text = text[:m.end()] + new_body + text[(end if end != -1 else len(text)):]
-            lines_before = text.split("\n")
-            lines_after = new_text.split("\n")
-            return T.Patch(
-                rule="R-LABEL-AFTER-CAPTION", file=rel, op="rewrite_file",
-                old=text, new=new_text,
-                reason="a \\label before \\caption captures the section counter, so every "
-                       "\\ref to the float prints the wrong number",
-                diag_id=None, confidence="high", risk="low"), "ok"
-        m = re.search(r"\\begin\s*\{(figure|table)\*?\}", text, m.end())
-    return None, "no float with label-before-caption was located"
-
-
-def plan_repairs(proj, diags, findings, tree_dir, engines, allow_class_fallback=False):
+def plan_repairs(proj, diags, tree_dir, engines):
     """Ordered (patch, note) candidates for the current diagnostic set."""
     plans = []
     live = [d for d in diags if d.cascade_parent is None]
@@ -380,11 +494,6 @@ def plan_repairs(proj, diags, findings, tree_dir, engines, allow_class_fallback=
         elif d.rule == "E-CAPACITY":
             plans.append((None, "UNRESOLVED %s: resource exhaustion usually means macro recursion; "
                                 "the reported line is not the cause" % d.id))
-    for f in findings:
-        if f.get("auto_fixable") and f.get("rule") == "X-LABEL-BEFORE-CAPTION":
-            patch, why = plan_label_after_caption(proj, f, tree_dir)
-            if patch:
-                plans.append((patch, "move \\label after \\caption in %s" % f.get("file")))
     return plans
 
 
@@ -392,130 +501,166 @@ def plan_repairs(proj, diags, findings, tree_dir, engines, allow_class_fallback=
 # build driver
 # --------------------------------------------------------------------------------------
 
-def diag_fingerprint(diags, stats):
-    """A comparable score for 'is this state better than that one'."""
-    live = [d for d in diags if d.cascade_parent is None]
-    fatal = len([d for d in live if d.severity in ("error", "fatal", "capacity",
-                                                   "missing-file", "font", "bib")])
-    warnings = len([d for d in live if d.severity in ("warning", "overfull")])
-    return (-fatal, -warnings, -len([d for d in live if d.severity == "error"]),
-            1 if stats.get("pages") else 0)
+BLOCKING_SEVERITIES = {"error", "fatal", "capacity", "missing-file", "font", "bib"}
 
 
-class Builder(object):
-    """Runs the compiler, with the pass plan, the time budget and full logging."""
+def blockers(diags):
+    return [d for d in diags if d.cascade_parent is None and d.severity in BLOCKING_SEVERITIES]
 
-    def __init__(self, proj, tree_dir, engine, backend, engines, log_dir, budget_s):
-        self.proj = proj
-        self.tree = tree_dir
-        self.engine = engine
+
+def verify_repair(patch, before, report, after):
+    if not report["checked"]:
+        return False, "validation did not finish with a fresh TeX log and a usable result"
+    target = next((d for d in blockers(before) if d.id == patch.diag_id), None)
+    if not target:
+        return False, "the patch has no baseline compiler error to verify"
+
+    def previous_line(diag):
+        if diag.file != patch.file or diag.line is None:
+            return diag.line
+        shift_from = patch.line + (patch.op == "insert_after")
+        if patch.op in ("insert_before", "insert_after") and diag.line >= shift_from:
+            return diag.line - len(patch.new.splitlines())
+        return diag.line
+
+    def matches(new, old):
+        return (new.signature() == old.signature() and previous_line(new) == old.line)
+
+    current = blockers(after)
+    if any(matches(d, target) for d in current):
+        return False, "the targeted compiler error is still present"
+    newly_reported = [d for d in current if not any(matches(d, old) for old in blockers(before))]
+    if report["success"] and not current:
+        return True, "the targeted error disappeared and the build produced a fresh PDF"
+    if not current:
+        return False, "the build did not produce a usable PDF or a diagnosed compiler error"
+    if not newly_reported:
+        return True, "the targeted error disappeared without adding another blocker"
+    if (len(newly_reported) == 1 and len(current) <= len(blockers(before))
+            and target.source == newly_reported[0].source == "log"
+            and target.file and newly_reported[0].file
+            and newly_reported[0].severity in ("error", "missing-file", "font")):
+        cur = newly_reported[0]
+        added_pkg_failed = (
+            patch.rule == "R-ADD-PACKAGE" and patch.new
+            and any(pkg in (cur.message or "")
+                    for pkg in re.findall(r"\\usepackage\{([^}]+)\}", patch.new))
+        )
+        same_line_progress = (
+            target.file == cur.file and target.line and cur.line
+            and previous_line(cur) == target.line and cur.rule != target.rule
+            and not added_pkg_failed
+        )
+        later_line_progress = (
+            target.file == cur.file and target.line and cur.line
+            and previous_line(cur) > target.line and cur.severity == "error"
+            and not added_pkg_failed
+        )
+        near_patch = (
+            cur.file == patch.file and cur.line is not None and patch.line is not None
+            and abs(previous_line(cur) - patch.line) <= 2
+        )
+        cross_file_progress = (
+            target.file != cur.file and not near_patch and not added_pkg_failed
+        )
+        if same_line_progress or later_line_progress or cross_file_progress:
+            return True, "TeX passed the original failure and reached a later source error"
+    return False, "validation reported a new blocker without evidence of progress past the target"
+
+
+class Builder:
+    """Build each source state in a fresh copy and keep the logs for that state."""
+
+    def __init__(self, tree, backend, engines, log_dir, budget_s, has_bib_sources=True):
+        self.tree = Path(tree)
         self.backend = backend
         self.engines = engines
-        self.log_dir = log_dir
-        self.budget = budget_s
-        self.spent = 0.0
+        self.log_dir = Path(log_dir)
+        self.deadline = time.monotonic() + budget_s
+        self.has_bib_sources = has_bib_sources
         self.runs = []
-        os.makedirs(log_dir, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
 
-    def available(self):
-        if self.engine == "latexmk":
-            return self.engines.get("latexmk", {}).get("available", False)
-        return self.engines.get(self.engine, {}).get("available", False)
+    def build(self, plan, label):
+        report = {"passes": [], "commands": [], "bib": None, "stats": {},
+                  "timed_out": False, "checked": False, "success": False, "pdf": None}
+        with tempfile.TemporaryDirectory(prefix="tex-", dir=self.log_dir.parent) as temporary:
+            directory = Path(temporary) / "sources"
+            stage_sources(self.tree, directory, plan["job"], self.backend,
+                          has_bib_sources=self.has_bib_sources)
+            diags = self.run_plan(directory, plan, label, report)
+            pdf = directory / (plan["job"] + ".pdf")
+            if (report["checked"] and not blockers(diags)
+                    and report["passes"] and report["passes"][-1]["returncode"] == 0
+                    and has_pdf(pdf)):
+                report["pdf"] = self.log_dir.parent / (label + ".pdf")
+                shutil.copyfile(pdf, report["pdf"])
+                report["success"] = True
+            if report["checked"] and not report["success"] and not blockers(diags):
+                report["checked"] = False
+        return report, diags
 
-    def _run(self, cmd):
-        res = T.run_command(cmd, self.tree, timeout=max(60, int(self.budget - self.spent)))
-        self.spent += res.get("elapsed_s") or 0
-        self.runs.append(res)
-        return res
-
-    def clean_aux(self):
-        job = os.path.splitext(os.path.basename(self.proj.main))[0]
-        for ext in (".aux", ".bbl", ".blg", ".out", ".toc", ".lof", ".lot", ".log",
-                    ".fls", ".fdb_latexmk", ".nav", ".snm", ".bcf", ".run.xml"):
-            p = os.path.join(self.tree, job + ext)
-            if os.path.isfile(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-
-    def compile_once(self, label):
-        """One engine pass. Returns parsed transcript text."""
-        if self.engine == "latexmk":
-            cmd = ["latexmk", "-pdf", "-interaction=nonstopmode", "-file-line-error",
-                   "-halt-on-error", "-g", self.proj.main]
-            if self.backend == "biber":
-                cmd.insert(1, "-use-biber")
-        else:
-            flags = T.ENGINE_FLAGS.get(self.engine, ["-interaction=nonstopmode"])
-            cmd = [self.engine] + list(flags) + [self.proj.main]
-        res = self._run(cmd)
-        transcript = res.get("output") or ""
-        # the .log file carries the full picture; the console output is truncated
-        job = os.path.splitext(os.path.basename(self.proj.main))[0]
-        log_path = os.path.join(self.tree, job + ".log")
-        if os.path.isfile(log_path):
-            try:
-                transcript = T.read_text(log_path)[0] + "\n" + transcript
-            except OSError:
-                pass
-        fn = os.path.join(self.log_dir, "pass-%s.log" % label)
-        T.write_text(fn, transcript)
-        return {"transcript": transcript, "returncode": res.get("returncode"),
-                "timed_out": res.get("timed_out"), "elapsed_s": res.get("elapsed_s"),
-                "missing": res.get("missing"), "cmd": res.get("cmd")}
-
-    def run_bib(self):
-        job = os.path.splitext(os.path.basename(self.proj.main))[0]
-        if self.backend == "biber":
-            cmd = ["biber", job]
-        elif self.backend == "bibtex":
-            cmd = ["bibtex", job]
-        else:
-            return {"skipped": True, "reason": "no bibliography backend selected"}
-        if cmd[0] not in self.engines or not self.engines.get(cmd[0], {}).get("available"):
-            return {"skipped": True, "reason": "%s is not installed" % cmd[0]}
-        res = self._run(cmd)
-        out = res.get("output") or ""
-        T.write_text(os.path.join(self.log_dir, "bib.log"), out)
-        diags = T.parse_log(out, self.tree, source="bib") if cmd[0] == "bibtex" else []
-        if cmd[0] == "biber":
-            diags = _parse_biber_log(out)
-        return {"cmd": " ".join(cmd), "returncode": res.get("returncode"),
-                "output": out[:8000], "diags": diags, "elapsed_s": res.get("elapsed_s")}
-
-    def build(self, plan, label_prefix="b"):
-        """Execute the pass plan; stop early when the auxiliary state is stable."""
-        report = {"passes": [], "bib": None, "stats": {}, "timed_out": False,
-                  "engine_missing": False}
-        if not self.available():
-            report["engine_missing"] = True
-            return report, "", []
-        plan_steps = plan["steps"]
-        last_transcript = ""
-        all_diags = []
-        for idx, step in enumerate(plan_steps):
-            if self.spent > self.budget:
+    def run_plan(self, directory, plan, label, report):
+        job = plan["job"]
+        log_path = directory / (job + ".log")
+        env = T.tex_subprocess_env(str(directory), plan.get("main_tex") or "")
+        diags, bib_diags = [], []
+        for idx, step in enumerate(plan["steps"], 1):
+            tool = step["tool"]
+            is_bib = tool in ("bibtex", "biber")
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
                 report["timed_out"] = True
+                report["checked"] = False
                 break
-            if step["tool"] in ("bibtex", "biber"):
-                bres = self.run_bib()
-                report["bib"] = bres
-                all_diags.extend(bres.get("diags") or [])
-                continue
-            res = self.compile_once("%s%s" % (label_prefix, idx + 1))
-            report["passes"].append({k: res[k] for k in ("returncode", "elapsed_s",
-                                                         "timed_out", "cmd")})
-            last_transcript = res["transcript"]
-            diags = T.parse_log(res["transcript"], self.tree)
-            stats = T.parse_log_stats(res["transcript"])
-            report["stats"] = stats
-            all_diags = diags + [d for d in all_diags if d.source == "bib"]
-            # a fatal error means later passes cannot help
-            if any(d.severity in ("fatal", "missing-file") for d in diags
-                   if d.cascade_parent is None):
+            if not self.engines.get(tool, {}).get("available"):
+                if is_bib:
+                    report["bib"] = {"skipped": True, "returncode": 127, "cmd": tool,
+                                     "reason": "%s is not installed" % tool}
+                    d = T.Diag("warning", "%s is not installed; bibliography pass skipped" % tool,
+                               None, None, [], source="bib")
+                    d.rule = "W-BIB-TOOL-MISSING"
+                    bib_diags.append(d)
+                    continue
+                report["bib"] = {"skipped": True, "reason": "%s is not installed" % tool}
+                report["checked"] = False
                 break
-        return report, last_transcript, all_diags
+            if not is_bib:
+                log_path.unlink(missing_ok=True)
+                (directory / (job + ".pdf")).unlink(missing_ok=True)
+            command = [tool, *step["args"]]
+            res = (
+                T.run_command(command, str(directory), timeout=remaining, env=env)
+                if env is not None
+                else T.run_command(command, str(directory), timeout=remaining)
+            )
+            self.runs.append(res)
+            report["commands"].append(res["cmd"])
+            log_file = self.log_dir / ("pass-%s-%d.log" % (label, idx))
+            console = res.get("output") or ""
+            if is_bib:
+                report["bib"] = res
+                bib_diags = (_parse_biber_log(console) if tool == "biber"
+                             else T.parse_bibtex_log(console, str(directory)))
+                T.write_text(log_file, console)
+            else:
+                transcript = T.read_text(log_path)[0] if log_path.is_file() else ""
+                T.write_text(log_file, transcript + "\n--- command output ---\n" + console)
+                report["passes"].append(res)
+                report["stats"] = T.parse_log_stats(transcript)
+                report["packages"] = T.parse_listfiles(transcript)
+                diags = T.annotate(T.parse_log(transcript or console, str(directory)))
+                report["checked"] = bool(transcript and
+                    (res["returncode"] == 0 or blockers(diags)))
+            if res.get("timed_out") or res.get("missing") or res.get("error"):
+                report["timed_out"] = bool(res.get("timed_out"))
+                report["checked"] = False
+                break
+            if res["returncode"] != 0:
+                if is_bib:
+                    report["checked"] = False
+                break
+        return T.annotate(diags + bib_diags)
 
 
 def _parse_biber_log(text):
@@ -571,11 +716,22 @@ def render_previews(pdf_path, out_dir):
 # result.json assembly
 # --------------------------------------------------------------------------------------
 
+CONTRACT_META_KEYS = {
+    "$schema", "$id", "$defs", "definitions", "type", "properties",
+    "required", "required_fields", "fields", "schema", "description",
+    "title", "additionalProperties", "artifacts",
+}
+FILE_SPEC_TYPES = {"file", "path", "file-path", "filepath", "artifact"}
+
 CONTRACT_SYNONYMS = {
     "case_id": "case_id",
     "status": "status",
+    "status_reason": "status_reason",
     "diagnostics": "diagnostics",
     "errors": "diagnostics",
+    "root_causes": "diagnostics",
+    "issues": "diagnostics",
+    "warnings": "diagnostics",
     "compile": "build",
     "build": "build",
     "compilation": "build",
@@ -583,11 +739,15 @@ CONTRACT_SYNONYMS = {
     "sources": "sources",
     "source_map": "sources",
     "evidence": "sources",
+    "fact_source_map": "sources",
+    "fact_and_source_mapping": "sources",
     "fixes": "fixes",
     "changes": "fixes",
     "change_log": "change_log",
     "patches": "fixes",
     "uncertainties": "uncertainties",
+    "uncertainty": "uncertainties",
+    "limitations": "uncertainties",
     "human_review": "human_review",
     "human_confirmation": "human_review",
     "reproducibility": "reproducibility",
@@ -608,26 +768,216 @@ CONTRACT_SYNONYMS = {
     "template": "static_checks",
     "integrity": "integrity",
     "contract": "contract",
+    "report": "__report__",
+    "summary": "__report__",
+    "report_md": "__report__",
+    "diagnosis_report": "__report__",
+    "pdf": "__pdf__",
+    "pdf_path": "__pdf__",
+    "compiled_pdf": "__pdf__",
+    "fixed_tex": "__main_tex__",
+    "main_tex": "__main_tex__",
+    "fixed_source": "__main_tex__",
+    "tex_source": "__main_tex__",
+    "latex_source": "__main_tex__",
+    "migrated_tex": "__main_tex__",
+    "fixed_sources": "__fixed_sources__",
+    "diff": "__diff__",
+    "changes_diff": "__diff__",
+    "patch_diff": "__diff__",
+    "build_log": "__build_logs__",
+    "compile_log": "__build_logs__",
+    "logs": "__build_logs__",
+    "version_and_boundaries": "__version_and_boundaries__",
+    "main_result": "__main_result__",
+    "result": "__main_result__",
 }
 
 
-def satisfy_contract(result, contract):
-    """Make sure every declared output_contract field exists in result.json."""
-    if not contract:
-        return {"declared": [], "satisfied": {}, "missing": [], "note": "no output_contract declared"}
+def _normalize_contract_spec(val):
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("object", "array", "string", "integer", "number", "boolean", "null",
+                   *FILE_SPEC_TYPES):
+            return {"type": low}
+        return {"description": val}
+    return {}
+
+
+def extract_contract_specs(contract, case=None):
+    """Parse list, list-of-dicts, plain map, or JSON Schema output_contract declarations."""
+    fields = []
+    specs = {}
+
+    def add_field(name, spec=None):
+        key = (name or "").strip()
+        if not key:
+            return
+        if key not in fields:
+            fields.append(key)
+        if spec:
+            specs[key] = {**specs.get(key, {}), **spec}
+
+    def collect_list(decl):
+        if isinstance(decl, str):
+            add_field(decl)
+        elif isinstance(decl, list):
+            for item in decl:
+                if isinstance(item, dict):
+                    if item.get("required") is False:
+                        continue
+                    nm = item.get("name") or item.get("field") or item.get("path")
+                    if isinstance(nm, str) and nm.strip():
+                        sp = {k: v for k, v in item.items() if k not in ("name", "field", "path")}
+                        add_field(nm, sp)
+                elif isinstance(item, str):
+                    add_field(item)
+
+    def collect_schema(schema):
+        if not isinstance(schema, dict):
+            return
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        req = schema.get("required")
+        if not isinstance(req, list):
+            req = schema.get("required_fields") if isinstance(schema.get("required_fields"), list) else None
+        if isinstance(req, list):
+            for k in req:
+                if isinstance(k, str) and k.strip():
+                    sp = _normalize_contract_spec(props.get(k)) if k in props else {}
+                    add_field(k, sp)
+        elif props:
+            for k, child in props.items():
+                if isinstance(k, str) and k.strip():
+                    sp = _normalize_contract_spec(child)
+                    if sp.get("required") is not False:
+                        add_field(k, sp)
+
+    def collect_map(decl):
+        if isinstance(decl, dict):
+            for k, v in decl.items():
+                if not isinstance(k, str) or not k.strip():
+                    continue
+                sp = _normalize_contract_spec(v)
+                if not (isinstance(v, dict) and v.get("required") is False):
+                    add_field(k, sp)
+        else:
+            collect_list(decl)
+
     if isinstance(contract, dict):
-        fields = list(contract.keys())
-    elif isinstance(contract, list):
-        fields = [str(f) for f in contract]
-    else:
-        fields = [str(contract)]
+        plain = {k: v for k, v in contract.items() if k not in CONTRACT_META_KEYS}
+        if plain:
+            collect_map(plain)
+        schema = contract.get("schema") if isinstance(contract.get("schema"), dict) else contract
+        collect_schema(schema)
+        if "fields" in contract:
+            collect_map(contract.get("fields"))
+    elif contract is not None:
+        collect_list(contract)
+
+    if isinstance(case, dict):
+        for extra_key in ("output_fields", "required_fields", "expected_fields"):
+            if case.get(extra_key) is not None:
+                collect_map(case.get(extra_key))
+    return fields, specs
+
+
+def _resolve_virtual_target(target, result, spec, report_text, diff_text):
+    delivs = result.get("deliverables")
+    has_delivs = isinstance(delivs, dict)
+    is_file = str((spec or {}).get("type", "")).lower() in FILE_SPEC_TYPES
+    if target == "__report__":
+        if is_file and has_delivs and "report" in delivs:
+            return True, delivs["report"]
+        if report_text is not None:
+            return True, report_text
+        if has_delivs and "report" in delivs:
+            return True, delivs["report"]
+        return False, None
+    if target == "__diff__":
+        if is_file and has_delivs and "diff" in delivs:
+            return True, delivs["diff"]
+        if diff_text is not None:
+            return True, diff_text
+        if has_delivs and "diff" in delivs:
+            return True, delivs["diff"]
+        return False, None
+    if target == "__pdf__":
+        return (True, delivs.get("pdf")) if has_delivs and "pdf" in delivs else (False, None)
+    if target == "__main_tex__":
+        return (True, delivs.get("main_tex")) if has_delivs and "main_tex" in delivs else (False, None)
+    if target == "__fixed_sources__":
+        return (True, delivs.get("fixed_sources")) if has_delivs and "fixed_sources" in delivs else (False, None)
+    if target == "__build_logs__":
+        return (True, delivs.get("build_logs")) if has_delivs and "build_logs" in delivs else (False, None)
+    if target == "__version_and_boundaries__":
+        if "skill" in result or "reproducibility" in result:
+            return True, {
+                "skill": result.get("skill"),
+                "environment": result.get("environment"),
+                "reproducibility": result.get("reproducibility"),
+                "uncertainties": result.get("uncertainties", []),
+            }
+        return False, None
+    if target == "__main_result__":
+        if "status" in result and has_delivs:
+            return True, {
+                "status": result.get("status"),
+                "status_reason": result.get("status_reason"),
+                "main_tex": delivs.get("main_tex"),
+                "pdf": delivs.get("pdf"),
+                "pages": (result.get("build") or {}).get("pages"),
+            }
+        return False, None
+    return False, None
+
+
+def _apply_output_plan(result, output_plan):
+    """Apply explicit field overrides from --output-plan JSON before contract checks."""
+    if not isinstance(output_plan, dict):
+        return []
+    reserved = {"notes", "uncertainties", "human_review"}
+    fields_map = output_plan.get("fields") if isinstance(output_plan.get("fields"), dict) else output_plan
+    applied_keys = []
+    for k, v in fields_map.items():
+        if fields_map is output_plan and k in reserved:
+            continue
+        if isinstance(k, str) and k.strip():
+            result[k.strip()] = v
+            applied_keys.append(k.strip())
+    return applied_keys
+
+
+def satisfy_contract(result, contract, case=None, report_text=None, diff_text=None):
+    """Make sure every declared output_contract field exists in result.json."""
+    fields, specs = extract_contract_specs(contract, case=case)
+    if not fields:
+        return {"declared": [], "satisfied": {}, "missing": [], "note": "no output_contract declared"}
     satisfied, missing = {}, []
-    for field in fields:
-        key = field.strip()
+    for key in fields:
         if key in result:
             satisfied[key] = "native"
             continue
+        if "." in key:
+            cur = result
+            ok = True
+            for part in key.split("."):
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                else:
+                    ok = False
+                    break
+            if ok:
+                satisfied[key] = "native_path"
+                continue
         target = CONTRACT_SYNONYMS.get(key.lower())
+        if target and target.startswith("__"):
+            ok, val = _resolve_virtual_target(target, result, specs.get(key), report_text, diff_text)
+            if ok:
+                result[key] = val
+                satisfied[key] = "mapped_to:%s" % target.strip("_")
+                continue
         if target and target in result:
             result[key] = result[target]
             satisfied[key] = "mapped_to:%s" % target
@@ -683,7 +1033,7 @@ def build_sources(proj, diags, findings, patches, build_report):
             continue
         sources.append({
             "claim": "%s at %s" % (d.rule, d.message[:110]),
-            "evidence": "compiler log",
+            "evidence": {"bib": "bibliography log", "log": "compiler log"}.get(d.source, d.source),
             "file": d.file, "line": d.line, "rule": d.rule, "severity": d.severity,
             "raw": (d.raw or [""])[0][:160],
         })
@@ -715,12 +1065,31 @@ def build_sources(proj, diags, findings, patches, build_report):
 # main
 # --------------------------------------------------------------------------------------
 
+def clear_previous_pdf(out):
+    """Remove a stale export only when the previous result identifies its exact bytes."""
+    directory = Path(out).resolve()
+    try:
+        previous = json.loads((directory / "result.json").read_text(encoding="utf-8"))["build"]
+        name = previous.get("pdf")
+        if not name or Path(name).name != name or not name.lower().endswith(".pdf"):
+            return
+        pdf = directory / name
+        if pdf.resolve().parent == directory and pdf.is_file() and T.sha256_file(pdf) == previous.get("pdf_sha256"):
+            pdf.unlink()
+    except (FileNotFoundError, KeyError, ValueError, TypeError, AttributeError):
+        pass
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="LaTeX build doctor")
     ap.add_argument("--input", default="/input", help="Harbor input directory")
     ap.add_argument("--out", default="/app/output", help="output directory")
     ap.add_argument("--work", default="/app/work", help="scratch directory")
     ap.add_argument("--project", default=None, help="override the LaTeX project root")
+    ap.add_argument("--baseline", default=None,
+                    help="unmodified baseline project root for diff/before-checks when --project is edited")
+    ap.add_argument("--output-plan", default=None,
+                    help="optional JSON file supplying custom output_contract field values")
     ap.add_argument("--engine", default="auto",
                     help="auto|pdflatex|xelatex|lualatex|latexmk")
     ap.add_argument("--max-iter", type=int, default=4, help="repair iterations (default 4)")
@@ -729,6 +1098,8 @@ def main(argv=None):
     ap.add_argument("--no-build", action="store_true", help="static analysis only")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
+    if args.max_iter < 0 or not math.isfinite(args.budget):
+        ap.error("use a nonnegative iteration count and a finite build budget")
 
     log = [] if not args.quiet else []
 
@@ -748,8 +1119,19 @@ def main(argv=None):
     if args.work.startswith("/app/") and not os.path.isdir("/app"):
         args.work = os.path.abspath("work")
 
+    args.out = os.path.abspath(args.out)
+    args.work = os.path.abspath(args.work)
     os.makedirs(args.out, exist_ok=True)
     os.makedirs(args.work, exist_ok=True)
+
+    output_plan = {}
+    if args.output_plan:
+        if not os.path.isfile(args.output_plan):
+            ap.error("--output-plan file does not exist: %s" % args.output_plan)
+        try:
+            output_plan = json.loads(T.read_text(args.output_plan)[0])
+        except Exception as exc:  # noqa: BLE001
+            ap.error("--output-plan unreadable: %s" % exc)
 
     inputs = load_case(args.input)
     case = inputs["case"] if isinstance(inputs["case"], dict) else {}
@@ -758,43 +1140,99 @@ def main(argv=None):
     say("case_id=%s  output_contract=%s" % (case_id, contract))
 
     # ---- project discovery -----------------------------------------------------------
+    generated = (args.out, args.work)
+    input_root = Path(args.input).resolve()
+    # A project may contain the output and work directories, including results from a prior run.
     root, why = (args.project, "explicit --project") if args.project else find_project(
-        args.input, case)
+        args.input, case, tuple(p for p in generated if Path(p).resolve() != input_root))
     if not root:
+        fail_reason = ("No LaTeX source was found under %s, so there was nothing to "
+                       "diagnose or build." % args.input)
         result = {
             "case_id": case_id, "status": "failed", "generated_at": T.now_iso(),
-            "status_reason": "No LaTeX source was found under %s, so there was nothing to "
-                             "diagnose or build." % args.input,
+            "status_reason": fail_reason,
             "skill": {"name": SKILL_NAME, "version": SKILL_VERSION},
             "inputs": {"input_dir": args.input, "notes": inputs["notes"],
                        "files": sorted(os.listdir(args.input))
                        if os.path.isdir(args.input) else []},
+            "uncertainties": [fail_reason],
         }
-        result["contract"] = satisfy_contract(result, contract)
+        _apply_output_plan(result, output_plan)
+        fail_report = "# LaTeX 编译诊断与修复报告\n\n- 状态：**failed**\n- 原因：%s\n" % fail_reason
+        result["contract"] = satisfy_contract(result, contract, case=case, report_text=fail_report)
+        clear_previous_pdf(args.out)
         T.write_json(os.path.join(args.out, "result.json"), result)
+        T.write_text(os.path.join(args.out, "report.md"), fail_report)
         say("FAILED: no LaTeX sources")
         return 2
 
-    proj = T.discover(root)
+    root = Path(root).resolve()
+    output = Path(args.out).resolve()
+    work = Path(args.work).resolve()
+    if output == root:
+        ap.error("choose an output directory separate from the source directory")
+    baseline_root = None
+    if args.baseline:
+        baseline_root = Path(args.baseline).resolve()
+        if not baseline_root.is_dir():
+            ap.error("--baseline directory does not exist: %s" % args.baseline)
+        narrowed_base = _narrow_project_dir(
+            str(baseline_root),
+            exclude_paths=tuple(p for p in generated if Path(p).resolve() != baseline_root),
+        )
+        if narrowed_base and narrowed_base[1]:
+            baseline_root = Path(narrowed_base[0]).resolve()
+    proj = T.discover(root, exclude_paths=generated)
     say("project root=%s main=%s files=%d" % (root, proj.main, len(proj.files)))
     if not proj.main:
+        fail_reason = "Found .tex files under %s but none that can be an entry point." % root
         result = {
             "case_id": case_id, "status": "failed", "generated_at": T.now_iso(),
-            "status_reason": "Found .tex files under %s but none that can be an entry point." % root,
+            "status_reason": fail_reason,
             "skill": {"name": SKILL_NAME, "version": SKILL_VERSION},
             "project": proj.to_dict(),
+            "uncertainties": [fail_reason],
         }
-        result["contract"] = satisfy_contract(result, contract)
+        _apply_output_plan(result, output_plan)
+        fail_report = "# LaTeX 编译诊断与修复报告\n\n- 状态：**failed**\n- 原因：%s\n" % fail_reason
+        result["contract"] = satisfy_contract(result, contract, case=case, report_text=fail_report)
+        clear_previous_pdf(args.out)
         T.write_json(os.path.join(args.out, "result.json"), result)
+        T.write_text(os.path.join(args.out, "report.md"), fail_report)
         return 2
 
-    # ---- snapshot the input, so every later claim can be checked against it ----------
-    snap = os.path.join(args.work, "snapshots")
-    T.copy_tree(root, snap)
-    say("snapshot -> %s" % snap)
+    for folder in (output / "fixed", output / "build", output / "preview",
+                   output / "repro", output / "fixes"):
+        if (folder.resolve() != folder or root == folder or folder in root.parents
+                or folder == work or folder in work.parents
+                or (baseline_root and (baseline_root == folder or folder in baseline_root.parents))):
+            ap.error("project/work directory overlaps with generated output: %s" % folder)
+    with tempfile.TemporaryDirectory(prefix="doctor-", dir=work) as temporary:
+        return run_case(args, inputs, case, case_id, contract, root, proj, why, log, say,
+                        temporary, baseline_root=baseline_root, output_plan=output_plan)
 
-    tree = os.path.join(args.work, "tree")
-    T.copy_tree(root, tree)
+
+def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, temporary,
+             baseline_root=None, output_plan=None):
+    # This run owns its snapshot, editable tree, logs and candidate PDFs.
+    snap = os.path.join(temporary, "snapshots")
+    tree = os.path.join(temporary, "tree")
+    excluded = [temporary, args.out]
+    if Path(args.work).resolve() != root:
+        excluded.append(args.work)
+    if baseline_root is not None:
+        base_excluded = [temporary, args.out]
+        if Path(args.work).resolve() != baseline_root:
+            base_excluded.append(args.work)
+        T.copy_tree(baseline_root, snap, exclude_paths=base_excluded)
+        proj_orig = T.discover(baseline_root, exclude_paths=base_excluded)
+        if not proj_orig.tex_files():
+            proj_orig = proj
+    else:
+        T.copy_tree(root, snap, exclude_paths=excluded)
+        proj_orig = proj
+    T.copy_tree(root, tree, exclude_paths=excluded)
+    run_log_dir = os.path.join(temporary, "build")
 
     # ---- environment ----------------------------------------------------------------
     engines = T.probe_engines()
@@ -803,178 +1241,151 @@ def main(argv=None):
         or "engines: none installed")
 
     engine_pick = T.detect_engine(proj)
+    latexmk_engine = engine_pick["engine"] if args.engine == "latexmk" else None
     if args.engine != "auto":
         engine_pick = {"engine": args.engine, "reason": "forced by --engine",
                        "evidence": [], "confidence": "high"}
-    if engine_pick["engine"] in ("latexmk",) and not engines.get("latexmk", {}).get("available"):
-        engine_pick["fallback"] = "latexmk missing, falling back to pdflatex"
-        engine_pick["engine"] = "pdflatex"
+    if latexmk_engine and latexmk_engine not in ("pdflatex", "xelatex", "lualatex"):
+        latexmk_engine = "pdflatex"
+    if latexmk_engine:
+        engine_pick["latexmk_engine"] = latexmk_engine
     backend = T.detect_bib_backend(proj)
     say("engine=%s (%s)  bib=%s" % (engine_pick["engine"], engine_pick["reason"],
                                     backend["backend"]))
 
-    # ---- static checks on the pristine input ----------------------------------------
-    bibs = [T.parse_bib(proj.abs(b)) for b in proj.bib_files]
-    static = C.run_static_checks(proj, bibs=bibs, engines=engines)
-    structural = T.structural_audit(proj)
+    # ---- static checks on the pristine input (or --baseline) -------------------------
+    bibs = [T.parse_bib(proj_orig.abs(b)) for b in proj_orig.bib_files]
+    static = C.run_static_checks(proj_orig, bibs=bibs, engines=engines)
+    structural = T.structural_audit(proj_orig)
     say("static: %d findings (%d errors), %d structural"
         % (static["summary"]["total"], static["summary"]["errors"], len(structural)))
 
     # ---- build + repair loop ---------------------------------------------------------
-    builder = Builder(proj, tree, engine_pick["engine"], backend["backend"], engines,
-                      os.path.join(args.work, "build"), args.budget)
-    plan = T.build_plan(proj, engine_pick["engine"], backend["backend"])
+    engine = engine_pick["engine"]
+    plan = T.build_plan(proj, engine, backend["backend"], latexmk_engine)
+    has_bib_sources = bool(proj.bib_files) or backend["backend"] == "biber"
+    builder = Builder(tree, backend["backend"], engines, run_log_dir, args.budget,
+                      has_bib_sources=has_bib_sources)
+    started = time.monotonic()
     iterations = []
     applied, rejected, unresolved = [], [], []
-    final_diags, final_stats, final_report = [], {}, {}
-    build_attempted = False
-
-    if args.no_build or not engines.get("any_engine"):
-        unresolved.append({
-            "rule": "ENV-NO-ENGINE", "severity": "error",
-            "detail": "No TeX engine is installed in this environment, so the compile loop "
-                      "could not run. Everything below is static analysis on the sources; the "
-                      "diagnostics are what a compiler would report, derived from the source "
-                      "structure, not from a run.",
-        })
-        say("no engine: static-only mode")
-        proj_after = T.discover(tree)
-        structural_after = T.structural_audit(proj_after)
-        # no transcript exists, so the diagnostics block is filled from the source structure
+    final_report = {}
+    build_attempted = not args.no_build and args.budget > 0 and all(
+        engines.get(tool, {}).get("available") for tool in {engine, latexmk_engine} if tool)
+    if not build_attempted:
+        if args.no_build:
+            rule, reason = "STATIC-ONLY", "已选择静态检查。"
+        elif args.budget <= 0:
+            rule, reason = "BUILD-BUDGET", "编译预算已耗尽。"
+        else:
+            missing = [tool for tool in (engine, latexmk_engine)
+                       if tool and not engines.get(tool, {}).get("available")]
+            rule, reason = "ENV-NO-ENGINE", "缺少所选构建工具 %s。" % "、".join(missing)
+        unresolved.append({"rule": rule, "severity": "info", "detail": reason})
         final_diags = findings_to_diags(static["findings"], structural)
+        say(reason)
     else:
-        build_attempted = True
-        builder.clean_aux()
-        best_key = None
-        tried = set()
-        for it in range(args.max_iter + 1):
-            report, transcript, diags = builder.build(plan, label_prefix="i%d-" % it)
-            final_report = report
-            final_stats = report.get("stats") or {}
-            diags = T.annotate(diags, proj)
-            key = diag_fingerprint(diags, final_stats)
+        def build(label):
+            report, diags = builder.build(plan, label)
             iterations.append({
-                "iteration": it,
-                "passes": len(report.get("passes") or []),
-                "stats": final_stats,
+                "iteration": len(iterations), "label": label,
+                "passes": len(report["passes"]), "stats": report["stats"],
                 "diag_summary": T.summarize(diags),
-                "fingerprint": list(key),
-                "bib": {k: report["bib"].get(k) for k in ("cmd", "returncode")}
-                if report.get("bib") else None,
+                "bib": {k: report["bib"].get(k) for k in ("cmd", "returncode", "reason")}
+                       if report["bib"] else None,
+                "timed_out": report["timed_out"], "commands": report["commands"],
+                "tex_return_codes": [run["returncode"] for run in report["passes"]],
             })
-            say("iteration %d: %s pages=%s errors=%d" % (
-                it, key, final_stats.get("pages"), T.summarize(diags)["fatal_errors"]))
-            final_diags = diags
-            live = [d for d in diags if d.cascade_parent is None]
-            fatal = [d for d in live if d.severity in ("error", "fatal", "capacity",
-                                                       "missing-file", "font", "bib")]
-            if not fatal:
-                if best_key is None or key >= best_key:
-                    best_key = key
-                break
-            if it >= args.max_iter or builder.spent > args.budget:
+            say("%s: success=%s errors=%d" % (label, report["success"], len(blockers(diags))))
+            return report, diags
+
+        final_report, final_diags = build("baseline")
+        tried = set()
+        for _ in range(args.max_iter):
+            if (not final_report["checked"] or not blockers(final_diags)
+                    or time.monotonic() >= builder.deadline):
                 break
             proj_work = T.discover(tree)
-            plans = plan_repairs(proj_work, diags, static["findings"], tree, engines)
-            # a patch that was already tried and rolled back must not be tried again
-            usable = [p for p, note in plans
-                      if p is None or (p.rule, p.file, p.line) not in tried]
-            plans = [p for p in plans if p[0] is None or (p[0].rule, p[0].file, p[0].line)
-                     not in tried]
-            if not usable:
-                unresolved.append({
-                    "rule": "REPAIR-EXHAUSTED", "severity": "error",
-                    "detail": "Every patch candidate for the remaining errors was already tried "
-                              "and rolled back, so guessing further would only churn the source.",
-                })
-                break
-            did_something = False
+            plans = plan_repairs(proj_work, final_diags, tree, engines)
+            accepted = False
             for patch, note in plans:
                 if patch is None:
-                    unresolved.append({"rule": "NO-PATCH", "severity": "info", "detail": note})
+                    observation = {"rule": "NO-PATCH", "severity": "info", "detail": note}
+                    if observation not in unresolved:
+                        unresolved.append(observation)
                     continue
-                tried.add((patch.rule, patch.file, patch.line))
+                key = (patch.rule, patch.file, patch.line, patch.old, patch.new)
+                if key in tried or time.monotonic() >= builder.deadline:
+                    continue
+                tried.add(key)
                 patch.id = "P%03d" % (len(applied) + len(rejected) + 1)
-                if patch.op == "rewrite_file":
-                    path = os.path.join(tree, patch.file.replace("/", os.sep))
-                    T.write_text(path, patch.new)
-                    ok, msg, before, after = True, "rewrote file", patch.old, patch.new
-                else:
-                    ok, msg, before, after = T.apply_patch_to_tree(tree, patch)
-                if not ok:
-                    rejected.append({"patch": patch.to_dict(), "why": msg})
-                    say("  reject %s: %s" % (patch.id, msg))
+                path = (Path(tree) / patch.file).resolve()
+                if Path(tree).resolve() not in path.parents or not path.is_file():
+                    rejected.append({"patch": patch.to_dict(), "why": "source outside build tree or missing"})
                     continue
-                did_something = True
-                rep2, tr2, d2 = builder.build(plan, label_prefix="i%d-%s-" % (it, patch.id))
-                d2 = T.annotate(d2, proj)
-                key2 = diag_fingerprint(d2, rep2.get("stats") or {})
-                improved = key2 > key
-                entry = patch.to_dict()
-                entry["verified"] = bool(improved)
-                entry["fingerprint_after"] = list(key2)
-                if improved:
-                    applied.append(entry)
-                    final_diags, final_stats, final_report = d2, rep2.get("stats") or {}, rep2
-                    say("  keep %s (%s): %s -> %s" % (patch.id, patch.rule, key, key2))
-                    break
-                # rollback: a patch that does not reduce the diagnostic set is not a fix
-                if patch.op == "rewrite_file":
-                    path = os.path.join(tree, patch.file.replace("/", os.sep))
-                    T.write_text(path, before)
-                else:
-                    rollback = T.Patch(patch.rule, patch.file, "replace_line", patch.line,
-                                       after, before)
-                    try:
-                        T.apply_patch_to_tree(tree, rollback)
-                    except Exception:  # noqa: BLE001
-                        pass
-                entry["verified"] = False
-                rejected.append({"patch": entry, "why": "no improvement in the diagnostic set"})
-                say("  rollback %s: %s (no improvement)" % (patch.id, patch.rule))
+                original = path.read_bytes()
+                kept = False
+                try:
+                    ok, message, _, _ = T.apply_patch_to_tree(tree, patch)
+                    if ok:
+                        report, diags = build(patch.id)
+                        kept, message = verify_repair(patch, final_diags, report, diags)
+                    entry = dict(patch.to_dict(), verified=kept, verification=message)
+                    if kept:
+                        applied.append(entry)
+                        final_report, final_diags = report, diags
+                        accepted = True
+                        break
+                finally:
+                    if not kept:
+                        path.write_bytes(original)
+                        if T.sha256_file(path) != T.sha256_bytes(original):
+                            raise OSError("could not restore %s after rejected patch %s" % (path, patch.id))
+                rejected.append({"patch": entry, "why": message,
+                                 "restored_sha256": T.sha256_bytes(original)})
+            if not accepted:
                 break
-            if not did_something:
-                unresolved.append({
-                    "rule": "REPAIR-STALLED", "severity": "error",
-                    "detail": "No remaining patch could be planned for the live errors, so the "
-                              "loop stopped honestly instead of guessing.",
-                })
-                break
-        # ---- post-loop fidelity pass on the repaired tree ---------------------------
-        proj_after = T.discover(tree)
-        structural_after = T.structural_audit(proj_after)
+        bib_run = final_report.get("bib")
+        if bib_run and bib_run.get("returncode") != 0:
+            unresolved.append({"rule": "BUILD-BIB", "severity": "error",
+                               "detail": bib_run.get("reason") or
+                                         "%s returned %s" % (bib_run["cmd"], bib_run["returncode"])})
+
+    proj_after = T.discover(tree)
+    structural_after = T.structural_audit(proj_after)
+    final_stats = final_report.get("stats", {})
+    timed_out = any(i["timed_out"] for i in iterations)
+    spent = round(time.monotonic() - started, 2)
 
     # ---- final static checks on whatever we are delivering ---------------------------
     after_bibs = [T.parse_bib(proj_after.abs(b)) for b in proj_after.bib_files]
     static_after = C.run_static_checks(proj_after, bibs=after_bibs, engines=engines)
-    integrity = C.anti_cheat(proj, proj_after)
+    integrity = C.anti_cheat(proj_orig, proj_after)
 
     # ---- assemble deliverables -------------------------------------------------------
     fixed_dir = os.path.join(args.out, "fixed")
     T.copy_tree(tree, fixed_dir)
     build_dir = os.path.join(args.out, "build")
-    if os.path.isdir(os.path.join(args.work, "build")):
-        T.copy_tree(os.path.join(args.work, "build"), build_dir)
+    T.copy_tree(run_log_dir, build_dir)
 
     pdf_rel = None
-    job = os.path.splitext(os.path.basename(proj.main))[0]
-    for cand in (os.path.join(fixed_dir, job + ".pdf"),
-                 os.path.join(tree, job + ".pdf"),
-                 os.path.join(root, job + ".pdf")):
-        if os.path.isfile(cand):
-            dst = os.path.join(args.out, job + ".pdf")
-            if os.path.abspath(cand) != os.path.abspath(dst):
-                try:
-                    shutil.copy2(cand, dst)
-                except OSError:
-                    continue
-            pdf_rel = T.safe_rel(dst, args.out)
-            break
+    job = plan["job"]
+    pdf_path = os.path.join(args.out, job + ".pdf")
+    clear_previous_pdf(args.out)
+    if final_report.get("success"):
+        if Path(pdf_path).is_symlink():
+            raise OSError("output PDF path is a symbolic link: %s" % pdf_path)
+        shutil.copyfile(final_report["pdf"], pdf_path)
+        pdf_rel = T.safe_rel(pdf_path, args.out)
 
-    previews = render_previews(os.path.join(args.out, job + ".pdf"),
-                               os.path.join(args.out, "preview")) if pdf_rel else \
-        {"rendered": False, "reason": "no PDF"}
-    say("preview: %s" % previews.get("rendered"))
+    preview_stage = os.path.join(temporary, "preview")
+    os.makedirs(preview_stage)
+    previews = render_previews(pdf_path, preview_stage) if pdf_rel else {"rendered": False}
+    preview_dir = os.path.join(args.out, "preview")
+    if previews.get("files") or os.path.isdir(preview_dir):
+        T.copy_tree(preview_stage, preview_dir)
+    preview_files = [T.safe_rel(os.path.join(preview_dir, os.path.basename(path)), args.out)
+                     for path in previews.get("files", [])]
 
     # ---- diffs and patches -----------------------------------------------------------
     added, modified, removed = [], [], []
@@ -994,18 +1405,17 @@ def main(argv=None):
     diff_chunks = []
     for rel in modified:
         try:
-            old = T.read_text(os.path.join(snap, rel.replace("/", os.sep)))[0]
-            new = T.read_text(os.path.join(tree, rel.replace("/", os.sep)))[0]
+            old = T.read_text(os.path.join(snap, rel.replace("/", os.sep)))[0].replace("\r\n", "\n").replace("\r", "\n")
+            new = T.read_text(os.path.join(tree, rel.replace("/", os.sep)))[0].replace("\r\n", "\n").replace("\r", "\n")
         except OSError:
             continue
         d = T.unified_diff(old, new, "a/" + rel, "b/" + rel)
         if d:
             diff_chunks.append(d)
+    diff_text = "\n".join(diff_chunks) if diff_chunks else "# no source change was required\n"
     fix_dir = os.path.join(args.out, "fixes")
     os.makedirs(fix_dir, exist_ok=True)
-    T.write_text(os.path.join(fix_dir, "changes.diff"),
-                 "\n".join(diff_chunks) if diff_chunks else
-                 "# no source change was required\n")
+    T.write_text(os.path.join(fix_dir, "changes.diff"), diff_text)
     T.write_json(os.path.join(fix_dir, "patches.json"), {
         "applied": applied, "rejected": rejected, "unresolved": unresolved,
         "files_added": added, "files_modified": modified, "files_removed": removed,
@@ -1021,24 +1431,23 @@ def main(argv=None):
                           if isinstance(v, dict) and v.get("available")},
         "python": sys.version.split()[0],
     }
-    if final_report.get("passes"):
-        versions["pass_commands"] = [p.get("cmd") for p in final_report["passes"]]
-        versions["pass_seconds"] = [p.get("elapsed_s") for p in final_report["passes"]]
-    job = os.path.splitext(os.path.basename(proj.main))[0]
-    vers_txt_path = os.path.join(args.work, "build", job + ".log")
-    if os.path.isfile(vers_txt_path):
-        try:
-            lst = T.parse_listfiles(T.read_text(vers_txt_path)[0])
-            if lst:
-                versions["packages"] = lst
-        except OSError:
-            pass
+    input_hashes = T.tree_hashes(snap)
+    source_hashes = T.tree_hashes(fixed_dir)
+    pdf_hash = T.sha256_file(pdf_path) if pdf_rel else None
+    versions.update({
+        "main_tex": proj.main,
+        "bib_files": proj_after.bib_files,
+        "build_plan": plan,
+        "pass_commands": final_report.get("commands", []),
+        "packages": final_report.get("packages", []),
+        "input_hashes": input_hashes,
+        "source_hashes": source_hashes,
+        "build_success": bool(pdf_rel),
+        "pages": final_stats.get("pages") if pdf_rel else None,
+        "pdf_sha256": pdf_hash,
+    })
     T.write_build_repro(os.path.join(args.out, "repro"), proj_after,
-                        engine_pick["engine"], backend["backend"], versions)
-    input_hashes = T.tree_hashes(root, exts=T.TEXT_EXTS | {".bib", ".bst", ".png", ".pdf",
-                                                           ".jpg", ".eps"})
-    pdf_hash = T.sha256_file(os.path.join(args.out, job + ".pdf")) \
-        if pdf_rel else None
+                        latexmk_engine or engine, backend["backend"], versions)
 
     # ---- static report artefacts -----------------------------------------------------
     T.write_json(os.path.join(args.out, "diagnostics.json"), {
@@ -1052,11 +1461,12 @@ def main(argv=None):
         "structural_before": structural,
         "structural_after": structural_after,
     })
+    overfull_items = C.analyse_overfull(final_diags, proj=proj_after)
     T.write_json(os.path.join(args.out, "static-checks.json"), {
         "before": static["summary"], "after": static_after["summary"],
         "closure_before": static["closure"], "closure_after": static_after["closure"],
         "findings_after": static_after["findings"],
-        "overfull": C.analyse_overfull(final_diags),
+        "overfull": overfull_items,
     })
 
     # ---- status ----------------------------------------------------------------------
@@ -1064,15 +1474,24 @@ def main(argv=None):
     remaining_errors = [d for d in live_final
                         if d.severity in ("error", "fatal", "capacity", "missing-file",
                                           "font", "bib")]
-    compiled = bool(final_stats.get("pages"))
+    compiled = bool(pdf_rel)
     status = "success"
     reasons = []
+    bib_run = final_report.get("bib") if build_attempted else None
+    bib_failed = bool(bib_run and (bib_run.get("skipped") or bib_run.get("returncode") not in (None, 0)))
     if not build_attempted:
         status = "partial"
-        reasons.append("没有可用的 TeX 引擎，本次只做了静态诊断与结构审计，未实际编译。")
+        reasons.append(reason + "本次只做了静态诊断与结构审计。")
     elif not compiled:
         status = "partial"
-        reasons.append("编译闭环未收敛到可用的 PDF（剩余 %d 条阻断性错误）。" % len(remaining_errors))
+        if remaining_errors:
+            reasons.append("编译闭环未收敛到可用的 PDF（剩余 %d 条阻断性错误）。" % len(remaining_errors))
+        elif bib_failed:
+            reasons.append("参考文献后端未成功完成，未生成经过验证的 PDF。")
+        else:
+            reasons.append("编译未生成可用的 PDF。")
+    if timed_out:
+        reasons.append("构建或补丁验证超时，已保留最后一个经核验的源码状态。")
     if remaining_errors and compiled:
         status = "partial"
         reasons.append("仍有 %d 条错误级诊断未解决。" % len(remaining_errors))
@@ -1085,8 +1504,54 @@ def main(argv=None):
             status = "partial"
         reasons.append("静态检查仍有 %d 条 error 级问题（多为无法自动修的引用/表格/字体问题）。"
                        % static_after["summary"]["errors"])
+    if bib_failed:
+        if status == "success":
+            status = "partial"
+        reasons.append("参考文献后端失败（%s）。" % (
+            bib_run.get("reason") or "%s 返回 %s" % (bib_run.get("cmd"), bib_run.get("returncode"))
+        ))
     if not reasons:
         reasons.append("编译通过，静态检查无 error 级问题，留档完整。")
+
+    human_review_items = []
+    seen_hr = set()
+
+    def _add_hr(item, file_p, line_no, why_txt):
+        key = (item, file_p, line_no)
+        if key in seen_hr:
+            return
+        seen_hr.add(key)
+        human_review_items.append({"item": item, "file": file_p, "line": line_no, "why": why_txt})
+
+    for f in static_after["findings"]:
+        if f.get("severity") == "error":
+            _add_hr(f.get("rule"), f.get("file"), f.get("line"), f.get("explanation"))
+    for d in live_final:
+        if d.source != "static" and d.severity in BLOCKING_SEVERITIES:
+            rc_exp = ((d.root_cause or {}).get("explanation") or d.message or "").strip()
+            _add_hr(d.rule, d.file, d.line, rc_exp)
+    if bib_failed:
+        _add_hr(
+            "E-BIB-BACKEND",
+            None,
+            None,
+            bib_run.get("reason") or "%s returned %s" % (bib_run.get("cmd"), bib_run.get("returncode")),
+        )
+    severe_overfull = [o for o in overfull_items if o.get("severity") == "error"]
+    for o in severe_overfull[:10]:
+        _add_hr("W-OVERFULL", o.get("file"), o.get("line"),
+                "%s; %s" % (o.get("explanation"), o.get("suggestion")))
+    for f in structural_after:
+        ln = (f.get("unclosed") or [{}])[0].get("line") if f.get("unclosed") else None
+        _add_hr(f.get("rule"), f.get("file"), ln, f.get("explanation"))
+    if isinstance(output_plan, dict) and isinstance(output_plan.get("human_review"), list):
+        for extra_hr in output_plan["human_review"]:
+            if isinstance(extra_hr, dict) and extra_hr.get("item"):
+                _add_hr(extra_hr.get("item"), extra_hr.get("file"), extra_hr.get("line"),
+                        extra_hr.get("why") or "")
+
+    proj_dict = proj_after.to_dict()
+    proj_dict["root"] = str(root)
 
     result = {
         "case_id": case_id,
@@ -1102,7 +1567,7 @@ def main(argv=None):
             "task_excerpt": (inputs["task"] or "")[:1500],
             "notes": inputs["notes"],
         },
-        "project": proj.to_dict(),
+        "project": proj_dict,
         "environment": {
             "engines": {k: v for k, v in engines.items() if isinstance(v, dict)},
             "resources_yaml": {"present": resources["present"], "path": resources.get("path")},
@@ -1116,12 +1581,16 @@ def main(argv=None):
             "iterations": iterations,
             "final_stats": final_stats,
             "success": compiled,
-            "pages": final_stats.get("pages"),
+            "pages": final_stats.get("pages") if compiled else None,
             "pdf": pdf_rel,
             "pdf_sha256": pdf_hash,
-            "timed_out": final_report.get("timed_out"),
+            "timed_out": timed_out,
             "budget_seconds": args.budget,
-            "spent_seconds": round(builder.spent, 1),
+            "spent_seconds": spent,
+            "final_commands": final_report.get("commands", []),
+            "bibliography_run": {k: final_report["bib"].get(k)
+                                 for k in ("cmd", "returncode", "reason", "skipped")}
+                                if final_report.get("bib") else None,
         },
         "diagnostics": {
             "summary": T.summarize(final_diags),
@@ -1149,16 +1618,16 @@ def main(argv=None):
             "bib_backend": backend["backend"],
             "pass_commands": versions.get("pass_commands", []),
             "input_hashes": input_hashes,
+            "source_hashes": source_hashes,
             "pdf_sha256": pdf_hash,
             "repro_dir": T.safe_rel(os.path.join(args.out, "repro"), args.out),
-            "note": "同版本引擎与宏包 + 同输入哈希 → 版面可复现；PDF 字节级哈希不保证相同"
-                    "（时间戳与字体子集顺序会变）。",
+            "note": "复编时核对源码、工具与字体版本、页数及页面版式。TeX 时间戳可能改变 PDF 哈希。",
         },
         "deliverables": {
             "fixed_sources": T.safe_rel(fixed_dir, args.out),
-            "main_tex": T.safe_rel(os.path.join(fixed_dir, proj.main), args.out),
+            "main_tex": T.safe_rel(os.path.join(fixed_dir, proj_after.main or proj.main), args.out),
             "pdf": pdf_rel,
-            "preview_png": [T.safe_rel(p, args.out) for p in previews.get("files", [])],
+            "preview_png": preview_files,
             "build_logs": T.safe_rel(build_dir, args.out),
             "diagnostics": "diagnostics.json",
             "static_checks": "static-checks.json",
@@ -1167,11 +1636,7 @@ def main(argv=None):
             "report": "report.md",
             "repro": T.safe_rel(os.path.join(args.out, "repro"), args.out),
         },
-        "human_review": [
-            {"item": f.get("rule"), "file": f.get("file"), "line": f.get("line"),
-             "why": f.get("explanation")}
-            for f in static_after["findings"] if f.get("severity") == "error"
-        ][:40],
+        "human_review": human_review_items[:60],
         "uncertainties": [], "change_log": [], "log": log[-80:],
     }
     result["sources"] = build_sources(proj_after, final_diags, static_after["findings"],
@@ -1181,9 +1646,9 @@ def main(argv=None):
         result["uncertainties"].append(
             "日志里还有 %d 条级联错误被归并到根因，未单独修复：修掉第一条后它们通常会消失，"
             "若未消失会在下一轮迭代中出现。" % ts["suppressed"])
-    if not engines.get("any_engine"):
+    if not build_attempted:
         result["uncertainties"].append(
-            "本机没有 TeX 引擎，编译结论未经实际运行验证；静态诊断基于源码结构与 TeX 日志语法。")
+            "本次未运行编译器，诊断仅来自静态源码检查。")
     if static_after["closure"]["citations_without_entry"]:
         result["uncertainties"].append(
             "有 %d 个 \\cite 键在任何 .bib 里都找不到：%s。这需要作者或文献库补齐，"
@@ -1192,8 +1657,19 @@ def main(argv=None):
                ", ".join(static_after["closure"]["citations_without_entry"][:6])))
     for u in unresolved[:20]:
         result["uncertainties"].append("%s: %s" % (u["rule"], u["detail"][:200]))
+    if severe_overfull:
+        worst = severe_overfull[0]
+        result["uncertainties"].append(
+            "编译日志存在 %d 处严重溢出（>10pt），最严重位于 %s:%s（%.1fpt），建议检查版面并按 %s 调整。"
+            % (len(severe_overfull), worst.get("file") or "-", worst.get("line") or "-",
+               worst.get("amount_pt") or 0.0, worst.get("kind") or "layout")
+        )
+    if isinstance(output_plan, dict) and isinstance(output_plan.get("uncertainties"), list):
+        for u in output_plan["uncertainties"]:
+            if isinstance(u, str) and u.strip() and u not in result["uncertainties"]:
+                result["uncertainties"].append(u.strip())
     result["change_log"] = [
-        {"step": "snapshot", "what": "输入工程快照到 work/snapshots，用于逐条回溯"},
+        {"step": "snapshot", "what": "本次在临时工作目录保留输入快照，并记录输入哈希"},
         {"step": "discover", "what": "识别主文件 %s（依据：%s）" % (proj.main, why)},
         {"step": "engine", "what": "选定引擎 %s：%s" % (engine_pick["engine"],
                                                        engine_pick["reason"])},
@@ -1209,16 +1685,20 @@ def main(argv=None):
         {"step": "output", "what": "写出 fixed/、fixes/、build/、repro/、diagnostics.json、"
                                    "static-checks.json、result.json"},
     ]
-    result["contract"] = satisfy_contract(result, contract)
+    _apply_output_plan(result, output_plan)
+    report_text = format_report(result)
+    result["contract"] = satisfy_contract(
+        result, contract, case=case, report_text=report_text, diff_text=diff_text
+    )
     T.write_json(os.path.join(args.out, "result.json"), result)
-    write_report(os.path.join(args.out, "report.md"), result)
+    T.write_text(os.path.join(args.out, "report.md"), report_text)
 
     say("status=%s  pages=%s  applied=%d rejected=%d"
         % (status, final_stats.get("pages"), len(applied), len(rejected)))
     return 0
 
 
-def write_report(path, result):
+def format_report(result):
     """A human reviewer should be able to judge the run from this file alone."""
     b = result["build"]
     d = result["diagnostics"]
@@ -1350,14 +1830,20 @@ def write_report(path, result):
     L.append("")
     L.append("## 怎么复现这份产物")
     L.append("")
+    L.append("在交付目录根下运行：")
+    L.append("")
     L.append("```bash")
-    L.append("cd %s" % result["deliverables"]["fixed_sources"])
-    L.append("bash ../%s/build.sh" % result["deliverables"]["repro"])
+    L.append("python3 %s/build.py" % result["deliverables"]["repro"])
+    L.append("# 或在 Bash 环境下：bash %s/build.sh" % result["deliverables"]["repro"])
     L.append("```")
     L.append("")
     L.append("引擎、宏包版本与每个输入文件的 sha256 记在 `%s/versions.txt`。"
              % result["deliverables"]["repro"])
-    T.write_text(path, "\n".join(L) + "\n")
+    return "\n".join(L) + "\n"
+
+
+def write_report(path, result):
+    T.write_text(path, format_report(result))
 
 
 if __name__ == "__main__":

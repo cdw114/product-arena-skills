@@ -4,11 +4,13 @@
 
 ## 一、`output_contract` 的处理规则
 
-`case.json` 里的 `output_contract` 有三种形态，都要能读：
+`case.json` 里的 `output_contract` 支持以下形态，均由 `extract_contract_specs()` 解析：
 
 ```json
 "output_contract": ["status", "diagnostics", "build", "fixes", "sources", "uncertainties"]
 "output_contract": {"status": "运行状态", "build": "编译记录"}
+"output_contract": {"type": "object", "required": ["status", "report", "pdf_path"], "properties": {...}}
+"output_contract": [{"name": "status", "type": "string"}, {"name": "diff", "type": "string"}]
 "output_contract": "status"
 ```
 
@@ -16,19 +18,23 @@
 
 | 情况 | `contract.satisfied[字段]` | 说明 |
 |---|---|---|
-| 字段名已是 `result.json` 的顶层键 | `native` | 直接用 |
-| 字段名在别名表里，且别名对应的键存在 | `mapped_to:<键>` | 例如 `errors` → `diagnostics`、`changes` → `fixes`、`checks` → `static_checks` |
+| 已由 `--output-plan` 显式提供或已是顶层键 / 点路径 | `native` / `native_path` | 直接使用 |
+| 字段名在别名表里，且对应内部键或交付物存在 | `mapped_to:<键>` | 例如 `errors` → `diagnostics`、`report`/`summary` → `report.md`、`pdf_path` → `deliverables.pdf`、`fixed_tex` → `deliverables.main_tex`、`diff` → `changes.diff` |
 | 两者都不成立 | `stub_declared` | 写入 `{"_contract_field","_status":"not_produced_by_this_skill","_note"}`，并进 `contract.missing` |
 
 **为什么用 stub 而不是硬编内容**：题目明确要求 `result.json` 含 `output_contract` 全部字段。
 硬编一段看起来像答案的内容会让字段「有值」，但那个值不是这次运行产生的——那比缺字段更坏。
-stub 让字段存在、让缺口可见、让 `contract.missing` 可被自动检查。
+stub 让字段存在、让缺口可见、让 `contract.missing` 可被自动检查。当任务要求额外叙事字段或特定交付路径时，可通过 `--output-plan /app/work/output_plan.json` 注入已核验字段；手工编辑副本时通过 `--baseline <原工程目录>` 让 `changes.diff` 与 `integrity` 反映相对原稿的全部修改。
 
-别名表（`doctor.CONTRACT_SYNONYMS`）当前覆盖：`case_id`/`status`/`diagnostics`/`errors`/
-`compile`/`build`/`compilation`/`project`/`sources`/`source_map`/`evidence`/`fixes`/`changes`/
-`change_log`/`patches`/`uncertainties`/`human_review`/`human_confirmation`/`reproducibility`/
-`repro`/`environment`/`deliverables`/`artifacts`/`outputs`/`checks`/`static_checks`/`lints`/
-`tex`/`document`/`math`/`tables`/`citations`/`references`/`template`/`integrity`/`contract`。
+别名表（`doctor.CONTRACT_SYNONYMS`）当前覆盖：`case_id`/`status`/`status_reason`/`diagnostics`/
+`errors`/`root_causes`/`issues`/`warnings`/`compile`/`build`/`compilation`/`project`/`sources`/
+`source_map`/`evidence`/`fact_source_map`/`fact_and_source_mapping`/`fixes`/`changes`/`change_log`/
+`patches`/`uncertainties`/`uncertainty`/`limitations`/`human_review`/`human_confirmation`/
+`reproducibility`/`repro`/`environment`/`deliverables`/`artifacts`/`outputs`/`checks`/`static_checks`/
+`lints`/`tex`/`document`/`math`/`tables`/`citations`/`references`/`template`/`integrity`/`contract`/
+`report`/`summary`/`report_md`/`diagnosis_report`/`pdf`/`pdf_path`/`compiled_pdf`/`fixed_tex`/
+`main_tex`/`fixed_source`/`tex_source`/`latex_source`/`migrated_tex`/`fixed_sources`/`diff`/
+`changes_diff`/`patch_diff`/`build_log`/`compile_log`/`logs`/`version_and_boundaries`/`main_result`/`result`。
 需要扩展时改这一张表即可，不要改调用点。
 
 ---
@@ -68,7 +74,7 @@ stub 让字段存在、让缺口可见、让 `contract.missing` 可被自动检�
   "bib_backend": {"backend": "biber", "reason": "…"},
   "plan_steps": ["xelatex -interaction=… main.tex", "biber main", "…"],
   "iterations": [{"iteration": 0, "passes": 3, "stats": {...},
-                  "diag_summary": {...}, "fingerprint": [-3,-7,-3,1], "bib": {...}}],
+                  "diag_summary": {...}, "timed_out": false, "commands": [...], "bib": {...}}],
   "final_stats": {"pages": 9, "output_bytes": 184320, "engine_banner": "XeTeX",
                   "engine_version": "XeTeX 3.141592653-2.6-0.999995 (TeX Live 2023)",
                   "fatal_no_output": false},

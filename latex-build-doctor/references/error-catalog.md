@@ -31,13 +31,10 @@ TeX 报的位置：文件末尾。
 根因：与上两条同源（少了 `}` 或多了 `{`），但 TeX 把它当成「参数太长」。
 处理：归到 brace 修复；**不要**去改 `\X` 的定义或加 `\long`。
 
-### `E-MISSING-PKG`
-日志签名：`! LaTeX Error: File `foo.sty' not found.`
-根因：宏包未安装，或 `\usepackage` 拼错。
-处理：`kpsewhich foo.sty` 查证。
-- 查得到 → `R-ADD-PACKAGE` 在导言区末尾插 `\usepackage{foo}`，**重编译验证**。
-- 查不到 → **不打补丁**，输出 `tlmgr install foo` 作为环境动作；记 `unresolved`。
-  往源码里加一个不存在的宏包只会把错误推迟一行。
+### `E-MISSING-PKG` / `E-MISSING-INCLUDE` / `E-MISSING-GRAPHIC`
+日志签名：`! LaTeX Error: File `foo.sty' not found.` / `File `sections/x.tex' not found.` / `File `figures/plot' not found.`
+根因：分别对应宏包未安装（`.sty`）、子文件缺失（`.tex`/`.ltx` 或 `\input`/`\include`）或图片缺失（`.pdf/.png/.jpg/.eps` 或 `\includegraphics`）。
+处理：`.sty` 用 `kpsewhich` 查证（查得到走 `R-ADD-PACKAGE`，查不到报 `tlmgr install foo`）；`.tex` 与图片缺失不走 `R-ADD-PACKAGE`，直接归类为 `E-MISSING-INCLUDE` / `E-MISSING-GRAPHIC` 交人工。
 
 ### `E-UNDEFINED-CS`
 日志签名：`! Undefined control sequence.` + `l.<n> \macro`（或 `-file-line-error` 形式）。
@@ -91,6 +88,14 @@ TeX 报的位置：文件末尾。
 处理：这是**构建计划**问题，不是源码问题 —— 改 `build_plan()` 加 bibtex/biber pass，
 不改 `.tex`。
 
+### `E-EXTRA-ALIGN-TAB` / `E-ENV-MISMATCH` / `E-UNICODE-CHAR` / `E-OPTION-CLASH` / `E-MISSING-ITEM` / `E-NO-LINE-TO-END`
+- `E-EXTRA-ALIGN-TAB`：`Extra alignment tab has been changed to \cr.` —— 表格/对齐行单元格数超过列声明，交人工对照 `T-CELL-MISMATCH`。
+- `E-ENV-MISMATCH`：`\begin{x} ... ended by \end{y}` —— 环境起止不匹配，对照 `S-ENV-UNCLOSED` 修复。
+- `E-UNICODE-CHAR`：`Unicode character ... not set up for use with LaTeX` —— `pdflatex` 遇到未映射 Unicode 字符，建议切 `xelatex`/`lualatex` 或改用 LaTeX 宏。
+- `E-OPTION-CLASH`：`Option clash for package X` —— 同包两次加载选项冲突，建议合并选项或前置 `\PassOptionsToPackage`。
+- `E-MISSING-ITEM`：`Something's wrong--perhaps a missing \item` —— 列表环境中缺少 `\item`。
+- `E-NO-LINE-TO-END`：`There's no line here to end` —— 段首或空行后误用 `\\`。
+
 ### `E-FATAL`
 日志签名：`! Emergency stop.`、`!  ==> Fatal error occurred, no output PDF file produced!`
 根因：几乎总是跟在一条真实错误之后。
@@ -138,7 +143,7 @@ TeX 报的位置：文件末尾。
 | `X-REF-WITHOUT-LABEL` | `\ref{k}` 但全工程无 `\label{k}` | 否 |
 | `X-DUPLICATE-LABEL` | 同一 `\label` 出现多次 | 否 |
 | `X-LABEL-UNUSED` | 有 `\label` 没人 `\ref` | 否 |
-| `X-LABEL-BEFORE-CAPTION` | 浮动体里 `\label` 在 `\caption` 之前 → 引用到的是节号而非图表号 | **是**（`R-LABEL-AFTER-CAPTION`） |
+| `X-LABEL-BEFORE-CAPTION` | 浮动体里 `\label` 在 `\caption` 之前 → 引用到的是节号而非图表号 | 检查图表与引用后手工移动 |
 
 ---
 

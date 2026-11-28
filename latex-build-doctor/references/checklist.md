@@ -45,7 +45,7 @@
 
 ## F. 可复现
 
-- [ ] `repro/build.sh` / `repro/latexmkrc` / `repro/versions.txt` / `repro/README.md` 齐备
+- [ ] `repro/build.py`、`repro/build.sh` 与 `repro/versions.txt` 齐备，复编从 `fixed/` 开始
 - [ ] `versions.txt` 的版本号来自真实 `--version` 探测，不是猜的
 - [ ] `input_hashes` 覆盖所有 `.tex/.cls/.sty/.bib/.bst`
 - [ ] `reproducibility.note` 说明了「PDF 字节哈希不保证相同」
@@ -66,5 +66,5 @@
 
 ## I. 自测
 
-- [ ] `python3 scripts/selftest.py` → `145/145 assertions passed`
+- [ ] `python3 scripts/selftest.py` 全通过，构建改动另用 `--real-tex` 核验
 - [ ] 同输入跑两次，`diagnostics` 与 `fixes` 一致（幂等）

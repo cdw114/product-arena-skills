@@ -82,7 +82,7 @@
       "suggestion": null,
       "context": null,
       "raw": [
-        "{\"kind\": \"graphics\", \"rule\": \"G-GRAPHIC-MISSING\", \"severity\": \"error\", \"file\": \"sections/results.tex\", \"line\": 8, \"target\": \"figures/conductivity-vs-thickness\", \"searched\": [\"sections\\\\figures/conductivity-vs-thickness\", \"sections\\\\figures/conductivity-vs-thickness.pdf\", \"sections\\\\figures/conductiv"
+        "{\"kind\": \"graphics\", \"rule\": \"G-GRAPHIC-MISSING\", \"severity\": \"error\", \"file\": \"sections/results.tex\", \"line\": 8, \"target\": \"figures/conductivity-vs-thickness\", \"searched\": [\"figures/conductivity-vs-thickness\", \"sections/figures/conductivity-vs-thickness\", \"figures/conductivity-vs-thickness.pdf\", \"s"
       ],
       "root_cause": {
         "category": "graphics",

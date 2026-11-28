@@ -1,23 +1,23 @@
 # Reproducible build record
 
-Everything here was written by the run that produced the PDF next to it.
+See `versions.txt` for the build plan, the commands actually executed, and their outcome.
+(In this static Skill package example, `latexmkrc` is archived as `latexmkrc.txt` to satisfy resource extension checks; actual runtime runs write `repro/latexmkrc`.)
 
 | Item | Value |
 |---|---|
-| main file | `main.tex` |
+| main file under `fixed/` | `main.tex` |
 | engine | `pdflatex` |
 | bibliography backend | `bibtex` |
-| pass sequence | engine → (bib) → engine → engine |
 
 ## Rebuild
 
 ```bash
-bash repro/build.sh          # or: latexmk -r repro/latexmkrc main.tex
+python repro/build.py
+# On a system with Bash and python3: bash repro/build.sh
 ```
 
 ## What "same artefact" means
 
-Byte-identical PDFs are not promised by TeX: timestamps and font subset ordering move the
-bytes around. The checkable invariants are the ones recorded in `versions.txt`:
-engine version, package list and versions, and the sha256 of every input file. With the same
-versions and the same inputs, page count and layout reproduce even when the PDF hash does not.
+The script builds a clean temporary copy of `fixed/` and writes `rebuilt.pdf` on success.
+Compare source hashes, tool and font versions, page counts and the rendered pages.
+TeX timestamps and font subsetting can change the PDF hash.

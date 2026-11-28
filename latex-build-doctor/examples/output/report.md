@@ -14,7 +14,7 @@
 
 ## 状态说明
 
-没有可用的 TeX 引擎，本次只做了静态诊断与结构审计，未实际编译。 静态检查仍有 6 条 error 级问题（多为无法自动修的引用/表格/字体问题）。
+已选择静态检查。本次只做了静态诊断与结构审计。 静态检查仍有 6 条 error 级问题（多为无法自动修的引用/表格/字体问题）。
 
 ## 诊断：修前 vs 修后
 
@@ -63,18 +63,21 @@
 - **T-CELL-MISMATCH** `sections/method.tex:17` — row 3 has 5 cells but the preamble declares 4 columns; the extra '&' shifts every later column and usually pushes the table past the margin
 - **X-LABEL-BEFORE-CAPTION** `sections/results.tex:9` — \label comes before \caption inside a float, so it captures the enclosing section counter and every \ref to the figure prints the wrong number
 - **X-REF-WITHOUT-LABEL** `sections/results.tex:13` — \ref{tab:param} has no \label{tab:param} anywhere in the project, so the compiled PDF prints '??'
+- **S-BRACE-UNCLOSED** `sections/intro.tex:10` — 1 '{' never closed. TeX reports this at end of file, not here.
 
 ## 不确定与限制
 
-- 本机没有 TeX 引擎，编译结论未经实际运行验证；静态诊断基于源码结构与 TeX 日志语法。
+- 本次未运行编译器，诊断仅来自静态源码检查。
 - 有 1 个 \cite 键在任何 .bib 里都找不到：wang2021。这需要作者或文献库补齐，Skill 不会凭空生成条目。
-- ENV-NO-ENGINE: No TeX engine is installed in this environment, so the compile loop could not run. Everything below is static analysis on the sources; the diagnostics are what a compiler would report, derived from th
+- STATIC-ONLY: 已选择静态检查。
 
 ## 怎么复现这份产物
 
+在交付目录根下运行：
+
 ```bash
-cd fixed
-bash ../repro/build.sh
+python3 repro/build.py
+# 或在 Bash 环境下：bash repro/build.sh
 ```
 
 引擎、宏包版本与每个输入文件的 sha256 记在 `repro/versions.txt`。

@@ -9,7 +9,7 @@ Checks, in the order a reviewer would:
   1. SKILL.md exists, has YAML frontmatter, and declares name + description
   2. name matches ^[a-z0-9][a-z0-9-]*[a-z0-9]$ and is <= 64 chars
   3. description is present and <= 1024 chars
-  4. every file is UTF-8 decodable text
+  4. every file is UTF-8 decodable text with an allowed extension (no .diff, .blg, or extensionless files)
   5. file count <= 50, each file <= 500 KB, total <= 2 MB
   6. no symlinks
   7. the scripts the docs advertise actually exist and are importable
@@ -27,6 +27,10 @@ import sys
 MAX_FILES = 50
 MAX_FILE_BYTES = 500 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024
+ALLOWED_EXTS = {
+    ".md", ".txt", ".py", ".sh", ".json", ".jsonl",
+    ".yaml", ".yml", ".log", ".tex", ".bib",
+}
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".selftest-tmp",
              ".example-work", ".probe"}
 
@@ -70,7 +74,8 @@ def parse_frontmatter(text):
 
 
 def main(argv):
-    root = os.path.abspath(argv[1]) if len(argv) > 1 and not argv[1].startswith("-") \
+    pos = [a for a in argv[1:] if not a.startswith("-")]
+    root = os.path.abspath(pos[0]) if pos \
         else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     run_tests = "--no-run" not in argv
     problems, notes = [], []
@@ -108,6 +113,9 @@ def main(argv):
         if os.path.islink(path):
             problems.append("symlink not allowed: %s" % rel)
             continue
+        ext = os.path.splitext(rel)[1].lower()
+        if ext not in ALLOWED_EXTS:
+            problems.append("unsupported Skill resource extension (%s): %s" % (ext or "<none>", rel))
         size = os.path.getsize(path)
         total += size
         if size > MAX_FILE_BYTES:
@@ -128,9 +136,10 @@ def main(argv):
     notes.append("%d files, %s total" % (len(files), human(total)))
 
     advertised = ["scripts/doctor.py", "scripts/texlib.py", "scripts/checks.py",
-                  "scripts/selftest.py", "references/error-catalog.md",
-                  "references/repair-policy.md", "references/build-recipes.md",
-                  "references/result-contract.md", "references/checklist.md",
+                  "scripts/build_workspace.py", "scripts/selftest.py",
+                  "references/error-catalog.md", "references/repair-policy.md",
+                  "references/build-recipes.md", "references/result-contract.md",
+                  "references/checklist.md", "references/writing-workflow.md",
                   "README.md", "examples/README.md"]
     for rel in advertised:
         if not os.path.isfile(os.path.join(root, rel.replace("/", os.sep))):
@@ -141,8 +150,15 @@ def main(argv):
         print("  . %s" % n)
 
     if run_tests and os.path.isfile(os.path.join(root, "scripts", "selftest.py")):
-        proc = subprocess.run([sys.executable, os.path.join(root, "scripts", "selftest.py")],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        import shutil
+        import tempfile
+        tmp_dir = tempfile.mkdtemp(prefix="lbd-pkg-")
+        try:
+            env = dict(os.environ, LB_TEST_TMP=tmp_dir, PYTHONDONTWRITEBYTECODE="1")
+            proc = subprocess.run([sys.executable, "-B", os.path.join(root, "scripts", "selftest.py")],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, env=env)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         out = proc.stdout.decode("utf-8", "replace")
         tail = [l for l in out.split("\n") if "assertions passed" in l]
         if proc.returncode == 0:

@@ -15,10 +15,12 @@ Exit code 0 only when every assertion passes.
 
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -26,6 +28,7 @@ sys.path.insert(0, HERE)
 
 import texlib as T
 import checks as C
+import doctor as D
 
 FIX = os.path.join(ROOT, "tests", "fixtures")
 VERBOSE = "--verbose" in sys.argv
@@ -395,9 +398,9 @@ def test_bib_logs():
     tmp = tmpdir()
     try:
         make_project(tmp)
-        diags = T.parse_log(fixture("bibtex-missing-db.blg"), tmp, source="bib")
+        diags = T.parse_log(fixture("bibtex-missing-db-blg.log"), tmp, source="bib")
         check("log/bibtex: transcript parsed", isinstance(diags, list))
-        biber = __import__("doctor")._parse_biber_log(fixture("biber-errors.blg"))
+        biber = __import__("doctor")._parse_biber_log(fixture("biber-errors-blg.log"))
         eq("log/biber: one ERROR line", len([d for d in biber if d.severity == "error"]), 1)
         eq("log/biber: two WARN lines", len([d for d in biber if d.severity == "warning"]), 2)
     finally:
@@ -650,7 +653,7 @@ def test_doctor_end_to_end():
                                           "sources", "uncertainties"]})
         T.write_text(os.path.join(inp, "task.md"),
                      "修好这个 LaTeX 工程并交付可编译的源码。")
-        cmd = [sys.executable, os.path.join(HERE, "doctor.py"),
+        cmd = [sys.executable, "-B", os.path.join(HERE, "doctor.py"),
                "--input", inp, "--out", out, "--work", work,
                "--no-build", "--quiet"]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -682,6 +685,608 @@ def test_doctor_end_to_end():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_timeout_rollback():
+    directory = Path(tmpdir())
+    try:
+        source = directory / "source"
+        source.mkdir()
+        original = (b"\\documentclass{article}\r\n\\begin{document}\r\n"
+                    b"\\text{Example}\r\n\\end{document}\r\n")
+        (source / "main.tex").write_bytes(original)
+        old_pdf = b"%PDF-1.4\nold input\n"
+        (source / "main.pdf").write_bytes(old_pdf)
+        tools = {"pdflatex": {"available": True}, "any_engine": True}
+        outcomes = []
+
+        def compiler(cmd, cwd, timeout):
+            copied = Path(cwd)
+            check("build starts without the input PDF", not (copied / "main.pdf").exists())
+            outcomes.append(timeout)
+            if len(outcomes) == 1:
+                (copied / "main.log").write_text(
+                    "This is pdfTeX\n./main.tex:3: Undefined control sequence.\n"
+                    "l.3 \\text\n         {Example}\n", encoding="utf-8")
+                return {"cmd": cmd, "returncode": 1, "output": ""}
+            check("candidate package is present during validation",
+                  b"\\usepackage{amsmath}" in (copied / "main.tex").read_bytes())
+            (copied / "main.pdf").write_bytes(b"%PDF-1.4\npartial trial\n")
+            return {"cmd": cmd, "returncode": None, "timed_out": True, "output": ""}
+
+        with patch.object(T, "probe_engines", return_value=tools), patch.object(T, "run_command", compiler):
+            D.main(["--input", str(source), "--out", str(directory / "out"),
+                    "--work", str(directory / "work"), "--budget", "5", "--quiet"])
+        out = directory / "out"
+        result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+        eq("timeout reaches candidate validation", len(outcomes), 2)
+        check("each subprocess honors remaining budget", all(0 < t <= 5 for t in outcomes))
+        check("validation timeout is reported", result["build"]["timed_out"])
+        eq("timed-out candidate and stale input yield no PDF", result["build"]["pdf"], None)
+        eq("candidate rollback preserves exact source bytes", (out / "fixed/main.tex").read_bytes(), original)
+        eq("rollback is independently hashed", result["fixes"]["rejected"][0]["restored_sha256"],
+           T.sha256_bytes(original))
+        eq("source PDF asset is preserved", (out / "fixed/main.pdf").read_bytes(), old_pdf)
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_real_tex():
+    directory = Path(os.environ["LB_REAL_TEST_DIR"]).resolve() if os.environ.get("LB_REAL_TEST_DIR") else Path(tmpdir())
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        source = directory / "source"
+        main = source / "manuscript" / "paper draft.tex"
+        asset = source / "references.bib"
+        T.write_text(asset, "@article{sample, author={Able, Ann}, title={Sample}, journal={Example}, year={2026}}\n")
+        before = r"""\documentclass[twocolumn]{article}
+\usepackage{tabularx}
+\begin{document}
+See Table~\ref{tab:results} and \cite{sample}.
+\begin{equation}
+\begin{aligned}
+a &= b + c \\
+d &= e + f
+\end{aligned}
+\end{equation}
+\begin{table}[h]
+\caption{Results}\label{tab:results}
+\begin{tabular}{rlr}
+\toprule
+ID & Description & Value \\
+\midrule
+1 & A long description that needs to wrap inside a single column in the two-column paper. & 12.34 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
+"""
+        T.write_text(main, before)
+        (source / "paper draft.pdf").write_bytes(b"%PDF-1.4\nold input\n")
+        work = directory / "work"
+
+        def run(out, *opts):
+            D.main(["--input", str(source), "--out", str(out), "--work", str(work), "--quiet", *opts])
+            return json.loads((out / "result.json").read_text(encoding="utf-8"))
+
+        def overfull_boxes(result):
+            return [d for d in result["diagnostics"]["items"]
+                    if d["rule"] == "W-OVERFULL" and d["context"]["type"] == "Overfull"]
+
+        out = directory / "before"
+        result = run(out)
+        eq("real TeX: repair traverses two sequential blockers",
+           [p["rule"] for p in result["fixes"]["applied"]], ["R-ADD-PACKAGE", "R-ADD-PACKAGE"])
+        check("real TeX: engine and BibTeX succeed", result["build"]["success"], result["status_reason"])
+        eq("real TeX: nested entry point and spaces",
+           result["deliverables"]["main_tex"], "fixed/manuscript/paper draft.tex")
+        check("real TeX: BibTeX ran", any("bibtex" in c for c in result["build"]["final_commands"]))
+        check("real TeX: original table overflowed", overfull_boxes(result))
+        check("real TeX: TeX replaced the old PDF", (out / "paper draft.pdf").stat().st_size > 1000)
+
+        edited = (out / result["deliverables"]["main_tex"]).read_text(encoding="utf-8")
+        edited = edited.replace(r"\begin{tabular}{rlr}", r"\begin{tabularx}{\columnwidth}{rXr}")
+        edited = edited.replace(r"\end{tabular}", r"\end{tabularx}")
+        T.write_text(main, edited)
+        after = directory / "after"
+        result = run(after, "--max-iter", "0")
+        check("real TeX: edited table compiles", result["build"]["success"], result["status_reason"])
+        eq("real TeX: edited project passes the delivery checks", result["status"], "success")
+        eq("real TeX: no overflow after authoring edit", overfull_boxes(result), [])
+        eq("real TeX: source edit retains the data", "12.34" in edited and "tab:results" in edited, True)
+        eq("real TeX: citation closure is complete",
+           result["static_checks"]["closure_after"]["citations_without_entry"], [])
+        moved = directory / "relocated"
+        shutil.copytree(after, moved)
+        proc = subprocess.run([sys.executable, "-B", str(moved / "repro/build.py")], cwd=directory,
+                              capture_output=True, timeout=60)
+        eq("real TeX: relocated package rebuilds", proc.returncode, 0)
+        if proc.returncode:
+            print(proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace"))
+        check("real TeX: replay PDF exists", D.has_pdf(moved / "rebuilt.pdf"))
+        eq("real TeX: replay preserves delivered source hashes",
+           T.tree_hashes(moved / "fixed"), result["reproducibility"]["source_hashes"])
+
+        T.write_text(main, edited.replace(r"\begin{document}", "\\begin{document}\n\\unknowncommand"))
+        failed = run(after, "--max-iter", "0")
+        eq("real TeX: failed rerun reports no fresh PDF", failed["build"]["pdf"], None)
+        check("real TeX: failed rerun removes prior export", not (after / "paper draft.pdf").exists())
+        check("real TeX: failed rerun retains raw logs", list((after / "build").glob("pass-*.log")))
+    finally:
+        if not os.environ.get("LB_REAL_TEST_DIR"):
+            shutil.rmtree(directory)
+
+
+def test_bib_edge_cases():
+    tmp = tmpdir()
+    try:
+        empty_bib = os.path.join(tmp, "empty.bib")
+        T.write_text(empty_bib, "% only a comment\n@string{j = {Journal}}\n")
+        res_empty = T.parse_bib(empty_bib)
+        eq("bib/edge: comments-only bib has no crash and 0 entries", len(res_empty["entries"]), 0)
+        eq("bib/edge: comments-only bib has no brace error", res_empty["problems"], [])
+
+        single_bib = os.path.join(tmp, "single.bib")
+        T.write_text(single_bib, (
+            "@article{one, author={Able, Ann}, title={Single Line}, journaltitle={J. Ex}, date={2026}}\n"
+            "@inproceedings(two, author={B, Bob}, title={Paren Entry}, booktitle={Conf}, year={2025})\n"
+        ))
+        res_single = T.parse_bib(single_bib)
+        eq("bib/edge: single-line and paren entries parsed", res_single["keys"], ["one", "two"])
+        check("bib/edge: single-line entry extracts author/date/journaltitle",
+              {"author", "title", "journaltitle", "date"}.issubset(set(res_single["entries"][0]["fields"])),
+              res_single["entries"][0])
+        proj = T.discover(tmp)
+        c_findings = C.check_citations(proj, {"citations_without_entry": []}, [res_single])
+        eq("bib/edge: biblatex date+journaltitle satisfy year+journal",
+           [f for f in c_findings if f["rule"] == "C-BIB-FIELD-MISSING"], [])
+
+        blg_diags = T.parse_bibtex_log(fixture("bibtex-missing-db-blg.log"), tmp)
+        check("bib/edge: bibtex errors and warnings parsed",
+              any(d.rule == "E-BIB-BIBTEX" for d in blg_diags)
+              and any(d.rule == "W-BIB-BIBTEX" for d in blg_diags),
+              [(d.rule, d.message) for d in blg_diags])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_verbatim_and_discovery_edge_cases():
+    tmp = tmpdir()
+    try:
+        # 1. verbatim/lstlisting/inline \verb should not produce S-ENV-UNCLOSED or S-BRACE-UNCLOSED
+        p1 = os.path.join(tmp, "verb")
+        os.makedirs(p1)
+        T.write_text(os.path.join(p1, "main.tex"), (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "% 中文注释不应触发 xelatex\n"
+            "Use \\verb|{| and \\verb|$| safely.\n"
+            "\\begin{lstlisting}\n"
+            "if (a) { \\begin{fake} $x\n"
+            "\\end{lstlisting}\n"
+            "Mention \\documentclass in prose.\n"
+            "\\end{document}\n"
+        ))
+        proj1 = T.discover(p1)
+        eq("discovery: verbatim + comments project uses pdflatex", T.detect_engine(proj1)["engine"], "pdflatex")
+        eq("discovery: verbatim produces no structural findings", T.structural_audit(proj1), [])
+
+        # 2. local .cls loading ctexbook + biblatex -> xelatex + biber
+        p2 = os.path.join(tmp, "cls_case")
+        os.makedirs(p2)
+        T.write_text(os.path.join(p2, "mythesis.cls"), (
+            "\\LoadClass{ctexbook}\n"
+            "\\RequirePackage{biblatex}\n"
+        ))
+        T.write_text(os.path.join(p2, "main.tex"), (
+            "\\documentclass{mythesis}\n\\begin{document}\nHello.\n\\end{document}\n"
+        ))
+        proj2 = T.discover(p2)
+        eq("discovery: local .cls ctexbook selects xelatex", T.detect_engine(proj2)["engine"], "xelatex")
+        eq("discovery: local .cls biblatex selects biber", T.detect_bib_backend(proj2)["backend"], "biber")
+
+        # 3. luacode selects lualatex
+        p3 = os.path.join(tmp, "lua_case")
+        os.makedirs(p3)
+        T.write_text(os.path.join(p3, "main.tex"), (
+            "\\documentclass{article}\n\\usepackage{luacode}\n"
+            "\\begin{document}\nHi.\n\\end{document}\n"
+        ))
+        eq("discovery: luacode selects lualatex", T.detect_engine(T.discover(p3))["engine"], "lualatex")
+
+        # 4. find_project narrows /input/paper when case.json omits project
+        p4 = os.path.join(tmp, "inp_narrow")
+        os.makedirs(os.path.join(p4, "paper"))
+        T.write_text(os.path.join(p4, "case.json"), json.dumps({"case_id": "narrow"}))
+        T.write_text(os.path.join(p4, "paper", "main.tex"), "\\documentclass{article}\n\\begin{document}x\\end{document}\n")
+        found_root, _ = D.find_project(p4, {"case_id": "narrow"})
+        eq("discovery: find_project narrows single subdir", Path(found_root).resolve(), (Path(p4) / "paper").resolve())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_table_math_ref_graphics_fixes():
+    tmp = tmpdir()
+    try:
+        os.makedirs(os.path.join(tmp, "sections"))
+        os.makedirs(os.path.join(tmp, "figures"))
+        T.write_text(os.path.join(tmp, "figures", "plot.pdf"), "%PDF-1.4\n")
+        T.write_text(os.path.join(tmp, "main.tex"), (
+            "\\documentclass{article}\n"
+            "\\usepackage{booktabs,dcolumn,array,graphicx,subcaption}\n"
+            "\\newcolumntype{C}[1]{>{\\centering\\arraybackslash}p{#1}}\n"
+            "\\input{sections/meta}\n"
+            "\\begin{document}\n"
+            "\\maketitle\n"
+            "\\input{sections/body}\n"
+            "\\begin{thebibliography}{1}\n"
+            "\\bibitem{k1} Ref one.\n"
+            "\\end{thebibliography}\n"
+            "\\end{document}\n"
+        ))
+        T.write_text(os.path.join(tmp, "sections", "meta.tex"), "\\title{T}\n\\author{A}\n")
+        T.write_text(os.path.join(tmp, "sections", "body.tex"), (
+            "See \\cite{k1} and \\crefrange{fig:a}{fig:b}.\n"
+            "\\begin{figure}\n"
+            "\\begin{subfigure}{0.45\\linewidth}\\subcaption{A}\\label{fig:a}\\end{subfigure}\n"
+            "\\begin{subfigure}{0.45\\linewidth}\\subcaption{B}\\label{fig:b}\\end{subfigure}\n"
+            "\\includegraphics{figures/plot}\n"
+            "\\caption{Outer}\\label{fig:outer}\n"
+            "\\end{figure}\n"
+            "\\begin{table}\n"
+            "\\begin{tabular}{C{2cm} w{c}{1cm} D{.}{.}{2.2}}\n"
+            "\\toprule\n"
+            "H1 & H2 & H3 \\\\[4pt]\n"
+            "\\midrule\n"
+            "a & \\begin{tabular}{cc}x & y\\end{tabular} & 1.23 \\\\[4pt]\n"
+            "\\bottomrule\n"
+            "\\end{tabular}\n"
+            "\\end{table}\n"
+            "\\begin{table}\n"
+            "\\begin{tabular}{lc}\n"
+            "\\toprule\n"
+            "H1 & H2 & EXTRA \\\\\n"
+            "\\midrule\n"
+            "1 & 2 \\\\\n"
+            "\\bottomrule\n"
+            "\\end{tabular}\n"
+            "\\end{table}\n"
+        ))
+        proj = T.discover(tmp)
+        eq("bib/inline: thebibliography uses none backend", T.detect_bib_backend(proj)["backend"], "none")
+        static = C.run_static_checks(proj, bibs=[], engines=None)
+        rules = [f["rule"] for f in static["findings"]]
+        check("graphics: root-relative figure found from subfile", "G-GRAPHIC-MISSING" not in rules, static["findings"])
+        check("ref: subcaption label before outer caption not flagged", "X-LABEL-BEFORE-CAPTION" not in rules, static["findings"])
+        check("template: inline bib + subfile title/author pass",
+              "P-BIB-NOT-WIRED" not in rules and "P-TITLE-MISSING" not in rules and "C-CITE-NO-ENTRY" not in rules,
+              rules)
+        mm = [f for f in static["findings"] if f["rule"] == "T-CELL-MISMATCH"]
+        eq("table: header mismatch after \\toprule caught and \\[4pt]\\bottomrule not falsely flagged", len(mm), 1)
+        if mm:
+            eq("table: caught row excerpt is H1 & H2 & EXTRA", mm[0]["row_excerpt"], "H1 & H2 & EXTRA")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_repair_and_log_fixes():
+    # 1. E-UNDEFINED-CS picks last macro on line, fontspec 'cannot be found' -> E-FONT-NOT-FOUND
+    d1 = T.Diag("error", "Undefined control sequence.", "main.tex", 10, [], source="log")
+    d1.context = {"source_line": r"\textbf{Header} \toprule", "continuation": []}
+    T.classify(d1)
+    eq("log/cs: picks last macro on source_line", (d1.root_cause or {}).get("macro"), "toprule")
+    eq("log/cs: maps to booktabs", (d1.root_cause or {}).get("package"), "booktabs")
+
+    d2 = T.Diag("font", 'Package fontspec Error: The font "MissingFont" cannot be found.', "main.tex", 4)
+    T.classify(d2)
+    eq("log/font: fontspec cannot be found classified", d2.rule, "E-FONT-NOT-FOUND")
+
+    # 2. verify_repair accepts cross-file -halt-on-error progress
+    p_patch = T.Patch("R-ADD-PACKAGE", "main.tex", "insert_after", 1, None, "\\usepackage{amsmath}", diag_id="D001")
+    before = [T.Diag("error", "Undefined control sequence.", "sections/intro.tex", 5)]
+    before[0].id = "D001"
+    after = [T.Diag("error", "Undefined control sequence.", "sections/method.tex", 12)]
+    after[0].id = "D001"
+    ok_cross, _ = D.verify_repair(p_patch, before, {"checked": True, "success": False}, after)
+    check("repair: cross-file halt-on-error progress accepted", ok_cross)
+
+    # 3. preamble_insert_line stops before \begin{document} & places before hyperref
+    tmp = tmpdir()
+    try:
+        T.write_text(os.path.join(tmp, "main.tex"), (
+            "\\documentclass{article}\n"
+            "\\usepackage[\n  colorlinks=true\n]{hyperref}\n"
+            "\\begin{document}\n"
+            "\\usepackage{fake}\n"
+            "\\end{document}\n"
+        ))
+        proj = T.discover(tmp)
+        ln, op = D.preamble_insert_line(proj, package="booktabs")
+        eq("preamble: inserts booktabs before hyperref", (ln, op), (2, "insert_before"))
+        ln2, op2 = D.preamble_insert_line(proj, package="cleveref")
+        eq("preamble: inserts cleveref after multi-line hyperref", (ln2, op2), (4, "insert_after"))
+
+        # 4. plan_math_shift skips prose commands; plan_alignment_tab checks enclosing tabular
+        T.write_text(os.path.join(tmp, "sec.tex"), (
+            "\\section{Introduction}\n"
+            "\\begin{tabular}{cc}\n"
+            "a & b & c \\\\\n"
+            "\\end{tabular}\n"
+        ))
+        dm = T.Diag("error", "Missing $ inserted.", "sec.tex", 1)
+        dm.id = "D1"
+        pm, _ = D.plan_math_shift(proj, dm, tmp)
+        eq("math_shift: never wraps \\section", pm, None)
+        da = T.Diag("error", "Misplaced alignment tab character &.", "sec.tex", 3)
+        da.id = "D2"
+        pa, _ = D.plan_alignment_tab(proj, da, tmp)
+        eq("alignment_tab: detects enclosing multi-line tabular", pa, None)
+
+        # 5. stage_sources preserves .bbl when has_bib_sources=False
+        src_bbl = os.path.join(tmp, "src_bbl")
+        dst_bbl = os.path.join(tmp, "dst_bbl")
+        os.makedirs(src_bbl)
+        T.write_text(os.path.join(src_bbl, "main.bbl"), "\\bibitem{a} A.\n")
+        D.stage_sources(Path(src_bbl), Path(dst_bbl), "main", "bibtex", has_bib_sources=False)
+        check("stage: prebuilt .bbl preserved when has_bib_sources=False",
+              os.path.isfile(os.path.join(dst_bbl, "main.bbl")))
+
+        # 6. missing biber marks status partial without aborting build check
+        b_inp = os.path.join(tmp, "biber_inp")
+        b_out = os.path.join(tmp, "biber_out")
+        b_work = os.path.join(tmp, "biber_work")
+        os.makedirs(b_inp)
+        T.write_text(os.path.join(b_inp, "main.tex"), (
+            "\\documentclass{article}\n\\usepackage{biblatex}\n"
+            "\\begin{document}\nHi.\n\\end{document}\n"
+        ))
+        tools = {"pdflatex": {"available": True}, "any_engine": True}
+
+        def ok_pdflatex(cmd, cwd, timeout, env=None):
+            (Path(cwd) / "main.log").write_text("This is pdfTeX\nOutput written on main.pdf (1 page, 1200 bytes).\n", encoding="utf-8")
+            (Path(cwd) / "main.pdf").write_bytes(b"%PDF-1.4\nok\n")
+            return {"cmd": " ".join(cmd), "returncode": 0, "output": ""}
+
+        with patch.object(T, "probe_engines", return_value=tools), patch.object(T, "run_command", ok_pdflatex):
+            D.main(["--input", b_inp, "--out", b_out, "--work", b_work, "--quiet"])
+        res = json.loads(T.read_text(os.path.join(b_out, "result.json"))[0])
+        eq("build/biber-missing: status downgraded to partial", res["status"], "partial")
+        check("build/biber-missing: status_reason mentions biber",
+              "biber" in res["status_reason"], res["status_reason"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_contract_and_baseline():
+    tmp = tmpdir()
+    try:
+        # 1. JSON Schema + list-of-dicts + expanded synonyms
+        r = {
+            "case_id": "c1", "status": "partial", "status_reason": "x",
+            "diagnostics": {"d": 1}, "build": {"pages": 2}, "sources": [],
+            "deliverables": {"pdf": "main.pdf", "main_tex": "fixed/main.tex",
+                             "fixed_sources": "fixed", "build_logs": "build",
+                             "report": "report.md", "diff": "fixes/changes.diff"},
+        }
+        schema_contract = {
+            "type": "object",
+            "required": ["status", "pdf_path", "fixed_tex", "report", "diff"],
+            "properties": {"status": {"type": "string"}, "pdf_path": {"type": "file"}},
+        }
+        info = D.satisfy_contract(r, schema_contract, report_text="# R\n", diff_text="-a\n+b\n")
+        eq("contract/schema: meta keys ignored and missing empty", info["missing"], [])
+        eq("contract/schema: pdf_path mapped to deliverables.pdf", r["pdf_path"], "main.pdf")
+        eq("contract/schema: fixed_tex mapped to main_tex", r["fixed_tex"], "fixed/main.tex")
+        eq("contract/schema: report mapped to report text", r["report"], "# R\n")
+
+        # 2. --baseline + --output-plan + {"content": ...} + compiler error in human_review
+        base_dir = os.path.join(tmp, "base")
+        edit_dir = os.path.join(tmp, "edit")
+        inp_dir = os.path.join(tmp, "inp")
+        out_dir = os.path.join(tmp, "out")
+        work_dir = os.path.join(tmp, "work")
+        for d in (base_dir, edit_dir, inp_dir):
+            os.makedirs(d)
+        T.write_text(os.path.join(base_dir, "main.tex"),
+                     "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n")
+        T.write_text(os.path.join(edit_dir, "main.tex"),
+                     "\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\nHello.\n\\end{document}\n")
+        T.write_json(os.path.join(inp_dir, "case.json"), {
+            "content": {"case_id": "wrap-01", "output_contract": [{"name": "custom_summary"}, {"name": "diff"}]}
+        })
+        T.write_text(os.path.join(inp_dir, "task.md"), "Adjust layout.")
+        plan_file = os.path.join(tmp, "plan.json")
+        T.write_json(plan_file, {"custom_summary": "Added amsmath cleanly."})
+
+        tools = {"pdflatex": {"available": True}, "any_engine": True}
+
+        def fail_font(cmd, cwd, timeout, env=None):
+            (Path(cwd) / "main.log").write_text(
+                'This is XeTeX\n! Package fontspec Error: The font "NoSuchFont" cannot be found.\n',
+                encoding="utf-8",
+            )
+            return {"cmd": " ".join(cmd), "returncode": 1, "output": ""}
+
+        with patch.object(T, "probe_engines", return_value=tools), patch.object(T, "run_command", fail_font):
+            D.main(["--input", inp_dir, "--project", edit_dir, "--baseline", base_dir,
+                    "--output-plan", plan_file, "--out", out_dir, "--work", work_dir,
+                    "--max-iter", "0", "--quiet"])
+        res = json.loads(T.read_text(os.path.join(out_dir, "result.json"))[0])
+        eq("baseline: case.content unwrapped", res["case_id"], "wrap-01")
+        eq("baseline: output-plan custom field kept", res["custom_summary"], "Added amsmath cleanly.")
+        check("baseline: changes.diff records manual edit", "+\\usepackage{amsmath}" in res["diff"], res["diff"])
+        eq("baseline: task_files deduplicated on Windows", len(res["inputs"]["task_files"]), 1)
+        check("baseline: compiler E-FONT-NOT-FOUND added to human_review",
+              any(h["item"] == "E-FONT-NOT-FOUND" for h in res["human_review"]), res["human_review"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_live_repro_regressions():
+    tmp = tmpdir()
+    try:
+        # 1. Multi-line -file-line-error fontspec log + duplicate collapsing
+        fl_log = (
+            "./main.tex:4: Package fontspec Error: \n"
+            "(fontspec)                The font \"NoSuchFont\" cannot be\n"
+            "(fontspec)                found; check installation.\n"
+            "l.4 \\begin\n"
+            "./main.tex:4: Package fontspec Error: \n"
+            "(fontspec)                The font \"NoSuchFont\" cannot be\n"
+            "(fontspec)                found; check installation.\n"
+            "l.4 \\begin\n"
+        )
+        diags = T.annotate(T.parse_log(fl_log, tmp))
+        eq("repro/fontspec: classified as E-FONT-NOT-FOUND", diags[0].rule, "E-FONT-NOT-FOUND")
+        eq("repro/fontspec: font name extracted", (diags[0].root_cause or {}).get("font"), "NoSuchFont")
+        eq("repro/fontspec: duplicate blocker collapsed", diags[1].cascade_parent, diags[0].id)
+
+        # 2. Missing graphic & missing include must NOT be E-MISSING-PKG
+        miss_log = (
+            "./sections/results.tex:8: LaTeX Error: File `figures/plot' not found.\n"
+            "l.8 \\includegraphics{figures/plot}\n"
+            "./main.tex:21: LaTeX Error: File `sections/missing.tex' not found.\n"
+            "l.21 \\input{sections/missing}\n"
+            "Runaway argument?\n"
+            "./main.tex:11: File ended while scanning use of \\textbf .\n"
+            "l.11 \\input{sections/method}\n"
+        )
+        mdiags = T.annotate(T.parse_log(miss_log, tmp))
+        eq("repro/missing: graphic -> E-MISSING-GRAPHIC", mdiags[0].rule, "E-MISSING-GRAPHIC")
+        eq("repro/missing: include -> E-MISSING-INCLUDE", mdiags[1].rule, "E-MISSING-INCLUDE")
+        eq("repro/runaway: file-line-error after Runaway argument parsed",
+           mdiags[2].rule, "E-FILE-ENDED-SCANNING")
+        eq("repro/scan: earlier error before E-FILE-ENDED-SCANNING stays live",
+           mdiags[0].cascade_parent, None)
+
+        # 3. Six new high-frequency compiler rules
+        freq_log = (
+            "./main.tex:10: Extra alignment tab has been changed to \\cr.\n"
+            "l.10 a & b & c \\\\\n"
+            "./main.tex:12: LaTeX Error: \\begin{itemize} on input line 9 ended by \\end{document}.\n"
+            "l.12 \\end{document}\n"
+            "./main.tex:14: LaTeX Error: Unicode character α (U+03B1) not set up for use with LaTeX.\n"
+            "l.14 α\n"
+            "./main.tex:16: LaTeX Error: Option clash for package geometry.\n"
+            "l.16 \\usepackage\n"
+            "./main.tex:18: LaTeX Error: Something's wrong--perhaps a missing \\item.\n"
+            "l.18 text\n"
+            "./main.tex:20: LaTeX Error: There's no line here to end.\n"
+            "l.20 \\\\\n"
+        )
+        fdiags = T.annotate(T.parse_log(freq_log, tmp))
+        eq("repro/rules: six error rules classified",
+           [d.rule for d in fdiags],
+           ["E-EXTRA-ALIGN-TAB", "E-ENV-MISMATCH", "E-UNICODE-CHAR",
+            "E-OPTION-CLASH", "E-MISSING-ITEM", "E-NO-LINE-TO-END"])
+
+        # 4. Overfull line parsing, 'in in' fix, table context classification
+        p_ov = os.path.join(tmp, "ov")
+        os.makedirs(p_ov)
+        T.write_text(os.path.join(p_ov, "main.tex"), (
+            "\\documentclass{article}\n\\begin{document}\n"
+            "\\begin{table}[t]\n\\begin{tabular}{ll}\na & very long text \\\\\n"
+            "\\end{tabular}\n\\end{table}\n\\end{document}\n"
+        ))
+        proj_ov = T.discover(p_ov)
+        ov_diags = T.parse_log(
+            "(./main.tex\nOverfull \\hbox (42.5pt too wide) in paragraph at lines 4--6\n)",
+            p_ov,
+        )
+        eq("repro/overfull: line extracted from at lines 4--6", ov_diags[0].line, 4)
+        ov_items = C.analyse_overfull(ov_diags, proj=proj_ov)
+        eq("repro/overfull: classified as table-or-alignment", ov_items[0]["kind"], "table-or-alignment")
+        check("repro/overfull: no 'in in' typo", "in in" not in ov_items[0]["explanation"], ov_items[0]["explanation"])
+
+        # 5. Same-line progress in verify_repair (e.g. R & D -> \text on same line)
+        p_same = T.Patch("R-ESCAPE-AMP", "sections/intro.tex", "replace_line", 2,
+                         r"R & D \text{x}", r"R \& D \text{x}", diag_id="D001")
+        b_same = [T.Diag("error", "Misplaced alignment tab character &.", "sections/intro.tex", 2)]
+        b_same[0].id = "D001"
+        b_same[0].rule = "E-ALIGNMENT-TAB"
+        a_same = [T.Diag("error", "Undefined control sequence.", "sections/intro.tex", 2)]
+        a_same[0].id = "D001"
+        a_same[0].rule = "E-UNDEFINED-CS"
+        ok_same, _ = D.verify_repair(p_same, b_same, {"checked": True, "success": False}, a_same)
+        check("repro/verify: accepts same-line progress to different rule", ok_same)
+
+        # 6. probe_engines rejects OSError/nonzero and skips Initial Win CP line
+        def fake_subproc(cmd, stdout=None, stderr=None, timeout=None):
+            exe = cmd[0]
+            if exe == "biber":
+                raise OSError("broken binary")
+            class _P:
+                returncode = 0
+                output = (b"Initial Win CP for (console input): (CP936)\r\n"
+                          b"Latexmk, John Collins, 8 November 2026. Version 4.89\r\n"
+                          if exe == "latexmk" else b"pdfTeX 3.14\n")
+            p = _P()
+            p.stdout = p.output
+            return p
+
+        with patch.object(T, "_which", side_effect=lambda c: "/bin/" + c if c in ("latexmk", "biber", "pdflatex") else None), \
+             patch.object(T.subprocess, "run", side_effect=fake_subproc):
+            pe = T.probe_engines()
+        eq("repro/probe: OSError binary marked unavailable", pe["biber"]["available"], False)
+        check("repro/probe: latexmk version skips Initial Win CP",
+              "Version 4.89" in pe["latexmk"]["version"], pe["latexmk"])
+
+        # 7. CRLF patch leaves no \r in patches.json/diff; project.root is persistent; --baseline narrows
+        inp_cr = os.path.join(tmp, "cr_inp")
+        os.makedirs(os.path.join(inp_cr, "paper"))
+        (Path(inp_cr) / "paper" / "main.tex").write_bytes(
+            b"\\documentclass{article}\r\n\\begin{document}\r\nR & D\r\n\\end{document}\r\n"
+        )
+        out_cr = os.path.join(tmp, "cr_out")
+        work_cr = os.path.join(tmp, "cr_work")
+        tools_cr = {"pdflatex": {"available": True}, "any_engine": True}
+        calls = []
+
+        def sim_cr(cmd, cwd, timeout, env=None):
+            calls.append(1)
+            tex = (Path(cwd) / "main.tex").read_text(encoding="utf-8")
+            if r"\&" not in tex:
+                (Path(cwd) / "main.log").write_text(
+                    "This is pdfTeX\n./main.tex:3: Misplaced alignment tab character &.\nl.3 R & D\n",
+                    encoding="utf-8",
+                )
+                return {"cmd": " ".join(cmd), "returncode": 1, "output": ""}
+            (Path(cwd) / "main.log").write_text(
+                "This is pdfTeX\nOverfull \\hbox (25.0pt too wide) in paragraph at lines 3--3\n"
+                "Output written on main.pdf (1 page, 900 bytes).\n",
+                encoding="utf-8",
+            )
+            (Path(cwd) / "main.pdf").write_bytes(b"%PDF-1.4\nok\n")
+            return {"cmd": " ".join(cmd), "returncode": 0, "output": ""}
+
+        with patch.object(T, "probe_engines", return_value=tools_cr), patch.object(T, "run_command", sim_cr):
+            D.main(["--input", inp_cr, "--out", out_cr, "--work", work_cr, "--quiet"])
+        res_cr = json.loads(T.read_text(os.path.join(out_cr, "result.json"))[0])
+        eq("repro/crlf: applied R-ESCAPE-AMP without \\r in old/new",
+           res_cr["fixes"]["applied"][0]["old"], "R & D")
+        eq("repro/root: project.root points to persistent paper dir",
+           Path(res_cr["project"]["root"]).resolve(), (Path(inp_cr) / "paper").resolve())
+        check("repro/overfull: severe >10pt overfull added to human_review",
+              any(h["item"] == "W-OVERFULL" and h["line"] == 3 for h in res_cr["human_review"]),
+              res_cr["human_review"])
+        check("repro/overfull: severe >10pt overfull added to uncertainties",
+              any("严重溢出" in u for u in res_cr["uncertainties"]), res_cr["uncertainties"])
+        # Verify --baseline wrapper dir narrows automatically to paper/
+        edit_cr = os.path.join(tmp, "cr_edit")
+        shutil.copytree(os.path.join(out_cr, "fixed"), edit_cr)
+        out_cr2 = os.path.join(tmp, "cr_out2")
+        with patch.object(T, "probe_engines", return_value=tools_cr), patch.object(T, "run_command", sim_cr):
+            rc2 = D.main(["--input", inp_cr, "--project", edit_cr, "--baseline", inp_cr,
+                          "--out", out_cr2, "--work", work_cr, "--max-iter", "0", "--quiet"])
+        eq("repro/baseline-narrow: exit 0", rc2, 0)
+        res_cr2 = json.loads(T.read_text(os.path.join(out_cr2, "result.json"))[0])
+        check("repro/baseline-narrow: diff captures R \\& D change",
+              r"+R \& D" in (Path(out_cr2) / "fixes" / "changes.diff").read_text(encoding="utf-8"))
+        eq("repro/baseline-narrow: modified list has main.tex", res_cr2["fixes"]["files_modified"], ["main.tex"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 TESTS = [
     ("text utilities", test_text_utils),
     ("project discovery", test_project_discovery),
@@ -701,12 +1306,20 @@ TESTS = [
     ("output contract", test_contract),
     ("static checks are idempotent", test_static_idempotent),
     ("doctor end-to-end (static mode)", test_doctor_end_to_end),
+    ("timeout rollback and stale PDF", test_timeout_rollback),
+    ("bib edge cases and bibtex log", test_bib_edge_cases),
+    ("verbatim masking and discovery", test_verbatim_and_discovery_edge_cases),
+    ("table/math/ref/graphics fixes", test_table_math_ref_graphics_fixes),
+    ("repair and log fixes", test_repair_and_log_fixes),
+    ("contract schema and baseline diff", test_contract_and_baseline),
+    ("live reproduction regressions", test_live_repro_regressions),
 ]
 
 
 def main():
     failures = 0
-    for name, fn in TESTS:
+    tests = TESTS + ([("real TeX and portable rebuild", test_real_tex)] if "--real-tex" in sys.argv else [])
+    for name, fn in tests:
         try:
             fn()
         except Exception as exc:  # noqa: BLE001

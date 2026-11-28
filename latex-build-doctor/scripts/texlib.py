@@ -120,17 +120,17 @@ def strip_comments(text):
 
 
 def mask_verbatim(text):
-    """Blank out verbatim-like environments so brace/&/$ counting does not fire inside them."""
+    """Blank out verbatim-like environments and inline \\verb so brace/&/$ counting ignores them."""
     pattern = re.compile(
         r"\\begin\{(verbatim\*?|Verbatim\*?|lstlisting|minted|comment|alltt)\}.*?\\end\{\1\}",
         re.S)
-    blanks = []
 
     def repl(m):
-        blanks.append(m.group(0))
-        return "\n" * m.group(0).count("\n") + " " * 0 + "\\begin{VERBATIM-MASKED}"
+        return "\n" * m.group(0).count("\n")
 
-    return pattern.sub(repl, text)
+    masked = pattern.sub(repl, text)
+    inline_verb = re.compile(r"\\verb\*?([^\sA-Za-z*])[^\n]*?\1")
+    return inline_verb.sub(lambda m: " " * len(m.group(0)), masked)
 
 
 def iter_args(text, start):
@@ -215,14 +215,15 @@ MACRO_PACKAGES = {
     "autoref": "hyperref", "nameref": "hyperref", "href": "hyperref",
     "url": "hyperref", "hypersetup": "hyperref", "textcolor": "xcolor",
     "color": "xcolor", "definecolor": "xcolor",
-    "geometry": None,
+    "geometry": "geometry",
     # text / structure
     "textbf": None, "textit": None, "emph": None,
     "RaggedRight": "ragged2e", "justifying": "ragged2e",
     "setstretch": "setspace", "onehalfspacing": "setspace", "doublespacing": "setspace",
     "singlespacing": "setspace",
     "caption": "caption", "captionof": "caption", "captionsetup": "caption",
-    "subfloat": "subfig", "subfigure": "subfigure",
+    "subfloat": "subfig", "subfigure": "subfigure", "subcaption": "subcaption",
+    "mathbbm": "bbm",
     "SIlist": "siunitx",
     "foreignlanguage": "babel", "selectlanguage": "babel",
     "textzh": "xeCJK", "setCJKmainfont": "xeCJK", "setmainfont": "fontspec",
@@ -259,7 +260,8 @@ MACRO_PACKAGES = {
 # environment -> package that defines it
 ENV_PACKAGES = {
     "align": "amsmath", "align*": "amsmath", "gather": "amsmath", "gather*": "amsmath",
-    "split": "amsmath", "multline": "amsmath", "multline*": "amsmath",
+    "split": "amsmath", "aligned": "amsmath", "alignedat": "amsmath",
+    "multline": "amsmath", "multline*": "amsmath",
     "equation*": "amsmath", "eqnarray": None, "alignat": "amsmath",
     "cases": "amsmath", "matrix": "amsmath", "pmatrix": "amsmath", "bmatrix": "amsmath",
     "vmatrix": "amsmath", "Bmatrix": "amsmath", "smallmatrix": "amsmath",
@@ -307,7 +309,7 @@ PACKAGE_RE = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[([^\]]*)\])?\s*
 BIBLIOGRAPHY_RE = re.compile(r"\\bibliography\s*\{([^}]*)\}")
 ADDBIB_RE = re.compile(r"\\addbibresource\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}")
 BIBSTYLE_RE = re.compile(r"\\bibliographystyle\s*\{([^}]*)\}")
-MAGIC_RE = re.compile(r"^[ \t]*%\s*!\s*TEX\s+(?:program|encoding)\s*=\s*([A-Za-z0-9_\-+]+)", re.I | re.M)
+MAGIC_RE = re.compile(r"^[ \t]*%\s*!\s*TEX\s+program\s*=\s*([A-Za-z0-9_\-+]+)", re.I | re.M)
 
 
 class TexProject(object):
@@ -334,7 +336,7 @@ class TexProject(object):
 
     # -- convenience -----------------------------------------------------------------
     def tex_files(self):
-        return [f for f in self.files if f.endswith(".tex")]
+        return [f for f in self.files if f.lower().endswith((".tex", ".ltx"))]
 
     def abs(self, rel):
         return os.path.join(self.root, rel.replace("/", os.sep))
@@ -351,16 +353,46 @@ class TexProject(object):
         if not req:
             return None
         base = os.path.dirname(from_rel)
+        main_dir = os.path.dirname(self.main) if self.main else ""
         cands = []
         raw = req.replace("\\", "/")
         for c in (raw, raw + ".tex", raw + ".ltx"):
             cands.append(norm_rel(os.path.join(self.root, c), self.root))
             if base:
                 cands.append(norm_rel(os.path.join(self.root, base, c), self.root))
+            if main_dir and main_dir != base:
+                cands.append(norm_rel(os.path.join(self.root, main_dir, c), self.root))
         for c in cands:
             if os.path.isfile(self.abs(c)):
                 return c
         return None
+
+    def resolve_bib(self, requested, from_rel=None):
+        """Resolve a \\bibliography or \\addbibresource target to a project-relative path."""
+        req = requested.strip()
+        if not req:
+            return None
+        raw = req.replace("\\", "/")
+        bases = []
+        if from_rel:
+            b = os.path.dirname(from_rel)
+            if b:
+                bases.append(b)
+        if self.main:
+            md = os.path.dirname(self.main)
+            if md and md not in bases:
+                bases.append(md)
+        names = [raw] if raw.lower().endswith(".bib") else [raw, raw + ".bib"]
+        cands = []
+        for b in bases:
+            for nm in names:
+                cands.append(norm_rel(os.path.join(self.root, b, nm), self.root))
+        for nm in names:
+            cands.append(norm_rel(os.path.join(self.root, nm), self.root))
+        for c in cands:
+            if not c.startswith("..") and os.path.isfile(self.abs(c)):
+                return c
+        return raw if raw.lower().endswith(".bib") else raw + ".bib"
 
     def to_dict(self):
         return {
@@ -410,7 +442,7 @@ def _score_main(rel, text, total_tex):
     return score, why
 
 
-def discover(root, max_scan=4000):
+def discover(root, max_scan=4000, exclude_paths=()):
     """Walk `root`, find LaTeX sources, pick the main file, build the include graph."""
     proj = TexProject(root)
     if not os.path.isdir(root):
@@ -418,8 +450,10 @@ def discover(root, max_scan=4000):
         return proj
 
     seen = 0
+    excluded = {os.path.realpath(path) for path in exclude_paths}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith("._")]
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith("._")
+                       and (not excluded or os.path.realpath(os.path.join(dirpath, d)) not in excluded)]
         for fn in filenames:
             seen += 1
             if seen > max_scan:
@@ -458,7 +492,7 @@ def discover(root, max_scan=4000):
         return proj
 
     # --- preamble facts --------------------------------------------------------------
-    main_text = strip_comments(proj.text(proj.main))
+    main_text = strip_comments(mask_verbatim(proj.text(proj.main)))
     m = re.search(r"\\begin\s*\{document\}", main_text)
     if m:
         proj.preamble_end = m.start()
@@ -474,11 +508,12 @@ def discover(root, max_scan=4000):
             proj.magic_engine = val
     for rel in proj.tex_files():
         try:
-            txt = strip_comments(proj.text(rel))
+            txt = strip_comments(mask_verbatim(proj.text(rel)))
         except OSError:
             continue
-        if re.search(r"\\documentclass", txt):
-            name = (DOCUMENTCLASS_RE.search(txt).group(2) or "").strip()
+        dc_m = DOCUMENTCLASS_RE.search(txt)
+        if dc_m:
+            name = (dc_m.group(2) or "").strip()
             if name and name not in proj.classes:
                 proj.classes.append(name)
         for pm in PACKAGE_RE.finditer(txt):
@@ -492,16 +527,83 @@ def discover(root, max_scan=4000):
                     })
         for bm in BIBLIOGRAPHY_RE.finditer(txt):
             for b in (bm.group(1) or "").split(","):
-                b = b.strip()
+                b = proj.resolve_bib(b, rel)
                 if b and b not in proj.bib_files:
-                    proj.bib_files.append(b if b.endswith(".bib") else b + ".bib")
+                    proj.bib_files.append(b)
         for bm in ADDBIB_RE.finditer(txt):
-            b = (bm.group(1) or "").strip()
+            b = proj.resolve_bib(bm.group(1) or "", rel)
             if b and b not in proj.bib_files:
                 proj.bib_files.append(b)
         bst = BIBSTYLE_RE.search(txt)
         if bst and not proj.bib_style:
             proj.bib_style = bst.group(1).strip()
+
+    # --- local .cls / .sty inspection ------------------------------------------------
+    main_dir = os.path.dirname(proj.main) if proj.main else ""
+    scanned_local = set()
+
+    def _find_local_support(name, ext):
+        cands = [name + ext]
+        if main_dir:
+            cands.append(main_dir + "/" + name + ext)
+        cands.append("tex/" + name + ext)
+        for cand in cands:
+            if os.path.isfile(proj.abs(cand)):
+                return cand
+        target_base = (name + ext).lower()
+        for f in proj.files:
+            if os.path.basename(f).lower() == target_base and os.path.isfile(proj.abs(f)):
+                return f
+        return None
+
+    cls_queue = list(proj.classes)
+    while cls_queue:
+        cname = cls_queue.pop(0)
+        rel_cls = _find_local_support(cname, ".cls")
+        if not rel_cls or rel_cls in scanned_local:
+            continue
+        scanned_local.add(rel_cls)
+        proj.notes.append("project ships class file %s" % rel_cls)
+        try:
+            ctxt = strip_comments(read_text(proj.abs(rel_cls))[0])
+        except OSError:
+            continue
+        for lm in re.finditer(r"\\LoadClass(?:WithOptions)?\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}", ctxt):
+            parent = (lm.group(1) or "").strip()
+            if parent and parent not in proj.classes:
+                proj.classes.append(parent)
+                cls_queue.append(parent)
+        for pm in PACKAGE_RE.finditer(ctxt):
+            opts = pm.group(1) or ""
+            for pname in (pm.group(2) or "").split(","):
+                pname = pname.strip()
+                if pname:
+                    proj.packages.append({
+                        "name": pname, "opts": opts.strip(),
+                        "line": line_of_offset(ctxt, pm.start()), "file": rel_cls,
+                        "from_class": True,
+                    })
+
+    for pname in list({p["name"] for p in proj.packages}):
+        rel_sty = _find_local_support(pname, ".sty")
+        if not rel_sty or rel_sty in scanned_local:
+            continue
+        scanned_local.add(rel_sty)
+        proj.notes.append("project ships style file %s" % rel_sty)
+        try:
+            stxt = strip_comments(read_text(proj.abs(rel_sty))[0])
+        except OSError:
+            continue
+        for pm in PACKAGE_RE.finditer(stxt):
+            opts = pm.group(1) or ""
+            for subname in (pm.group(2) or "").split(","):
+                subname = subname.strip()
+                if subname:
+                    proj.packages.append({
+                        "name": subname, "opts": opts.strip(),
+                        "line": line_of_offset(stxt, pm.start()), "file": rel_sty,
+                        "from_class": True,
+                    })
 
     # --- include graph ---------------------------------------------------------------
     queue = [proj.main]
@@ -512,7 +614,7 @@ def discover(root, max_scan=4000):
             continue
         visited.add(rel)
         try:
-            txt = strip_comments(proj.text(rel))
+            txt = strip_comments(mask_verbatim(proj.text(rel)))
         except OSError:
             continue
         kids = []
@@ -526,14 +628,29 @@ def discover(root, max_scan=4000):
             else:
                 proj.missing_includes.append((rel, requested))
         proj.includes[rel] = kids
-
-    # mark class files that ship with the project
-    for c in list(proj.classes):
-        for cand in (c + ".cls", c + ".sty"):
-            p = proj.abs(cand)
-            if os.path.isfile(p):
-                proj.notes.append("project ships class file %s" % cand)
     return proj
+
+
+def _has_inline_bib(proj):
+    for rel in proj.tex_files():
+        try:
+            txt = strip_comments(mask_verbatim(proj.text(rel)))
+        except OSError:
+            continue
+        if re.search(r"\\begin\s*\{thebibliography\}", txt):
+            return True
+    return False
+
+
+def _has_prebuilt_bbl(proj):
+    if not proj.main:
+        return False
+    job = os.path.splitext(os.path.basename(proj.main))[0]
+    main_dir = os.path.dirname(proj.main)
+    cands = [job + ".bbl"]
+    if main_dir:
+        cands.append(main_dir + "/" + job + ".bbl")
+    return any(proj.exists(c) for c in cands)
 
 
 def detect_engine(proj, log_text=None):
@@ -543,11 +660,23 @@ def detect_engine(proj, log_text=None):
         return {"engine": proj.magic_engine, "reason": "magic comment in %s" % proj.main,
                 "evidence": ["%% !TEX program = %s" % proj.magic_engine], "confidence": "high"}
     pkg_names = {p["name"] for p in proj.packages}
-    cls = (proj.documentclass or "").lower()
-    if cls in ENGINE_HINTS_CLASS:
-        eng = ENGINE_HINTS_CLASS[cls]
-        return {"engine": eng, "reason": "class %s requires %s" % (cls, eng),
-                "evidence": ["\\documentclass{%s}" % cls], "confidence": "high"}
+    for c in proj.classes:
+        cl = c.lower()
+        if cl in ENGINE_HINTS_CLASS:
+            eng = ENGINE_HINTS_CLASS[cl]
+            return {"engine": eng, "reason": "class %s requires %s" % (cl, eng),
+                    "evidence": ["\\documentclass / \\LoadClass{%s}" % cl], "confidence": "high"}
+    lua_pkgs = pkg_names & {"luacode", "luatexbase", "luatexja", "luatexja-fontspec", "lua-visual-debug"}
+    if lua_pkgs:
+        return {"engine": "lualatex", "reason": "LuaTeX package %s loaded" % ", ".join(sorted(lua_pkgs)),
+                "evidence": ["\\usepackage{%s}" % p for p in sorted(lua_pkgs)], "confidence": "high"}
+    for rel in proj.tex_files()[:40]:
+        try:
+            if "\\directlua" in strip_comments(mask_verbatim(proj.text(rel))):
+                return {"engine": "lualatex", "reason": "\\directlua used in %s" % rel,
+                        "evidence": ["\\directlua in %s" % rel], "confidence": "high"}
+        except OSError:
+            continue
     if "fontspec" in pkg_names:
         return {"engine": "xelatex", "reason": "fontspec loaded (requires XeTeX/LuaTeX)",
                 "evidence": ["\\usepackage{fontspec}"], "confidence": "high"}
@@ -556,19 +685,19 @@ def detect_engine(proj, log_text=None):
                 "evidence": ["\\usepackage{xeCJK|ctex}"], "confidence": "high"}
     if "microtype" in pkg_names and "babel" in pkg_names:
         evidence.append("microtype+babel: pdflatex-friendly")
-    # CJK characters in the source with a pdfTeX-only setup usually means a broken build
+    # CJK characters in the live source (excluding comments) with a pdfTeX-only setup
     has_cjk = False
     for rel in proj.tex_files()[:40]:
         try:
-            if re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", proj.text(rel)):
+            if re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", strip_comments(proj.text(rel))):
                 has_cjk = True
                 break
         except OSError:
             continue
     if has_cjk and not (pkg_names & {"xeCJK", "ctex", "CJKutf8", "CJK"}):
         return {"engine": "xelatex",
-                "reason": "CJK text present but no CJK package: pdfTeX cannot typeset it",
-                "evidence": ["CJK codepoints found in sources"], "confidence": "medium"}
+                "reason": "CJK text present in source but no CJK package: pdfTeX cannot typeset it",
+                "evidence": ["CJK codepoints found in non-comment sources"], "confidence": "medium"}
     if log_text and "pdfTeX" in log_text[:400]:
         return {"engine": "pdflatex", "reason": "previous log ran pdfTeX successfully",
                 "evidence": ["log header says pdfTeX"], "confidence": "medium"}
@@ -580,9 +709,15 @@ def detect_bib_backend(proj):
     names = {p["name"] for p in proj.packages}
     if "biblatex" in names:
         opts = " ".join(p.get("opts", "") for p in proj.packages if p["name"] == "biblatex")
-        if "backend=bibtex" in opts.replace(" ", ""):
+        compact = opts.replace(" ", "")
+        if any(tok in compact for tok in ("backend=bibtex", "backend=bibtex8", "backend=bibtexu")):
             return {"backend": "bibtex", "reason": "biblatex with backend=bibtex"}
         return {"backend": "biber", "reason": "biblatex default backend is biber"}
+    if not proj.bib_files:
+        if _has_inline_bib(proj):
+            return {"backend": "none", "reason": "inline thebibliography environment"}
+        if _has_prebuilt_bbl(proj):
+            return {"backend": "none", "reason": "prebuilt .bbl with no .bib database"}
     if "natbib" in names:
         return {"backend": "bibtex", "reason": "natbib uses bibtex"}
     if proj.bib_files:
@@ -614,7 +749,9 @@ MULTI_DEF_RE = re.compile(r"(?:Command|control sequence) \\([A-Za-z@]+) already 
 #   ./main.tex:12: Undefined control sequence.
 # instead of the bare "! ..." form, so both spellings must be understood.
 FILE_LINE_ERROR_RE = re.compile(
-    r"^(\.{0,2}/?[^\s:]+?\.(?:tex|ltx|sty|cls|clo|def|bbl|aux|bib|tikz)):(\d+):\s?(.*)$")
+    r'^("(?:[A-Za-z]:)?[^":]+?\.(?:tex|ltx|sty|cls|clo|def|bbl|aux|bib|tikz)"'
+    r'|(?:[A-Za-z]:)?[^":]+?\.(?:tex|ltx|sty|cls|clo|def|bbl|aux|bib|tikz)):(\d+):\s?(.*)$',
+    re.IGNORECASE)
 
 SEVERITY_BY_KIND = {
     "fatal": "fatal", "error": "error", "missing-file": "error", "capacity": "fatal",
@@ -786,7 +923,8 @@ def parse_log(text, proj_root=None, source="log"):
         if stripped.startswith("Runaway argument?"):
             buf = []
             j = i + 1
-            while j < n and j < i + 12 and not lines[j].startswith("!"):
+            while (j < n and j < i + 12 and not lines[j].startswith("!")
+                   and not FILE_LINE_ERROR_RE.match(lines[j])):
                 buf.append(lines[j])
                 j += 1
             pending_runaway = buf
@@ -800,16 +938,45 @@ def parse_log(text, proj_root=None, source="log"):
             lineno = int(mfl.group(2))
             msg = mfl.group(3).strip()
             raw = [line]
+            cont_lines = []
             j = i + 1
             source_line = None
-            if j < n:
-                lm = LINE_REF_RE.match(lines[j])
+            seen_angle = False
+            for k in range(j, min(n, j + 16)):
+                candidate = lines[k]
+                cstrip = candidate.strip()
+                if not cstrip or FILE_LINE_ERROR_RE.match(candidate) or ERROR_LINE_RE.match(candidate):
+                    break
+                if OVERFULL_RE.match(candidate) or LATEX_WARN_RE.match(cstrip) or PKG_WARN_RE.match(cstrip):
+                    break
+                if cstrip.startswith(("Type  ", "See the ")):
+                    break
+                lm = LINE_REF_RE.match(candidate)
                 if lm:
-                    source_line = (lm.group(2) or "").strip()
-                    raw.append(lines[j])
-                    j += 1
-            d = Diag(_kind_from_message(msg), msg, fpath, lineno, raw, source=source)
-            d.context = {"format": "file-line-error", "source_line": source_line}
+                    if int(lm.group(1)) == lineno:
+                        source_line = (lm.group(2) or "").strip()
+                        raw.append(candidate)
+                        j = k + 1
+                    break
+                raw.append(candidate)
+                j = k + 1
+                if cstrip.startswith("<") and cstrip.endswith(">"):
+                    seen_angle = True
+                    continue
+                if seen_angle:
+                    continue
+                cleaned = re.sub(r"^\([A-Za-z0-9_.\-]+\)\s+", "", cstrip)
+                if cleaned:
+                    cont_lines.append(cleaned)
+            full_msg = " ".join([msg] + cont_lines).strip()[:400] if cont_lines else msg
+            d = Diag(_kind_from_message(full_msg), full_msg, fpath, lineno, raw, source=source)
+            d.context = {
+                "format": "file-line-error",
+                "source_line": source_line,
+                "continuation": cont_lines[:6],
+                "runaway": pending_runaway,
+            }
+            pending_runaway = None
             d.root_cause = None
             diags.append(d)
             i = j
@@ -878,10 +1045,15 @@ def parse_log(text, proj_root=None, source="log"):
             continue
         mo = OVERFULL_RE.match(line)
         if mo:
+            where_txt = mo.group(4).strip()
             d = Diag("overfull", "%s \\%s %spt" % (mo.group(1), mo.group(2), mo.group(3)),
                      cur_file(i), _line_from_warn(line))
-            d.context = {"type": mo.group(1), "box": mo.group(2), "amount_pt": float(mo.group(3)),
-                         "where": mo.group(4).strip()}
+            ctx = {"type": mo.group(1), "box": mo.group(2), "amount_pt": float(mo.group(3)),
+                   "where": where_txt}
+            ml = re.search(r"at lines (\d+)--(\d+)", where_txt)
+            if ml:
+                ctx["line_end"] = int(ml.group(2))
+            d.context = ctx
             d.rule = "W-OVERFULL"
             diags.append(d)
             i += 1
@@ -915,9 +1087,66 @@ def parse_log(text, proj_root=None, source="log"):
     return diags
 
 
+BIBTEX_ERROR_RE = re.compile(
+    r"^(I couldn't open .*|I found no .*|Illegal end of database file|"
+    r"Repeated entry|Too many commas in name .*|You're missing a field .*|"
+    r"Invalid literal .*|White space in argument|"
+    r"A bad cross reference|Case mismatch error|Aborted at line .*|"
+    r"The style file .*)"
+)
+BIBTEX_LINE_FILE_RE = re.compile(r"---line\s+(\d+)\s+of file\s+(.+?)\s*$")
+
+
+def parse_bibtex_log(text, proj_root=None):
+    """Parse BibTeX .blg / console output into Diag objects."""
+    diags = []
+    lines = _iter_log_lines(text)
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+        if s.startswith("Warning--"):
+            d = Diag("warning", s[len("Warning--"):].strip(), None, None, [s], source="bib")
+            d.rule = "W-BIB-BIBTEX"
+            diags.append(d)
+            i += 1
+            continue
+        m = BIBTEX_ERROR_RE.match(s)
+        if m:
+            msg = s
+            fpath, lineno = None, None
+            raw = [s]
+            ml = BIBTEX_LINE_FILE_RE.search(s)
+            if ml:
+                lineno = int(ml.group(1))
+                fpath = _map_log_path(ml.group(2), proj_root)
+                msg = s[:ml.start()].strip()
+            elif i + 1 < n:
+                ml2 = BIBTEX_LINE_FILE_RE.search(lines[i + 1].strip())
+                if ml2:
+                    lineno = int(ml2.group(1))
+                    fpath = _map_log_path(ml2.group(2), proj_root)
+                    raw.append(lines[i + 1].strip())
+                    i += 1
+            # Ignore informational "The style file: plain.bst" unless an error follows
+            if msg.startswith("The style file") and not ml:
+                i += 1
+                continue
+            d = Diag("bib", msg, fpath, lineno, raw, source="bib")
+            d.rule = "E-BIB-BIBTEX"
+            diags.append(d)
+            i += 1
+            continue
+        i += 1
+    return diags
+
+
 def _line_from_warn(line):
-    m = re.search(r"on input line (\d+)", line)
-    return int(m.group(1)) if m else None
+    for pat in (r"on input line (\d+)", r"at lines (\d+)--\d+", r"at line (\d+)"):
+        m = re.search(pat, line)
+        if m:
+            return int(m.group(1))
+    return None
 
 
 def parse_log_stats(text):
@@ -925,11 +1154,12 @@ def parse_log_stats(text):
     stats = {"pages": None, "output_bytes": None, "output_file": None,
              "engine_banner": None, "fatal_no_output": bool(NO_OUTPUT_RE.search(text)),
              "warnings_count": 0, "errors_count": 0}
-    m = re.search(r"Output written on (.+?) \((\d+) pages?, (\d+) bytes\)", text)
+    m = re.search(r"Output written on (.+?) \((\d+) pages?(?:, (\d+) bytes)?\)", text)
     if m:
         stats["output_file"] = m.group(1).strip()
         stats["pages"] = int(m.group(2))
-        stats["output_bytes"] = int(m.group(3))
+        if m.group(3):
+            stats["output_bytes"] = int(m.group(3))
     head = text[:600]
     for banner in ("pdfTeX", "XeTeX", "LuaTeX", "LuaHBTeX"):
         if banner in head:
@@ -975,6 +1205,7 @@ def classify(diag, project_files=None):
         fname = m.group(1) if m else None
         ext = os.path.splitext(fname or "")[1].lower()
         pkg_name = fname[:-len(ext)] if fname and ext else fname
+        src_line = (ctx.get("source_line") or "").lower()
         if ext == ".cls":
             diag.rule = "E-MISSING-CLASS"
             diag.root_cause = {
@@ -984,12 +1215,42 @@ def classify(diag, project_files=None):
                                "can be processed." % fname,
                 "evidence": [msg], "class": pkg_name,
             }
-        else:
+        elif ext in (".tex", ".ltx") or re.search(r"\\(?:input|include)\b", src_line):
+            diag.rule = "E-MISSING-INCLUDE"
+            diag.root_cause = {
+                "category": "include-missing", "confidence": "high",
+                "explanation": "Included source file %s was not found." % fname,
+                "evidence": [msg], "requested_file": fname,
+            }
+        elif ext in (".bib", ".bst"):
+            diag.rule = "E-BIB-MISSING"
+            diag.root_cause = {
+                "category": "bibliography-file-missing", "confidence": "high",
+                "explanation": "Bibliography file %s was not found." % fname,
+                "evidence": [msg], "requested_file": fname,
+            }
+        elif (ext in (".pdf", ".png", ".jpg", ".jpeg", ".eps", ".svg")
+              or "\\includegraphics" in src_line
+              or (fname and "/" in fname and ext != ".sty")):
+            diag.rule = "E-MISSING-GRAPHIC"
+            diag.root_cause = {
+                "category": "graphic-missing", "confidence": "high",
+                "explanation": "Graphic asset %s was not found." % fname,
+                "evidence": [msg], "requested_file": fname,
+            }
+        elif ext in (".sty", ""):
             diag.rule = "E-MISSING-PKG"
             diag.root_cause = {
                 "category": "package-not-installed", "confidence": "high",
                 "explanation": "%s is requested but not resolvable by this TeX distribution." % fname,
                 "evidence": [msg], "package": pkg_name, "requested_file": fname,
+            }
+        else:
+            diag.rule = "E-MISSING-FILE"
+            diag.root_cause = {
+                "category": "file-missing", "confidence": "high",
+                "explanation": "Referenced file %s was not found." % fname,
+                "evidence": [msg], "requested_file": fname,
             }
         return diag
 
@@ -1006,7 +1267,7 @@ def classify(diag, project_files=None):
         }
         return diag
 
-    if "runaway argument" in low or (ctx.get("runaway") and "paragraph ended before" in low):
+    if "runaway argument" in low or "paragraph ended before" in low:
         diag.rule = "E-RUNAWAY-ARGUMENT"
         diag.root_cause = {
             "category": "argument-swallowed-too-much", "confidence": "high",
@@ -1019,13 +1280,15 @@ def classify(diag, project_files=None):
     if "undefined control sequence" in low:
         name = None
         cont = " ".join(ctx.get("continuation") or [])
-        m = re.search(r"\\([A-Za-z@]+)", cont) or re.search(r"\\([A-Za-z@]+)",
-                                                             ctx.get("source_line") or "")
-        if m:
-            name = m.group(1)
-        if not name:
-            m2 = re.search(r"\\([A-Za-z@]+)", msg)
-            name = m2.group(1) if m2 else None
+        cont_macros = re.findall(r"\\([A-Za-z@]+)", cont)
+        src_macros = re.findall(r"\\([A-Za-z@]+)", ctx.get("source_line") or "")
+        if cont_macros:
+            name = cont_macros[-1]
+        elif src_macros:
+            name = src_macros[-1]
+        else:
+            msg_macros = re.findall(r"\\([A-Za-z@]+)", msg)
+            name = msg_macros[-1] if msg_macros else None
         pkg = MACRO_PACKAGES.get(name) if name else None
         diag.rule = "E-UNDEFINED-CS"
         diag.root_cause = {
@@ -1058,6 +1321,67 @@ def classify(diag, project_files=None):
             "explanation": "'&' was used outside a tabular/align context, so TeX read it as an "
                            "alignment tab. Either the cell separator belongs inside a table "
                            "environment, or the character should be the literal \\&.",
+            "evidence": [msg],
+        }
+        return diag
+
+    if "extra alignment tab" in low:
+        diag.rule = "E-EXTRA-ALIGN-TAB"
+        diag.root_cause = {
+            "category": "table-column-overflow", "confidence": "high",
+            "explanation": "A table or alignment row has more '&' cells than the declared column "
+                           "specification allows.",
+            "evidence": [msg],
+        }
+        return diag
+
+    em = re.search(r"\\begin\{([^}]+)\}.*?ended by \\end\{([^}]+)\}", msg)
+    if em:
+        diag.rule = "E-ENV-MISMATCH"
+        diag.root_cause = {
+            "category": "environment-mismatch", "confidence": "high",
+            "explanation": "Environment \\begin{%s} was not closed before \\end{%s}."
+                           % (em.group(1), em.group(2)),
+            "evidence": [msg], "opened": em.group(1), "closed": em.group(2),
+        }
+        return diag
+
+    if "unicode character" in low and "not set up for use with latex" in low:
+        diag.rule = "E-UNICODE-CHAR"
+        diag.root_cause = {
+            "category": "unicode-in-pdftex", "confidence": "high",
+            "explanation": "A non-ASCII Unicode character appeared under pdfLaTeX without a mapping; "
+                           "switch to XeLaTeX/LuaLaTeX or replace it with a LaTeX macro.",
+            "evidence": [msg],
+        }
+        return diag
+
+    om = re.search(r"option clash for package ([^\s.]+)", msg, re.I)
+    if om:
+        diag.rule = "E-OPTION-CLASH"
+        diag.root_cause = {
+            "category": "package-option-clash", "confidence": "high",
+            "explanation": "Package '%s' was loaded twice with conflicting options; merge options "
+                           "or pass them via \\PassOptionsToPackage before the first load."
+                           % om.group(1),
+            "evidence": [msg], "package": om.group(1),
+        }
+        return diag
+
+    if "perhaps a missing \\item" in low:
+        diag.rule = "E-MISSING-ITEM"
+        diag.root_cause = {
+            "category": "list-missing-item", "confidence": "high",
+            "explanation": "Text appeared inside a list environment before any \\item.",
+            "evidence": [msg],
+        }
+        return diag
+
+    if "no line here to end" in low:
+        diag.rule = "E-NO-LINE-TO-END"
+        diag.root_cause = {
+            "category": "stray-newline", "confidence": "high",
+            "explanation": "\\\\ or \\newline was used where no line has started yet.",
             "evidence": [msg],
         }
         return diag
@@ -1104,18 +1428,25 @@ def classify(diag, project_files=None):
                            "evidence": [msg], "scan_backwards": True}
         return diag
 
-    if "font" in low and ("not loadable" in low or "not found" in low):
+    if diag.kind == "font" or ("font" in low and (
+            "not loadable" in low or "not found" in low or "cannot be found" in low or "tfm" in low)):
         diag.rule = "E-FONT-NOT-FOUND"
-        diag.root_cause = {"category": "font-not-available", "confidence": "high",
-                           "explanation": "The font metrics or the font file itself are not installed. "
-                                          "This is an environment problem, not a source problem.",
-                           "evidence": [msg]}
+        fm = re.search(r'font\s+"([^"]+)"', msg, re.I) or re.search(r"Font \S+=([^\s:]+)", msg)
+        rc = {"category": "font-not-available", "confidence": "high",
+              "explanation": "The font metrics or the font file itself are not installed. "
+                             "This is an environment problem, not a source problem.",
+              "evidence": [msg]}
+        if fm:
+            rc["font"] = fm.group(1)
+        diag.root_cause = rc
         return diag
 
     if diag.kind == "bib":
-        diag.rule = "E-BIB-MISSING"
+        if diag.rule is None:
+            diag.rule = "E-BIB-MISSING"
         diag.root_cause = {"category": "bibliography-not-built", "confidence": "high",
-                           "explanation": "The .bbl file is missing, which means the bibliography "
+                           "explanation": diag.message if diag.rule == "E-BIB-BIBTEX" else
+                                          "The .bbl file is missing, which means the bibliography "
                                           "backend never ran. The build plan, not the source, is "
                                           "what has to change.",
                            "evidence": [msg]}
@@ -1139,7 +1470,7 @@ def classify(diag, project_files=None):
 
 FATAL_FOLLOWERS = (
     "emergency stop", "fatal error occurred", "no output pdf file produced",
-    "pdftex error", "==> fatal error",
+    "pdftex error", "==> fatal error", "that makes 100 errors",
 )
 
 
@@ -1161,12 +1492,27 @@ def annotate(diags, project=None):
                 and not is_follower:
             if seen_blocker is None:
                 seen_blocker = d
+    # collapse exact duplicate blocker reports (e.g. fontspec repeating per series)
+    seen_exact = {}
+    for d in diags:
+        if (d.cascade_parent is None
+                and d.severity in ("error", "fatal", "capacity", "font", "missing-file", "bib")
+                and d.rule not in (None, "E-FATAL")):
+            ekey = (d.rule, d.file, d.line, d.message)
+            if ekey in seen_exact:
+                d.cascade_parent = seen_exact[ekey].id
+            else:
+                seen_exact[ekey] = d
     # "File ended while scanning" makes every later error meaningless
     scanning = [d for d in diags if d.rule == "E-FILE-ENDED-SCANNING"]
     if scanning:
         first = scanning[0]
+        seen_scan = False
         for d in diags:
-            if d is not first and not d.cascade_parent and d.severity in ("error", "fatal", "capacity"):
+            if d is first:
+                seen_scan = True
+                continue
+            if seen_scan and not d.cascade_parent and d.severity in ("error", "fatal", "capacity"):
                 d.cascade_parent = first.id
 
     live = [d for d in diags if d.cascade_parent is None]
@@ -1175,8 +1521,11 @@ def annotate(diags, project=None):
         "E-MISSING-CLASS": 0, "E-FILE-ENDED-SCANNING": 1, "E-EXTRA-CLOSE-BRACE": 1,
         "E-RUNAWAY-ARGUMENT": 2, "E-MISSING-PKG": 3, "E-BIB-MISSING": 4,
         "E-MATH-MODE": 5, "E-UNDEFINED-CS": 6, "E-ENV-UNDEFINED": 6,
-        "E-ALIGNMENT-TAB": 7, "E-FONT-NOT-FOUND": 8, "E-MACRO-REDEFINED": 9,
-        "E-CAPACITY": 10, "E-FATAL": 99, "E-OTHER": 50,
+        "E-ALIGNMENT-TAB": 7, "E-EXTRA-ALIGN-TAB": 7, "E-ENV-MISMATCH": 7,
+        "E-FONT-NOT-FOUND": 8, "E-UNICODE-CHAR": 8, "E-MISSING-INCLUDE": 8,
+        "E-MISSING-GRAPHIC": 8, "E-OPTION-CLASH": 9, "E-MACRO-REDEFINED": 9,
+        "E-MISSING-ITEM": 9, "E-NO-LINE-TO-END": 9, "E-CAPACITY": 10,
+        "E-FATAL": 99, "E-OTHER": 50,
     }
     live.sort(key=lambda d: (prio.get(d.rule, 40), d.file or "", d.line or 0))
     for order, d in enumerate(live, 1):
@@ -1395,25 +1744,28 @@ def guard_patch(patch, before_text, after_text):
 
 
 def apply_patch_text(text, patch):
-    lines = text.split("\n")
+    text_lf = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text_lf.split("\n")
     ln = patch.line
     if ln is None or ln < 1:
         ln = 1
+    new_val = (patch.new or "").replace("\r\n", "\n").replace("\r", "\n") if patch.new is not None else None
+    old_val = (patch.old or "").replace("\r\n", "\n").replace("\r", "\n") if patch.old is not None else None
     if patch.op == "insert_after":
         idx = min(ln, len(lines))
-        lines.insert(idx, patch.new)
+        lines.insert(idx, new_val)
         return "\n".join(lines)
     if patch.op == "insert_before":
         idx = max(0, min(ln - 1, len(lines)))
-        lines.insert(idx, patch.new)
+        lines.insert(idx, new_val)
         return "\n".join(lines)
     if patch.op == "replace_line":
         idx = ln - 1
         if idx < 0 or idx >= len(lines):
             raise IndexError("line %d out of range" % ln)
-        if patch.old is not None and lines[idx].strip() != (patch.old or "").strip():
+        if old_val is not None and lines[idx].strip() != old_val.strip():
             raise ValueError("line %d does not match expected content" % ln)
-        lines[idx] = patch.new
+        lines[idx] = new_val
         return "\n".join(lines)
     raise ValueError("unknown op %r" % patch.op)
 
@@ -1423,15 +1775,23 @@ def apply_patch_to_tree(tree_dir, patch):
     path = os.path.join(tree_dir, patch.file.replace("/", os.sep))
     if not os.path.isfile(path):
         return False, "file not found: %s" % patch.file, None, None
-    text, _enc = read_text(path)
-    ok, why = guard_patch(patch, text, text)
+    text, encoding = read_text(path)
+    use_crlf = "\r\n" in text
+    text_lf = text.replace("\r\n", "\n").replace("\r", "\n")
+    with open(path, "rb") as handle:
+        has_bom = handle.read(3) == b"\xef\xbb\xbf"
+    ok, why = guard_patch(patch, text_lf, text_lf)
     if not ok:
         return False, why, text, text
     try:
-        new_text = apply_patch_text(text, patch)
+        new_text = apply_patch_text(text_lf, patch)
     except (IndexError, ValueError) as exc:
         return False, str(exc), text, text
-    write_text(path, new_text)
+    if encoding == "utf-8-sig" and not has_bom:
+        encoding = "utf-8"
+    with open(path, "wb") as handle:
+        out_text = new_text.replace("\n", "\r\n") if use_crlf else new_text
+        handle.write(out_text.encode(encoding))
     return True, "applied", text, new_text
 
 
@@ -1448,13 +1808,21 @@ def unified_diff(old, new, fromfile, tofile, context=3):
     return "\n".join(out) + "\n"
 
 
-def copy_tree(src, dst, skip_dirs=None):
+def copy_tree(src, dst, skip_dirs=None, exclude_paths=()):
     skip = set(skip_dirs or SKIP_DIRS)
+    excluded = {os.path.realpath(path) for path in exclude_paths}
+    target = os.path.abspath(dst)
+    origin = os.path.realpath(src)
+    if (os.path.realpath(dst) != os.path.join(os.path.realpath(os.path.dirname(target)),
+                                             os.path.basename(target))
+            or origin == target or origin.startswith(target + os.sep)):
+        raise ValueError("unsafe destination for source copy: %s" % dst)
     if os.path.isdir(dst):
         shutil.rmtree(dst)
     os.makedirs(dst, exist_ok=True)
     for dirpath, dirnames, filenames in os.walk(src):
-        dirnames[:] = [d for d in dirnames if d not in skip]
+        dirnames[:] = [d for d in dirnames if d not in skip
+                       and (not excluded or os.path.realpath(os.path.join(dirpath, d)) not in excluded)]
         rel = os.path.relpath(dirpath, src)
         target = dst if rel == "." else os.path.join(dst, rel)
         if not os.path.isdir(target):
@@ -1463,10 +1831,7 @@ def copy_tree(src, dst, skip_dirs=None):
             s = os.path.join(dirpath, fn)
             if os.path.islink(s):
                 continue
-            try:
-                shutil.copy2(s, os.path.join(target, fn))
-            except (OSError, IOError):
-                pass
+            shutil.copy2(s, os.path.join(target, fn))
     return dst
 
 
@@ -1535,7 +1900,60 @@ def parse_bbl(path):
     return out
 
 
-BIB_ENTRY_RE = re.compile(r"@(\w+)\s*\{\s*([^,\s}]+)\s*,", re.I)
+BIB_ENTRY_RE = re.compile(r"@(\w+)\s*([{(])\s*([^,\s})]+)\s*,", re.I)
+
+
+def _extract_bib_fields(body):
+    """Extract top-level field names from a BibTeX entry body (single-line or multi-line)."""
+    fields = []
+    depth = 0
+    in_quote = False
+    i = 0
+    n = len(body)
+    expect_field = True
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_quote:
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+            expect_field = False
+            i += 1
+            continue
+        if ch == "}":
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if ch == '"' and depth == 0:
+            in_quote = True
+            expect_field = False
+            i += 1
+            continue
+        if depth == 0:
+            if ch == ",":
+                expect_field = True
+                i += 1
+                continue
+            if expect_field:
+                if ch in " \t\r\n":
+                    i += 1
+                    continue
+                fm = re.match(r"([A-Za-z][A-Za-z0-9_-]*)\s*=", body[i:])
+                if fm:
+                    fields.append(fm.group(1).lower())
+                    i += fm.end()
+                    expect_field = False
+                    continue
+                expect_field = False
+        i += 1
+    return fields
 
 
 def parse_bib(path):
@@ -1545,27 +1963,53 @@ def parse_bib(path):
     if not out["exists"]:
         return out
     text, _ = read_text(path)
+    any_unclosed = False
     for m in BIB_ENTRY_RE.finditer(text):
         etype = m.group(1).lower()
         if etype in ("comment", "string", "preamble"):
             continue
-        key = m.group(2).strip()
-        # brace-match the entry body to collect field names
+        open_ch = m.group(2)
+        key = m.group(3).strip()
         j = m.end()
-        depth = 1
-        while j < len(text) and depth:
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
+        brace_depth = 1 if open_ch == "{" else 0
+        in_quote = False
+        closed = False
+        while j < len(text):
+            ch = text[j]
+            if ch == "\\":
+                j += 2
+                continue
+            if in_quote:
+                if ch == '"' and brace_depth <= (1 if open_ch == "{" else 0):
+                    in_quote = False
+                j += 1
+                continue
+            if ch == '"' and brace_depth == (1 if open_ch == "{" else 0):
+                in_quote = True
+                j += 1
+                continue
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if open_ch == "{" and brace_depth == 0:
+                    j += 1
+                    closed = True
+                    break
+            elif open_ch == "(" and brace_depth == 0 and ch == ")":
+                j += 1
+                closed = True
+                break
             j += 1
-        body = text[m.end():j - 1] if depth == 0 else text[m.end():]
-        fields = [f.lower() for f in re.findall(r"(?m)^\s*([A-Za-z]+)\s*=", body)]
+        if not closed:
+            any_unclosed = True
+        body = text[m.end():j - 1] if closed else text[m.end():]
+        fields = _extract_bib_fields(body)
         out["entries"].append({"type": etype, "key": key, "fields": fields,
                                "size": len(body)})
         out["keys"].append(key)
         out["types"][etype] = out["types"].get(etype, 0) + 1
-    if depth and depth > 0:
+    if any_unclosed:
         out["problems"].append("unbalanced braces at end of .bib")
     return out
 
@@ -1573,20 +2017,26 @@ def parse_bib(path):
 CITE_CMD_RE = re.compile(
     r"\\(?:no)?cite[A-Za-z]*\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}")
 REF_CMD_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref|nameref)\*?\s*\{([^}]*)\}")
+REFRANGE_CMD_RE = re.compile(r"\\(?:c|C)(?:page)?refrange\*?\s*\{([^}]*)\}\s*\{([^}]*)\}")
 LABEL_CMD_RE = re.compile(r"\\label\s*\{([^}]*)\}")
+BIBITEM_CMD_RE = re.compile(r"\\bibitem(?:\[[^\]]*\])?\s*\{([^}]*)\}")
 
 
 def scan_citations_and_refs(proj, rels=None):
-    """Collect every cite key, ref key and label definition with file:line."""
-    cites, refs, labels = [], [], []
+    """Collect every cite key, ref key, label definition and inline bibitem with file:line."""
+    cites, refs, labels, bibitems = [], [], [], []
     for rel in (rels or proj.tex_files()):
         if not proj.exists(rel):
             continue
         try:
-            txt = strip_comments(proj.text(rel))
+            txt = strip_comments(mask_verbatim(proj.text(rel)))
         except OSError:
             continue
         for m in CITE_CMD_RE.finditer(txt):
+            line_start = txt.rfind("\n", 0, m.start()) + 1
+            prefix = txt[line_start:m.start()]
+            if re.search(r"\\(?:re|provide)?command\*?\s*\{\s*$|\\def\s*$", prefix):
+                continue
             for k in m.group(1).split(","):
                 k = k.strip()
                 if k:
@@ -1596,10 +2046,20 @@ def scan_citations_and_refs(proj, rels=None):
                 k = k.strip()
                 if k:
                     refs.append({"key": k, "file": rel, "line": line_of_offset(txt, m.start())})
+        for m in REFRANGE_CMD_RE.finditer(txt):
+            ln = line_of_offset(txt, m.start())
+            for grp in (m.group(1), m.group(2)):
+                k = grp.strip()
+                if k:
+                    refs.append({"key": k, "file": rel, "line": ln})
         for m in LABEL_CMD_RE.finditer(txt):
             labels.append({"key": m.group(1).strip(), "file": rel,
                            "line": line_of_offset(txt, m.start())})
-    return {"citations": cites, "references": refs, "labels": labels}
+        for m in BIBITEM_CMD_RE.finditer(txt):
+            k = m.group(1).strip()
+            if k:
+                bibitems.append(k)
+    return {"citations": cites, "references": refs, "labels": labels, "bibitems": bibitems}
 
 
 def compute_bib_closure(proj, scan=None, bib_entries=None):
@@ -1608,6 +2068,14 @@ def compute_bib_closure(proj, scan=None, bib_entries=None):
     bib_keys = set()
     for e in (bib_entries or []):
         bib_keys.update(e["keys"])
+    for k in scan.get("bibitems", []):
+        bib_keys.add(k)
+    if not bib_keys and proj.main:
+        job = os.path.splitext(os.path.basename(proj.main))[0]
+        main_dir = os.path.dirname(proj.main)
+        for cand in ([job + ".bbl"] + ([main_dir + "/" + job + ".bbl"] if main_dir else [])):
+            if proj.exists(cand):
+                bib_keys.update(parse_bbl(proj.abs(cand)).get("keys", []))
     label_keys = {l["key"] for l in scan["labels"]}
     cite_keys = {c["key"] for c in scan["citations"]}
     ref_keys = {r["key"] for r in scan["references"]}
@@ -1644,6 +2112,17 @@ def _which(cmd):
 which = _which
 
 
+def _extract_version_line(raw_bytes):
+    text = (raw_bytes or b"").decode("utf-8", "replace")
+    lines = [ln.strip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+    filtered = [ln for ln in lines if not ln.startswith(("Initial Win CP", "I changed them"))]
+    pool = filtered or lines
+    for ln in pool:
+        if re.search(r"(?:Version|version|TeX|BibTeX|Biber|biber|kpathsea|Latexmk|Tectonic)", ln):
+            return ln[:200]
+    return pool[0][:200] if pool else ""
+
+
 def probe_engines(timeout=20):
     """Report which engines actually exist and their versions. Never assumes."""
     found = {}
@@ -1652,14 +2131,22 @@ def probe_engines(timeout=20):
         if not path:
             found[cmd] = {"available": False}
             continue
-        ver = None
         try:
             proc = subprocess.run([cmd, "--version"], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=timeout)
-            ver = (proc.stdout or b"").decode("utf-8", "replace").split("\n")[0].strip()[:200]
+            ver = _extract_version_line(proc.stdout)
+            if proc.returncode != 0:
+                found[cmd] = {
+                    "available": False, "path": path, "version": ver,
+                    "error": "version check returned exit code %d" % proc.returncode,
+                }
+            else:
+                found[cmd] = {"available": True, "path": path, "version": ver}
         except Exception as exc:  # noqa: BLE001 - probing must never raise
-            ver = "version probe failed: %s" % type(exc).__name__
-        found[cmd] = {"available": True, "path": path, "version": ver}
+            found[cmd] = {
+                "available": False, "path": path,
+                "error": "version probe failed: %s" % type(exc).__name__,
+            }
     found["any_engine"] = any(found[c]["available"] for c in ENGINE_COMMANDS)
     found["any_bib"] = any(found[c]["available"] for c in BIB_COMMANDS)
     return found
@@ -1766,90 +2253,94 @@ def run_command(cmd, cwd, timeout=300, env=None):
 
 
 ENGINE_FLAGS = {
-    "pdflatex": ["-interaction=nonstopmode", "-file-line-error", "-halt-on-error",
-                 "-synctex=1"],
-    "xelatex": ["-interaction=nonstopmode", "-file-line-error", "-halt-on-error",
-                "-synctex=1"],
-    "lualatex": ["-interaction=nonstopmode", "-file-line-error", "-halt-on-error",
-                 "-synctex=1"],
-    "latex": ["-interaction=nonstopmode", "-file-line-error", "-halt-on-error"],
-    "platex": ["-interaction=nonstopmode", "-file-line-error", "-halt-on-error"],
-    "uplatex": ["-interaction=nonstopmode", "-file-line-error", "-halt-on-error"],
+    "pdflatex": ["-interaction=nonstopmode", "-file-line-error", "-synctex=1"],
+    "xelatex": ["-interaction=nonstopmode", "-file-line-error", "-synctex=1"],
+    "lualatex": ["-interaction=nonstopmode", "-file-line-error", "-synctex=1"],
+    "tectonic": ["--keep-logs", "--synctex"],
+    "latex": ["-interaction=nonstopmode", "-file-line-error"],
+    "platex": ["-interaction=nonstopmode", "-file-line-error"],
+    "uplatex": ["-interaction=nonstopmode", "-file-line-error"],
 }
 
 
-def build_plan(proj, engine, backend, max_passes=4):
-    """A convergent pass sequence derived from the project, not a fixed 'run three times'."""
+def tex_subprocess_env(directory, main_rel):
+    """Prepend main file's directory and project root to TeX search paths when main is nested."""
+    parent = os.path.dirname(main_rel or "")
+    if not parent or parent == ".":
+        return None
+    env = os.environ.copy()
+    main_dir = os.path.abspath(os.path.join(directory, parent))
+    root_dir = os.path.abspath(directory)
+    prefix = os.pathsep.join([main_dir, root_dir])
+    for var in ("TEXINPUTS", "BIBINPUTS", "BSTINPUTS"):
+        cur = env.get(var, "")
+        val = prefix + os.pathsep + cur
+        if not val.endswith(os.pathsep):
+            val += os.pathsep
+        env[var] = val
+    return env
+
+
+def build_plan(proj, engine, backend, latexmk_engine=None):
+    """Record the exact commands shared by the doctor and the exported rebuild."""
     job = os.path.splitext(os.path.basename(proj.main))[0]
-    steps = []
-    steps.append({"tool": engine, "args": ENGINE_FLAGS.get(engine, []) + [proj.main],
-                  "why": "first pass: generates .aux, resolves \\label/\\ref skeleton"})
+    main = "./" + proj.main
+    if engine == "latexmk":
+        mode = {"pdflatex": "-pdf", "xelatex": "-xelatex", "lualatex": "-lualatex"}.get(
+            latexmk_engine or "pdflatex", "-pdf")
+        return {"job": job, "main_tex": proj.main, "steps": [{"tool": "latexmk", "args": [
+            mode, "-interaction=nonstopmode", "-file-line-error", main]}]}
+    tex = {"tool": engine, "args": ENGINE_FLAGS.get(engine, []) + [main]}
+    steps = [tex]
+    bib_target = "./" + job if job.startswith("-") else job
     if backend in ("bibtex", "biber") and (proj.bib_files or backend == "biber"):
-        steps.append({"tool": backend, "args": [job],
-                      "why": "bibliography: turns .aux \\citation into .bbl"})
-        steps.append({"tool": engine, "args": ENGINE_FLAGS.get(engine, []) + [proj.main],
-                      "why": "second pass: pulls \\bibitem numbers from .bbl"})
-    steps.append({"tool": engine, "args": ENGINE_FLAGS.get(engine, []) + [proj.main],
-                  "why": "final pass: settles page numbers and cross-references"})
-    return {"job": job, "steps": steps, "max_passes": max_passes}
+        steps.extend([{"tool": backend, "args": [bib_target]}, tex])
+    steps.append(tex)
+    return {"job": job, "main_tex": proj.main, "steps": steps}
 
 
 def write_build_repro(out_dir, proj, engine, backend, versions):
-    """Write build.sh / latexmkrc / versions.txt so someone else can reproduce the artefact."""
+    """Bundle a portable replay entry point and the commands it will execute."""
     os.makedirs(out_dir, exist_ok=True)
-    job = os.path.splitext(os.path.basename(proj.main))[0]
     lines = ["#!/usr/bin/env bash",
-             "# Generated by latex-build-doctor — reproducible rebuild of %s" % job,
              "set -euo pipefail",
-             "cd \"$(dirname \"$0\")/..\"",
-             "ENGINE=\"${ENGINE:-%s}\"" % engine,
-             "\"$ENGINE\" -interaction=nonstopmode -file-line-error %s.tex" % job]
-    if backend in ("bibtex", "biber") and (proj.bib_files or backend == "biber"):
-        lines += ["%s %s" % (backend, job),
-                  "\"$ENGINE\" -interaction=nonstopmode -file-line-error %s.tex" % job]
-    lines += ["\"$ENGINE\" -interaction=nonstopmode -file-line-error %s.tex" % job,
-              "", "echo \"built: %s.pdf\"" % job]
+             "exec \"${PYTHON:-python3}\" \"$(dirname \"$0\")/build.py\" \"$@\""]
     write_text(os.path.join(out_dir, "build.sh"), "\n".join(lines) + "\n")
-    lm = ["# latexmkrc generated by latex-build-doctor",
-          "$pdf_mode = %s;" % (5 if engine == "xelatex" else 1),
-          ]
-    if engine == "xelatex":
-        lm.insert(1, "$pdflatex = 'xelatex -interaction=nonstopmode -file-line-error %O %S';")
-    if backend == "biber":
-        lm.append("$bibtex_use = 2;")
-        lm.append("$biber = 'biber %O %S';")
-    write_text(os.path.join(out_dir, "latexmkrc"), "\n".join(lm) + "\n")
+    shutil.copyfile(os.path.join(os.path.dirname(__file__), "build_workspace.py"),
+                    os.path.join(out_dir, "build.py"))
+    pdf_mode = {"pdflatex": 1, "xelatex": 5, "lualatex": 4}.get(engine, 0)
+    if pdf_mode:
+        write_text(os.path.join(out_dir, "latexmkrc"), "$pdf_mode = %d;\n" % pdf_mode)
     write_text(os.path.join(out_dir, "versions.txt"),
                json.dumps(versions, ensure_ascii=False, indent=2) + "\n")
-    write_text(os.path.join(out_dir, "README.md"), _repro_readme(job, engine, backend, versions))
+    write_text(os.path.join(out_dir, "README.md"), _repro_readme(proj.main, engine, backend))
     return out_dir
 
 
-def _repro_readme(job, engine, backend, versions):
+def _repro_readme(main, engine, backend):
     return """# Reproducible build record
 
-Everything here was written by the run that produced the PDF next to it.
+See `versions.txt` for the build plan, the commands actually executed, and their outcome.
 
 | Item | Value |
 |---|---|
-| main file | `{job}.tex` |
+| main file under `fixed/` | `{main}` |
 | engine | `{engine}` |
 | bibliography backend | `{backend}` |
-| pass sequence | engine → (bib) → engine → engine |
 
 ## Rebuild
 
 ```bash
-bash repro/build.sh          # or: latexmk -r repro/latexmkrc {job}.tex
+python repro/build.py
+# On a system with Bash and python3: bash repro/build.sh
 ```
 
 ## What "same artefact" means
 
-Byte-identical PDFs are not promised by TeX: timestamps and font subset ordering move the
-bytes around. The checkable invariants are the ones recorded in `versions.txt`:
-engine version, package list and versions, and the sha256 of every input file. With the same
-versions and the same inputs, page count and layout reproduce even when the PDF hash does not.
-""".format(job=job, engine=engine, backend=backend)
+The script builds a clean temporary copy of `fixed/` and writes `rebuilt.pdf` on success.
+Compare source hashes, tool and font versions, page counts and the rendered pages.
+TeX timestamps and font subsetting can change the PDF hash.
+""".format(main=main, engine=engine, backend=backend)
 
 
 # --------------------------------------------------------------------------------------
