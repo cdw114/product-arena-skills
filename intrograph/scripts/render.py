@@ -20,29 +20,82 @@ import introlib as L
 
 
 def strip_slots(text: str) -> tuple:
-    """Remove the part markers and any leftover scaffold comment; keep the prose."""
+    """Remove the part markers, any wrapper text outside them, and leftover comments."""
     notes = []
     body = text or ""
+    if L.SLOT_RE.search(body):
+        kept_blocks = []
+        outside_parts = []
+        cur = None
+        cur_lines = []
+        for line in body.replace("\r\n", "\n").split("\n"):
+            ms = L.SLOT_RE.search(line)
+            if ms and ms.group(1) in L.PART_ORDER:
+                cur = ms.group(1)
+                cur_lines = []
+                continue
+            me = L.SLOT_END_RE.search(line)
+            if me and me.group(1) in L.PART_ORDER:
+                if cur is not None:
+                    blk = "\n".join(cur_lines).strip()
+                    if blk:
+                        kept_blocks.append(blk)
+                cur = None
+                cur_lines = []
+                continue
+            if cur is not None:
+                cur_lines.append(line)
+            else:
+                outside_parts.append(line)
+        if cur is not None and cur_lines:
+            blk = "\n".join(cur_lines).strip()
+            if blk:
+                kept_blocks.append(blk)
+        if any(x.strip() for x in outside_parts):
+            notes.append("stripped scaffold/wrapper text outside part markers")
+        body = "\n\n".join(kept_blocks)
     leftovers = re.findall(r"<!--(?!\s*/?part:)(.{0,80}?)-->", body, re.S)
     if leftovers:
         notes.append("removed %d scaffold comment(s) left in the draft" % len(leftovers))
     out = re.sub(r"<!--.*?-->\s*", "", body, flags=re.S)
     # a removed marker must not glue a heading onto the paragraph before it
     out = re.sub(r"([^\n])\n(#{1,6} )", r"\1\n\n\2", out)
-    out = re.sub(r"\n{3,}", "\n\n", out).strip() + "\n"
-    return out, notes
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    return (out + "\n") if out else "", notes
 
 
 # --------------------------------------------------------------------------- #
 # reference rendering
 # --------------------------------------------------------------------------- #
 
+_ET_AL_RE = re.compile(r"^(?:et\s+al\.?|等)$", re.I)
+
+
+def _split_etal(authors: list) -> tuple:
+    clean = []
+    has_etal = False
+    for a in authors or []:
+        s = L.norm_ws(str(a))
+        if not s:
+            continue
+        if _ET_AL_RE.fullmatch(s):
+            has_etal = True
+        else:
+            clean.append(s)
+    return clean, has_etal
+
+
+def _clean_venue(ven: str) -> str:
+    v = re.sub(r",\s*(?:19|20)\d{2}[a-z]?\.?$", "", L.norm_ws(ven or "")).strip(" ,.")
+    return v
+
+
 def _authors_gbt(authors: list) -> str:
-    if not authors:
+    clean, has_etal = _split_etal(authors)
+    if not clean:
         return "佚名"
     out = []
-    for a in authors[:3]:
-        a = L.norm_ws(a)
+    for a in clean[:3]:
         if L.CJK_RE.search(a):
             out.append(a)
         else:
@@ -55,17 +108,17 @@ def _authors_gbt(authors: list) -> str:
             initials = "".join(x[0] for x in re.findall(r"[A-Za-z]+", given.upper()))
             out.append("%s %s" % (sur.upper().strip(), initials))
     s = ", ".join(x.strip() for x in out)
-    if len(authors) > 3:
-        s += ", 等" if L.CJK_RE.search(" ".join(authors[:1])) else ", et al"
+    if len(clean) > 3 or has_etal:
+        s += ", 等" if L.CJK_RE.search(" ".join(clean[:1])) else ", et al"
     return s
 
 
 def _authors_apa(authors: list) -> str:
-    if not authors:
+    clean, has_etal = _split_etal(authors)
+    if not clean:
         return "Anon."
     out = []
-    for a in authors[:20]:
-        a = L.norm_ws(a)
+    for a in clean[:20]:
         if L.CJK_RE.search(a):
             out.append(a)
             continue
@@ -76,6 +129,8 @@ def _authors_apa(authors: list) -> str:
             sur, given = (parts[-1], " ".join(parts[:-1])) if len(parts) > 1 else (a, "")
         initials = " ".join("%s." % x[0].upper() for x in re.findall(r"[A-Za-z]+", given))
         out.append("%s%s" % (sur.strip().title() + ", ", initials) if initials else sur.strip().title())
+    if has_etal:
+        return ", ".join(out) + ", et al."
     if len(out) == 1:
         return out[0]
     return ", ".join(out[:-1]) + ", & " + out[-1]
@@ -93,8 +148,9 @@ def render_gbt7714(e: dict, number: int = None) -> str:
     parts.append(au + ".")
     if e.get("title"):
         parts.append("%s[%s]." % (e["title"], tag))
-    if e.get("venue"):
-        parts.append("%s," % e["venue"])
+    ven = _clean_venue(e.get("venue") or "")
+    if ven:
+        parts.append("%s," % ven)
     ym = str(e.get("year") or "n.d.")
     vol = e.get("volume") or ""
     iss = e.get("issue") or ""
@@ -107,7 +163,7 @@ def render_gbt7714(e: dict, number: int = None) -> str:
     parts.append(ym + ".")
     if e.get("doi"):
         parts.append("DOI: %s." % e["doi"])
-    elif e.get("arxiv"):
+    elif e.get("arxiv") and not re.search(re.escape(str(e["arxiv"])), ven, re.I):
         parts.append("arXiv: %s." % e["arxiv"])
     elif e.get("url"):
         parts.append(e["url"] + ".")
@@ -170,8 +226,9 @@ def render_ieee(e: dict, number: int = None) -> str:
         ini = " ".join("%s." % x[0].upper() for x in re.findall(r"[A-Za-z]+", given))
         return ("%s %s" % (ini, sur)).strip() if ini else sur.strip()
 
-    names = [au(a) for a in (e.get("authors") or []) if L.norm_ws(a)]
-    if len(names) > 3:
+    clean_authors, has_etal = _split_etal(e.get("authors") or [])
+    names = [au(a) for a in clean_authors]
+    if len(names) > 3 or (names and has_etal):
         who = ", ".join(names[:3]) + ", et al."
     elif len(names) == 3:
         who = "%s, %s, and %s" % tuple(names)
@@ -185,10 +242,12 @@ def render_ieee(e: dict, number: int = None) -> str:
     s = who + ", "
     if e.get("title"):
         s += "\u201c%s,\u201d " % e["title"]
-    ven = e.get("venue") or ""
+    ven = _clean_venue(e.get("venue") or "")
     if ven:
         low = (e.get("type") or "").lower()
-        prefix = "in Proc. " if low == "conference" else ("in " if low in ("book", "chapter") else "")
+        prefix = "in Proc. " if low == "conference" and not re.match(r"^(?:in|proc\.?)\b", ven, re.I) else (
+            "in " if low in ("book", "chapter") and not re.match(r"^in\b", ven, re.I) else ""
+        )
         s += prefix + ven + ", "
     if e.get("volume"):
         s += "vol. %s, " % e["volume"]
@@ -199,7 +258,7 @@ def render_ieee(e: dict, number: int = None) -> str:
     s += "%s." % (e.get("year") or "n.d.")
     if e.get("doi"):
         s += " doi: %s." % e["doi"]
-    elif e.get("arxiv"):
+    elif e.get("arxiv") and not re.search(re.escape(str(e["arxiv"])), ven, re.I):
         s += " arXiv:%s." % e["arxiv"]
     s = re.sub(r",\s*\.", ".", s)
     s = re.sub(r"[ \t]{2,}", " ", s)
@@ -214,19 +273,37 @@ def render_reference_block(entries: list, style: str, numbers: dict = None) -> s
     references happen to be discovered: a bibliography whose [1] is not the
     draft's [1] is a defect, not a formatting choice.
     """
-    style = (style or "").lower()
+    raw_style = (style or "").strip().lower()
+    marker_style, norm_render = L.normalize_citation_style(raw_style)
+    if raw_style in ("bibtex", "bib"):
+        resolved_style = "bibtex"
+    elif norm_render:
+        resolved_style = norm_render
+    elif raw_style in ("ieee", "numeric-en", "apa7", "apa", "author-year", "gbt7714", "gbt", "numeric"):
+        resolved_style = raw_style
+    elif marker_style == "author-year":
+        resolved_style = "apa7"
+    else:
+        resolved_style = raw_style or "gbt7714"
+
     entries = [e for e in entries if e]
-    if numbers and style in ("numeric", "numeric-en", "ieee", "gbt7714", "gbt"):
+    if numbers and resolved_style in ("numeric", "numeric-en", "ieee", "gbt7714", "gbt"):
         entries = sorted(entries, key=lambda e: (numbers.get(e.get("ref_id"), 10 ** 6),
                                                  e.get("ref_id") or ""))
+    elif resolved_style in ("apa7", "apa", "author-year") and not numbers:
+        entries = sorted(entries, key=lambda e: (
+            L.surname_of((e.get("authors") or [""])[0]).lower(),
+            e.get("year") or 0,
+            (e.get("title") or "").lower(),
+        ))
     lines = []
     for i, e in enumerate(entries, 1):
         n = (numbers or {}).get(e.get("ref_id"), i)
-        if style in ("ieee", "numeric-en"):
+        if resolved_style in ("ieee", "numeric-en"):
             lines.append(render_ieee(e, n))
-        elif style in ("apa7", "apa", "author-year"):
+        elif resolved_style in ("apa7", "apa", "author-year"):
             lines.append(render_apa7(e))
-        elif style in ("bibtex", "bib"):
+        elif resolved_style in ("bibtex", "bib"):
             lines.append(render_bibtex(e))
         else:
             lines.append(render_gbt7714(e, n))
@@ -248,11 +325,14 @@ def render_group_table(groups: list, entries_by_id: dict, lang: str = "zh") -> s
         if not isinstance(g, dict):
             continue
         gid = g.get("label") or g.get("group_id") or "?"
-        dim = g.get("dimension") or ""
+        cmp_ = g.get("comparison") or {}
+        dim = cmp_.get("dimension") or g.get("dimension") or ""
         if not g.get("works"):
             out.append("### %s\n\n%s\n\n%s\n" % (gid, dim, hdr + "\n" + sep))
             continue
         out.append("### %s\n" % gid)
+        if cmp_.get("question"):
+            out.append("**%s** %s\n" % ("比较问题" if zh else "Question", cmp_["question"]))
         if dim:
             out.append("%s: %s\n" % ("比较维度" if zh else "Dimension", dim))
         rows = [hdr, sep]
@@ -268,7 +348,6 @@ def render_group_table(groups: list, entries_by_id: dict, lang: str = "zh") -> s
             cells = [re.sub(r"\s*\n\s*", " ", str(c)).replace("|", "/") for c in cells]
             rows.append("| " + " | ".join(cells) + " |")
         out.append("\n".join(rows) + "\n")
-        cmp_ = g.get("comparison") or {}
         if cmp_.get("tradeoff"):
             out.append("**%s**: %s\n" % ("取舍" if zh else "Trade-off", cmp_["tradeoff"]))
         if cmp_.get("best_for"):

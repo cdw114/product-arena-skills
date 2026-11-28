@@ -38,13 +38,13 @@ python3 scripts/run_case.py --input examples/input --out /tmp/out --work /tmp/wo
 {
   "case_id": "gcp-example-001",
   "status": {"state": "success", "gate": "pass",
-             "reason": "18 项确定性核对全部通过（0 error，0 warning）。", "limits": []},
+             "reason": "18 项确定性核对已运行（0 error，0 warning）。", "limits": []},
   "task": {"lang": "en", "citation_style": "numeric", "intent": {"mode": "draft"}},
-  "result": {"parts": {"background": {"present": true, "paragraphs": 3},
+  "result": {"parts": {"background": {"present": true, "paragraphs": 2},
                        "related_work": {"present": true, "paragraphs": 3},
-                       "gap": {"present": true, "paragraphs": 2},
-                       "contributions": {"present": true, "paragraphs": 6}},
-             "chars": 6611, "n_distinct_refs": 10, "n_groups": 3, "n_gaps": 2, "n_contributions": 4,
+                       "gap": {"present": true, "paragraphs": 1},
+                       "contributions": {"present": true, "paragraphs": 5}},
+             "n_distinct_refs": 10, "n_groups": 3, "n_gaps": 2, "n_contributions": 4,
              "reference_numbering": {"R0001": 1, "R0002": 2, "...": "..."}},
   "audit": {"gate": "pass", "errors": 0, "warnings": 0, "report_file": "audit_report.md"},
   "inputs": {"library": {"n": 10, "fallback": "none"},
@@ -55,16 +55,16 @@ python3 scripts/run_case.py --input examples/input --out /tmp/out --work /tmp/wo
 `/tmp/out/related_work_table.md`（节选，一组）：
 
 ```markdown
-### Selecting a subset of the unlabelled pool
+### Sample selection and corpus size
 
-Dimension: what signal drives selection, and what it optimises
+**Question** Which samples are selected at which step, and what does each study tell us about the cost of curating a pretraining corpus?
 
 | Work | Method route | Data / setting | Evaluation | Conclusion | Limitation |
 |---|---|---|---|---|---|
-| Sener 2018 | k-centre greedy selection in a fixed embedding | image classification and segmentation | error bound relative to the full set | a bounded k-centre subset reproduces full-set error | the guarantee holds for a fixed feature space only |
-| Liu 2024 | per-molecule informativeness for the label budget | unlabelled pool + 100-label downstream task | downstream accuracy vs random pretraining | label-aware selection gains up to 8.6% | selection ignores the cost of the corpus itself |
+| Sener 2018 | k-centre greedy selection in a fixed embedding | image classification and segmentation | error bound relative to the full set | the study bounds selected-subset error relative to the full set | the guarantee is for a fixed feature space |
+| Liu 2024 | per-molecule informativeness for the label budget | unlabelled pool and low-label downstream task | downstream score vs random pretraining | label-aware selection gains up to 8.6% | selection ignores corpus cost |
 
-**Trade-off**: R0007 optimises coverage of a feature space that does not yet exist, R0009 optimises for the label budget but treats the corpus as free — none optimises the cost of pretraining itself.
+**Trade-off** R0007 selects images to label, R0009 selects molecules for pretraining, and R0010 varies the size of an uncurated corpus.
 ```
 
 `/tmp/out/refs_cited.txt`（节选，英文数字制 → IEEE，编号与正文一致）：
@@ -83,7 +83,7 @@ Dimension: what signal drives selection, and what it optimises
 python3 src/reproduce.py        # 场景 2 会自动组装并跑这一组
 ```
 
-`examples/fixtures/defects.json` 里 21 条缺陷逐条给出植入方式与期望命中的 `(规则, 代码)`。缺陷稿会得到 `gate=fail`、21 error / 12 warning，例如：
+`examples/fixtures/defects.json` 记录 21 条原有缺陷和各自期望的 `(规则, 代码)`。例如：
 
 | 植入 | 命中 |
 |---|---|
@@ -93,6 +93,8 @@ python3 src/reproduce.py        # 场景 2 会自动组装并跑这一组
 | 贡献 C2 指向 `Table 9` | R12 `evidence_table_missing` |
 | 贡献段出现 `27.4%`（稿件里没有） | R13 `invented_metric` |
 | 缺 `<!-- part:gap -->` 段 | R14 `part_missing` |
+
+回归还会把准确的成本降幅改成准确率增幅，或把正确的结果引文挂到错误的表号，确认脚本能指出冲突。局部改稿样例验证只改空白段时，其他部分与引用编号可以保持一致。相关工作优劣的对照见 [分组说明](../references/grouping.md)。
 
 ## 5. 文件
 

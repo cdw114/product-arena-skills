@@ -23,6 +23,8 @@
 
 ## 2. `ledger_groups.json` — 分组账（分得清）
 
+用 `comparison.question` 保存本组回答的问题，并在 `works[].comparison_evidence` 中用 `locator`、`excerpt` 记录关键比较的原文。局部改稿可沿用已有账本，仅补写受影响的条目。
+
 ```jsonc
 {
   "groups": [{
@@ -113,7 +115,7 @@
 **硬性判据**
 - `evidence` 非空（否则 R12 `contribution_without_evidence` error）。
 - `figure` / `table` 的 `locator` 必须含真实存在的编号（稿件索引里查）；`section` 可以是编号（`4.2`）或标题片段；`equation` 的编号要存在。
-- `result` 必须给 `claim_in_source`：要么与稿件正文逐字一致，要么其数字集合被稿件数字索引包含。否则 R12 error。
+- `result` 必须给 `claim_in_source`。R12 会在稿件中查找原文，并核对已识别的图、表或章节。结果句中的指标、方向及实验条件还需和成稿逐项比对。
 - 出现"首次/首个/最优/state-of-the-art/first to"时，`scope.stated_limits` 必须非空，否则 R15 warn。
 - 摘要里带单位的数值应至少落入某条贡献（R18 warn）。
 

@@ -39,7 +39,7 @@
     },
     {
       "contribution_id": "C4",
-      "text": "A coreset-budget sweep that locates the regime in which selection stops paying.",
+      "text": "A coreset-budget sweep that measures how the observed advantage changes with the subset size.",
       "kind": "experiment",
       "evidence": [
         {"locator_type": "figure", "locator": "Fig. 2",

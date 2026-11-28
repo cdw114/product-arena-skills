@@ -13,7 +13,10 @@
 | A5 | 引用格式混用：数字制与 `\cite{}` 混排 | R17 `mixed_citation_style`（warn） | 统一成目标格式 | 目标格式未知时按语言兜底，可能与期刊要求不同 |
 | A6 | 为写作补出材料里没有的数值 | R13 `invented_metric`（error） | 改回稿件里的值，或删掉数值改定性表述 | **整数捏造查不出**（只核带单位/带小数的数值） |
 | A7 | 摘要关键结果没进贡献列表 | R18 `abstract_metric_unclaimed`（warn） | 写进某条贡献的 `text` 或 `claim_in_source` | 摘要无数值时该规则自动跳过 |
-| A8 | 文献表编号与正文编号错位 | 自测检查 `refs_cited` 编号 | 由脚本按正文编号排序渲染 | citekey-only 文献的续编号位置可能与期刊习惯不同 |
+| A8 | 数值存在，但指标、方向或明确的标注预算与出处冲突 | R13 `metric_context_conflict`（error） | 对照报告中的成稿句与出处，恢复原指标和条件 | 多项指标混写、基线和数据集需要正文复核 |
+| A9 | 数字能在材料里找到，当前所引来源缺少对应证据 | R13 `metric_source_needs_review`（warn） | 核对实际来源和文献版本，保留待确认事项 | 摘要、抽取文本可能省略实际数据 |
+| A10 | 引文在稿件里，但指到了其他已识别的位置 | R12 `evidence_quote_wrong_locator`（error） | 将引文与实际图、表或章节对应起来 | 图表未能抽取时会提示复核 |
+| A11 | 文献表编号与正文编号错位 | 自测检查 `refs_cited` 编号 | 由脚本按正文编号排序渲染 | citekey-only 文献的续编号位置可能与期刊习惯不同 |
 
 ## B. 说得实（论断与空白）
 
@@ -63,7 +66,7 @@
 | E2 | 找不到稿件 | 写 `status=failed` 并说明；引用与贡献核对无法进行，`limits` 写明 |
 | E3 | 文献库为空且无文末参考文献表 | 引用全部无法核验，R01 全报 `invented_citation`；`limits` 写明"library empty" |
 | E4 | 文献库为空但有文末参考文献表 | 反推建库，条目标 `unverified_metadata`；R04 报元数据警告 |
-| E5 | 稿件是 PDF / docx | 先用 `pdf-text-tool` / `office-*` 转文本；本 Skill 不解析版式 |
+| E5 | 稿件是 `.docx` 或 `.pdf` | `.docx` 自动用标准库解析段落与表格；`.pdf` 依次尝试本地 `pypdf`/`PyPDF2`/`PyMuPDF`/`pdftotext`，均不可用时降级为 `partial` 并在 `limits` 说明 |
 | E6 | 目标期刊格式未知 | 按语言兜底（中文 GB/T、英文 IEEE），依据写入 `task.citation_style` 与 `log` |
 | E7 | 预算将尽 | 停止新增段落，跑 audit + finalize，以 `partial` 交付并写 `limits` |
 | E8 | 账本缺失/JSON 损坏 | 对应规则给出"无法核对"的警告，不假装通过；`uncertainty.notes` 记文件名 |

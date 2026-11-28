@@ -7,7 +7,7 @@
 | 数字制 | `[1]` `[1,2]` `[1-3]` `[1, 2, 5-7]`、全角 `［1］` | 数字 → 稿件文末参考文献表第 n 条 → 文献库条目 | `numeric` |
 | citekey | `\cite{}` `\citep{}` `\citet{}` `\citealp{}` `\citeauthor{}` `\citeyear{}`（含 `*` 与可选参数） | 键直接查文献库 | `key` |
 | pandoc | `[@key]` `[@a; @b]` | 去 `@` 后查键 | `key` |
-| 著者-年份 | `(Smith, 2020)` `(Smith et al., 2020a)` `Smith et al. (2020)` `张三等（2020）` | 姓 + 年；支持"等/et al." | `author-year` |
+| 著者-年份 | `(Smith, 2020)` `(Smith et al., 2020a)` `Smith and Lee (2020)` `（张三等，2020）` `张三等（2020）` | 姓 + 年（含 `2020a/b` 后缀与多作者窄化）；同姓同年无后缀时标 `ambiguous` | `author-year` |
 
 wikilink `[[key]]` 也识别为 `key`。
 
@@ -54,7 +54,7 @@ wikilink `[[key]]` 也识别为 `key`。
 ```
 Kipf, T. N., & Welling, M. (2017). Semi-supervised classification with graph convolutional networks. International Conference on Learning Representations. https://doi.org/10.48550/arXiv.1609.02907
 ```
-缺年份写 `(n.d.)`；≤20 位作者全列，第 21 位起省略。
+缺年份写 `(n.d.)`；≤20 位作者全列，第 21 位起省略；`refs_cited.txt` 按第一作者姓氏与年份字母序排列。输入声明 `"APA 7"` / `"APA"` / `"著者-年份"` 等变体均自动归一化为 `apa7` 渲染。
 
 ### BibTeX（机器可读副本）
 只包含正文实际引用的条目，`@article` / `@inproceedings` / `@book` / `@phdthesis` / `@techreport` / `@incollection` / `@misc` 按 `type` 映射；页码 `-` → `--`。

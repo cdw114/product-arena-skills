@@ -4,7 +4,7 @@
   "gaps": [
     {
       "gap_id": "PG1",
-      "statement": "Existing selection rules optimise the label budget or a fixed feature space, and none of them optimises the cost of pretraining the corpus itself.",
+      "statement": "Among the reviewed work, full-pool contrastive training ties forward passes to pool size, while label-aware pretraining selection reports downstream gains without modelling corpus cost.",
       "derived_from": [
         {"ref_id": "R0009", "limitation_kind": "shared_limitation",
          "evidence": {"kind": "quote",
@@ -22,7 +22,7 @@
     },
     {
       "gap_id": "PG2",
-      "statement": "Scaling evidence shows most of a large unlabelled pool is redundant, but no experiment tests whether a much smaller curated corpus reaches the same plateau.",
+      "statement": "The reviewed size study varies an uncurated pool. Its evidence does not establish the cost and performance of a curated subset.",
       "derived_from": [
         {"ref_id": "R0010", "limitation_kind": "uncovered_scenario",
          "evidence": {"kind": "quote",
@@ -35,7 +35,7 @@
                       "text": "agnostic to which unlabelled graphs are used, so redundant corpora waste compute without improving the objective"}}
       ],
       "how_filled": {"contribution_ids": ["C4"],
-                     "mechanism": "a budget sweep that locates where selection stops paying"},
+                     "mechanism": "a budget sweep that reports how the observed advantage changes with the subset size"},
       "confidence": "medium"
     }
   ]

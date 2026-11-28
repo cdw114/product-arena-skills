@@ -41,7 +41,7 @@ import introlib as L          # noqa: E402
 import audit_rules as A       # noqa: E402
 import render as R            # noqa: E402
 
-SKILL_VERSION = "1.0.0"
+SKILL_VERSION = "1.3.0"
 NOW_YEAR = datetime.date.today().year
 
 LOG = []
@@ -147,11 +147,22 @@ def contract_field_names(contract):
             v = contract.get(k)
             if isinstance(v, list):
                 return [str(x).strip() for x in v if str(x).strip()]
-        if all(isinstance(v, str) for v in contract.values()):
-            return [str(k) for k in contract.keys()]
+        for subk in ("schema", "json_schema"):
+            sub = contract.get(subk)
+            if isinstance(sub, dict):
+                if isinstance(sub.get("required"), list):
+                    return [str(x).strip() for x in sub["required"] if str(x).strip()]
+                if isinstance(sub.get("properties"), dict):
+                    return [str(k).strip() for k in sub["properties"].keys()]
+        if isinstance(contract.get("properties"), dict):
+            return [str(k).strip() for k in contract["properties"].keys()]
         for k in ("required", "fields"):
             if isinstance(contract.get(k), dict):
                 return list(contract[k].keys())
+        meta_keys = {"result_file", "format", "description", "deliverables"}
+        filtered = [str(k) for k in contract.keys() if str(k) not in meta_keys]
+        if filtered:
+            return filtered
         return [str(k) for k in contract.keys()]
     return []
 
@@ -161,12 +172,17 @@ FIELD_SYNONYMS = {
     "intro": "introduction_related_work",
     "section": "introduction_related_work",
     "manuscript_section": "introduction_related_work",
+    "draft": "introduction_related_work",
+    "revised_text": "introduction_related_work",
+    "manuscript_draft": "introduction_related_work",
     "background": "background",
     "research_background": "background",
     "related_work": "related_work",
     "literature_review": "related_work",
     "gap": "research_gap",
     "research_gap": "research_gap",
+    "gaps": "research_gap",
+    "groups": "related_work",
     "contributions": "contributions",
     "contribution": "contributions",
     "citations": "citation_map",
@@ -181,12 +197,16 @@ FIELD_SYNONYMS = {
     "changes": "changes",
     "change_log": "changes",
     "audit": "audit",
+    "audit_report": "audit",
     "checks": "audit",
     "status": "status",
     "uncertainty": "uncertainty",
     "limits": "uncertainty",
     "uncertainties": "uncertainty",
+    "limitations": "uncertainty",
+    "open_issues": "uncertainty",
     "notes": "uncertainty",
+    "artifacts": "artifacts",
     "case_id": "case_id",
     "result": "result",
     "text": "introduction_related_work",
@@ -225,7 +245,46 @@ def detect_intent(task, manuscript, draft_exists):
 # plan
 # --------------------------------------------------------------------------- #
 
-def stage_plan(case, input_dir, work, out):
+def _load_declared_material(input_dir, item, kind_hint=""):
+    if isinstance(item, str):
+        rel = item
+    elif isinstance(item, dict):
+        rel = item.get("path") or item.get("file") or item.get("name") or ""
+        kind_hint = kind_hint or str(item.get("kind") or item.get("role") or item.get("type") or "")
+    else:
+        return None
+    if not rel:
+        return None
+    p = rel if os.path.isabs(rel) else os.path.join(input_dir, rel)
+    if not os.path.isfile(p):
+        return None
+    ext = os.path.splitext(p)[1].lower()
+    name = os.path.basename(p)
+    note = ""
+    if ext == ".docx":
+        text = L.extract_docx_text(p)
+        note = "extracted from docx (declared)" if text.strip() else "binary docx: empty or unreadable"
+    elif ext == ".pdf":
+        text, note = L.extract_pdf_text(p)
+    else:
+        text = L.read_text(p)
+    if not text.strip():
+        return {"path": p, "name": name, "ext": ext, "kind": "binary",
+                "size": os.path.getsize(p), "text": "", "note": note or "empty declared material"}
+    kh = kind_hint.lower()
+    if any(x in kh for x in ("manuscript", "draft", "paper", "source", "article")):
+        kind = "manuscript"
+    elif any(x in kh for x in ("library", "bib", "reference", "refs")):
+        kind = "library"
+    elif "note" in kh:
+        kind = "notes"
+    else:
+        kind = L.classify_text(text, p)
+    return {"path": p, "name": name, "ext": ext, "kind": kind,
+            "size": len(text.encode("utf-8")), "text": text, "note": note or "declared in case.json"}
+
+
+def stage_plan(case, input_dir, work, out, required_parts=None):
     os.makedirs(work, exist_ok=True)
     os.makedirs(out, exist_ok=True)
     snaps = os.path.join(work, "snapshots")
@@ -233,6 +292,40 @@ def stage_plan(case, input_dir, work, out):
 
     materials = L.discover_materials(input_dir,
                                      exclude=[case.get("path"), os.path.join(input_dir, "task.md")])
+    seen_paths = {os.path.abspath(m["path"]): m for m in materials if m.get("path")}
+
+    def register_declared(item, hint=""):
+        rec = _load_declared_material(input_dir, item, hint)
+        if not rec:
+            return
+        ap = os.path.abspath(rec["path"])
+        if ap in seen_paths:
+            if hint and rec["kind"] in ("manuscript", "library", "notes"):
+                seen_paths[ap]["kind"] = rec["kind"]
+        else:
+            materials.append(rec)
+            seen_paths[ap] = rec
+
+    declared = case.get("declared_materials") or []
+    if isinstance(declared, list):
+        for item in declared:
+            register_declared(item)
+    elif isinstance(declared, dict):
+        for k, v in declared.items():
+            for item in (v if isinstance(v, list) else [v]):
+                register_declared(item, k)
+
+    raw_case = case.get("raw") or {}
+    for k in ("manuscript", "source"):
+        v = raw_case.get(k)
+        if isinstance(v, (str, dict)):
+            register_declared(v, "manuscript")
+    for k in ("library", "bibliography", "references"):
+        v = raw_case.get(k)
+        for item in (v if isinstance(v, list) else [v]):
+            if isinstance(item, (str, dict)):
+                register_declared(item, "library")
+
     task_md = ""
     for n in ("task.md", "TASK.md", "task.txt"):
         p = os.path.join(input_dir, n)
@@ -246,21 +339,14 @@ def stage_plan(case, input_dir, work, out):
 
     manus = [m for m in materials if m["kind"] == "manuscript"]
     if not manus:
-        # last resort: the longest text that is not the task statement
-        cand = [m for m in materials if m["kind"] != "task" and len(m["text"]) > 200]
+        # last resort: longest non-task, non-library, non-binary prose material
+        cand = [m for m in materials
+                if m["kind"] not in ("task", "library", "binary") and len((m.get("text") or "").strip()) > 20]
         cand.sort(key=lambda m: -len(m["text"]))
         manus = cand[:1]
         for m in manus:
             m["kind"] = "manuscript"
             m["note"] = "classified as manuscript by size fallback"
-
-    ms_path = (case.get("raw") or {}).get("manuscript") or (case.get("raw") or {}).get("source")
-    if isinstance(ms_path, str) and os.path.isfile(os.path.join(input_dir, ms_path)):
-        p = os.path.join(input_dir, ms_path)
-        if not any(os.path.abspath(m["path"]) == os.path.abspath(p) for m in manus):
-            manus.insert(0, {"path": p, "name": os.path.basename(p), "ext": os.path.splitext(p)[1],
-                             "kind": "manuscript", "size": os.path.getsize(p),
-                             "text": L.read_text(p), "note": "named by case.json"})
 
     if manus:
         manuscript = L.parse_manuscript(manus[0]["text"], manus[0]["path"])
@@ -303,24 +389,35 @@ def stage_plan(case, input_dir, work, out):
     if library.get("reflist_links"):
         log("reflist links: %s" % json.dumps(library["reflist_links"]))
 
+    effective_task = (case["task"] or "").strip() or task_md.strip()
     draft_path = os.path.join(work, "draft.md")
-    intent = detect_intent(case["task"] or task_md, manuscript, os.path.isfile(draft_path))
-    lang = (case.get("target_lang") or "").strip() or manuscript.get("lang") or "zh"
-    lang = "zh" if str(lang).lower().startswith("zh") or "chin" in str(lang).lower() else "en"
-    style = (case.get("citation_style") or "").strip()
+    intent = detect_intent(effective_task, manuscript, os.path.isfile(draft_path))
+    lang_raw = (case.get("target_lang") or "").strip() or L.infer_lang_from_task(effective_task) or manuscript.get("lang") or "zh"
+    lang = "zh" if str(lang_raw).lower().startswith("zh") or "chin" in str(lang_raw).lower() else "en"
+
+    style, render_style = L.normalize_citation_style(case.get("citation_style") or "")
     if not style:
-        style = L.citation_style_of(manuscript.get("text") or "")
-    if style in ("", "none", "mixed"):
-        # a manuscript with no citation markers yet cannot dictate a style
-        style = "numeric" if lang == "zh" else "author-year"
-    if str(style).lower() in ("gbt7714", "gb/t 7714", "gbt"):
+        style, render_style = L.infer_style_from_text(effective_task)
+    if not style:
+        ms_style = L.citation_style_of(manuscript.get("text") or "")
+        style, render_style = L.normalize_citation_style(ms_style)
+    if not style:
         style = "numeric"
+    if style == "numeric" and not render_style:
+        render_style = "gbt7714" if lang == "zh" else "ieee"
+    elif style == "author-year" and not render_style:
+        render_style = "apa7"
+    elif style == "key" and not render_style:
+        render_style = "bibtex"
+
+    req_parts = list(required_parts or L.PART_ORDER)
 
     intake = {
         "case_id": case["case_id"], "skill_version": SKILL_VERSION, "generated_at": _now_iso(),
-        "task": (case["task"] or task_md)[:4000],
+        "task": effective_task[:4000],
         "task_source": "case.json" if case["task"] else ("task.md" if task_md else "none"),
-        "intent": intent, "lang": lang, "citation_style": style,
+        "intent": intent, "lang": lang, "citation_style": style, "render_style": render_style,
+        "required_parts": req_parts,
         "target_genre": case.get("target_genre") or "", "length_limit": case.get("length_limit"),
         "output_contract": case.get("output_contract"),
         "output_contract_fields": contract_field_names(case.get("output_contract")),
@@ -342,9 +439,11 @@ def stage_plan(case, input_dir, work, out):
     write_json(os.path.join(work, "intake.json"), intake)
     write_json(os.path.join(work, "library.json"),
                {"entries": library["entries"], "n_raw": library["n_raw"], "merge_log": library["merge_log"],
-                "sources": library["sources"], "fallback": library["fallback"]})
+                "sources": library["sources"], "fallback": library["fallback"],
+                "log": library.get("log") or [], "reflist_links": library.get("reflist_links") or {}})
     write_json(os.path.join(work, "manuscript_index.json"),
-               {k: v for k, v in manuscript.items() if k != "text"} | {"manuscript_text": manuscript.get("text") or ""})
+               dict({k: v for k, v in manuscript.items() if k != "text"},
+                    manuscript_text=manuscript.get("text") or ""))
 
     for kind, spec in L.LEDGER_SPEC.items():
         tpl = os.path.join(work, "ledgers", (spec["file"] or "").replace(".json", ".template.json"))
@@ -352,17 +451,24 @@ def stage_plan(case, input_dir, work, out):
         write_json(tpl, _ledger_template(kind, library, manuscript, lang))
         real = os.path.join(work, "ledgers", spec["file"])
         if not os.path.isfile(real):
-            write_json(real, _ledger_template(kind, library, manuscript, lang, guidance=True))
+            if kind == "refs":
+                write_json(real, _ledger_template(kind, library, manuscript, lang, guidance=True))
+            else:
+                init_obj = L.empty_ledger(kind)
+                init_obj["case_id"] = case["case_id"]
+                write_json(real, init_obj)
 
+    write_text(os.path.join(work, "draft.template.md"), _draft_template(lang, req_parts))
     write_text(os.path.join(work, "scaffold.md"),
-               _scaffold(library, manuscript, lang, style, intent, case))
+               _scaffold(library, manuscript, lang, style, intent, case, req_parts))
 
-    log("materials=%d manuscript=%dch library=%d refs figures=%d tables=%d lang=%s style=%s"
+    log("materials=%d manuscript=%dch library=%d refs figures=%d tables=%d lang=%s style=%s render=%s"
         % (len(materials), manuscript["chars"], len(library["entries"]),
-           len(manuscript["figures"]), len(manuscript["tables"]), lang, style))
+           len(manuscript["figures"]), len(manuscript["tables"]), lang, style, render_style))
 
     state = {
-        "case_id": case["case_id"], "lang": lang, "style": style, "intent": intent,
+        "case_id": case["case_id"], "lang": lang, "style": style, "render_style": render_style,
+        "intent": intent, "effective_task": effective_task, "required_parts": req_parts,
         "started_at": _now_iso(), "stage": "plan",
         "library_sha": L.sha256_text(json.dumps(library["entries"], ensure_ascii=False)),
         "manuscript_sha": L.sha256_text(manuscript.get("text") or ""),
@@ -376,9 +482,10 @@ def stage_plan(case, input_dir, work, out):
         state["warnings"].append("library rebuilt from the manuscript reference list")
     write_json(os.path.join(work, "state.json"), state)
 
-    ctx = _build_ctx(case, work, manuscript, library, lang, style, intent)
+    ctx = _build_ctx(case, work, manuscript, library, lang, style, intent,
+                     render_style=render_style, effective_task=effective_task, required_parts=req_parts)
     res = _result_skeleton(case, ctx, work)
-    _fill_contract(case, res)
+    _fill_contract(case, res, work=work)
     res["status"]["state"] = "partial"
     res["status"]["reason"] = ("规划完成，等待成稿与账本：%s 与 work/ledgers/*.json 写好后再跑 "
                                "--stage audit / --stage finalize" % os.path.join(work, "draft.md"))
@@ -414,16 +521,17 @@ def _ledger_template(kind, library, manuscript, lang, guidance=False):
         return obj
     if kind == "groups":
         return {"case_id": None,
-                "note": ("按问题/方法路线/评价方式分组，每组≥2 篇。works[].ref_id 必须来自 library.json；"
-                         "method_route/data_setting/evaluation/conclusion/limitation 五个字段都要填；"
-                         "comparison.dimension 写比较维度，comparison.tradeoff 写组内取舍结论。" if zh else
-                         "Group by problem / method route / evaluation. At least 2 works per group; every work needs "
-                         "method_route, data_setting, evaluation, conclusion, limitation; comparison.dimension and "
-                         "comparison.tradeoff are mandatory."),
+                "note": ("先写本组回答的问题（comparison.question），再用同一维度比较；"
+                         "给关键比较记录每篇文献的出处和原文（comparison_evidence）。"
+                         "五个对照字段中，材料未交代的项填“未报告”。" if zh else
+                         "State the group's question in comparison.question. Compare along one shared dimension. "
+                         "Record the locator and excerpt for key comparisons in comparison_evidence. "
+                         "Use 'not reported' in the five comparison fields where the source is silent."),
                 "groups": [{"group_id": "G1", "label": "", "dimension": "",
                             "works": [{"ref_id": "", "method_route": "", "data_setting": "",
-                                       "evaluation": "", "conclusion": "", "limitation": ""}],
-                            "comparison": {"dimension": "", "tradeoff": "", "best_for": ""}}]}
+                                       "evaluation": "", "conclusion": "", "limitation": "",
+                                       "comparison_evidence": [{"locator": "", "excerpt": ""}]}],
+                            "comparison": {"question": "", "dimension": "", "tradeoff": "", "best_for": ""}}]}
     if kind == "gaps":
         return {"case_id": None,
                 "note": ("每条空白都要 derived_from：至少一篇已引文献 + 缺口类型 + 证据；"
@@ -441,7 +549,7 @@ def _ledger_template(kind, library, manuscript, lang, guidance=False):
     return {"case_id": None,
             "note": ("每条贡献都要 evidence：locator_type ∈ figure/table/section/result/equation，"
                      "locator 写正文里真实存在的定位（如 'Fig. 3'、'Table 2'、'4.2'），"
-                     "result 类型必须给 claim_in_source 原文；scope 写不主张的范围。" if zh else
+                     "定量结论给所指位置的 claim_in_source 原句或表格行；scope 写明实验边界。" if zh else
                      "Each contribution needs evidence: locator_type in figure/table/section/result/equation and a "
                      "locator that really exists in the manuscript; the result type needs claim_in_source; scope "
                      "records what is not claimed."),
@@ -451,7 +559,25 @@ def _ledger_template(kind, library, manuscript, lang, guidance=False):
                                "scope": {"stated_limits": "", "not_claimed": ""}}]}
 
 
-def _scaffold(library, manuscript, lang, style, intent, case):
+def _draft_template(lang, required_parts=None):
+    zh = lang == "zh"
+    heads = {"background": ("## 1 研究背景", "## 1 Background"),
+             "related_work": ("## 2 相关工作", "## 2 Related Work"),
+             "gap": ("## 3 研究空白", "## 3 Research Gap"),
+             "contributions": ("## 4 主要贡献", "## 4 Contributions")}
+    parts = list(required_parts or L.PART_ORDER)
+    out = []
+    for p in parts:
+        h = heads[p][0] if zh else heads[p][1]
+        out.append("<!-- part:%s -->" % p)
+        out.append(h)
+        out.append("")
+        out.append("<!-- /part:%s -->" % p)
+        out.append("")
+    return "\n".join(out)
+
+
+def _scaffold(library, manuscript, lang, style, intent, case, required_parts=None):
     zh = lang == "zh"
     out = []
     out.append("# %s\n" % ("写作脚手架（示例结构，不是答案）" if zh else "Writing scaffold (structure only, not an answer)"))
@@ -495,17 +621,18 @@ def _scaffold(library, manuscript, lang, style, intent, case):
                        "第 2 段：现有路线各自卡在哪一个具体环节。每段至少 1 个引用。",
                        "2-3 paragraphs. P1: the specific problem and technical constraint. No 'has attracted "
                        "widespread attention'. P2: where each existing route actually breaks. Every paragraph cites."),
-        "related_work": ("按 G1/G2… 分组，每组 1 段。每组必须横向比较（而/相比之下/优于/代价），不能逐篇摘要。",
-                         "One paragraph per group G1/G2..., each comparing works on the same dimension."),
+        "related_work": ("段首提出本段要回答的问题。沿同一维度对照两项工作或两条路线，再说明差异如何影响本文问题。",
+                         "Open with the question the paragraph answers. Compare works or routes along "
+                         "one shared dimension, then connect the difference to the paper's question."),
         "gap": ("1 段：由 G 组共同的局限/未覆盖场景/相互冲突的结论推出空白，再用一句话说明本文如何填补"
                 "（出现“本文/本研究/we/our work”）。至少 1 个引用。",
                 "1 paragraph: derive the gap from the groups' shared limits, then say how this paper fills it. "
                 "At least one citation."),
-        "contributions": ("3–5 条要点。每条必须对应上面列出的图/表/章节/结果数值；拔高表述（首次/首个/最优）"
-                          "必须在 scope 里写明适用范围。",
-                          "3-5 bullets, each mapped to a figure/table/section/result above."),
+        "contributions": ("按题面决定条数；每条贡献对应稿件原文。定量结论核对指标、方向、单位、基线与实验条件。",
+                          "Follow the task's requested count. Map each claim to the source. Check the "
+                          "metric, direction, unit, baseline, and setting for quantitative results."),
     }
-    for p in L.PART_ORDER:
+    for p in (required_parts or L.PART_ORDER):
         h = heads[p][0] if zh else heads[p][1]
         hint = hints[p][0] if zh else hints[p][1]
         out.append("<!-- part:%s -->" % p)
@@ -516,7 +643,7 @@ def _scaffold(library, manuscript, lang, style, intent, case):
         out.append("<!-- /part:%s -->" % p)
         out.append("")
     out.append("## %s\n" % ("写完后" if zh else "When done"))
-    out.append("```bash\npython3 scripts/run_case.py --input /input --out /app/output --work /app/work --stage audit\n```\n")
+    out.append("```bash\npython3 \"${SKILL_DIR:-/skills/weekly-skill}/scripts/run_case.py\" --input /input --out /app/output --work /app/work --stage audit\n```\n")
     out.append("%s" % ("按 audit_report.md 里的 ERROR 逐条修 draft.md 与账本，再跑一次；gate=pass 后 --stage finalize。"
                        if zh else
                        "Fix every ERROR in audit_report.md, re-run audit, then finalize when gate=pass."))
@@ -527,7 +654,8 @@ def _scaffold(library, manuscript, lang, style, intent, case):
 # context
 # --------------------------------------------------------------------------- #
 
-def _build_ctx(case, work, manuscript, library, lang, style, intent):
+def _build_ctx(case, work, manuscript, library, lang, style, intent,
+               render_style="", effective_task="", required_parts=None):
     ledgers = {}
     problems = {}
     for kind, spec in L.LEDGER_SPEC.items():
@@ -539,7 +667,10 @@ def _build_ctx(case, work, manuscript, library, lang, style, intent):
         "manuscript": manuscript, "library": library, "lib_index": L.library_index(library),
         "reflist": manuscript.get("reflist") or [],
         "ledgers": ledgers, "ledger_problems": problems,
-        "lang": lang, "target_citation_style": style, "intent": intent,
+        "lang": lang, "target_citation_style": style, "render_style": render_style,
+        "effective_task": effective_task or (case.get("task") or ""),
+        "required_parts": list(required_parts or L.PART_ORDER),
+        "intent": intent,
         "now_year": NOW_YEAR,
         "draft": L.parse_draft("", lang),
     }
@@ -566,8 +697,10 @@ def _result_skeleton(case, ctx, work):
         "skill": {"name": "intrograph", "version": SKILL_VERSION},
         "generated_at": _now_iso(),
         "status": {"state": "partial", "gate": None, "reason": "", "limits": [], "notes": []},
-        "task": {"text": (case["task"] or "")[:4000], "intent": ctx["intent"],
+        "task": {"text": (ctx.get("effective_task") or case["task"] or "")[:4000], "intent": ctx["intent"],
                  "lang": ctx["lang"], "citation_style": ctx["target_citation_style"],
+                 "render_style": ctx.get("render_style") or "",
+                 "required_parts": ctx.get("required_parts") or L.PART_ORDER,
                  "genre": case.get("target_genre") or "", "length_limit": case.get("length_limit")},
         "inputs": {
             "case_json": case.get("path"),
@@ -603,19 +736,39 @@ def _result_skeleton(case, ctx, work):
     }
 
 
-def _fill_contract(case, res):
+def _fill_contract(case, res, work=None):
     """Guarantee every contract field name exists at the top level."""
     names = contract_field_names(case.get("output_contract"))
+    custom_values = {}
+    if work:
+        cv_path = os.path.join(work, "contract_values.json")
+        if os.path.isfile(cv_path):
+            try:
+                loaded = json.loads(L.read_text(cv_path))
+                if isinstance(loaded, dict):
+                    custom_values = loaded
+            except Exception:
+                custom_values = {}
+    for k, v in custom_values.items():
+        if k in names or (v is not None and k not in res):
+            res[k] = v
+
     added, missing = [], []
     for n in names:
-        if n in res:
+        if n in res and res[n] is not None:
+            continue
+        if n in custom_values:
+            res[n] = custom_values[n]
+            added.append(n)
             continue
         src = FIELD_SYNONYMS.get(n.lower().strip())
         if src and src in res:
             res[n] = res[src]
             added.append(n)
-        else:
+        elif n not in res:
             res[n] = None
+            missing.append(n)
+        else:
             missing.append(n)
     if names:
         # always present when a contract was declared, so a reviewer can see "nothing
@@ -793,7 +946,7 @@ def _assemble(case, ctx, work, out, audit=None):
         limits.append("no draft produced")
     elif gate == "pass":
         st["state"] = "success"
-        st["reason"] = "18 项确定性核对全部通过（0 error，%d warning）。" % n_warn
+        st["reason"] = "18 项确定性核对已运行（0 error，%d warning）。" % n_warn
     else:
         st["state"] = "partial"
         st["reason"] = ("成稿已产出，但核对仍有 %d 个 error（详见 audit_report.md）；"
@@ -803,6 +956,11 @@ def _assemble(case, ctx, work, out, audit=None):
             limits.append("%s/%s: %s" % (m["rule"], m["code"], m["message"][:160]))
     if not ctx["library"]["entries"]:
         limits.append("library empty: citations unverifiable")
+    evidence_reviews = {"evidence_locator_needs_review", "metric_source_needs_review"}
+    for check in (audit or {}).get("checks", []):
+        for finding in check["findings"]:
+            if finding["code"] in evidence_reviews:
+                limits.append("%s/%s: %s" % (check["id"], finding["code"], finding["message"]))
     if ctx["ledger_problems"] and any(ctx["ledger_problems"].values()):
         limits.append("one or more ledgers missing or malformed")
     st["limits"] = limits
@@ -861,7 +1019,7 @@ def stage_audit(case, ctx, work, out):
 
 def stage_finalize(case, ctx, work, out, audit):
     res, clean, cited_ids, entries = _assemble(case, ctx, work, out, audit)
-    _fill_contract(case, res)
+    _fill_contract(case, res, work=work)
 
     write_text(os.path.join(out, "introduction_related_work.md"), clean)
     write_text(os.path.join(out, "related_work_table.md"),
@@ -873,15 +1031,20 @@ def stage_finalize(case, ctx, work, out, audit):
                {"case_id": case["case_id"], "items": res["citation_map"],
                 "n_distinct_refs": len(cited_ids)})
     style = ctx["target_citation_style"]
+    render_style = (ctx.get("render_style") or "").strip().lower()
     numbered = res["result"].get("reference_numbering") or {}
-    if style in ("numeric", "gbt7714", "gbt") and ctx["lang"] == "en":
-        render_style = "ieee"          # English numeric manuscripts read as IEEE
-    elif style in ("numeric", "gbt7714", "gbt"):
-        render_style = "gbt7714"
-    elif style in ("apa", "apa7", "author-year"):
-        render_style = "apa7"
-    else:
-        render_style = style or "gbt7714"
+    if not render_style:
+        m_style, r_style = L.normalize_citation_style(style)
+        if r_style:
+            render_style = r_style
+        elif (m_style or style) == "numeric" and ctx["lang"] == "en":
+            render_style = "ieee"
+        elif (m_style or style) == "numeric":
+            render_style = "gbt7714"
+        elif (m_style or style) == "author-year":
+            render_style = "apa7"
+        else:
+            render_style = "gbt7714"
     if cited_ids:
         write_text(os.path.join(out, "refs_cited.bib"),
                    R.render_reference_block([entries[r] for r in cited_ids if r in entries], "bibtex"))
@@ -908,12 +1071,21 @@ def stage_finalize(case, ctx, work, out, audit):
 # main
 # --------------------------------------------------------------------------- #
 
+def _parse_parts_arg(raw):
+    s = (raw or "all").strip().lower()
+    if not s or s == "all":
+        return list(L.PART_ORDER)
+    parts = [p.strip() for p in re.split(r"[,;\s]+", s) if p.strip() in L.PART_ORDER]
+    return parts or list(L.PART_ORDER)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="introduction / related-work writing skill")
     ap.add_argument("--input", default="/input", help="input directory (case.json, task.md, materials)")
     ap.add_argument("--out", default="/app/output", help="output directory")
     ap.add_argument("--work", default="/app/work", help="work directory")
     ap.add_argument("--stage", default="auto", choices=["auto", "plan", "audit", "finalize"])
+    ap.add_argument("--parts", default="all", help="all or comma-separated subset of background,related_work,gap,contributions")
     ap.add_argument("--version", action="store_true")
     a = ap.parse_args(argv)
     if a.version:
@@ -929,6 +1101,7 @@ def main(argv=None):
                 break
     os.makedirs(out, exist_ok=True)
     os.makedirs(work, exist_ok=True)
+    req_parts = _parse_parts_arg(a.parts) if a.parts != "all" else None
     log("intrograph %s stage=%s input=%s out=%s work=%s"
         % (SKILL_VERSION, a.stage, input_dir, out, work))
 
@@ -939,16 +1112,16 @@ def main(argv=None):
 
     try:
         if a.stage in ("auto", "plan"):
-            ctx = stage_plan(case, input_dir, work, out)
+            ctx = stage_plan(case, input_dir, work, out, required_parts=req_parts)
         else:
             # rebuild the context from what plan left on disk
-            ctx = _rebuild_ctx(case, input_dir, work)
+            ctx = _rebuild_ctx(case, input_dir, work, required_parts=req_parts)
     except Exception:
         log("FATAL during plan:\n" + traceback.format_exc()[-1600:])
         res = {"case_id": case["case_id"], "status": {"state": "failed",
                "reason": "plan crashed: %s" % traceback.format_exc()[-400:], "limits": [], "gate": None},
                "skill": {"name": "intrograph", "version": SKILL_VERSION}, "log": LOG[:]}
-        _fill_contract(case, res)
+        _fill_contract(case, res, work=work)
         write_json(os.path.join(out, "result.json"), res)
         return 2
 
@@ -978,9 +1151,8 @@ def main(argv=None):
         log("done in %.1fs" % (time.time() - t0))
 
 
-def _rebuild_ctx(case, input_dir, work):
+def _rebuild_ctx(case, input_dir, work, required_parts=None):
     """Recreate the context for a later stage without redoing discovery."""
-    intake_p = os.path.join(work, "intake.json")
     lib_p = os.path.join(work, "library.json")
     ms_p = os.path.join(work, "manuscript_index.json")
     if not (os.path.isfile(lib_p) and os.path.isfile(ms_p)):
@@ -988,6 +1160,7 @@ def _rebuild_ctx(case, input_dir, work):
     library = json.loads(L.read_text(lib_p))
     library.setdefault("sources", [])
     library.setdefault("fallback", "unknown")
+    library.setdefault("log", [])
     msj = json.loads(L.read_text(ms_p))
     text = msj.pop("manuscript_text", None) or msj.pop("text_head", "")
     manuscript = msj
@@ -1018,8 +1191,12 @@ def _rebuild_ctx(case, input_dir, work):
             state = {}
     lang = state.get("lang") or manuscript.get("lang") or "zh"
     style = state.get("style") or "numeric"
+    render_style = state.get("render_style") or ""
+    effective_task = state.get("effective_task") or case.get("task") or ""
+    req_parts = required_parts or state.get("required_parts") or L.PART_ORDER
     intent = state.get("intent") or {"intents": ["draft"], "mode": "draft"}
-    return _build_ctx(case, work, manuscript, library, lang, style, intent)
+    return _build_ctx(case, work, manuscript, library, lang, style, intent,
+                      render_style=render_style, effective_task=effective_task, required_parts=req_parts)
 
 
 if __name__ == "__main__":

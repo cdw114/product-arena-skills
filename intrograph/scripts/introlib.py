@@ -26,7 +26,12 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
 
 # --------------------------------------------------------------------------- #
 # 0. small text utilities
@@ -147,11 +152,13 @@ def split_paragraphs(text: str) -> list:
                 blocks.append("\n".join(buf))
                 buf = []
             continue
-        if is_heading_line(line) and buf:
+        heading = is_heading_line(line)
+        list_item = re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line)
+        if (heading or list_item) and buf:
             blocks.append("\n".join(buf))
             buf = []
         buf.append(line)
-        if is_heading_line(line) or re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line):
+        if heading:
             blocks.append("\n".join(buf))
             buf = []
     if buf:
@@ -160,10 +167,37 @@ def split_paragraphs(text: str) -> list:
 
 
 MD_HEAD = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-NUM_HEAD = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+(\S.*)$")
+NUM_HEAD = re.compile(r"^([1-9]\d?(?:\.\d+)*)\.?\s+(\S.*)$")
+APP_HEAD = re.compile(r"^([A-E](?:\.\d+)*)\.?\s+(\S.*)$")
 CN_NUM_HEAD = re.compile(r"^([一二三四五六七八九十]+)[、.]\s*(\S.*)$")
 CN_CHAP_HEAD = re.compile(r"^第\s*([一二三四五六七八九十百零〇\d]+)\s*([章节部分])\s*(\S.*)$")
-TEX_HEAD = re.compile(r"^\\(?:sub)*section\*?\{([^}]*)\}")
+TEX_HEAD = re.compile(r"^\\((?:sub)*section|paragraph)\*?\{([^}]*)\}")
+_STANDALONE_HEAD_RE = re.compile(
+    r"^(Abstract|摘要|Keywords|Key\s*words|关键词|References|Bibliography|参考文献|"
+    r"Introduction|Background|Related\s+Work|Methods?|Methodology|Experiments?|"
+    r"Experimental\s+Setup|Results?|Discussion|Limitations?|Conclusions?|Appendix|"
+    r"Supplementary\s+Materials?|Acknowledgments?|Acknowledgements?|"
+    r"引言|绪论|研究背景|相关工作|方法|实验|结果|讨论|结论|局限性|附录)\b",
+    re.I,
+)
+_UNIT_START_RE = re.compile(
+    r"^(?:F1|BLEU|ROUGE|mAP|IoU|PSNR|SSIM|AUC|RMSE|MAE|R2|R²|"
+    r"GB|TB|MB|KB|kB|FPS|QPS|ms|µs|us|ns|min|hours?|hrs?|days?|times?|%)\b"
+)
+_APP_SUBHEAD_RE = re.compile(
+    r"^(?:Appendix|Appendices|Supplementary|Additional|Hyperparameter|Implementation|"
+    r"Experimental|Training|Ablation|Attention|Qualitative|Visualizations?|Examples?|Details?)\b"
+)
+_BLOCK_ANCHOR_RE = re.compile(r"\s*`p\d+-b\d+`(?:\s+p\d+)?\s*$")
+
+
+def _strip_md_wrapper(s: str) -> str:
+    t = _BLOCK_ANCHOR_RE.sub("", s.strip()).strip()
+    for pat in (r"^\*\*(.+?)\*\*$", r"^__(.+?)__$", r"^\*(.+?)\*$", r"^_(.+?)_$"):
+        m = re.match(pat, t)
+        if m:
+            t = m.group(1).strip()
+    return t
 
 
 def is_heading_line(line: str) -> bool:
@@ -174,18 +208,32 @@ def is_heading_line(line: str) -> bool:
         return True
     if TEX_HEAD.match(s):
         return True
-    if CN_CHAP_HEAD.match(s) and len(s) < 80:
+    s_clean = _strip_md_wrapper(s)
+    if CN_CHAP_HEAD.match(s_clean) and len(s_clean) < 80:
         return True
-    if re.match(r"^(Abstract|摘要|Keywords|关键词|References|参考文献|Introduction|Conclusion)\b",
-                s, re.I) and len(s) < 60:
+    if (_STANDALONE_HEAD_RE.match(s_clean) and len(s_clean) < 60
+            and not s_clean.endswith(("。", ".", "；", ",", "，"))
+            and re.match(r"^[A-Z\u4e00-\u9fff]", s_clean)
+            and len(s_clean.split()) <= 6
+            and "," not in s_clean):
         return True
-    if NUM_HEAD.match(s) and len(s) < 90 and not s.endswith(("。", ".", "；")):
-        # "1 Introduction" / "4.2 Ablation study" but not "1.5 times faster ..."
-        num = NUM_HEAD.match(s).group(1)
-        rest = NUM_HEAD.match(s).group(2)
-        if re.match(r"^[A-Z\u4e00-\u9fff]", rest) and len(rest.split()) <= 14:
+    nm = NUM_HEAD.match(s_clean)
+    if nm and len(s_clean) < 90 and not s_clean.endswith(("。", ".", "；", ",")):
+        # "1 Introduction" / "4.2 Ablation study" but not "0.3 F1 behind ..." or "1.5 times faster ..."
+        num_parts = [int(p) for p in nm.group(1).split(".") if p.isdigit()]
+        rest = nm.group(2)
+        if (num_parts and 1 <= num_parts[0] <= 20 and all(p <= 30 for p in num_parts)
+                and re.match(r"^[A-Z\u4e00-\u9fff]", rest)
+                and not _UNIT_START_RE.match(rest)
+                and len(rest.split()) <= 14):
             return True
-    if CN_NUM_HEAD.match(s) and len(s) < 60:
+    am = APP_HEAD.match(s_clean)
+    if am and len(s_clean) < 90 and not s_clean.endswith(("。", ".", "；", ",")):
+        rest = am.group(2)
+        if (("." in am.group(1) and re.match(r"^[A-Z]", rest) and len(rest.split()) <= 12)
+                or (_APP_SUBHEAD_RE.match(rest) and len(rest.split()) <= 10)):
+            return True
+    if CN_NUM_HEAD.match(s_clean) and len(s_clean) < 60:
         return True
     return False
 
@@ -195,24 +243,30 @@ def heading_info(line: str) -> dict:
     s = line.strip()
     m = MD_HEAD.match(s)
     if m:
-        title = m.group(2).strip()
+        title = _strip_md_wrapper(m.group(2).strip())
         nm = re.match(r"^(\d+(?:\.\d+)*)\.?\s+(.+)$", title)
         if nm:
-            return {"level": len(m.group(1)), "number": nm.group(1), "title": nm.group(2).strip()}
+            return {"level": len(m.group(1)), "number": nm.group(1), "title": _strip_md_wrapper(nm.group(2).strip())}
         return {"level": len(m.group(1)), "number": "", "title": title}
     m = TEX_HEAD.match(s)
     if m:
-        return {"level": 1, "number": "", "title": m.group(1).strip()}
-    m = CN_CHAP_HEAD.match(s)
+        cmd, title = m.group(1), m.group(2).strip()
+        lvl = 1 if cmd == "section" else (2 if cmd == "subsection" else (3 if cmd == "subsubsection" else 4))
+        return {"level": lvl, "number": "", "title": title}
+    s_clean = _strip_md_wrapper(s)
+    m = CN_CHAP_HEAD.match(s_clean)
     if m:
         return {"level": 1, "number": m.group(1) + m.group(2), "title": (m.group(3) or "").strip()}
-    m = NUM_HEAD.match(s)
+    m = NUM_HEAD.match(s_clean)
     if m and is_heading_line(s):
         return {"level": m.group(1).count(".") + 1, "number": m.group(1), "title": m.group(2).strip()}
-    m = CN_NUM_HEAD.match(s)
+    m = APP_HEAD.match(s_clean)
+    if m and is_heading_line(s):
+        return {"level": m.group(1).count(".") + 1, "number": m.group(1), "title": m.group(2).strip()}
+    m = CN_NUM_HEAD.match(s_clean)
     if m:
         return {"level": 1, "number": m.group(1), "title": m.group(2).strip()}
-    return {"level": 1, "number": "", "title": s}
+    return {"level": 1, "number": "", "title": s_clean}
 
 
 # --------------------------------------------------------------------------- #
@@ -220,18 +274,29 @@ def heading_info(line: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 _NUM_RE = re.compile(
-    r"(?<![\w.])"
-    r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"\s*"
-    r"(‰|%|个百分点|倍|ms|µs|us|ns|min|hours|hour|hrs|h|s|"
+    r"(?<![A-Za-z0-9_.])"
+    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\d|\.\d)"
+    r"(?:\s*"
+    r"(‰|\\?%|个百分点|倍|GPU[- ]hours?|ms|µs|us|ns|min|hours|hour|hrs|days|day|h|s|"
     r"K|°C|℃|nm|µm|um|mm|cm|km|m|kg|mg|µg|ug|ng|mL|ml|L|µL|mM|µM|uM|nM|pM|M|"
     r"eV|keV|MeV|GeV|kHz|MHz|GHz|Hz|kV|V|mA|W|kW|dB|"
     r"GB|TB|MB|KB|kB|FPS|fps|QPS|qps|"
     r"F1|BLEU|ROUGE|mAP|IoU|PSNR|SSIM|AUC|RMSE|MAE|R2|R²|"
-    r"kcal/mol|kJ/mol|kJ|kcal|Å|angstrom|Da|kDa)"
+    r"kcal/mol|kJ/mol|kJ|kcal|Å|angstrom|Da|kDa)(?![A-Za-z0-9]))?"
 )
 
 _YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+_DECIMAL_LOCATOR_RE = re.compile(
+    r"(?:\b(?:sections?|secs?\.?|figs?(?:ures?)?\.?|tables?|tabs?\.?|eqs?\.?|equations?)\s*"
+    r"(?:\d+(?:\.\d+)*\s*(?:,|and|&|[-–—~]|和|与|至)\s*)*|"
+    r"§\s*|第\s*(?:\d+(?:\.\d+)*\s*(?:,|和|与|至|[-–—~])\s*)*|\(\s*)$",
+    re.I,
+)
+_MODEL_VERSION_PREFIX_RE = re.compile(
+    r"(?:[A-Za-z][A-Za-z0-9]*[-_]|"
+    r"\b(?:v|version|python|gpt|llama|qwen|claude|gemini|bert|resnet|cuda|torch|tensorflow)\s*-?)$",
+    re.I,
+)
 
 
 def _to_float(s: str):
@@ -242,7 +307,7 @@ def _to_float(s: str):
 
 
 def extract_numbers(text: str) -> list:
-    """Numeric tokens that carry a unit or a decimal point.
+    """Numeric tokens that carry a unit, scientific notation, or a decimal point.
 
     Integers without a unit are deliberately not returned: "3 groups" or a list
     index is not a scientific claim we can trace, and flagging it produces noise.
@@ -252,7 +317,19 @@ def extract_numbers(text: str) -> list:
         return out
     for m in _NUM_RE.finditer(text):
         raw, unit = m.group(1), (m.group(2) or "")
-        if not unit and "." not in raw:
+        if unit == r"\%":
+            unit = "%"
+        is_sci = bool(re.search(r"[eE][+-]?\d+$", raw))
+        if not unit and "." not in raw and not is_sci:
+            continue
+        prefix = text[max(0, m.start() - 48):m.start()]
+        if not unit and (_DECIMAL_LOCATOR_RE.search(prefix) or
+                         text[m.end():].lstrip().startswith(("节", "章"))):
+            continue
+        if not unit and not is_sci and (
+            _MODEL_VERSION_PREFIX_RE.search(prefix)
+            or re.search(r"(?:arxiv[:\s]+|abs/)$", prefix, re.I)
+        ):
             continue
         val = _to_float(raw)
         if val is None:
@@ -297,12 +374,61 @@ _CITE_WIKI = re.compile(r"\[\[([A-Za-z][A-Za-z0-9_:.\-]{1,60})\]\]")
 _CITE_AY = re.compile(
     r"\(([A-Z][A-Za-zÀ-ÿ'’\-]+(?:\s+(?:et\s+al\.?|and|&|和|等)\s*(?:[A-Z][A-Za-zÀ-ÿ'’\-]+)?)?"
     r"(?:\s*,\s*[A-Z][A-Za-zÀ-ÿ'’\-]+)*"
-    r"(?:,?\s*(?:19|20)\d{2}[a-z]?(?:\s*[;，,]\s*[^()]{1,80}?(?:19|20)\d{2}[a-z]?)*)?)\)"
+    r"(?:,?\s*(?:19|20)\d{2}[a-z]?(?:\s*[;，,]\s*[^()]{0,80}?(?:19|20)\d{2}[a-z]?)*))\)"
 )
 _CITE_AY_NARRATIVE = re.compile(
-    r"\b([A-Z][A-Za-zÀ-ÿ'’\-]+(?:\s+et\s+al\.?)?)\s*[（(]\s*((?:19|20)\d{2})[a-z]?\s*[)）]"
+    r"\b([A-Z][A-Za-zÀ-ÿ'’\-]+(?:\s+(?:and|&)\s+[A-Z][A-Za-zÀ-ÿ'’\-]+|\s+et\s+al\.?)?)\s*"
+    r"[（(]\s*((?:19|20)\d{2})([a-z]?)\s*[)）]"
 )
-_CITE_CN = re.compile(r"([\u4e00-\u9fff]{2,3}?)(?:等(?:人)?)?\s*[（(]\s*((?:19|20)\d{2})[a-z]?\s*[)）]")
+_CITE_CN_PAREN = re.compile(
+    r"[（(](?=[^()（）]{0,120}[\u4e00-\u9fff]{2,4})"
+    r"([^()（）]{3,140}?(?:19|20)\d{2}[a-z]?(?:\s*[;；，,]\s*[^()（）]{0,120}?(?:19|20)\d{2}[a-z]?)*)[)）]"
+)
+_CITE_CN = re.compile(r"([\u4e00-\u9fff]{2,3}?)(?:等(?:人)?)?\s*[（(]\s*((?:19|20)\d{2})([a-z]?)\s*[)）]")
+
+
+def normalize_citation_style(raw: str) -> tuple:
+    """Return (marker_style, render_style) for a raw citation style string."""
+    s = norm_ws(str(raw or "")).lower()
+    if not s or s in ("none", "mixed", "auto", "unknown"):
+        return ("", "")
+    if any(k in s for k in ("gb/t", "gbt", "国标", "顺序编码")):
+        return ("numeric", "gbt7714")
+    if any(k in s for k in ("ieee", "vancouver", "numeric-en")):
+        return ("numeric", "ieee")
+    if any(k in s for k in ("numeric", "数字")):
+        return ("numeric", "")
+    if any(k in s for k in ("apa", "author-year", "author_year", "author year", "著者", "harvard")):
+        return ("author-year", "apa7")
+    if any(k in s for k in ("key", "latex", "bibtex", "pandoc", "citekey")):
+        return ("key", "bibtex")
+    return ("", "")
+
+
+def infer_style_from_text(text: str) -> tuple:
+    """Infer explicit citation (marker_style, render_style) from task instructions."""
+    t = text or ""
+    if re.search(r"GB/T\s*7714|gbt7714|顺序编码制", t, re.I):
+        return ("numeric", "gbt7714")
+    if re.search(r"\bIEEE\b|\bVancouver\b", t, re.I):
+        return ("numeric", "ieee")
+    if re.search(r"\bAPA\s*7?\b|著者[—\-]出版年|著者[—\-]年份|author[- ]year", t, re.I):
+        return ("author-year", "apa7")
+    if re.search(r"\\cite\{|\[@key\]|\bpandoc\b|\bcitekey\b", t, re.I):
+        return ("key", "bibtex")
+    if re.search(r"数字制|numeric\s+citation|\[1\]", t, re.I):
+        return ("numeric", "")
+    return ("", "")
+
+
+def infer_lang_from_task(text: str) -> str:
+    """Infer explicit target language from task instructions if stated."""
+    t = text or ""
+    if re.search(r"\bin\s+English\b|\bEnglish,\s*numeric|英文论文|英文，|用英文", t, re.I):
+        return "en"
+    if re.search(r"\bin\s+Chinese\b|中文期刊|中文论文|中文，|用中文", t, re.I):
+        return "zh"
+    return ""
 
 
 def expand_num_spec(spec: str) -> list:
@@ -325,9 +451,7 @@ def expand_num_spec(spec: str) -> list:
 def parse_citations(text: str) -> list:
     """All citation markers in `text`, in reading order.
 
-    Each marker: {raw, kind, keys[], nums[], surnames[], year, start, end}
-    Kinds are not exclusive in principle, but a marker is tagged with the form
-    that matched it.
+    Each marker: {raw, kind, keys[], nums[], surnames[], year, year_suffix, start, end}
     """
     out = []
     taken = []
@@ -343,7 +467,7 @@ def parse_citations(text: str) -> list:
             return
         taken.append((m.start(), m.end()))
         rec = {"raw": m.group(0), "kind": kind, "keys": [], "nums": [],
-               "surnames": [], "year": None, "start": m.start(), "end": m.end()}
+               "surnames": [], "year": None, "year_suffix": "", "start": m.start(), "end": m.end()}
         rec.update(kw)
         out.append(rec)
 
@@ -363,26 +487,54 @@ def parse_citations(text: str) -> list:
             continue
         subs = []
         for part in re.split(r"[;；]", inner):
-            years = re.findall(r"(?:19|20)\d{2}", part)
+            years = re.findall(r"((?:19|20)\d{2})([a-z]?)", part)
             if not years:
                 continue
             surnames = [s for s in re.findall(r"[A-Z][A-Za-zÀ-ÿ'’\-]{1,}", part)
                         if s.lower() not in ("et", "al", "and")]
             if surnames:
-                subs.append((surnames, years[0]))
+                for y, sfx in years:
+                    subs.append((surnames, y, sfx))
         if not subs:
             continue
-        # one parenthetical can carry several citations: "(Smith et al., 2020; Lee, 2024)"
-        # must yield two records with their own years, not one record with the first year
         taken.append((m.start(), m.end()))
-        for surnames, year in subs:
+        for surnames, year, sfx in subs:
             out.append({"raw": m.group(0), "kind": CITE_KIND_AUTHOR_YEAR, "keys": [], "nums": [],
-                        "surnames": surnames, "year": year,
+                        "surnames": surnames, "year": year, "year_suffix": sfx,
+                        "start": m.start(), "end": m.end()})
+    for m in _CITE_CN_PAREN.finditer(text):
+        inner = m.group(1)
+        if not free(m.start(), m.end()):
+            continue
+        subs = []
+        for part in re.split(r"[;；]", inner):
+            years = re.findall(r"((?:19|20)\d{2})([a-z]?)", part)
+            if not years:
+                continue
+            head = re.split(r"(?:19|20)\d{2}", part, maxsplit=1)[0]
+            head = re.sub(r"等(?:人)?", "", head)
+            surnames = [s for s in re.split(r"[、,，\s和与&]+", head)
+                        if re.fullmatch(r"[\u4e00-\u9fff]{2,4}", s)]
+            if not surnames:
+                surnames = [s for s in re.findall(r"[A-Z][A-Za-zÀ-ÿ'’\-]{1,}", head)
+                            if s.lower() not in ("et", "al", "and")]
+            if surnames:
+                for y, sfx in years:
+                    subs.append((surnames, y, sfx))
+        if not subs:
+            continue
+        taken.append((m.start(), m.end()))
+        for surnames, year, sfx in subs:
+            out.append({"raw": m.group(0), "kind": CITE_KIND_AUTHOR_YEAR, "keys": [], "nums": [],
+                        "surnames": surnames, "year": year, "year_suffix": sfx,
                         "start": m.start(), "end": m.end()})
     for m in _CITE_AY_NARRATIVE.finditer(text):
-        add(m, CITE_KIND_AUTHOR_YEAR, surnames=[m.group(1).split()[0]], year=m.group(2))
+        surnames = [s for s in re.findall(r"[A-Z][A-Za-zÀ-ÿ'’\-]+", m.group(1))
+                    if s.lower() not in ("et", "al", "and")]
+        if surnames:
+            add(m, CITE_KIND_AUTHOR_YEAR, surnames=surnames, year=m.group(2), year_suffix=m.group(3) or "")
     for m in _CITE_CN.finditer(text):
-        add(m, CITE_KIND_AUTHOR_YEAR, surnames=[m.group(1)], year=m.group(2))
+        add(m, CITE_KIND_AUTHOR_YEAR, surnames=[m.group(1)], year=m.group(2), year_suffix=m.group(3) or "")
 
     out.sort(key=lambda r: r["start"])
     return out
@@ -453,34 +605,40 @@ def split_authors(raw) -> list:
             else:
                 items.append(norm_ws(str(x)))
         return [x for x in items if x]
-    s = str(raw)
-    s = s.replace("\n", " ")
-    if re.search(r"\s+and\s+|;\s*", s) and "," in s and len(s.split(",")) > 3:
-        pass
-    parts = re.split(r"\s+and\s+|;\s*|、|\band\b(?=\s+[A-Z\u4e00-\u9fff])", s)
-    parts = [norm_ws(p.strip(" ,.")) for p in parts]
-    parts = [p for p in parts if p]
-    if len(parts) <= 1 and "," in s:
-        segs = [norm_ws(x) for x in s.split(",") if norm_ws(x)]
+    s = str(raw).replace("\n", " ")
+    s = re.sub(r"\s*,\s*&\s*", " and ", s)
+    raw_parts = re.split(r"\s+(?:and|&)\s+|;\s*|、", s)
+    parts = []
+    for raw_p in raw_parts:
+        p = norm_ws(raw_p.strip(" ,."))
+        if not p:
+            continue
+        if "," not in p:
+            parts.append(p)
+            continue
+        segs = [norm_ws(x) for x in p.split(",") if norm_ws(x)]
         if len(segs) == 2:
-            # "Lee, Kai" / "Kipf, Thomas N" is ONE author in BibTeX's
-            # `author = {Surname, Given}` form. "Kipf T N, Welling M" is two authors in
-            # GB/T's `Surname Initials` form: the tell is a trailing initial on the left
-            # segment, or initials-only on the right.
+            # "Lee, Kai" / "Kipf, Thomas N" -> ONE author (Surname, Given).
+            # "Dzmitry Bahdanau, Kyunghyun Cho" or "Kipf T N, Welling M" -> TWO authors.
             left_ends_initial = bool(re.search(r"\s[A-Z]\.?$", segs[0]))
-            right_starts_plain = bool(re.match(r"^[A-Z][a-zà-ÿ'’\-]+(\s|$)", segs[1]))
             right_is_initials = bool(re.match(r"^[A-Z]\.?(\s*[A-Z]\.?)*$", segs[1]))
-            if right_starts_plain and not right_is_initials and not left_ends_initial:
-                return [segs[0] + ", " + segs[1]]
-        pairs, i = [], 0
+            left_words = segs[0].split()
+            right_words = segs[1].split()
+            left_is_single_or_particle = (
+                len(left_words) == 1
+                or (len(left_words) <= 3 and all(w.lower() in ("van", "von", "de", "del", "der", "den", "la", "le", "di", "da") for w in left_words[:-1]))
+            )
+            if not left_ends_initial and (right_is_initials or left_is_single_or_particle) and len(right_words) <= 3:
+                parts.append(segs[0] + ", " + segs[1])
+                continue
+        i = 0
         while i < len(segs):
             if i + 1 < len(segs) and re.match(r"^[A-Z]\.?(\s*[A-Z]\.?)*$", segs[i + 1]):
-                pairs.append(segs[i] + ", " + segs[i + 1])
+                parts.append(segs[i] + ", " + segs[i + 1])
                 i += 2
             else:
-                pairs.append(segs[i])
+                parts.append(segs[i])
                 i += 1
-        parts = pairs
     return parts or [norm_ws(s)]
 
 
@@ -538,6 +696,147 @@ MANU_HINTS = ("introduction", "related work", "related-work", "background",
 LIB_HINTS = ("bib", "reference", "bibliograph", "citation", "文献", "参考文献", "library", "refs")
 
 
+def extract_docx_text(path: str) -> str:
+    """Extract paragraphs and Markdown tables from a .docx file using stdlib only."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            if "word/document.xml" not in zf.namelist():
+                return ""
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return ""
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    body = root.find("w:body", ns)
+    if body is None:
+        return ""
+
+    def para_text(p_el) -> str:
+        texts = [t.text for t in p_el.findall(".//w:t", ns) if t.text]
+        return norm_ws("".join(texts))
+
+    blocks = []
+    for child in list(body):
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            txt = para_text(child)
+            if not txt:
+                continue
+            pstyle = child.find("./w:pPr/w:pStyle", ns)
+            sval = (pstyle.attrib.get(f"{{{ns['w']}}}val") or "") if pstyle is not None else ""
+            hm = re.match(r"^(?:Heading|标题)\s*(\d+)$", sval, re.I)
+            if hm and not txt.startswith("#"):
+                lvl = max(1, min(6, int(hm.group(1))))
+                txt = "#" * lvl + " " + txt
+            blocks.append(txt)
+        elif tag == "tbl":
+            rows = []
+            for tr in child.findall("./w:tr", ns):
+                cells = []
+                for tc in tr.findall("./w:tc", ns):
+                    ctext = " ".join(para_text(p) for p in tc.findall(".//w:p", ns) if para_text(p))
+                    cells.append(ctext.replace("|", "/"))
+                if any(cells):
+                    rows.append(cells)
+            if rows:
+                ncols = max(len(r) for r in rows)
+                norm_rows = [r + [""] * (ncols - len(r)) for r in rows]
+                tlines = ["| " + " | ".join(norm_rows[0]) + " |",
+                          "| " + " | ".join("---" for _ in range(ncols)) + " |"]
+                for r in norm_rows[1:]:
+                    tlines.append("| " + " | ".join(r) + " |")
+                blocks.append("\n".join(tlines))
+    return "\n\n".join(blocks)
+
+
+_KEEP_HYPHEN_RIGHT = re.compile(
+    r"^(?:to|of|in|by|for|on|at|and|or|the|a|based|free|wise|level|scale|like|style|aware|driven|rich|poor|only|shot|step|head|layer|state|end|out|up|off)\b|^[a-z]+-"
+)
+
+
+def dehyphenate_pdf_text(text: str) -> str:
+    """Repair PDF line-wrap hyphens while keeping genuine hyphenated compounds intact."""
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def _join(m):
+        left, right = m.group(1), m.group(2)
+        if left[0].isupper() or _KEEP_HYPHEN_RIGHT.match(right):
+            return left + "-" + right
+        return left + right
+
+    return re.sub(r"([A-Za-z]{2,})-\n([a-z][A-Za-z-]*)", _join, text)
+
+
+def extract_pdf_text(path: str) -> tuple:
+    """Best-effort PDF text extraction via pypdf, PyPDF2, PyMuPDF, pdfplumber, pypdfium2, or pdftotext."""
+    try:
+        import pypdf  # type: ignore
+        reader = pypdf.PdfReader(path)
+        pages = [p.extract_text() or "" for p in reader.pages]
+        txt = "\n\n".join(p.strip() for p in pages if p.strip())
+        if txt.strip():
+            return dehyphenate_pdf_text(txt), "extracted from pdf via pypdf"
+    except Exception:
+        pass
+    try:
+        import PyPDF2  # type: ignore
+        reader = PyPDF2.PdfReader(path)
+        pages = [p.extract_text() or "" for p in reader.pages]
+        txt = "\n\n".join(p.strip() for p in pages if p.strip())
+        if txt.strip():
+            return dehyphenate_pdf_text(txt), "extracted from pdf via PyPDF2"
+    except Exception:
+        pass
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(path)
+        pages = [p.get_text() or "" for p in doc]
+        txt = "\n\n".join(p.strip() for p in pages if p.strip())
+        if txt.strip():
+            return dehyphenate_pdf_text(txt), "extracted from pdf via pymupdf"
+    except Exception:
+        pass
+    try:
+        import pdfplumber  # type: ignore
+        with pdfplumber.open(path) as pdf:
+            pages = [p.extract_text() or "" for p in pdf.pages]
+        txt = "\n\n".join(p.strip() for p in pages if p.strip())
+        if txt.strip():
+            return dehyphenate_pdf_text(txt), "extracted from pdf via pdfplumber"
+    except Exception:
+        pass
+    try:
+        import pypdfium2  # type: ignore
+        pdf = pypdfium2.PdfDocument(path)
+        pages = [page.get_textpage().get_text_range() or "" for page in pdf]
+        txt = "\n\n".join(p.strip() for p in pages if p.strip())
+        if txt.strip():
+            return dehyphenate_pdf_text(txt), "extracted from pdf via pypdfium2"
+    except Exception:
+        pass
+    pdftotext = shutil.which("pdftotext")
+    if pdftotext:
+        try:
+            cp = subprocess.run([pdftotext, "-layout", path, "-"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+            if cp.returncode == 0 and cp.stdout.strip():
+                return dehyphenate_pdf_text(cp.stdout), "extracted from pdf via pdftotext"
+        except Exception:
+            pass
+    return "", "binary material: no local text extractor available"
+
+
+_YAML_FM_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.S)
+_MD_REF_LINE_RE = re.compile(r"^\s*(?:[\[［]\d{1,3}[\]］][.、)]?|\d{1,3}[.、)])\s+[A-Z\u00c0-\u024f\u4e00-\u9fff\"“].*(?:19|20)\d{2}")
+_MANU_HEAD_RE = re.compile(
+    r"\b(?:abstract|introduction|background|related\s+work|methods?|methodology|experiments?|results?|discussion|conclusions?)\b|"
+    r"摘要|引言|绪论|相关工作|方法|实验|结果|讨论|结论",
+    re.I,
+)
+
+
 def classify_text(text: str, path: str) -> str:
     """'library' | 'manuscript' | 'notes' | 'unknown'.
 
@@ -546,11 +845,16 @@ def classify_text(text: str, path: str) -> str:
     """
     name = os.path.basename(path).lower()
     ext = os.path.splitext(name)[1]
-    head = (text or "")[:4000]
+    raw_text = text or ""
+    fm = _YAML_FM_RE.match(raw_text)
+    if fm and re.search(r"^\s*doc_type\s*:\s*(?:references|bibliography|bib|library)\b", fm.group(1), re.M | re.I):
+        return "library"
+    body_text = raw_text[fm.end():] if fm else raw_text
+    head = body_text[:4000]
 
     if ext in LIB_EXT:
         return "library"
-    n_bib = len(re.findall(r"@\w+\s*\{", head))
+    n_bib = len(re.findall(r"@\w+\s*[{(]", head))
     if n_bib >= 2:
         return "library"
     if len(re.findall(r"^TY\s{2}-", head, re.M)) >= 1:
@@ -559,8 +863,22 @@ def classify_text(text: str, path: str) -> str:
             len(re.findall(r"(?:^|\n)\s*(?:doi|DOI)\s*[:=]", head)) >= 2:
         return "library"
 
-    # JSON shaped like a reference list
+    # JSON / JSONL shaped like a reference list
     st = head.strip()
+    if ext == ".jsonl" or (st.startswith("{") and "\n{" in head):
+        recs = []
+        for ln in (text or "").splitlines()[:20]:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                o = json.loads(ln)
+                if isinstance(o, dict):
+                    recs.append(o)
+            except Exception:
+                break
+        if recs and _looks_like_refs(recs):
+            return "library"
     if st[:1] in "[{":
         try:
             obj = json.loads(text)
@@ -578,8 +896,18 @@ def classify_text(text: str, path: str) -> str:
         except Exception:
             pass
 
+    non_empty = [ln.strip() for ln in body_text[:12000].splitlines() if ln.strip()]
+    ref_lines = [ln for ln in non_empty if _MD_REF_LINE_RE.match(ln)]
+    head_lines = [ln for ln in head.splitlines() if is_heading_line(ln)]
+    has_manu_head = any(_MANU_HEAD_RE.search(_strip_md_wrapper(re.sub(r"^#+\s*", "", ln)))
+                        and not REF_HEAD_RE.match(_strip_md_wrapper(ln))
+                        for ln in head_lines)
+    if len(ref_lines) >= 3 and not has_manu_head:
+        if any(h in name for h in LIB_HINTS) or len(ref_lines) >= max(3, int(len(non_empty) * 0.25)):
+            return "library"
+
     words = len(re.findall(r"\S+", head))
-    heads = len([ln for ln in head.splitlines() if is_heading_line(ln)])
+    heads = len(head_lines)
     if words > 120 and (heads >= 2 or re.search(r"\bthe\b|\bof\b|\band\b|\u7684", head)):
         if any(h in name for h in LIB_HINTS) and heads == 0 and words < 400:
             return "library"
@@ -602,9 +930,24 @@ def discover_materials(input_dir: str, exclude=()) -> list:
         ext = os.path.splitext(p)[1].lower()
         name = os.path.basename(p)
         if ext in BIN_EXT:
-            out.append({"path": p, "name": name, "ext": ext, "kind": "binary",
-                        "size": os.path.getsize(p) if os.path.exists(p) else 0,
-                        "text": "", "note": "binary material: text must be extracted elsewhere"})
+            text, note = ("", "")
+            if ext == ".docx":
+                text = extract_docx_text(p)
+                note = "extracted from docx" if text.strip() else "binary docx: empty or unreadable"
+            elif ext == ".pdf":
+                text, note = extract_pdf_text(p)
+            else:
+                note = "binary material: text must be extracted elsewhere"
+            if text.strip():
+                kind = classify_text(text, p)
+                if name.lower() in SKIP_NAMES and kind == "manuscript":
+                    kind = "notes"
+                out.append({"path": p, "name": name, "ext": ext, "kind": kind,
+                            "size": len(text.encode("utf-8")), "text": text, "note": note})
+            else:
+                out.append({"path": p, "name": name, "ext": ext, "kind": "binary",
+                            "size": os.path.getsize(p) if os.path.exists(p) else 0,
+                            "text": "", "note": note})
             continue
         if ext not in TEXT_EXT:
             continue
@@ -677,36 +1020,43 @@ def _norm_type(raw) -> str:
 
 
 def _bib_entries(text: str) -> list:
-    """Brace-balanced BibTeX parser."""
+    """Brace/paren-balanced BibTeX parser."""
     out = []
     i, n = 0, len(text)
     while True:
         at = text.find("@", i)
         if at < 0:
             break
-        m = re.match(r"@(\w+)\s*[{(]\s*([^,\s]*)\s*,", text[at:])
+        m = re.match(r"@(\w+)\s*([{(])", text[at:])
         if not m:
             i = at + 1
             continue
-        etype, key = m.group(1).lower(), m.group(2)
+        etype, open_ch = m.group(1).lower(), m.group(2)
+        close_ch = ")" if open_ch == "(" else "}"
         j = at + m.end()
         depth, k = 1, j
         while k < n and depth > 0:
             c = text[k]
-            if c == "{":
+            if c == open_ch:
                 depth += 1
-            elif c == "}":
+            elif c == close_ch:
                 depth -= 1
-            elif c == "(" and depth == 1 and etype == "comment":
-                pass
             k += 1
-        body = text[j:k - 1] if depth == 0 else text[j:]
+        raw_entry = text[j:k - 1] if depth == 0 else text[j:]
+        if etype in ("string", "preamble", "comment"):
+            i = max(k, at + 1)
+            continue
+        km = re.match(r"\s*([^,\s]+)\s*,", raw_entry)
+        if not km:
+            i = max(k, at + 1)
+            continue
+        key = km.group(1)
+        body = raw_entry[km.end():]
         fields = {}
         pos = 0
         while pos < len(body):
             fm = re.match(r"\s*([A-Za-z_\-]+)\s*=\s*", body[pos:])
             if not fm:
-                # skip to next comma at depth 0
                 cm = re.search(r"[,\n]", body[pos:])
                 if not cm:
                     break
@@ -727,12 +1077,15 @@ def _bib_entries(text: str) -> list:
                 val = body[p + 1:q]
                 pos = q + 1
             elif p < len(body) and body[p] == '"':
-                q = body.find('"', p + 1)
-                q = q if q > p else len(body)
-                val = body[p + 1:q]
+                q = p + 1
+                while q < len(body):
+                    if body[q] == '"' and body[q - 1] != "\\":
+                        break
+                    q += 1
+                val = body[p + 1:q].replace('\\"', '"')
                 pos = q + 1
             else:
-                mm = re.match(r"([^,}\n]+)", body[p:])
+                mm = re.match(r"([^,}\)\n]+)", body[p:])
                 val = mm.group(1) if mm else ""
                 pos = p + (mm.end() if mm else 0)
             fields[name] = norm_ws(re.sub(r"[{}]", "", val))
@@ -797,13 +1150,17 @@ def _as_list(v) -> list:
 
 def _ris_entries(text: str) -> list:
     out, cur = [], {}
+    repeat_tags = {"AU", "A1", "A2", "KW"}
     for line in text.splitlines():
         m = re.match(r"^([A-Z][A-Z0-9])\s{2}-\s?(.*)$", line)
         if not m:
             if line.strip() and cur:
                 last = cur.get("_last")
                 if last:
-                    cur[last] = (cur[last] + " " + line.strip()).strip()
+                    if last in repeat_tags and isinstance(cur.get(last), list) and cur[last]:
+                        cur[last][-1] = (cur[last][-1] + " " + line.strip()).strip()
+                    elif isinstance(cur.get(last), str):
+                        cur[last] = (cur[last] + " " + line.strip()).strip()
             continue
         tag, val = m.group(1), norm_ws(m.group(2))
         if tag == "TY":
@@ -813,6 +1170,10 @@ def _ris_entries(text: str) -> list:
             if cur:
                 out.append(cur)
             cur = {}
+        elif tag in repeat_tags:
+            if val:
+                cur.setdefault(tag, []).append(val)
+            cur["_last"] = tag
         else:
             cur[tag] = (cur.get(tag, "") + " " + val).strip() if tag in cur else val
             cur["_last"] = tag
@@ -820,9 +1181,18 @@ def _ris_entries(text: str) -> list:
         out.append(cur)
     res = []
     for r in out:
+        authors = []
+        for k in ("AU", "A1", "A2"):
+            v = r.get(k)
+            if isinstance(v, list):
+                for a in v:
+                    if a not in authors:
+                        authors.append(a)
+            elif isinstance(v, str) and v and v not in authors:
+                authors.append(v)
         fields = {
             "title": r.get("TI") or r.get("T1") or r.get("CT"),
-            "authors": [r[k] for k in sorted(r) if k in ("AU", "A1", "A2") and isinstance(r[k], str)] or None,
+            "authors": authors or None,
             "year": r.get("PY") or r.get("Y1") or r.get("DA"),
             "venue": r.get("JO") or r.get("JF") or r.get("T2") or r.get("BT"),
             "doi": r.get("DO"),
@@ -920,7 +1290,7 @@ def parse_library_file(path: str, text: str) -> tuple:
     """Return (entries, format_name). Never raises."""
     ext = os.path.splitext(path)[1].lower()
     name = os.path.basename(path)
-    if ext in (".bib",) or re.search(r"@\w+\s*\{", text[:4000]):
+    if ext in (".bib",) or re.search(r"@\w+\s*[{(]", text[:4000]):
         e = _bib_entries(text)
         if e:
             return e, "bibtex"
@@ -929,6 +1299,23 @@ def parse_library_file(path: str, text: str) -> tuple:
         if e:
             return e, "ris"
     st = text.strip()
+    if ext == ".jsonl" or (st.startswith("{") and "\n{" in st[:4000]):
+        e = []
+        for ln in text.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except Exception:
+                continue
+            if not isinstance(r, dict):
+                continue
+            ent = _from_fields(r, key=str(_pick(r, "key") or ""), etype=str(_pick(r, "type") or ""))
+            if ent.get("title") or ent.get("authors"):
+                e.append(ent)
+        if e:
+            return e, "jsonl"
     if st[:1] in "[{":
         try:
             obj = json.loads(text)
@@ -962,6 +1349,26 @@ def parse_library_file(path: str, text: str) -> tuple:
     e = _field_lines_entries(text)
     if len(e) >= 1 and any(x.get("title") for x in e):
         return e, "field-lines"
+    fm = _YAML_FM_RE.match(text or "")
+    body = text[fm.end():] if fm else (text or "")
+    ref_lines = []
+    for ln in body.splitlines():
+        s_ln = ln.strip()
+        if not s_ln:
+            continue
+        if MD_HEAD.match(s_ln):
+            if REF_HEAD_RE.match(_strip_md_wrapper(s_ln)):
+                continue
+            if ref_lines:
+                break
+            continue
+        ref_lines.append(s_ln)
+    e = parse_reflist(ref_lines)
+    if e:
+        for ent in e:
+            ent["index"] = ent.get("reflist_number")
+            ent.pop("source", None)
+        return e, "text-reflist"
     return [], "unparsed:" + name
 
 
@@ -1033,10 +1440,12 @@ def _ratio(a: str, b: str) -> float:
         return 0.0
     if a == b:
         return 1.0
-    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
-    hit = sum(1 for i in range(len(short) - 1) if short[i:i + 2] in long_)
-    denom = max(1, len(short) - 1)
-    return min(1.0, hit / denom)
+    if len(a) < 2 or len(b) < 2:
+        return 0.0
+    ba = Counter(a[i:i + 2] for i in range(len(a) - 1))
+    bb = Counter(b[i:i + 2] for i in range(len(b) - 1))
+    hit = sum((ba & bb).values())
+    return min(1.0, (2.0 * hit) / (len(a) + len(b) - 2))
 
 
 def build_library(materials: list) -> dict:
@@ -1073,7 +1482,7 @@ def build_library(materials: list) -> dict:
 
 def library_index(lib: dict) -> dict:
     """Lookup tables for citation resolution."""
-    idx = {"by_key": {}, "by_doi": {}, "by_num": {}, "by_ay": {}, "by_title": {}}
+    idx = {"by_key": {}, "by_doi": {}, "by_num": {}, "by_ay": {}, "by_first_ay": {}, "by_any_ay": {}, "by_title": {}}
     for i, e in enumerate(lib.get("entries") or []):
         k = norm_ws(str(e.get("key") or "")).lower()
         if k:
@@ -1086,8 +1495,13 @@ def library_index(lib: dict) -> dict:
         ay = "%s|%s" % (surname_of((e.get("authors") or [""])[0]).lower(), e.get("year"))
         if ay != "|None":
             idx["by_ay"].setdefault(ay, e)
+            idx["by_first_ay"].setdefault(ay, []).append(e)
             for a in (e.get("authors") or [])[:6]:
-                idx["by_ay"].setdefault("%s|%s" % (surname_of(a).lower(), e.get("year")), e)
+                any_ay = "%s|%s" % (surname_of(a).lower(), e.get("year"))
+                idx["by_ay"].setdefault(any_ay, e)
+                cands = idx["by_any_ay"].setdefault(any_ay, [])
+                if e not in cands:
+                    cands.append(e)
         # positional number, 1-based, for numeric citation styles
         idx["by_num"][i + 1] = e
         if e.get("index"):
@@ -1114,10 +1528,15 @@ def resolve_citation(c: dict, idx: dict, reflist: list = None) -> dict:
                 out["unresolved"].append(k)
     elif c["kind"] == CITE_KIND_NUMERIC:
         n_ref = len(reflist or [])
+        by_refnum = {r.get("reflist_number"): r for r in (reflist or [])
+                     if isinstance(r, dict) and r.get("reflist_number") is not None}
         for num in c["nums"]:
             e = None
             method = ""
-            if reflist and 1 <= num <= n_ref:
+            if num in by_refnum:
+                e = by_refnum[num]
+                method = "manuscript_reflist"
+            elif reflist and 1 <= num <= n_ref:
                 e = reflist[num - 1]
                 method = "manuscript_reflist"
             elif num in idx["by_num"]:
@@ -1127,29 +1546,51 @@ def resolve_citation(c: dict, idx: dict, reflist: list = None) -> dict:
             if rid:
                 out["ref_ids"].append(rid)
                 out["method"] = out["method"] or method
-            elif e is not None:
-                out["unresolved"].append("[%d]" % num)
             else:
                 out["unresolved"].append("[%d]" % num)
     else:
-        for sn in c["surnames"]:
-            cand = idx["by_ay"].get("%s|%s" % (sn.lower(), c["year"]))
-            if not cand:
-                cand = idx["by_ay"].get("%s|%s" % (surname_of(sn).lower(), c["year"]))
-            if cand:
-                out["ref_ids"].append(cand["ref_id"])
+        surnames = [sn for sn in (c.get("surnames") or []) if sn]
+        if not surnames:
+            return out
+        y = str(c.get("year") or "")
+        sfx = (c.get("year_suffix") or "").lower()
+        first_sn = surname_of(surnames[0]).lower()
+        cands = list((idx.get("by_first_ay") or {}).get("%s|%s" % (first_sn, y), []))
+        if not cands:
+            cands = list((idx.get("by_any_ay") or {}).get("%s|%s" % (first_sn, y), []))
+        if len(surnames) > 1 and len(cands) > 1:
+            want_sns = {surname_of(sn).lower() for sn in surnames if surname_of(sn)}
+            narrowed = [
+                e for e in cands
+                if want_sns.issubset({surname_of(a).lower() for a in (e.get("authors") or [])})
+            ]
+            if narrowed:
+                cands = narrowed
+        if len(cands) == 1:
+            out["ref_ids"].append(cands[0]["ref_id"])
+            out["method"] = out["method"] or "author-year"
+        elif len(cands) > 1:
+            resolved_multi = None
+            if sfx:
+                key_hits = [
+                    e for e in cands
+                    if re.search(rf"{re.escape(y)}{re.escape(sfx)}\b", (e.get("key") or "").lower())
+                    or (e.get("key") or "").lower().endswith(sfx)
+                ]
+                if len(key_hits) == 1:
+                    resolved_multi = key_hits[0]
+                else:
+                    ordered = sorted(cands, key=lambda e: ((e.get("title") or "").lower(), e.get("ref_id") or ""))
+                    pos_i = ord(sfx) - ord("a")
+                    if 0 <= pos_i < len(ordered):
+                        resolved_multi = ordered[pos_i]
+            if resolved_multi is not None:
+                out["ref_ids"].append(resolved_multi["ref_id"])
                 out["method"] = out["method"] or "author-year"
             else:
-                key = "%s %s" % (sn, c["year"])
-                hit = [e for e in (idx["by_ay"].values()) if str(e.get("year")) == str(c["year"])
-                       and surname_of((e.get("authors") or [""])[0]).lower() == surname_of(sn).lower()]
-                if len(hit) == 1:
-                    out["ref_ids"].append(hit[0]["ref_id"])
-                    out["method"] = out["method"] or "author-year"
-                elif len(hit) > 1:
-                    out["ambiguous"].append(key)
-                else:
-                    out["unresolved"].append(key)
+                out["ambiguous"].append("%s %s%s" % (surnames[0], y, sfx))
+        else:
+            out["unresolved"].append("%s %s%s" % (surnames[0], y, sfx))
     out["ref_ids"] = list(dict.fromkeys(out["ref_ids"]))
     return out
 
@@ -1158,20 +1599,85 @@ def resolve_citation(c: dict, idx: dict, reflist: list = None) -> dict:
 # 6. manuscript index
 # --------------------------------------------------------------------------- #
 
-FIG_RE = re.compile(r"(?:Fig(?:ure)?s?\.?|图)\s*([0-9]{1,3})(?:\s*[（(]?([a-z])[)）]?)?")
-TAB_RE = re.compile(r"(?:Tab(?:le)?s?\.?|表)\s*([0-9]{1,3})(?:\s*[（(]?([a-z])[)）]?)?")
+FIG_RE = re.compile(r"(?:Fig(?:ure)?s?\.?|图)\s*([SA-F]?\d{1,3})(?:\s*[（(]?([a-z])[)）]?)?")
+TAB_RE = re.compile(r"(?:Tab(?:le)?s?\.?|表)\s*([SA-F]?\d{1,3})(?:\s*[（(]?([a-z])[)）]?)?")
 EQN_RE = re.compile(r"\((\d{1,3}[a-z]?)\)\s*$")
-CAPTION_RE = re.compile(r"^\s*(?:Fig(?:ure)?s?\.?|图|Tab(?:le)?s?\.?|表)\s*([0-9]{1,3})")
-REF_HEAD_RE = re.compile(r"^\s*(?:#+\s*)?(?:References|Reference|Bibliography|参考文献|引用文献|文献列表)\s*$", re.I)
-ABS_HEAD_RE = re.compile(r"^\s*(?:#+\s*)?(?:Abstract|摘要)\s*[:：]?\s*(.*)$", re.I)
-KW_RE = re.compile(r"^\s*(?:#+\s*)?(?:Key\s*words?|Keywords?|关键词)\s*[:：]?\s*(.*)$", re.I)
+CAPTION_RE = re.compile(r"^\s*(?:#+\s*|[*_]+)*(?:Fig(?:ure)?s?\.?|图|Tab(?:le)?s?\.?|表)\s*([SA-F]?\d{1,3})")
+REF_HEAD_RE = re.compile(
+    r"^\s*(?:(?:#+\s*[*_]*|[*_]*)(?:\d+(?:\.\d+)*\.?\s+|[一二三四五六七八九十]+[、.]\s*)?"
+    r"(?:References|Reference|Bibliography|参考文献|引用文献|文献列表)(?:\s*[（(][^()（）]{1,40}[)）])?[*_]*|"
+    r"\\section\*?\s*\{(?:References|Reference|Bibliography|参考文献|引用文献)\}|"
+    r"\\begin\{thebibliography\}.*)\s*$",
+    re.I,
+)
+_APP_EXIT_REF_RE = re.compile(
+    r"^(?:[A-E](?:\.\d+)*\.?\s+)?(?:Appendix|Appendices|Supplementary\s+Materials?|Acknowledgments?|Acknowledgements?|附录)\b"
+)
+_ABS_STOP_RE = re.compile(
+    r"^(?:[∗†‡§]\s*[A-Za-z]|\*\s*Equal\b|arXiv:\d{4}\.\d+|Preprint\.|"
+    r"\d+(?:st|nd|rd|th)\s+Conference\s+on\b|Proceedings\s+of\b|Published\s+as\s+a\s+conference\b)",
+    re.I,
+)
+_GENERIC_TITLE_RE = re.compile(
+    r"^(?:abstract|introduction|background|related\s+work|references|bibliography|contents|table\s+of\s+contents|"
+    r"摘要|引言|绪论|相关工作|参考文献|目录)$",
+    re.I,
+)
+ABS_HEAD_RE = re.compile(
+    r"^\s*(?:(?:#+\s+|[*_]{1,2})(?:Abstract|摘要)[*_]{0,2}\s*[:：.]?[*_]{0,2}|(?:Abstract|摘要)\s*[:：.]?)\s*(.*)$",
+    re.I,
+)
+KW_RE = re.compile(r"^\s*(?:#+\s*|[*_]{1,2})?(?:Key\s*words?|Keywords?|关键词)[*_]{0,2}\s*[:：.]?\s*(.*)$", re.I)
 CN_REF_ITEM = re.compile(r"^\s*[\[［]?(\d{1,3})[\]］]?[.、)]?\s+(.*)$")
+
+
+def _norm_locator_id(raw: str):
+    s = str(raw or "").strip()
+    return int(s) if s.isdigit() else s.upper()
+
+
+def _locator_sort_key(item):
+    k = item[0]
+    return (0, k, "") if isinstance(k, int) else (1, 0, str(k))
+
+
+def _merge_split_headings(lines: list) -> list:
+    """Rejoin PDF-split section headings such as '3\\nModel Architecture' or 'A\\nAppendix'."""
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        cur = lines[i].rstrip()
+        s_cur = _BLOCK_ANCHOR_RE.sub("", cur.strip()).strip()
+        if i + 1 < n and s_cur:
+            nxt = lines[i + 1].rstrip()
+            s_nxt = _BLOCK_ANCHOR_RE.sub("", nxt.strip()).strip()
+            is_num_prefix = bool(re.fullmatch(r"[1-9]\d?(?:\.\d+)*\.?", s_cur))
+            is_app_prefix = bool(re.fullmatch(r"[A-E](?:\.\d+)*\.?", s_cur))
+            if s_nxt and (is_num_prefix or is_app_prefix):
+                cand = "%s %s" % (s_cur, s_nxt)
+                valid_num = False
+                if is_num_prefix:
+                    parts = [int(p) for p in s_cur.rstrip(".").split(".") if p.isdigit()]
+                    valid_num = bool(parts and 1 <= parts[0] <= 15 and all(p <= 25 for p in parts))
+                valid_app = is_app_prefix and (
+                    "." in s_cur or bool(re.match(r"^(?:Appendix|Appendices|Supplementary)\b", s_nxt))
+                )
+                if ((valid_num or valid_app)
+                        and not CAPTION_RE.match(s_nxt)
+                        and not re.search(r"[=%|<>]|^\d|\((?:base|big|small|large)\)$", s_nxt, re.I)
+                        and not re.search(r"\b(?:arXiv|Conference|University|Proceedings)\b", s_nxt, re.I)
+                        and is_heading_line(cand)):
+                    out.append(cand)
+                    i += 2
+                    continue
+        out.append(cur)
+        i += 1
+    return out
 
 
 def parse_manuscript(text: str, path: str = "") -> dict:
     """Structural index of the manuscript: what the contribution ledger can point at."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
+    lines = _merge_split_headings(text.split("\n"))
     sections, cur = [], None
     reflist_raw, ref_mode = [], False
     abs_lines, kw_lines = [], []
@@ -1180,40 +1686,53 @@ def parse_manuscript(text: str, path: str = "") -> dict:
     for raw in lines:
         line = raw.rstrip()
         s = line.strip()
-        mhead = REF_HEAD_RE.match(s) and len(s) < 40
+        s_head = _BLOCK_ANCHOR_RE.sub("", s).strip()
+        mhead = REF_HEAD_RE.match(s_head) and len(s_head) < 70
         if mhead:
             ref_mode = True
             in_abs = in_kw = False
             continue
         if ref_mode:
-            if s and (MD_HEAD.match(s) or TEX_HEAD.match(s)):
+            is_appendix_exit = (
+                bool(_APP_EXIT_REF_RE.match(s_head))
+                and len(s_head) < 60
+                and not s_head.endswith(".")
+                and not re.search(r"(?:19|20)\d{2}", s_head)
+            )
+            if s_head and (MD_HEAD.match(s_head) or TEX_HEAD.match(s_head) or is_appendix_exit):
                 ref_mode = False
             else:
                 reflist_raw.append(s)
                 continue
-        ma = ABS_HEAD_RE.match(s)
-        if ma and len(s) < 30:
+        ma = ABS_HEAD_RE.match(s_head)
+        is_explicit_abs = bool(ma and (s_head.startswith(("#", "*")) or not ma.group(1).strip()
+                                      or re.match(r"^(?:Abstract|摘要)\s*[:：.]", s_head, re.I)))
+        if is_explicit_abs:
             in_abs = True
             in_kw = False
-            if ma.group(1).strip():
-                abs_lines.append(ma.group(1).strip())
+            rest_abs = ma.group(1).strip()
+            if rest_abs:
+                abs_lines.append(rest_abs)
             continue
-        mk = KW_RE.match(s)
-        if mk and len(s) < 40:
+        mk = KW_RE.match(s_head)
+        if mk and (s_head.startswith(("#", "*")) or re.match(r"^(?:Key\s*words?|Keywords?|关键词)\s*[:：.]", s_head, re.I)):
             in_kw = True
             in_abs = False
             if mk.group(1).strip():
                 kw_lines.append(mk.group(1).strip())
             continue
-        if is_heading_line(s):
+        if is_heading_line(s_head):
             in_abs = in_kw = False
-            hi = heading_info(s)
+            hi = heading_info(s_head)
             cur = {"level": hi["level"], "number": hi["number"], "title": hi["title"],
                    "line": len(sections) + 1, "text": ""}
             sections.append(cur)
             continue
         if in_abs and s:
-            abs_lines.append(s)
+            if _ABS_STOP_RE.match(s):
+                in_abs = False
+            else:
+                abs_lines.append(s)
         elif in_kw and s:
             kw_lines.append(s)
         if cur is not None:
@@ -1229,29 +1748,36 @@ def parse_manuscript(text: str, path: str = "") -> dict:
         s = ln.strip()
         if CAPTION_RE.match(s):
             for m in FIG_RE.finditer(s):
-                figures.setdefault(int(m.group(1)), norm_ws(s)[:240])
+                figures.setdefault(_norm_locator_id(m.group(1)), norm_ws(s)[:240])
             for m in TAB_RE.finditer(s):
-                tables.setdefault(int(m.group(1)), norm_ws(s)[:240])
+                tables.setdefault(_norm_locator_id(m.group(1)), norm_ws(s)[:240])
         me = EQN_RE.search(s)
         if me and len(s) < 200:
             equations.append({"label": me.group(1), "text": norm_ws(s)})
     for m in FIG_RE.finditer(text):
-        figures.setdefault(int(m.group(1)), "")
+        figures.setdefault(_norm_locator_id(m.group(1)), "")
     for m in TAB_RE.finditer(text):
-        tables.setdefault(int(m.group(1)), "")
+        tables.setdefault(_norm_locator_id(m.group(1)), "")
     for m in re.finditer(r"!\[([^\]]*)\]\(([^)]+)\)", text):
         n = len(figures) + 1
         figures.setdefault(n, norm_ws(m.group(1))[:240])
 
     title = ""
     for s in sections:
-        if s["level"] == 1 and s["title"]:
+        if s["level"] == 1 and s["title"] and not s.get("number") and not _GENERIC_TITLE_RE.match(s["title"].strip()):
             title = s["title"]
             break
     if not title:
-        for ln in lines[:6]:
-            if ln.strip() and len(ln.strip()) < 160:
-                title = norm_ws(ln.strip())
+        for ln in lines[:15]:
+            st_ln = _BLOCK_ANCHOR_RE.sub("", ln.strip()).strip()
+            if (st_ln and 4 <= len(st_ln) < 180
+                    and not ABS_HEAD_RE.match(st_ln)
+                    and not KW_RE.match(st_ln)
+                    and not REF_HEAD_RE.match(st_ln)
+                    and not is_heading_line(st_ln)
+                    and not re.match(r"^(?:arXiv:\d|Preprint\.|http|\[cs\.)", st_ln, re.I)
+                    and not re.search(r"(?:grants?\s+permission|reproduce\s+the\s+tables|copyright)", st_ln, re.I)):
+                title = norm_ws(_strip_md_wrapper(re.sub(r"^#+\s*", "", st_ln)))
                 break
 
     abstract = norm_ws(" ".join(abs_lines))
@@ -1274,8 +1800,10 @@ def parse_manuscript(text: str, path: str = "") -> dict:
         "keywords": keywords,
         "sections": sections,
         "section_titles": [s["title"] for s in sections],
-        "figures": [{"label": "Fig. %d" % k, "number": k, "caption": v} for k, v in sorted(figures.items())],
-        "tables": [{"label": "Table %d" % k, "number": k, "caption": v} for k, v in sorted(tables.items())],
+        "figures": [{"label": "Fig. %s" % k, "number": k, "caption": v}
+                    for k, v in sorted(figures.items(), key=_locator_sort_key)],
+        "tables": [{"label": "Table %s" % k, "number": k, "caption": v}
+                   for k, v in sorted(tables.items(), key=_locator_sort_key)],
         "equations": equations,
         "reflist": reflist,
         "reflist_n": len(reflist),
@@ -1288,24 +1816,33 @@ def parse_manuscript(text: str, path: str = "") -> dict:
 def parse_reflist(lines: list) -> list:
     """Parse a manuscript reference list into entries (no ref_id yet).
 
-    Two layouts are supported: one record per line (the overwhelmingly common
-    case, with an optional `[n]` / `n.` prefix), and records wrapped over
-    several indented lines, which are re-joined into one block.
+    Two layouts are supported: numbered entries (`[n]` / `n.`) and unnumbered
+    APA/ACL/IEEE entries wrapped over several lines, which are re-joined cleanly.
     """
     if not lines:
         return []
-    start_re = re.compile(r"^\s*[\[［]?\d{1,3}[\]］]?[.、)]?\s+[A-Z\u4e00-\u9fff\"]")
-    apa_start_re = re.compile(r"^\s*[A-Z][A-Za-z'’\-]+,\s")
+    start_re = re.compile(r"^\s*(?:[\[［]\d{1,3}[\]］][.、)]?|\d{1,3}[.、)])\s+[A-Z\u00c0-\u024f\u4e00-\u9fff\"“]")
+    apa_start_re = re.compile(
+        r"^\s*(?:"
+        r"[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+,\s+(?:[A-Z\u00c0-\u024f]\.|et al|&)|"
+        r"[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-*†]+(?:\s+[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f.'’\-*†]+){1,3}"
+        r"(?:,\s|\s+and\s|\.\s*(?:19|20)\d{2})|"
+        r"[\u4e00-\u9fff]{2,4}[,，、\s]"
+        r")"
+    )
+    non_start_re = re.compile(r"^\s*(?:In\s+|CoRR\b|arXiv:|doi:|http|pages?\s|vol\.|proceedings\b)", re.I)
     blocks, buf = [], []
     for s in lines:
         s = s.strip()
-        if not s:
+        if not s or re.fullmatch(r"\d{1,3}", s):
             continue
         new_record = bool(start_re.match(s))
-        if not new_record and buf and apa_start_re.match(s) and re.search(r"(?:19|20)\d{2}", s):
-            # an unnumbered APA/IEEE entry starts only when the previous one looks finished
-            prev = " ".join(buf)
-            new_record = bool(re.search(r"(?:19|20)\d{2}", prev)) and prev.rstrip().endswith((".", "。"))
+        if not new_record and buf and apa_start_re.match(s) and not non_start_re.match(s):
+            prev = " ".join(buf).rstrip()
+            has_year = bool(re.search(r"(?:19|20)\d{2}", prev))
+            ends_at_year = bool(re.search(r"(?:19|20)\d{2}[a-z]?\.?$", prev))
+            if has_year and not ends_at_year and prev.endswith((".", "。", ")")) and len(prev) > 35:
+                new_record = True
         if new_record and buf:
             blocks.append(buf)
             buf = [s]
@@ -1320,8 +1857,12 @@ def parse_reflist(lines: list) -> list:
         raw = norm_ws(" ".join(b))
         if len(raw) < 8:
             continue
-        m = re.match(r"^\s*[\[［]?(\d{1,3})[\]］]?[.、)]?\s*(.*)$", raw)
-        num, body = (int(m.group(1)), m.group(2)) if m else (None, raw)
+        m = re.match(r"^\s*(?:[\[［](\d{1,3})[\]］][.、)]?|(\d{1,3})[.、)])\s*(.*)$", raw)
+        if m:
+            num = int(m.group(1) or m.group(2))
+            body = m.group(3)
+        else:
+            num, body = None, raw
         if num is None and not re.search(r"(?:19|20)\d{2}", raw):
             continue
         e = parse_ref_string(body)
@@ -1345,10 +1886,14 @@ def link_reflist(manuscript: dict, library: dict) -> dict:
     Returns a small report so the caller can log how many entries were linked.
     """
     entries = library.setdefault("entries", [])
-    by_doi, by_title, by_ay = {}, [], {}
+    by_doi, by_raw, by_title, by_ay = {}, {}, [], {}
     for e in entries:
         if e.get("doi"):
             by_doi[e["doi"].lower()] = e
+        if e.get("raw"):
+            nr = norm_cmp(e["raw"])
+            if len(nr) >= 20:
+                by_raw[nr] = e
         if e.get("title"):
             by_title.append((norm_cmp(e["title"]), e))
         ay = "%s|%s" % (surname_of((e.get("authors") or [""])[0]).lower(), e.get("year"))
@@ -1360,30 +1905,42 @@ def link_reflist(manuscript: dict, library: dict) -> dict:
         hit, how = None, ""
         if r.get("doi") and r["doi"].lower() in by_doi:
             hit, how = by_doi[r["doi"].lower()], "doi"
+        if hit is None and r.get("raw"):
+            nr = norm_cmp(r["raw"])
+            if nr in by_raw:
+                hit, how = by_raw[nr], "exact_raw"
         if hit is None and r.get("title"):
             nt = norm_cmp(r["title"])
-            if nt:
+            if len(nt) >= 8:
                 best, score = None, 0.0
+                r_sur = surname_of((r.get("authors") or [""])[0]).lower()
                 for ct, e in by_title:
-                    if not ct:
+                    if len(ct) < 8:
                         continue
-                    if ct.startswith(nt[:60]) or nt.startswith(ct[:60]):
+                    min_l, max_l = min(len(nt), len(ct)), max(len(nt), len(ct))
+                    if (ct.startswith(nt[:60]) or nt.startswith(ct[:60])) and min_l >= 12 and (min_l / max_l) >= 0.70:
                         s = 1.0
                     else:
-                        s = _ratio(nt[:120], ct[:120])
+                        s = _ratio(nt, ct)
                     if s > score:
                         best, score = e, s
-                if best is not None and score >= 0.55:
+                e_sur = surname_of((best.get("authors") or [""])[0]).lower() if best else ""
+                author_ok = (not r_sur or not e_sur or r_sur == e_sur)
+                if best is not None and (score >= 0.72 or (score >= 0.55 and author_ok)):
                     hit, how = best, "title_overlap(%.2f)" % score
         if hit is None:
             ay = "%s|%s" % (surname_of((r.get("authors") or [""])[0]).lower(), r.get("year"))
             cand = by_ay.get(ay) or []
+            nt = norm_cmp(r.get("title"))
             if len(cand) == 1:
-                hit, how = cand[0], "author_year"
+                ct = norm_cmp(cand[0].get("title"))
+                if not nt or not ct or min(len(nt), len(ct)) < 8 or _ratio(nt, ct) >= 0.35:
+                    hit, how = cand[0], "author_year"
             elif len(cand) > 1:
-                nt = norm_cmp(r.get("title"))
                 best = max(cand, key=lambda e: _ratio(nt, norm_cmp(e.get("title"))))
-                hit, how = best, "author_year+title"
+                ct = norm_cmp(best.get("title"))
+                if not nt or not ct or _ratio(nt, ct) >= 0.45:
+                    hit, how = best, "author_year+title"
         if hit is not None:
             r["ref_id"] = hit["ref_id"]
             r["link_method"] = how
@@ -1408,6 +1965,25 @@ def link_reflist(manuscript: dict, library: dict) -> dict:
             % (linked, created))
     library["reflist_links"] = {"linked": linked, "created": created}
     return library
+
+
+def _split_ref_segments(s: str) -> list:
+    """Split a formatted reference string on sentence periods while protecting initials and venue abbreviations."""
+    if not s:
+        return []
+    prot = s
+    prot = re.sub(
+        r"(?<![A-Za-z])([A-Z\u00c0-\u024f])\.(?=\s+(?:[A-Z\u00c0-\u024f]\.|[A-Z\u00c0-\u024f][a-z\u00c0-\u024f'’\-]{1,24}(?:,|\s+and\b|\.\s)))",
+        "\\1\x00",
+        prot,
+    )
+    prot = re.sub(
+        r"\b(Proc|Conf|Int|Trans|Adv|Neur|Comput|Syst|Mach|Learn|Res|Rev|Sci|Lett|Symp|Vol|No|pp|ed|eds|Co|Inc|Dept|Univ|Tech|Rep|St|Mr|Dr|Prof)\.(?=\s)",
+        "\\1\x00",
+        prot,
+    )
+    parts = re.split(r"\.\s+", prot)
+    return [p.replace("\x00", ".").strip() for p in parts if p.strip()]
 
 
 def parse_ref_string(s: str) -> dict:
@@ -1436,17 +2012,18 @@ def parse_ref_string(s: str) -> dict:
         head = s[:quote.start()]
         tail = s[quote.end():]
     else:
-        parts = re.split(r"\.\s+", s)
+        parts = _split_ref_segments(s)
         head = parts[0] if parts else ""
         rest = parts[1:]
-        if e.get("year") and e["year"] >= 1980:
-            cut = [p for p in rest if not re.fullmatch(r"\s*(?:19|20)\d{2}\s*\.?", p or "")]
-            ttl = cut[0] if cut else ""
-            if re.fullmatch(r"\s*[\[［]?\d{1,3}[\]］]?\.?\s*", ttl or ""):
-                ttl = cut[1] if len(cut) > 1 else ""
-            e["title"] = norm_ws(ttl)
-        tail = ". ".join(rest[1:]) if len(rest) > 1 else ""
-    e["authors"] = split_authors(re.split(r"\.\s+", head)[0]) if head else []
+        cut = [p for p in rest if not re.fullmatch(r"\s*\(?(?:19|20)\d{2}[a-z]?\)?\s*\.?", p or "")]
+        ttl = cut[0] if cut else ""
+        if re.fullmatch(r"\s*[\[［]?\d{1,3}[\]］]?\.?\s*", ttl or ""):
+            ttl = cut[1] if len(cut) > 1 else ""
+        e["title"] = norm_ws(ttl)
+        tail_parts = cut[1:] if cut and ttl == cut[0] else cut[2:]
+        tail = ". ".join(tail_parts) if tail_parts else ""
+    head_clean = re.sub(r"(?:\.\s*|\s*\()(?:19|20)\d{2}[a-z]?\)?\.?\s*$", "", (head or "").strip()).strip(" ,")
+    e["authors"] = split_authors(head_clean) if head_clean else []
     if e.get("title") and "//" in e["title"]:
         ttl2, _, ven2 = e["title"].partition("//")
         e["title"] = norm_ws(ttl2)
@@ -1461,11 +2038,12 @@ def parse_ref_string(s: str) -> dict:
     vm2 = re.search(r"\b(\d{1,4})\s*\(\s*(\d{1,3})\s*\)\s*[:：]\s*(\d{1,6}\s*[-–—]\s*\d{1,6})", tail or s)
     if vm2 and not e["volume"]:
         e["volume"], e["issue"], e["pages"] = vm2.group(1), vm2.group(2), norm_ws(vm2.group(3))
-    seg = [x for x in re.split(r"\.\s+", tail or "") if x.strip()]
+    seg = [x for x in _split_ref_segments(tail or "") if x.strip()]
     for x in seg:
         if not e["venue"] and re.search(r"[A-Za-z\u4e00-\u9fff]{3,}", x) and not re.search(r"^\s*\d", x) \
                 and not re.search(r"doi|http|vol\.|pp\.|no\.", x, re.I):
-            e["venue"] = norm_ws(x)[:120]
+            ven = re.sub(r",\s*(?:19|20)\d{2}[a-z]?\.?$", "", norm_ws(x)).strip(" ,.")
+            e["venue"] = ven[:120]
             break
     um = re.search(r"https?://\S+", s)
     if um:
@@ -1499,6 +2077,7 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
     text = (text or "").replace("\r\n", "\n")
     lang = detect_lang(text) if lang == "auto" else lang
     parts, method = {p: "" for p in PART_ORDER}, "none"
+    part_order_seen = []
 
     cur = None
     buf = {p: [] for p in PART_ORDER}
@@ -1507,6 +2086,8 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
         if ms and ms.group(1) in buf:
             cur = ms.group(1)
             method = "slot"
+            if cur not in part_order_seen:
+                part_order_seen.append(cur)
             continue
         me = SLOT_END_RE.search(line)
         if me and me.group(1) in buf:
@@ -1533,6 +2114,8 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
                         break
                 if hit:
                     curp = hit
+                    if hit not in part_order_seen:
+                        part_order_seen.append(hit)
                     blocks.append(("h", hit))
                     continue
             if curp:
@@ -1545,7 +2128,8 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
             method = "heading"
             parts = {p: "\n".join(acc[p]).strip() for p in PART_ORDER}
 
-    out = {"lang": lang, "method": method, "parts": {}, "paragraphs": [],
+    out = {"lang": lang, "method": method, "part_order_seen": part_order_seen,
+           "parts": {}, "paragraphs": [],
            "sentences": [], "citations": parse_citations(text), "text": text}
     all_paras = []
     for p in PART_ORDER:

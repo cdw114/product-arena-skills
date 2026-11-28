@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 
+import evidence as E
 import introlib as L
 
 SEV_ERROR = "error"
@@ -66,7 +67,8 @@ JUDGMENT_MARKERS = [
     "尚无一致结论", "尚未见报道", "尚不清楚",
     "we argue", "we believe", "we conjecture", "we hypothesise", "we hypothesize",
     "in our view", "we contend", "we posit", "author judgment", "author's judgment",
-    "to our knowledge", "as far as we know", "we are not aware of",
+    "to our knowledge", "to the best of our knowledge", "as far as we know", "as far as we are aware",
+    "we are not aware of", "据我们所知", "就我们所知",
 ]
 JUDGMENT_RE = re.compile("|".join(re.escape(x) for x in JUDGMENT_MARKERS), re.I)
 
@@ -274,7 +276,7 @@ def r01_citation_integrity(ctx):
                 continue
             for k in c["keys"]:
                 if k.lower() not in by_key:
-                    if ("key:" + k) in seen_bad:
+                    if k in seen_bad or ("key:" + k) in seen_bad:
                         continue
                     seen_bad.add("key:" + k)
                     r.error("invented_citation",
@@ -504,17 +506,19 @@ def r08_serial_summary(ctx):
         dist.append(list(dict.fromkeys(ids)))
     r.checked = len(paras)
     run = 0
+    max_run = 0
     worst = []
     for i, ids in enumerate(dist):
         single = len(ids) == 1 and not COMPARATIVE_RE.search(paras[i]["text"])
         run = run + 1 if single else 0
+        max_run = max(max_run, run)
         if run >= 3:
             worst.append(i)
     if worst:
         seg = dist[worst[0] - 2:worst[0] + 1]
         r.warn("serial_summary_pattern",
                "相关工作中连续 %d 段各自只讲一篇文献且没有比较词，属于逐篇摘要拼接，不是按维度比较。"
-               % (run if not worst else 3),
+               % max_run,
                paragraphs=[i + 1 for i in worst[:8]],
                works=[[x for x in s] for s in seg])
     multi = sum(1 for ids in dist if len(ids) >= 2)
@@ -633,9 +637,13 @@ def r10_gap_provenance(ctx):
                                            entries[rid].get("note", "")]))
                 needle = L.norm_cmp(quote)
                 if not hay:
-                    r.warn("quote_unchecked",
-                           "空白 %s 以 %s 的原文为据，但该条目没有摘要/笔记文本，引文无法自动核对。"
-                           % (gid, rid), gap=gid, ref_id=rid)
+                    ms_text = (ctx.get("manuscript") or {}).get("text") or ""
+                    if entries[rid].get("source") == "manuscript_reflist" and needle and needle in L.norm_cmp(ms_text):
+                        pass
+                    else:
+                        r.warn("quote_unchecked",
+                               "空白 %s 以 %s 的原文为据，但该条目没有摘要/笔记文本，引文无法自动核对。"
+                               % (gid, rid), gap=gid, ref_id=rid)
                 elif needle and needle not in hay:
                     r.error("unverifiable_quote",
                             "空白 %s 引用的 %s 原文片段在该条目文本中找不到：%r"
@@ -665,6 +673,7 @@ def r11_gap_filled(ctx):
     if not gaps:
         r.note = "没有空白账本，跳过。"
         return r
+    req_parts = ctx.get("required_parts") or L.PART_ORDER
     cids = {c.get("contribution_id") for c in contribs if isinstance(c, dict)}
     gap_text = (ctx["draft"]["parts"].get("gap") or {}).get("text") or ""
     for g in gaps:
@@ -677,7 +686,7 @@ def r11_gap_filled(ctx):
             if cid not in cids:
                 r.error("gap_maps_unknown_contribution",
                         "空白 %s 指向的贡献 %s 不存在于贡献账本。" % (gid, cid), gap=gid, contribution=cid)
-        if ids and not gap_text.strip():
+        if ids and not gap_text.strip() and "gap" in req_parts:
             r.error("gap_part_empty", "有空白账本但成稿没有研究空白段落。", gap=gid)
     if gaps and gap_text and not OUR_WORK_RE.search(gap_text):
         r.warn("gap_not_linked_to_own_work",
@@ -692,7 +701,7 @@ def _locator_numbers(loc_type, locator):
     rx = _LOCTYPE_RE.get(loc_type)
     if not rx or not locator:
         return []
-    return [int(m.group(1)) for m in rx.finditer(str(locator))]
+    return [L._norm_locator_id(m.group(1)) for m in rx.finditer(str(locator))]
 
 
 def r12_contribution_evidence(ctx):
@@ -704,8 +713,9 @@ def r12_contribution_evidence(ctx):
     eqs = {e.get("label") for e in ms.get("equations") or []}
     sec_nums = {s.get("number") for s in ms.get("sections") or [] if s.get("number")}
     sec_titles = [L.norm_cmp(s.get("title")) for s in ms.get("sections") or []]
-    ms_numbers = set(ms.get("numbers") or [])
-    ms_text = ms.get("text") or ""
+    blocks = E.manuscript_blocks(ms)
+    body = [E.quote_key(block) for block in blocks]
+    body_loose = [E.quote_key_loose(block) for block in blocks]
     if not contribs:
         r.note = "未提供 ledger_contributions.json；贡献与证据的对应无法核对。"
         r.warn("no_contribution_ledger",
@@ -734,6 +744,7 @@ def r12_contribution_evidence(ctx):
                        "贡献 %s 的证据类型 %r 不在词表内（%s）。" % (cid, lt, "/".join(sorted(allowed))),
                        contribution=cid)
                 continue
+            previous_ok = ok
             if lt == "figure":
                 nums = _locator_numbers("figure", loc)
                 if not nums:
@@ -742,7 +753,8 @@ def r12_contribution_evidence(ctx):
                 elif not (set(nums) & figs):
                     r.error("evidence_figure_missing",
                             "贡献 %s 指向 %s，但正文索引里没有该图（已识别图：%s）。"
-                            % (cid, loc, sorted(figs) or "无"), contribution=cid, locator=loc)
+                            % (cid, loc, sorted(figs, key=lambda x: (0, x, "") if isinstance(x, int) else (1, 0, str(x))) or "无"),
+                            contribution=cid, locator=loc)
                 else:
                     ok += 1
             elif lt == "table":
@@ -753,7 +765,8 @@ def r12_contribution_evidence(ctx):
                 elif not (set(nums) & tabs):
                     r.error("evidence_table_missing",
                             "贡献 %s 指向 %s，但正文索引里没有该表（已识别表：%s）。"
-                            % (cid, loc, sorted(tabs) or "无"), contribution=cid, locator=loc)
+                            % (cid, loc, sorted(tabs, key=lambda x: (0, x, "") if isinstance(x, int) else (1, 0, str(x))) or "无"),
+                            contribution=cid, locator=loc)
                 else:
                     ok += 1
             elif lt == "equation":
@@ -765,8 +778,10 @@ def r12_contribution_evidence(ctx):
                            "贡献 %s 指向公式 %s，正文索引里没有该编号。" % (cid, loc),
                            contribution=cid, locator=loc)
             elif lt == "section":
-                s = L.norm_cmp(str(loc))
-                hit = (str(loc).strip() in sec_nums) or any(s and (s in t or t in s) for t in sec_titles if t)
+                loc_number = re.sub(r"(?i)^(?:sections?|secs?\.?|sect\.?|§|第)\s*|\s*节$", "", str(loc).strip())
+                loc_number = re.sub(r"\s*[（(][^()（）]{1,80}[)）]\s*$", "", loc_number).strip()
+                s = L.norm_cmp(loc_number or str(loc))
+                hit = loc_number in sec_nums or any(s and (s in t or (len(t) >= 2 and t in s)) for t in sec_titles if t)
                 if hit:
                     ok += 1
                 else:
@@ -780,21 +795,28 @@ def r12_contribution_evidence(ctx):
                             "贡献 %s 的 result 证据没有 claim_in_source，无法核对结果数值。" % cid,
                             contribution=cid)
                     continue
-                if claim and L.norm_cmp(claim) and L.norm_cmp(claim) in L.norm_cmp(ms_text):
+                q_strict, q_loose = E.quote_key(claim), E.quote_key_loose(claim)
+                if any(q_strict in block for block in body) or any(q_loose in block for block in body_loose):
                     ok += 1
-                    continue
-                nums = L.number_keys_of(claim)
-                if nums and nums <= ms_numbers:
-                    ok += 1
-                elif nums:
-                    missing = sorted(nums - ms_numbers)
-                    r.error("evidence_result_not_in_source",
-                            "贡献 %s 的结果数值 %s 在正文中找不到，疑似为写作补出的数字。"
-                            % (cid, missing), contribution=cid, missing=missing)
                 else:
-                    r.warn("evidence_result_unverifiable",
-                           "贡献 %s 的 result 证据既无原文匹配也无数字可比，未能核对。" % cid,
-                           contribution=cid)
+                    r.error("evidence_result_not_in_source",
+                            "贡献 %s 的结果引文在稿件中找不到。请核对 %s 的原文：%s"
+                            % (cid, loc, claim[:240]), contribution=cid, locator=loc, quote=claim)
+            claim = L.norm_ws(str(item.get("claim_in_source") or ""))
+            if ok == previous_ok or not claim:
+                continue
+            excerpts = E.locator_sources(ms, blocks, lt, loc)
+            needle, needle_loose = E.quote_key(claim), E.quote_key_loose(claim)
+            if not any(needle in E.quote_key(excerpt) or needle_loose in E.quote_key_loose(excerpt) for excerpt in excerpts):
+                if excerpts and (any(needle in block for block in body) or any(needle_loose in block for block in body_loose)):
+                    r.error("evidence_quote_wrong_locator",
+                            "贡献 %s 的引文出现在稿件其他位置。%s 对应的内容为：%s；引文：%s"
+                            % (cid, loc, L.norm_ws(excerpts[0])[:180], claim[:180]),
+                            contribution=cid, locator=loc, quote=claim, source=excerpts[0])
+                else:
+                    r.warn("evidence_locator_needs_review",
+                           "贡献 %s 在 %s 的引文需要确认：%s"
+                           % (cid, loc, claim[:180]), contribution=cid, locator=loc, quote=claim)
         if ok == 0 and ev:
             r.error("contribution_evidence_unresolved",
                     "贡献 %s 的 %d 条证据全部无法定位到本文字方法/图表/结果。" % (cid, len(ev)),
@@ -802,51 +824,162 @@ def r12_contribution_evidence(ctx):
     return r
 
 
+SCORE_UNITS = {"bleu", "f1", "rouge", "map", "iou", "psnr", "ssim", "auc"}
+
+
+def _score_unit_candidates(bare, unit, metric, pairs):
+    if (unit or "").lower() not in SCORE_UNITS:
+        return []
+    rx = re.compile(r"\b%s\b" % re.escape(unit), re.I)
+    hits = []
+    for locator, text in pairs:
+        if not text or not rx.search(text):
+            continue
+        src_map = _measurement_sources([(locator, text)])
+        for found, src, excerpt in src_map.get(bare, []):
+            hits.append(((found[0], found[1] or metric, found[2], found[3]), src, excerpt))
+    return hits
+
+
 def r13_number_provenance(ctx):
     r = Rule("R13")
     ms = ctx["manuscript"]
-    allowed = set(ms.get("numbers") or [])
-    for e in (ctx["library"].get("entries") or []):
-        allowed |= L.number_keys_of(" ".join([e.get("abstract", ""), e.get("title", ""), e.get("note", "")]))
+    blocks = E.manuscript_blocks(ms)
+    manuscript_label = ms.get("path") if len(ms.get("all_materials") or []) <= 1 else "稿件材料"
+    manuscript_pairs = [(manuscript_label or "manuscript", block) for block in blocks]
+    manuscript_values = _measurement_sources(manuscript_pairs)
+    library_pairs = {
+        ref_id: [(ref_id, entry.get(field) or "") for field in ("abstract", "title", "note")]
+        for ref_id, entry in entry_by_id(ctx).items()
+    }
+    library_values = {
+        ref_id: _measurement_sources(pairs)
+        for ref_id, pairs in library_pairs.items()
+    }
+    allowed = set(manuscript_values)
+    for values in library_values.values():
+        allowed.update(values)
     for p, s in all_sentences(ctx):
         r.checked += 1
-        for d in L.extract_numbers(s["text"]):
-            k = L.number_key(d["value"], d["unit"])
-            if k in allowed:
+        sentence = s["text"]
+        claims = list(dict.fromkeys(E.measurements(sentence)))
+        if not claims:
+            continue
+        ref_ids = s["ref_ids"]
+        own_result = p["part"] == "contributions" or OUR_WORK_RE.search(sentence)
+        locators = [(kind, "%s %s" % (kind.title(), m.group(1)))
+                    for kind, rx in (("table", L.TAB_RE), ("figure", L.FIG_RE))
+                    for m in rx.finditer(sentence)]
+        if re.search(r"\b(?:in the abstract|abstract reports)\b|摘要(?:中|报告|显示)", sentence, re.I):
+            locators.append(("result", "abstract"))
+        scoped_pairs = [
+            (loc, excerpt) for kind, loc in locators for excerpt in E.locator_sources(ms, blocks, kind, loc)
+        ] if locators else []
+        scoped = _measurement_sources(scoped_pairs) if scoped_pairs else {}
+        for measurement in claims:
+            value, metric, _, _ = measurement
+            number, _, unit = value.partition("|")
+            bare = number
+            display = number + (unit if unit in ("%", "‰", "") else " " + unit)
+            details = {"value": number, "unit": unit, "sentence": sentence, "part": p["part"], "ref_ids": ref_ids,
+                       "locators": [loc for _, loc in locators]}
+            bare_ms_hits = _score_unit_candidates(bare, unit, metric, manuscript_pairs) if value not in allowed else []
+            bare_lib_hits = (
+                [h for pairs in library_pairs.values() for h in _score_unit_candidates(bare, unit, metric, pairs)]
+                if value not in allowed and not bare_ms_hits else []
+            )
+            if value not in allowed and not bare_ms_hits and not bare_lib_hits:
+                r.error("invented_metric", "成稿的数值 %s 在稿件和文献库中找不到：%s"
+                        % (display, sentence[:180]), **details)
                 continue
-            # a bare figure/table/section reference is not a result number
-            r.error("invented_metric",
-                    "成稿中的 %s%s 在本论文材料与文献库里都找不到出处。"
-                    % (d["raw"], d["unit"]), value=d["raw"], unit=d["unit"],
-                    sentence=s["text"][:180], part=p["part"])
+            candidates = [item for rid in ref_ids for item in library_values.get(rid, {}).get(value, [])]
+            unit_low = (unit or "").lower()
+            if unit_low in SCORE_UNITS and not candidates:
+                candidates.extend(
+                    h for rid in ref_ids for h in _score_unit_candidates(bare, unit, metric, library_pairs.get(rid, []))
+                )
+            if own_result or locators:
+                if locators:
+                    loc_hits = list(scoped.get(value, []))
+                    if not loc_hits and unit_low in SCORE_UNITS:
+                        loc_hits = _score_unit_candidates(bare, unit, metric, scoped_pairs)
+                    if not loc_hits and own_result:
+                        loc_hits = list(manuscript_values.get(value, []))
+                        if not loc_hits and unit_low in SCORE_UNITS:
+                            loc_hits = list(bare_ms_hits or _score_unit_candidates(bare, unit, metric, manuscript_pairs))
+                    candidates.extend(loc_hits)
+                else:
+                    ms_hits = list(manuscript_values.get(value, []))
+                    if not ms_hits and unit_low in SCORE_UNITS:
+                        ms_hits = list(bare_ms_hits or _score_unit_candidates(bare, unit, metric, manuscript_pairs))
+                    candidates.extend(ms_hits)
+            if (ref_ids or own_result or locators) and not candidates:
+                example = manuscript_values.get(value) or bare_ms_hits or bare_lib_hits or next(
+                    (values[value] for values in library_values.values() if value in values), [])
+                _, source, excerpt = example[0]
+                r.warn("metric_source_needs_review",
+                       "请确认 %s 的出处。当前句：%s；材料中同值的示例（%s）：%s"
+                       % (display, sentence[:180], source, excerpt[:180]),
+                       source=source, excerpt=excerpt, **details)
+                continue
+            if not metric or not candidates:
+                continue
+            conflicts = [E.conflict(measurement, found) for found, _, _ in candidates]
+            if all(conflicts):
+                _, source, excerpt = candidates[0]
+                r.error("metric_context_conflict",
+                        "数值 %s 的%s与所指材料冲突。成稿：%s；出处（%s）：%s"
+                        % (display, conflicts[0], sentence[:180], source, excerpt[:180]),
+                        source=source, excerpt=excerpt, conflict=conflicts[0], **details)
+            elif not any(found[1] == metric for found, _, _ in candidates):
+                _, source, excerpt = candidates[0]
+                r.warn("metric_source_needs_review",
+                       "请确认 %s 对应的指标。成稿：%s；出处（%s）：%s"
+                       % (display, sentence[:180], source, excerpt[:180]),
+                       source=source, excerpt=excerpt, **details)
     return r
+
+
+def _measurement_sources(sources):
+    values = {}
+    for locator, text in sources:
+        # Keep condition and number in the same source excerpt for review.
+        lines = text.splitlines() if any(line.lstrip().startswith("|") for line in text.splitlines()) else [text]
+        for line in lines:
+            for sentence in L.split_sentences(L.norm_ws(line)):
+                for measurement in E.measurements(sentence):
+                    values.setdefault(measurement[0], []).append((measurement, locator, sentence))
+    return values
 
 
 def r14_structure(ctx):
     r = Rule("R14")
     d = ctx["draft"]
-    r.checked = len(L.PART_ORDER)
+    req_parts = ctx.get("required_parts") or L.PART_ORDER
+    r.checked = len(req_parts)
     if d.get("method") == "none":
         r.note = "未识别到分部标记，整篇按一段处理。"
         r.error("structure_not_detected",
                 "成稿没有 <!-- part:background --> 之类的分部标记，也没有可识别的四个小标题；"
                 "无法确认背景/相关工作/空白/贡献四部分齐全。")
         return r
-    order_seen = []
-    for p in L.PART_ORDER:
+    present_parts = set()
+    for p in req_parts:
         info = d["parts"][p]
         if not info["present"] or not info["paragraphs"]:
             r.error("part_missing",
                     "缺少 %s 部分（%s）。" % (p, L.PART_LABEL[p].get(d["lang"], p)), part=p)
         else:
-            order_seen.append(p)
+            present_parts.add(p)
             if len(info["paragraphs"]) < 1:
                 r.warn("part_too_short", "%s 部分只有标题没有正文。" % p, part=p)
         if p == "related_work" and info["present"] and len(info["paragraphs"]) < 2:
             r.warn("related_work_too_thin",
                    "相关工作只有 1 段；按维度分组比较通常需要多段或一张比较表。")
-    if len(order_seen) == 4 and order_seen != L.PART_ORDER:
-        r.warn("part_order", "四部分的顺序是 %s，建议 背景→相关工作→空白→贡献。" % "→".join(order_seen))
+    seen = [p for p in (d.get("part_order_seen") or []) if p in req_parts and p in present_parts]
+    expected_order = [p for p in L.PART_ORDER if p in seen]
+    if len(seen) >= 2 and seen != expected_order:
+        r.warn("part_order", "四部分的顺序是 %s，建议 背景→相关工作→空白→贡献。" % "→".join(seen))
     gap_txt = (d["parts"]["gap"]["text"] or "")
     contrib_txt = (d["parts"]["contributions"]["text"] or "")
     if gap_txt and contrib_txt:
@@ -929,7 +1062,8 @@ def r17_style_consistency(ctx):
                "成稿混用了多种引用标记：%s。目标格式下应统一。"
                % ", ".join("%s(%d)" % (k, len(v)) for k, v in styles.items()),
                styles={k: len(v) for k, v in styles.items()})
-    want = ctx.get("target_citation_style")
+    want_raw = ctx.get("target_citation_style")
+    want = L.normalize_citation_style(want_raw)[0] or str(want_raw or "").strip().lower()
     if want and want != "none" and styles:
         got = list(styles)
         if want in ("numeric",) and "numeric" not in got:
