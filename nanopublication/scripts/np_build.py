@@ -347,7 +347,9 @@ def to_report(np_, case, checks, stats, text_meta, status):
     lines.append(f"- document: {doc.get('title')}  ({doc.get('year')})  doi:{doc.get('doi')}")
     lines.append("")
     lines.append("## Coverage")
-    lines.append(f"- paragraphs with claims: {np_['quality']['coverage']['paragraphs_with_assertion']} / {np_['quality']['coverage']['paragraphs_total']}")
+    lines.append(f"- text paragraphs containing at least one claim: {np_['quality']['coverage']['paragraphs_with_assertion']} / {np_['quality']['coverage']['paragraphs_total']}")
+    if "question_coverage" in np_["quality"]:
+        lines.append(f"- requested question coverage: {json.dumps(np_['quality']['question_coverage'])}")
     lines.append(f"- claims: {stats['n_assertions']} (direct {stats['n_direct']}, inferred {stats['n_inferred']}, not_reported {stats['n_not_reported']})")
     lines.append(f"- relations: {stats['n_relations']}")
     lines.append("")
@@ -464,6 +466,15 @@ def cmd_finalise(a):
     result["nanopub"] = np_
     checks.append(np_validate.schema_check(result))
     checks.append(np_validate.contract_check(result, case))
+    if case.get("questions") and isinstance(result.get("answer"), list):
+        expected = [q if isinstance(q, str) else q.get("id", q.get("question_id"))
+                    for q in case["questions"] if isinstance(q, (str, dict))]
+        actual = [entry.get("question_id") for entry in result["answer"] if isinstance(entry, dict)]
+        np_["quality"]["question_coverage"] = {
+            "expected": expected, "answered": actual,
+            "missing": sorted(set(expected) - set(actual)),
+            "duplicates": sorted({qid for qid in actual if actual.count(qid) > 1}, key=str),
+        }
     checks.sort(key=lambda entry: (int(re.match(r"Q(\d+)", entry["id"])[1]), entry["id"]))
     passed = all(c["passed"] for c in checks)
     status = "partial" if result["status"] == "success" and not passed else result["status"]
@@ -491,6 +502,20 @@ def cmd_trig(a):
     data = load_yaml_or_json(a.assertions)
     graph = data.get("nanopub", data) if isinstance(data, dict) else {"assertions": data}
     assertions = graph.get("assertions", [])
+    text_path = getattr(a, "text", None)
+    if not text_path:
+        raise ValueError("TriG export requires --text to revalidate the source evidence")
+    with open(text_path, encoding="utf-8") as source:
+        text = source.read()
+    checks, _ = np_validate.validate({**graph, "ocr_pages": [
+        page for item in data.get("sources", []) for page in item.get("ocr_pages", [])
+    ]} if isinstance(data, dict) else graph, text)
+    if isinstance(data, dict) and "nanopub" in data:
+        checks.append(np_validate.schema_check(data))
+        checks.append(np_validate.contract_check(data, load_case(getattr(a, "case", None))))
+    failures = [entry["id"] for entry in checks if not entry["passed"]]
+    if failures:
+        raise ValueError(f"TriG export blocked by failed checks: {', '.join(failures)}")
     doc = load_case(a.doc) if a.doc else graph.get("document") or {}
     digest = hashlib.sha256(json.dumps([doc, graph], sort_keys=True).encode()).hexdigest()
     base = a.base or f"urn:nanopub:{digest}:"
@@ -569,6 +594,8 @@ def main():
     p.add_argument("--status", choices=("partial", "success", "failed"), default="partial")
     p = sub.add_parser("trig")
     p.add_argument("--assertions", required=True)
+    p.add_argument("--text", required=True)
+    p.add_argument("--case")
     p.add_argument("--doc")
     p.add_argument("--out", required=True)
     p.add_argument("--base")
@@ -591,7 +618,11 @@ def main():
             print(f"cannot finalise: {exc}", file=sys.stderr)
             return 2
     if a.cmd == "trig":
-        return cmd_trig(a)
+        try:
+            return cmd_trig(a)
+        except (OSError, ValueError) as exc:
+            print(f"cannot export TriG: {exc}", file=sys.stderr)
+            return 2
     return 1
 
 

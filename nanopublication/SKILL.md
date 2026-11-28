@@ -15,7 +15,7 @@ Answer the reading task with independently checkable claims. Use the supplied ma
 
 ## Write and verify claims
 
-For each question, record which claim IDs answer it and which requested items remain unresolved. Before finalising, read each answer alongside its cited clauses. Check the direction of the effect, comparison sign, population, baseline, and uncertainty. Record the physical pages actually reviewed in `meta.json` under `pages_read`. The extractor's `pages_with_text` is only a text-layer inventory.
+For each question, record which claim IDs answer it and which requested items remain unresolved. Use the supplied question IDs in structured answers. If the task lists questions outside case.json, keep an equivalent local case descriptor with a questions list for coverage validation. Before finalising, read each answer alongside its cited clauses. Check the direction of the effect, comparison sign, population, baseline, and uncertainty. Record the physical pages actually reviewed in `meta.json` under `pages_read`. The extractor's `pages_with_text` is only a text-layer inventory.
 
 - Give each claim one independently checkable proposition. Split independent coordinated statements and individual links in a causal chain. Keep the comparison, scope and units with the result they qualify. Preserve negation, hedging, authorship and vague quantifiers. Keep printed numeric precision and units. Use a quoted string for a magnitude with significant trailing zeros or other formatting to preserve.
 - Use the smallest continuous passage that establishes the claim. Include enough context to resolve pronouns and comparisons. Use a separate located `controlling_quote` if another sentence supplies a necessary limit. For body-level data, use the body passage. Put matching abstract wording in `supporting_evidence`. When sources disagree, preserve both spans, mark the conflict and explain how it limits the answer.
@@ -62,7 +62,7 @@ Write `fields.json` using the shape in the case's output contract. For prose, us
 | `assertions.json` | Assertions, relations and unresolved items |
 | `assertions.md` | Claims with quotes and locators |
 | `report.md` | Coverage, checks, items to review and claims paired with source passages |
-| `nanopubs.trig` | Optional RDF export via `np_build.py trig --assertions /app/output/result.json --out /app/output/nanopubs.trig`. The full result carries the document metadata. Pass `--orcid` only for a known publication creator. |
+| `nanopubs.trig` | Optional RDF export via `np_build.py trig --assertions /app/output/result.json --text text.txt --case /input/case.json --out /app/output/nanopubs.trig`. The full result carries the document metadata. Export revalidates evidence and the case contract and refuses failed checks. Pass `--orcid` only for a known publication creator. |
 
 Report pages and topics reviewed, any gaps and the OCR pages where applicable. For a separate structural and contract check, run `np_validate.py /app/output/result.json --text text.txt --case /input/case.json`. Without a case, pass `--schema "$SKILL_DIR/schemas/nanopub.schema.json"` to check the result schema.
 

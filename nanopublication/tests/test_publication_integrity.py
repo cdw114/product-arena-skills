@@ -102,8 +102,9 @@ class PublicationIntegrity(unittest.TestCase):
             q = '产物的收率提高。'
             claims = [direct(q, subject="产物", predicate="提高", object="收率")]
             (root/"claims.json").write_text(json.dumps(claims), encoding="utf-8")
+            (root/"text.txt").write_text(q, encoding="utf-8")
             args = argparse.Namespace(assertions=str(root/"claims.json"), out=str(root/"out.trig"), orcid=None,
-                                      base="https://example.org/test/", doc=None)
+                                      base="https://example.org/test/", doc=None, text=str(root/"text.txt"))
             with redirect_stdout(io.StringIO()):
                 build.cmd_trig(args)
             ds = Dataset()

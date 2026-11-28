@@ -4,6 +4,7 @@ import re
 
 DECIMAL = r"[+\-−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?"
 NUMBER = re.compile(rf"(?<![A-Za-z0-9_.]){DECIMAL}(?![A-Za-z0-9_]|\.\d|,\d{{3}})")
+FORMULA_NUMBER = re.compile(r"(?<![0-9.])[+\-−]?\d+\.\d+(?:[eE][+\-−]?\d+)?")
 UNIT = r"(?:%|°\s*[CF]|mg/kg|µg/kg|μg/kg|ug/kg|kg|mg|µg|μg|ug|ng|g|mL|ml|mm|cm|km|m|mM|µM|μM|uM|nM|ms|days?|hours?|seconds?|BLEU|fold)"
 MEASUREMENT = re.compile(rf"(?<![A-Za-z0-9_.])({DECIMAL}(?:\s*[-–]\s*{DECIMAL})?)\s*[-–]?\s*({UNIT})(?![A-Za-z0-9_]|\.\d)", re.I)
 INCREASE = re.compile(r"\b(?:increas(?:e|es|ed|ing)|rose)\b|上升|增加|升高|提高", re.I)
@@ -41,7 +42,11 @@ def inequalities(phrase):
             for op, number in INEQUALITY.findall(phrase)}
 
 
-def table_context(quote, evidence, text):
+def numeric_tokens(phrase):
+    return {value.lstrip("+") for value in set(NUMBER.findall(phrase)) | set(FORMULA_NUMBER.findall(phrase))}
+
+
+def table_context(quote, evidence, text, supporting=None):
     """Resolve a table cell. An empty string signals an unresolved structured table."""
     locator = evidence.get("locator") or {}
     table = locator.get("table") or {}
@@ -68,6 +73,17 @@ def table_context(quote, evidence, text):
         rows.insert(0, row)
         start = previous
     if not rows or not (markdown or any(len(row) >= 2 for row in rows)):
+        # Some PDF text layers serialize every cell onto its own line.
+        for item in supporting or []:
+            header = [line.strip() for line in item["quote"].splitlines() if line.strip()]
+            if header and re.match(r"^Table\s+\d+", header[0], re.I):
+                header = header[1:]
+            if table["column"] not in header:
+                continue
+            column = header.index(table["column"])
+            cells_in_quote = [line.strip() for line in quote.splitlines() if line.strip()]
+            if len(cells_in_quote) == len(header) and cells_in_quote[0] == table["row"]:
+                return compact(f"{cells_in_quote[0]} {cells_in_quote[column]} {table['column']}")
         return None
     if len(rows) < 2 or any(len(row) < 2 for row in rows):
         return ""
@@ -75,6 +91,8 @@ def table_context(quote, evidence, text):
     columns = [i for i, cell in enumerate(header) if compact(cell) == compact(table["column"])]
     matches = [row for row in body if compact(row[0]) == compact(table["row"])
                and contains(compact(quote), row[0])]
+    # The main quote's offset already selects one occurrence of a repeated row label.
+    matches = [row for row in matches if all(contains(compact(quote), cell) for cell in row)]
     if len(columns) == 1 and len(matches) == 1 and len(matches[0]) == len(header):
         row = matches[0]
         cell = row[columns[0]]
@@ -92,12 +110,13 @@ def claim_differences(assertion, source_text):
         return []
     qualifiers = assertion.get("qualifiers") or {}
     statement = compact(assertion.get("text") or "")
-    table = table_context(quote, ev, source_text)
+    table = table_context(quote, ev, source_text, assertion.get("supporting_evidence"))
     if table == "":
         return ["table row and column could not be uniquely verified against the source header"]
     main = table or compact(quote)
     controlling = compact(assertion.get("controlling_quote") or "")
     source = " ".join(filter(None, (main, controlling)))
+    qualifier_source = source + " " + " ".join(e["quote"] for e in assertion.get("supporting_evidence") or [])
     result_scope = main
     clauses = CLAUSE.split(main)
     result_clauses = [clause for clause in clauses if NUMBER.search(clause)]
@@ -113,7 +132,7 @@ def claim_differences(assertion, source_text):
                    if contains(pairing[label], assertion.get("subject") or "")]
         if len(matched) == 1:
             result_scope = matched[0]
-    elif "respectively" not in main.lower() and len(result_clauses) > 1 and len(subject_clauses) == 1:
+    elif table is None and "respectively" not in main.lower() and len(result_clauses) > 1 and len(subject_clauses) == 1:
         result_scope = subject_clauses[0]
 
     issues = []
@@ -133,9 +152,15 @@ def claim_differences(assertion, source_text):
         claim_fields.append(f"{magnitude} {unit}")
     measurements = {measurement for field in claim_fields for measurement in MEASUREMENT.findall(field)}
     source_measurements = set(MEASUREMENT.findall(source))
-    actual_numbers = {number for field in claim_fields for number in NUMBER.findall(field)}
+    actual_numbers = {number for field in claim_fields for number in numeric_tokens(field)}
     actual_numbers.update(value for value, _ in measurements)
-    source_numbers = set(NUMBER.findall(source)) | {value for value, _ in source_measurements}
+    source_numbers = numeric_tokens(source) | {value for value, _ in source_measurements}
+    if assertion.get("claim_type") == "definition":
+        source_numbers.update(numeric_tokens(qualifier_source))
+    for key in ("population", "condition", "timeframe", "metric", "comparator"):
+        value = qualifiers.get(key)
+        if value and contains(qualifier_source, value):
+            source_numbers.update(numeric_tokens(compact(value)))
     absent = actual_numbers - source_numbers
     if absent:
         issues.append(f"numbers absent from evidence: {', '.join(sorted(absent))}")
@@ -164,7 +189,7 @@ def claim_differences(assertion, source_text):
 
     for key in ("population", "condition", "timeframe", "metric", "comparator"):
         value = qualifiers.get(key)
-        if value and not contains(source, value):
+        if value and not contains(qualifier_source, value):
             issues.append(f"{key} absent from evidence: {value}")
     claim_scope = " ".join([statement] + [compact(qualifiers.get(key) or "")
                                         for key in ("condition", "timeframe", "population", "comparator")])

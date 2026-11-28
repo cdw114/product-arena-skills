@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-from np_fidelity import claim_differences, compact, table_context
+from np_fidelity import claim_differences, compact, numeric_tokens, table_context
 
 CLAIM_TYPES = {"observation", "definition", "method", "result", "interpretation", "limitation",
                "hypothesis", "question", "other"}
@@ -202,7 +202,8 @@ def validate(data, text):
         ev = a.get("evidence") or {}
         if ev.get("relation") != "direct":
             continue
-        q = (table_context(ev.get("quote") or "", ev, text) or compact(ev.get("quote") or "")).lower()
+        q = (table_context(ev.get("quote") or "", ev, text, a.get("supporting_evidence"))
+             or compact(ev.get("quote") or "")).lower()
         spo = [a.get("subject", ""), a.get("object", "")]
         missing = [w for w in spo if w and not _words_in(w, q)]
         if missing:
@@ -439,6 +440,36 @@ def contract_check(result, case):
         unknown = sorted(set(answer_references(result.get(field))) - ids)
         if unknown:
             issues.append(f"{field} cites unavailable claims: {', '.join(unknown)}")
+    assertions = {a["id"]: a for a in result.get("nanopub", {}).get("assertions", [])}
+    answers = result.get("answer", result.get("answers"))
+    entries = answers if isinstance(answers, list) else [answers]
+    for entry in entries:
+        if isinstance(entry, dict):
+            response = entry.get("response", entry.get("answer", ""))
+            refs = set(answer_references(entry))
+        elif isinstance(entry, str):
+            response, refs = entry, set(answer_references(entry))
+        else:
+            continue
+        if not refs:
+            continue
+        response = re.sub(r"\[[^\]]*\]", "", response)
+        evidence = []
+        for ref in refs & assertions.keys():
+            claim = assertions[ref]
+            evidence.extend([claim.get("text", ""), json.dumps(claim.get("qualifiers"), ensure_ascii=False),
+                             (claim.get("evidence") or {}).get("quote", ""),
+                             json.dumps(((claim.get("evidence") or {}).get("locator") or {}).get("table"), ensure_ascii=False)])
+        unsupported = numeric_tokens(response) - numeric_tokens(" ".join(evidence))
+        if unsupported:
+            issues.append(f"answer has numbers absent from cited claims: {sorted(unsupported)}")
+    questions = case.get("questions", [])
+    expected = [q if isinstance(q, str) else q.get("id", q.get("question_id"))
+                for q in questions if isinstance(q, (str, dict))]
+    if expected and isinstance(answers, list):
+        actual = [e.get("question_id") for e in answers if isinstance(e, dict)]
+        if len(actual) != len(set(actual)) or set(actual) != set(expected):
+            issues.append(f"question coverage mismatch: expected {expected}, got {actual}")
     return check("Q18_output_contract", not issues, " | ".join(issues) or "required fields filled")
 
 
