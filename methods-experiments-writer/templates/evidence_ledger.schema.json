@@ -66,6 +66,13 @@
       "type": "string",
       "description": "Free text: the other side of a conflict, or why a row was kept despite low confidence."
     },
+    "overrides_config_value": {
+      "type": "string",
+      "description": "Previous configured value explicitly named by the run log when recording a command-line override."
+    },
+    "used_evidence_in_draft": {
+      "type": ["boolean", "null"]
+    },
     "cited_in_draft": {
       "type": "boolean",
       "description": "Set by the audit when the eid appears in the draft."

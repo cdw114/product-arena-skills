@@ -17,8 +17,9 @@ different project. It reads best precisely because it is unconstrained.
 **Symptom.** The config says `weight_decay: 0.01`; the log says `weight_decay=0.1` with
 "command line override"; the draft says `0.01`.
 **Cause.** The config file is the most convenient source, so it wins by default.
-**Caught by.** `scan_case.py` conflict detection — two rows, both `status: conflict`.
-**Fix.** Report both, mark `TO-CONFIRM`, ask. Do not pick.
+**Caught by.** `scan_case.py` records the explicit override and keeps both values.
+**Fix.** State the configured value and the value logged for that execution. Ask which
+run produced the reported result if the materials do not establish the link.
 
 ### 3. The truncated version
 **Symptom.** "torch 2.1" for a run that used `torch 2.1.2`.
@@ -74,15 +75,11 @@ the section from the file names.
 **Fix.** Scan once, draft the whole section, audit once, revise, emit. Three tool calls,
 not thirty.
 
-### 10. The empty-result success
-**Symptom.** `status: success` with an empty `uncertainty` list on real materials.
-**Cause.** The draft was written only from well-covered parts and the gaps were quietly
-dropped.
-**Caught by.** The self-check in `SKILL.md` — non-empty uncertainty is expected on real
-materials.
-**Fix.** Reconcile `gaps.json` with `open_questions.md`. If the scan found gaps and the
-question list is empty, either the draft answered them (say so, the emit does that
-automatically) or they were lost.
+### 10. An open question counted as coverage
+**Symptom.** The only mention of a checkpoint rule asks the author what it was, yet the
+draft appears to cover the procedure.
+**Fix.** Use a `**TO-CONFIRM [steps] — <topic>.**` paragraph. The question is exported
+and keeps the procedure open. Check the report for unanswered questions before delivery.
 
 ### 11. The unsatisfiable contract field
 **Symptom.** `result.json` has a contract field containing a paragraph of plausible text

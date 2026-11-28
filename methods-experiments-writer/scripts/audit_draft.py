@@ -43,7 +43,11 @@ FENCE_RE = re.compile(r"```.*?```", re.S)
 # Version strings and dates are numbers too, but they are not measurements: they
 # are audited as strings against the ledger, and masked before the numeric scan
 # so that "v1.2" does not leak a bare "2" into the parameter audit.
-VERSION_SPAN_RE = re.compile(r"\bv?\d+\.\d+(?:\.\d+)*\b")
+VERSION_SPAN_RE = re.compile(
+    r"\bv\d+\.\d+(?:\.\d+)*\b|\b\d+\.\d+\.\d+(?:\.\d+)*\b"
+    r"|(?<=CUDA )\d+\.\d+\b|(?<=version )\d+\.\d+\b",
+    re.I,
+)
 DATE_RE = re.compile(
     r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\b"
     r"|\b\d{1,2}:\d{2}(?::\d{2})?\b"
@@ -53,10 +57,8 @@ ELEMENT_SPECS = {
     "steps": {
         "label": "ordered procedure",
         "pieces": {
-            "numbered_or_stepped": r"(?:^|\n)\s*(?:\d+[.)]\s|第[一二三四五六七八九十\d]+步|Step\s*\d|Phase\s*\d)",
-            "input_stated": r"(?:输入|输入数据|input|takes? as input)",
-            "output_stated": r"(?:输出|output|produces?|yields?)",
-            "decision_condition": r"(?:如果|若|当|校验|检查|if\b|unless|when\b|verify|assert)",
+            "procedure": r"(?:划分|预处理|训练|求解|执行|split|preprocess|train|fit|solve|compute|procedure)",
+            "output_or_evaluation": r"(?:输出|记录|评估|计算|output|produces?|yields?|evaluate|measur|records?)",
         },
     },
     "setup": {
@@ -70,11 +72,7 @@ ELEMENT_SPECS = {
     "params": {
         "label": "parameters",
         "pieces": {
-            "table_present": r"(?m)^\s*\|.+\|\s*$",
-            "learning_rate": r"(?:学习率|learning rate|(?<![A-Za-z])lr(?![A-Za-z])|η)",
-            "batch": r"(?:批大小|批(?:次)?大小|batch(?:_size)?|micro[- ]?batch)",
-            "epochs_or_steps": r"(?:epoch|轮次|迭代|steps|步数|iterations)",
-            "unit_or_target": r"(?:单位|unit|作用对象|applies to|作用于)",
+            "values_described": r"(?:\|\s*[^|\n]+\|\s*[-+]?\d|\d+(?:\.\d+)?\s*(?:epochs?|steps?|轮|步|°C|℃|MPa|kPa|mol/L|mmol/L|mg|g|mL|kV|mA|h|min|rpm|h\^-1)\b|pH\s*[=:：]?\s*\d|(?:参数|容差|步长|学习率|温度|压力|浓度|parameter|tolerance|time step|learning rate|temperature|pressure)[^\n。]{0,30}\d)",
         },
     },
     "datasets": {
@@ -91,8 +89,8 @@ ELEMENT_SPECS = {
         "pieces": {
             "baseline_named": r"(?:基线|baseline|对照|compared (?:with|to)|对比|参考方法)",
             "baseline_version": r"(?:版本|version|release|v\d|官方|official|原论文|original)",
-            "equal_budget": r"(?:预算|budget|同等|同一(?:计算|显存|时)|same (?:compute|budget|settings)|comparable)",
-            "metric_and_statistics": r"(?:指标|metric|均值|标准差|std|±|置信区间|confidence|significant|显著性)",
+            "comparison_conditions": r"(?:预算|budget|同等|同一(?:计算|显存|时)|same (?:compute|budget|settings|accelerator|training schedule)|comparable)",
+            "metric_and_statistics": r"(?:指标|metric|均值|标准差|standard deviation|std|±|置信区间|confidence|significant|显著性)",
         },
     },
     "repro": {
@@ -114,6 +112,77 @@ ELEMENT_SPECS = {
     },
 }
 
+SIMULATION_SPECS = {
+    "steps": ("numerical procedure / 数值求解流程", {
+        "solver": r"求解|差分|有限元|积分|solver|finite (?:difference|element)|integrat",
+        "convergence_or_stop": r"收敛|停止准则|终止条件|converg|stop(?:ping)? criter",
+    }),
+    "setup": ("simulation setup / 仿真设置", {
+        "environment": r"版本|环境|version|environment",
+        "discretization": r"离散|网格|步长|discreti[sz]|mesh|time step",
+    }),
+    "datasets": ("inputs and conditions / 输入与工况", {
+        "initial_conditions": r"初始条件|初值|initial condition",
+        "boundary_conditions": r"边界条件|boundary condition",
+    }),
+    "baselines": ("validation / 验证", {
+        "reference": r"解析解|参考解|对照解|基准|加密网格|analytical|reference solution|benchmark|mesh refinement",
+        "agreement": r"误差|偏差|一致性|error|deviation|agreement",
+    }),
+    "repro": ("reproducibility / 复现条件", {
+        "run_command": r"运行命令|python3? |bash |command",
+        "code_version": r"提交号|commit|哈希|hash|版本号|tag",
+        "input_files": r"输入文件|配置文件|input files?|config(?:uration)? file",
+        "environment": r"环境|environment|requirements|conda|pip|docker|镜像",
+    }),
+}
+SIMULATION_NOT_APPLICABLE = {
+    "setup": "ML training seeds / 训练随机种子",
+    "params": "ML learning rate, batch size and epochs / 学习率、批大小和训练轮次",
+    "datasets": "train/validation/test splits / 训练集、验证集与测试集划分",
+    "baselines": "ML training budgets / 基线训练预算",
+}
+
+EXPERIMENTAL_SPECS = {
+    "steps": ("experimental procedure / 实验流程", {
+        "procedure": r"(?:称取|溶解|配制|搅拌|煅烧|干燥|合成|反应|评价|测定|表征|weigh|dissolv|prepar|stir|calcin|synthes|react|characteriz|measur)",
+        "output_or_evaluation": r"(?:表征|测定|评价|检验|输出|记录|结果|characteriz|evaluat|measur|test|yield|record)",
+    }),
+    "setup": ("instruments and setup / 仪器与装置", {
+        "instrument_or_reactor": r"(?:反应器|固定床|反应釜|马弗炉|水浴|仪器|设备|XRD|SEM|TEM|BET|FTIR|NMR|HPLC|reactor|furnace|instrument|apparatus|spectrometer)",
+        "operating_conditions": r"(?:°C|℃|K\b|MPa|kPa|kV|mA|rpm|Cu\s*K|条件|温度|压力|电压|电流)",
+    }),
+    "params": ("experimental parameters / 实验参数", {
+        "values_described": r"(?:\|\s*[^|\n]+\|\s*[-+]?\d|\d+(?:\.\d+)?\s*(?:°C|℃|MPa|kPa|mol/L|mmol/L|mg|g|mL|kV|mA|h|min|rpm|h\^-1)\b|pH\s*[=:：]?\s*\d|(?:参数|温度|压力|浓度|空速|parameter|temperature|pressure|concentration)[^\n。]{0,30}\d)",
+    }),
+    "datasets": ("materials and reagents / 材料与试剂", {
+        "reagents_or_materials": r"(?:硝酸|硫酸|盐酸|去离子水|催化剂|前驱体|原料|试剂|溶液|材料|reagent|precursor|catalyst|solvent|solution|material|sample)",
+        "purity_or_preparation": r"(?:分析纯|纯度|%|配制|mol/L|mmol/L|g\b|mL\b|mg\b|purity|analytical|grade|wt%|vol%)",
+    }),
+    "baselines": ("controls and comparison / 对照与评价", {
+        "control_named": r"(?:对照|参比|空白|基线|商业|未改性|control|blank|reference|baseline|commercial)",
+        "comparable_conditions": r"(?:相同|同等|同一|一致|same|identical|comparable)",
+        "metric_and_statistics": r"(?:重复|均值|标准差|检验|显著性|p\s*[<≤]|转化率|选择性|产率|repeats?|triplicate|mean|std|±|t-test|ANOVA|conversion|selectivity|yield)",
+    }),
+    "repro": ("reproducibility / 可复现性", {
+        "repeat_count": r"(?:\d+\s*次(?:独立)?(?:重复|实验)|重复\s*\d+\s*次|triplicate|repeats?|n\s*=\s*\d)",
+        "operating_details": r"(?:温度|压力|时间|空速|升温速率|表征|temperature|pressure|duration|flow|calibration)",
+    }),
+}
+EXPERIMENTAL_NOT_APPLICABLE = {
+    "setup": "GPU/CUDA and ML training seeds / GPU、CUDA 与训练随机种子",
+    "params": "ML learning rate, batch size and epochs / 学习率、批大小和训练轮次",
+    "datasets": "train/validation/test splits / 训练集、验证集与测试集划分",
+    "repro": "git commit and Python run command / 代码提交号与运行命令",
+}
+EXPERIMENTAL_REPRO_ITEMS = [
+    ("repeat count", r"(?:次(?:独立)?(?:重复|实验)|重复\s*\d+\s*次|triplicate|repeats?|n\s*=\s*\d)"),
+    ("instrument/setup", r"(?:反应器|固定床|反应釜|马弗炉|仪器|XRD|SEM|TEM|BET|FTIR|NMR|HPLC|reactor|furnace|instrument)"),
+    ("reagent purity/conc", r"(?:分析纯|纯度|%|mol/L|mmol/L|purity|grade|wt%|vol%)"),
+    ("operating conditions", r"(?:°C|℃|MPa|kPa|pH|h\^-1|rpm|temperature|pressure|duration)"),
+    ("statistical test", r"(?:均值|标准差|检验|显著性|p\s*[<≤]|mean|std|±|t-test|ANOVA)"),
+]
+
 REPRO_ITEMS = [
     ("code version", r"(?:commit|git|哈希|hash|版本号|tag)"),
     ("environment", r"(?:环境|environment|requirements|conda|pip|docker|镜像)"),
@@ -132,6 +201,19 @@ PLATITUDES = [
 
 HEADING_NUM_RE = re.compile(r"(?m)^(#{1,6}[ \t]+)(\d+(?:\.\d+)*)")
 LIST_NUM_RE = re.compile(r"(?m)^([ \t]{0,8})(\d+)([.)][ \t])")
+DERIVED_RE = re.compile(r"\[DERIVED(?:\b[^\]]*)?\]", re.I)
+HYPHEN_ID_RE = re.compile(r"(?<=[A-Za-z]-)\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+UNIT_EXP_RE = re.compile(r"(?<=[A-Za-z°℃])\^(?:\{[-+]?\d+\}|[-+]?\d+)")
+INSTRUMENT_MODEL_RE = re.compile(
+    r"\b(?:ASAP|Agilent|Bruker|Shimadzu|PerkinElmer|Thermo|Waters|Zeiss|JEOL|FEI|Hitachi|Rigaku|Malvern|Mettler|Anton\s+Paar|Micromeritics)"
+    r"(?:\s+[A-Za-z]+)*\s+\d{2,5}[A-Za-z]?\b"
+    r"|\b[A-Z]{2,6}\s+\d{3,5}[A-Z]?\b(?!\s*(?:GB|MB|KB|TB|K|Hz|kHz|MHz|GHz|V|kV|mV|A|mA|W|kW|g|mg|kg|mL|L|s|ms|h|min|%|°C|℃|MPa|kPa|nm|um|μm|mm|cm)\b)"
+)
+STD_CODE_RE = re.compile(r"\bGB(?:/T)?\s*\d+(?:[.\-—]\d+)*", re.I)
+AUTHOR_YEAR_RE = re.compile(
+    r"\((?:[^()\n]*?(?:et al\.|等|&\s*[A-Za-z\u4e00-\u9fff]+|[A-Z][a-z]+)\s*,\s*"
+    r"(?:19|20)\d{2}[a-z]?(?:\s*[;,]\s*[^()\n]*?(?:19|20)\d{2}[a-z]?)*)\)"
+)
 
 
 def strip_docrefs(text, structural=True):
@@ -145,7 +227,8 @@ def strip_docrefs(text, structural=True):
     `structural=False` keeps the list markers, because the coverage check needs
     them: an ordered procedure is recognised by its numbering.
     """
-    out = DOCREF_RE.sub(lambda m: " " * len(m.group(0)), text)
+    out = re.sub(r"<!--.*?-->", lambda m: " " * len(m.group()), text, flags=re.S)
+    out = DOCREF_RE.sub(lambda m: " " * len(m.group(0)), out)
     out = CITEBRACKET_RE.sub(lambda m: " " * len(m.group(0)), out)
     if not structural:
         return out
@@ -156,8 +239,16 @@ def strip_docrefs(text, structural=True):
         start = m.start(gi) - m.start(0)
         return s[:start] + " " * len(g) + s[start + len(g):]
 
+    def blank_years(m):
+        return re.sub(r"\b(?:19|20)\d{2}[a-z]?\b", lambda ym: " " * len(ym.group(0)), m.group(0))
+
     out = HEADING_NUM_RE.sub(lambda m: blank_group(m, 2), out)
     out = LIST_NUM_RE.sub(lambda m: blank_group(m, 2), out)
+    out = UNIT_EXP_RE.sub(lambda m: " " * len(m.group(0)), out)
+    out = INSTRUMENT_MODEL_RE.sub(lambda m: " " * len(m.group(0)), out)
+    out = STD_CODE_RE.sub(lambda m: " " * len(m.group(0)), out)
+    out = HYPHEN_ID_RE.sub(lambda m: " " * len(m.group(0)), out)
+    out = AUTHOR_YEAR_RE.sub(blank_years, out)
     return out
 
 
@@ -215,6 +306,8 @@ def split_blocks(text):
 def build_value_index(rows):
     idx = {}
     for r in rows:
+        if r["confidence"] == "low":
+            continue
         n = L.norm_number(r.get("value"))
         if n is None:
             continue
@@ -225,6 +318,97 @@ def build_value_index(rows):
         if n > 1.0 and n <= 100.0:
             idx.setdefault(round(n / 100.0, 12), []).append(r)
     return idx
+
+
+PARAMETER_LABELS = {
+    "split_seed": r"(?:(?:data(?:set)?|split)\s+(?:split\s+)?(?:random\s+)?seed|(?:random\s+)?seed\s+for\s+(?:the\s+)?(?:data\s+)?split|划分(?:随机)?种子|切分(?:随机)?种子|split_seed)",
+    "seed": r"(?:(?:run|training|experiment(?:al)?)\s+(?:random\s+)?seed|(?:训练|运行|实验)(?:随机)?种子|random_seed|随机种子|seed)",
+    "learning_rate": r"(?:learning[ _-]rate|lr|学习率)",
+    "weight_decay": r"(?:weight[ _-]decay|权重衰减)",
+    "batch_size": r"(?:batch[ _-]size|批(?:次)?大小)",
+    "epochs": r"(?:epochs?|训练轮次|训练轮数)",
+    "dropout": r"(?:dropout(?:[ _-]rate)?|丢弃率)",
+    "grad_accum": r"(?:gradient[ _-]accumulation(?:[ _-]steps)?|grad_accum|梯度累积(?:步数)?)",
+    "warmup": r"(?:warmup(?:[ _-]steps)?|预热步数)",
+    "time_step": r"(?:time[ _-]step|时间步长)",
+    "tolerance": r"(?:tolerance|收敛容差)",
+}
+PARAMETER_CLAIM = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<label>"
+    + "|".join(f"(?P<{name}>{pattern})" for name, pattern in PARAMETER_LABELS.items())
+    + r")\x60?\s*(?:(?:was\s+set\s+to|was|of|is|to|为|设为|取)\s*|[=:：]\s*)?"
+    + r"(?P<value>" + L.NUM_RE.pattern + r"%?)(?![A-Za-z0-9_.])",
+    re.I,
+)
+CLAUSE_END = re.compile(r"[。；;!?！？]|\.(?![\w/])|\n\s*\n")
+
+
+def parameter_id(label):
+    identity = L.parameter_identity(label)
+    if identity == "split_seed":
+        return identity
+    leaf = label.rsplit(".", 1)[-1]
+    for name, pattern in PARAMETER_LABELS.items():
+        if re.fullmatch(pattern, leaf, re.I):
+            return name
+    return identity
+
+
+def _number_matches_row(row_value, token_num, raw_token):
+    rv = L.norm_number(row_value)
+    if rv is None or token_num is None:
+        return False
+    if L.same_number(rv, token_num):
+        return True
+    if raw_token.endswith("%") and abs(rv) <= 1.0 and L.same_number(rv * 100.0, token_num):
+        return True
+    if not raw_token.endswith("%") and abs(token_num) <= 1.0 and isinstance(row_value, str) and "%" in row_value and L.same_number(rv / 100.0, token_num):
+        return True
+    return False
+
+
+def supports_parameter(row, name, value, raw_value=""):
+    return (row["confidence"] != "low" and parameter_id(row["name"]) == name
+            and _number_matches_row(row["value"], value, raw_value))
+
+
+def audit_parameter_claims(draft, rows):
+    """Bind each recognised scalar claim to citations immediately after it."""
+    eligible = re.sub(r"<!--.*?-->|" + FENCE_RE.pattern + r"|(?m:^[ \t]*\|[^\n]*)",
+                      lambda m: " " * len(m.group()), draft, flags=re.S)
+    matches = list(PARAMETER_CLAIM.finditer(eligible))
+    findings = []
+    has_split_seed = any(parameter_id(r["name"]) == "split_seed" for r in rows)
+    for i, match in enumerate(matches):
+        label = match["label"]
+        name = parameter_id(label)
+        if name == "seed" and has_split_seed:
+            before_label = eligible[max(0, match.start() - 30):match.start()]
+            if re.search(r"split|dataset|划分|切分", before_label, re.I):
+                name = "split_seed"
+        raw_val = match["value"]
+        value = L.norm_number(raw_val)
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(draft)
+        boundary = CLAUSE_END.search(eligible, match.end(), end)
+        end = boundary.start() if boundary else end
+        local = set(EID_RE.findall(eligible[match.end():end]))
+        candidates = [r for r in rows if supports_parameter(r, name, value, raw_val)]
+        if local.intersection(r["eid"] for r in candidates):
+            continue
+        # Familiar labels can have study-specific meanings. Require a ledger
+        # identity for this parameter before treating the inference as blocking.
+        if not any(parameter_id(r["name"]) == name for r in rows):
+            continue
+        line = draft.count("\n", 0, match.start()) + 1
+        findings.append({
+            "kind": "parameter_citation_mismatch",
+            "text": raw_val, "value": value, "line": line,
+            "parameter": name, "cited_eids": sorted(local),
+            "context": L.snippet(draft[match.start():end], 160),
+            "candidate_eids": [r["eid"] for r in candidates][:4],
+            "fix": "line %d: cite evidence for %s at this value, or correct the claim" % (line, name),
+        })
+    return findings
 
 
 def lookup(idx, n):
@@ -287,6 +471,14 @@ def audit_numbers(draft, rows):
     def in_code(pos):
         return any(a <= pos < b for a, b in code_spans)
 
+    def clause_of(pos, b_start, b_end):
+        c_start = b_start
+        for cm in CLAUSE_END.finditer(draft, b_start, pos):
+            c_start = cm.end()
+        cm_end = CLAUSE_END.search(draft, pos, b_end)
+        c_end = cm_end.end() if cm_end else b_end
+        return draft[c_start:c_end]
+
     findings = []
     for m in TOKEN_RE.finditer(numeric_text):
         raw = m.group(0)
@@ -295,17 +487,29 @@ def audit_numbers(draft, rows):
             continue
         pos = m.start()
         bi = block_of(pos)
+        b_start, b_end = blocks[bi] if 0 <= bi < len(blocks) else (0, len(draft))
         local = block_eids[bi] if 0 <= bi < len(block_eids) else []
         local_rows = [by_eid[e] for e in local if e in by_eid]
         ctx = masked[max(0, pos - 90):pos + 90].replace("\n", " ")
+        before = numeric_text[max(0, pos - 30):pos]
+        after = numeric_text[m.end():m.end() + 30]
         is_code = in_code(pos)
 
-        exact = [r for r in local_rows if L.same_number(L.norm_number(r["value"]), n)]
+        exact = [r for r in local_rows if r["confidence"] != "low"
+                 and _number_matches_row(r["value"], n, raw)]
         if exact:
             continue
         is_unit, row_has_other = _unit_cell(masked, pos)
         if is_unit and (row_has_other or (local_rows and all(
                 L.norm_number(r["value"]) is None for r in local_rows))):
+            continue
+        if DERIVED_RE.search(clause_of(pos, b_start, b_end)):
+            findings.append({
+                "kind": "derived_number",
+                "text": raw, "value": n, "context": L.snippet(ctx, 160),
+                "candidate_eids": [], "in_code_block": is_code,
+                "fix": "marked [DERIVED]; ensure the operand values and formula are cited",
+            })
             continue
         anywhere = lookup(idx, n)
         if anywhere:
@@ -318,7 +522,7 @@ def audit_numbers(draft, rows):
                 "fix": "cite the eid next to this number, or confirm it is a derived value and mark it [DERIVED]",
             })
             continue
-        if re.fullmatch(r"[-+]?\d{1,2}", raw) and not is_code and _is_ordinal_context(ctx, raw):
+        if re.fullmatch(r"[-+]?\d{1,2}", raw) and not is_code and _is_ordinal_context(before, after, raw):
             findings.append({
                 "kind": "ordinal_or_label",
                 "text": raw, "value": n, "context": L.snippet(ctx, 160),
@@ -335,9 +539,9 @@ def audit_numbers(draft, rows):
     return findings, [e for sub in block_eids for e in sub]
 
 
-def _is_ordinal_context(ctx, raw):
-    return bool(re.search(r"(?:第|No\.?\s*|#)\s*$", ctx, re.I)) or bool(
-        re.match(r"^\s*(?:个|步|类|种|阶段|group|step|class|case|stage)\b", ctx))
+def _is_ordinal_context(before, after, raw):
+    return bool(re.search(r"(?:第|No\.?\s*|#)\s*$", before, re.I)) or bool(
+        re.match(r"^\s*(?:个?(?:阶段|步骤?|类|种|组|项|部分)|(?:st|nd|rd|th)\b|stage|phase|step|group|class|case|part)\b", after, re.I))
 
 
 def audit_versions(draft, rows):
@@ -345,25 +549,25 @@ def audit_versions(draft, rows):
     masked = strip_docrefs(draft)
     _numeric, spans = mask_versions_and_dates(masked)
     blocks = split_blocks(masked)
-    by_eid = {r["eid"]: r for r in rows}
-
     def block_eids_at(pos):
         for a, b in blocks:
             if a <= pos < b:
                 return sorted(set(EID_RE.findall(draft[a:b])))
         return []
 
-    ledger_strings = [(r["eid"], str(r.get("display") or r.get("value") or "")) for r in rows]
+    ledger_strings = [(r["eid"], str(r.get("display") or r.get("value") or "")) for r in rows
+                      if r["confidence"] != "low"]
     code_spans = [(m.start(), m.end()) for m in FENCE_RE.finditer(draft)]
     findings = []
     for pos, raw in spans:
         if re.match(r"^\d{4}[-/.]", raw) or re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?", raw):
             continue  # timestamp: not a version
         bare = raw.lstrip("vV")
-        local = [by_eid[e] for e in block_eids_at(pos) if e in by_eid]
-        if any(bare in str(r.get("display") or "") for r in local):
+        pattern = re.compile(r"(?<![\w.])v?" + re.escape(bare) + r"(?!\d|\.\d)", re.I)
+        local = set(block_eids_at(pos))
+        elsewhere = [eid for eid, s in ledger_strings if pattern.search(s)]
+        if local.intersection(elsewhere):
             continue
-        elsewhere = [eid for eid, s in ledger_strings if bare in s]
         findings.append({
             "kind": "version_without_local_citation" if elsewhere else "unsourced_version",
             "text": raw,
@@ -393,23 +597,48 @@ def audit_table(draft, rows):
     by_eid = {r["eid"]: r for r in rows}
     problems = []
     checked = 0
+    parameter_column = value_column = None
     for line_no, line in enumerate(draft.splitlines(), start=1):
         s = line.strip()
-        if not s.startswith("|") or set(s) <= set("|-: "):
+        if not s.startswith("|"):
+            parameter_column = value_column = None
+            continue
+        if set(s) <= set("|-: "):
             continue
         cells = [c.strip().strip("`*") for c in s.strip("|").split("|")]
         if len(cells) < 2:
             continue
+        headers = [c.lower() for c in cells]
+        if set(headers) & {"parameter", "参数"} and set(headers) & {"value", "值", "取值"}:
+            parameter_column = next(i for i, h in enumerate(headers) if h in {"parameter", "参数"})
+            value_column = next(i for i, h in enumerate(headers) if h in {"value", "值", "取值"})
+            continue
         cited = [by_eid[e] for e in EID_RE.findall(s) if e in by_eid]
-        numeric = [L.norm_number(c) for c in cells]
-        numeric = [n for n in numeric if n is not None]
+        if parameter_column is not None and max(parameter_column, value_column) < len(cells):
+            label = cells[parameter_column]
+            name = parameter_id(label)
+            raw = EID_RE.sub("", cells[value_column]).strip(" \x60")
+            value = L.norm_number(raw)
+            if value is not None and any(parameter_id(r["name"]) == name for r in rows):
+                checked += 1
+                candidates = [r for r in rows if supports_parameter(r, name, value, raw)]
+                if not any(supports_parameter(r, name, value, raw) for r in cited):
+                    problems.append({
+                        "line": line_no, "parameter": label, "table_values": [raw],
+                        "ledger": {r["eid"]: r["display"] for r in cited},
+                        "fix": "cite the row for this parameter and value (candidates: %s)" % (
+                            ", ".join(r["eid"] for r in candidates[:4]) or "none"),
+                    })
+                continue
+        numeric = [(c, L.norm_number(c)) for c in cells]
+        numeric = [(c, n) for c, n in numeric if n is not None]
         if cited:
             checked += 1
             ok = False
             for r in cited:
                 v = L.norm_number(r.get("value"))
                 if v is not None:
-                    if any(L.same_number(v, n) for n in numeric):
+                    if any(_number_matches_row(r.get("value"), n, c_raw) for c_raw, n in numeric):
                         ok = True
                         break
                 else:
@@ -437,8 +666,8 @@ def audit_table(draft, rows):
             continue
         checked += 1
         ledger_vals = {r["eid"]: L.norm_number(r["value"]) for r in by_name[name_led]}
-        if any(v is not None and any(L.same_number(v, lv) for lv in ledger_vals.values() if lv is not None)
-               for v in numeric):
+        if any(any(lv is not None and _number_matches_row(lv, v, c_raw) for lv in ledger_vals.values())
+               for c_raw, v in numeric):
             continue
         problems.append({
             "line": line_no,
@@ -451,41 +680,95 @@ def audit_table(draft, rows):
     return problems, checked
 
 
-def audit_coverage(draft):
-    body = strip_docrefs(draft, structural=False)
+def coverage_body(draft):
+    draft = re.sub(r"<!--.*?-->", "", draft, flags=re.S)
+    return "\n\n".join(block for block in re.split(r"\n\s*\n", draft)
+                       if not re.match(r"\s*(?:[-*]\s+)?\**TO-CONFIRM\b", block, re.I))
+
+
+def audit_coverage(draft, simulation=False, experimental=False):
+    body = strip_docrefs(coverage_body(draft), structural=False)
+    open_elements = {q["element"] for q in L.draft_questions(draft)}
     out = {}
     for key, spec in ELEMENT_SPECS.items():
+        if simulation:
+            label, pieces = SIMULATION_SPECS.get(key, (spec["label"], spec["pieces"]))
+        elif experimental:
+            label, pieces = EXPERIMENTAL_SPECS.get(key, (spec["label"], spec["pieces"]))
+        else:
+            label, pieces = spec["label"], spec["pieces"]
         matched, missing = [], []
-        for piece, pattern in spec["pieces"].items():
+        for piece, pattern in pieces.items():
             if re.search(pattern, body, re.I | re.M):
                 matched.append(piece)
             else:
                 missing.append(piece)
-        if len(matched) == len(spec["pieces"]):
+        if key in open_elements:
+            missing.append("author confirmation")
+        if not missing:
             status = "complete"
         elif matched:
             status = "partial"
         else:
             status = "missing"
         out[key] = {
-            "label": spec["label"],
+            "label": label,
             "status": status,
             "matched": matched,
             "missing": missing,
         }
+        if simulation and key in SIMULATION_NOT_APPLICABLE:
+            out[key]["not_applicable"] = SIMULATION_NOT_APPLICABLE[key]
+        elif experimental and key in EXPERIMENTAL_NOT_APPLICABLE:
+            out[key]["not_applicable"] = EXPERIMENTAL_NOT_APPLICABLE[key]
     return out
 
 
-def audit_repro(draft):
-    body = strip_docrefs(draft)
-    return [{"item": name, "present": bool(re.search(pat, body, re.I))} for name, pat in REPRO_ITEMS]
+def audit_repro(draft, simulation=False, experimental=False):
+    body = strip_docrefs(coverage_body(draft))
+    if experimental:
+        items = list(EXPERIMENTAL_REPRO_ITEMS)
+    else:
+        items = list(REPRO_ITEMS)
+        if simulation:
+            items = [(name, pat) for name, pat in items if name != "data access"]
+            items.append(("input files", SIMULATION_SPECS["repro"][1]["input_files"]))
+            if re.search(r"\bdeterministic\b|确定性", body, re.I):
+                items = [(name, pat) for name, pat in items if name not in {"random seed", "repeat count"}]
+    return [{"item": name, "present": bool(re.search(pat, body, re.I))} for name, pat in items]
 
 
-def audit_limitations(draft):
-    body = strip_docrefs(draft)
-    plat = [p for p in PLATITUDES if re.search(p, body, re.I)]
-    has_cond = bool(re.search(r"(?:当|一旦|若|如果|when\b|if\b|超过|低于|大于|小于)", body))
-    lim = audit_coverage(draft)["limitations"]
+def _limitations_scope(body):
+    """Extract paragraphs under a Limitations heading or containing limitation keywords."""
+    sections = []
+    in_lim = False
+    lim_level = 99
+    for block in re.split(r"\n\s*\n", body):
+        s = block.strip()
+        if not s:
+            continue
+        hm = re.match(r"^(#{1,6})\s+(.+)$", s.splitlines()[0])
+        if hm:
+            lvl = len(hm.group(1))
+            htitle = hm.group(2)
+            if re.search(r"limitation|caveat|scope|局限|限制|不足|适用范围", htitle, re.I):
+                in_lim = True
+                lim_level = lvl
+                sections.append(s)
+                continue
+            elif in_lim and lvl <= lim_level:
+                in_lim = False
+        if in_lim or re.search(ELEMENT_SPECS["limitations"]["pieces"]["limitation_named"], s, re.I):
+            sections.append(s)
+    return "\n\n".join(sections)
+
+
+def audit_limitations(draft, simulation=False, experimental=False):
+    body = strip_docrefs(coverage_body(draft))
+    scoped = _limitations_scope(body)
+    plat = [p for p in PLATITUDES if re.search(p, scoped, re.I)]
+    has_cond = bool(re.search(r"(?:当|一旦|若|如果|when\b|if\b|超过|低于|大于|小于)", scoped, re.I))
+    lim = audit_coverage(draft, simulation, experimental)["limitations"]
     return {
         "status": lim["status"],
         "has_failure_condition": has_cond,
@@ -498,6 +781,8 @@ def audit_limitations(draft):
 
 def audit_citations(draft, rows):
     cited = set(EID_RE.findall(draft))
+    for m in DERIVED_RE.finditer(draft):
+        cited.update(re.findall(r"\b(E\d{4})\b", m.group(0)))
     high_value = [r for r in rows if L.canonical_param(r["name"])[0] and r["confidence"] == "high"]
     uncited = [r for r in high_value if r["eid"] not in cited]
     unknown = sorted(e for e in cited if not any(r["eid"] == e for r in rows))
@@ -535,8 +820,7 @@ def render_md(report):
                 f["kind"], f["text"], " (code)" if f.get("in_code_block") else "",
                 f["context"].replace("|", "\\|"), f["fix"]))
     else:
-        o.append(T("正文中的每个数字都能在同一句的 [E####] 标注里找到对应取值。",
-                   "Every number in the prose matches a value named by an [E####] tag in its own sentence."))
+        o.append(T("数字与参数引证检查未发现问题。", "No issues found in the number and parameter citation checks."))
     o.append("")
     o.append("## " + T("参数表对齐", "Parameter table alignment"))
     o.append("")
@@ -552,7 +836,10 @@ def render_md(report):
     o.append("| " + T("要素", "element") + " | " + T("状态", "status") + " | " + T("缺口", "missing pieces") + " |")
     o.append("|---|---|---|")
     for k, v in report["coverage"].items():
-        o.append("| %s | %s | %s |" % (v["label"], v["status"], ", ".join(v["missing"]) or "-"))
+        details = ", ".join(v["missing"])
+        if v.get("not_applicable"):
+            details = " · ".join(filter(None, [details, T("不适用", "N/A") + " — " + v["not_applicable"]]))
+        o.append("| %s | %s | %s |" % (v["label"], v["status"], details or "-"))
     o.append("")
     o.append("## " + T("可复现清单", "Reproducibility checklist"))
     o.append("")
@@ -597,7 +884,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Audit a methods/experiments draft against its evidence ledger.")
     ap.add_argument("--draft", required=True)
     ap.add_argument("--work", default="/app/work")
-    ap.add_argument("--strict", action="store_true", help="exit 1 when any number is unsourced")
+    ap.add_argument("--strict", action="store_true", help="exit 1 on a blocking citation or table issue")
     ap.add_argument("--language", default=None, choices=["zh", "en"])
     args = ap.parse_args(argv)
 
@@ -618,11 +905,22 @@ def main(argv=None):
 
     findings, _ = audit_numbers(draft, rows)
     findings += audit_versions(draft, rows)
+    findings += audit_parameter_claims(draft, rows)
     table_problems, table_checked = audit_table(draft, rows)
-    coverage = audit_coverage(draft)
-    repro = audit_repro(draft)
-    limitations = audit_limitations(draft)
+    simulation = L.is_simulation(contract)
+    experimental = L.is_experimental(contract)
+    coverage = audit_coverage(draft, simulation, experimental)
+    repro = audit_repro(draft, simulation, experimental)
+    limitations = audit_limitations(draft, simulation, experimental)
     citations = audit_citations(draft, rows)
+    cited_set = set(EID_RE.findall(draft))
+    for m in DERIVED_RE.finditer(draft):
+        cited_set.update(re.findall(r"\b(E\d{4})\b", m.group(0)))
+    if os.path.isfile(ledger_path) and rows:
+        for r in rows:
+            r["cited_in_draft"] = r["eid"] in cited_set
+        ledger["rows"] = rows
+        L.write_json(ledger_path, ledger)
 
     must_fix = []
     unsourced = [f for f in findings
@@ -630,6 +928,12 @@ def main(argv=None):
     if unsourced:
         must_fix.append("replace or source %d number/version(s) that appear nowhere in the ledger: %s" % (
             len(unsourced), ", ".join(sorted({f["text"] for f in unsourced})[:12])))
+    misbound = [f for f in findings if f["kind"] == "parameter_citation_mismatch"]
+    must_fix.extend(f["fix"] for f in misbound)
+    local_gaps = [f for f in findings if f["kind"] in (
+        "value_without_local_citation", "version_without_local_citation") and not f.get("in_code_block")]
+    if local_gaps:
+        must_fix.append("attach the supporting citation to %d nearby number/version claim(s)" % len(local_gaps))
     if table_problems:
         must_fix.append("reconcile %d table row(s) that disagree with the ledger" % len(table_problems))
     for key, val in coverage.items():
@@ -643,7 +947,7 @@ def main(argv=None):
     if citations["unknown_eids"]:
         must_fix.append("remove eids that are not in the ledger: " + ", ".join(citations["unknown_eids"][:8]))
 
-    blocking = bool(unsourced or table_problems or citations["unknown_eids"])
+    blocking = bool(unsourced or misbound or local_gaps or table_problems or citations["unknown_eids"])
     verdict = "blocked" if blocking else ("needs_revision" if must_fix else "ready")
     report = {
         "schema": "mew-draft-audit/v1",
@@ -659,6 +963,7 @@ def main(argv=None):
         "must_fix": must_fix,
         "counts": {
             "unsourced_numbers": len(unsourced),
+            "parameter_citation_mismatches": len(misbound),
             "value_without_local_citation": sum(
                 1 for f in findings if f["kind"] in ("value_without_local_citation",
                                                      "version_without_local_citation")),

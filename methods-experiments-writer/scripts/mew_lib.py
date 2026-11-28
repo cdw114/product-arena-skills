@@ -40,7 +40,7 @@ TEXT_SUFFIXES = {
     ".dockerfile", ".gitignore", ".mod", ".xml", ".html", ".sql",
 }
 
-CONFIG_SUFFIXES = {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env"}
+CONFIG_SUFFIXES = {".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env"}
 CODE_SUFFIXES = {".py", ".sh", ".bash", ".r", ".jl", ".m", ".c", ".cc", ".cpp", ".java", ".go", ".rs", ".js", ".ts", ".ipynb"}
 LOG_HINTS = ("log", "stdout", "stderr", "train", "run", "output", "console", "terminal")
 DATA_HINTS = ("dataset", "data", "split", "corpus", "benchmark", "loader")
@@ -76,18 +76,58 @@ PARAM_VOCAB = [
     ("metric", "name", r"(^|_)(metric|metrics|eval_metric|eval|score)(_|$)"),
     ("repeats", "runs", r"(^|_)(repeat|repeats|n_runs|num_runs|trials|num_seeds)(_|$)"),
     ("threshold", "1", r"(^|_)(threshold|thresholds|tau|cutoff)(_|$)"),
+    ("time_step", "s", r"(^|_)(time_?step|dt)(_|$)"),
+    ("tolerance", "1", r"(^|_)(tolerance|tol)(_|$)"),
+    ("temperature", "°C", r"(^|_)(temp|temperature|calcination_temp|reaction_temp|bath_temp)(_|$)"),
+    ("pressure", "MPa", r"(^|_)(pressure|reaction_pressure)(_|$)"),
+    ("duration", "h", r"(^|_)(duration|reaction_time|hold_time|stir_time|time)(_|$)"),
+    ("concentration", "mol/L", r"(^|_)(conc|concentration|molarity)(_|$)"),
+    ("ph", "1", r"(^|_)(ph)(_|$)"),
+    ("flow_rate", "h^-1", r"(^|_)(ghsv|whsv|flow_rate|space_velocity)(_|$)"),
+    ("heating_rate", "°C/min", r"(^|_)(heating_rate|ramp_rate)(_|$)"),
+    ("purity", "%", r"(^|_)(purity)(_|$)"),
+    ("mass", "g", r"(^|_)(mass|weight)(_|$)"),
+    ("volume", "mL", r"(^|_)(volume|vol)(_|$)"),
+    ("voltage", "kV", r"(^|_)(voltage|kv)(_|$)"),
+    ("current", "mA", r"(^|_)(current|ma)(_|$)"),
+    ("significance_level", "1", r"(^|_)(alpha|p_value|significance_level)(_|$)"),
 ]
 
-# Essential items a methods/experiments section must answer. Used by both the
-# scan (to build the question list) and the audit (to score coverage).
-ESSENTIALS = [
-    ("steps",        "ordered procedure with input/operation/output per step"),
-    ("setup",        "hardware, software versions, environment, seeds, repeats"),
-    ("params",       "named parameter values with units and target"),
-    ("datasets",     "dataset name, version, size, split ratios and split method"),
-    ("baselines",    "baseline identity, version, equal-budget statement, metric, statistics"),
-    ("repro",        "code version, command, data access, and concrete failure limits"),
-    ("limitations",  "limitation tied to a specific failure scenario, not boilerplate"),
+ZH_PARAM_VOCAB = [
+    ("learning_rate", "1", r"学习率"),
+    ("batch_size", "samples", r"批(?:次|量)?大小"),
+    ("epochs", "epochs", r"训练轮[次数]|轮[次数]|迭代轮[次数]"),
+    ("steps", "steps", r"(?:总|训练|迭代)?步数"),
+    ("warmup", "steps", r"预热(?:步数|比例)?"),
+    ("seed", "1", r"(?:划分|切分|训练|运行|实验|随机)?种子"),
+    ("weight_decay", "1", r"权重衰减"),
+    ("optimizer", "name", r"优化器"),
+    ("scheduler", "name", r"(?:学习率)?调度器?"),
+    ("momentum", "1", r"动量"),
+    ("dropout", "1", r"丢弃率|失活率"),
+    ("precision", "name", r"(?:混合)?精度"),
+    ("grad_accum", "steps", r"梯度累积(?:步数)?"),
+    ("num_gpus", "GPUs", r"(?:显卡|加速卡|GPU|设备)(?:数|数量)"),
+    ("gpu_model", "name", r"显卡|加速卡|硬件"),
+    ("split_ratio", "ratio", r"(?:划分|切分)(?:比例)?"),
+    ("num_samples", "samples", r"(?:样本|数据)(?:数|量|规模)"),
+    ("metric", "name", r"(?:评价|评估)?指标"),
+    ("repeats", "runs", r"重复次数|独立运行"),
+    ("threshold", "1", r"阈值|(?:收敛)?容差"),
+    ("time_step", "s", r"时间步长|步长"),
+    ("temperature", "°C", r"(?:煅烧|反应|水浴|干燥|退火|测试|实际)?温度"),
+    ("pressure", "MPa", r"(?:反应|工作|系统|实际)?压力"),
+    ("duration", "h", r"(?:反应|保温|搅拌|煅烧|干燥|测试|运行)?时间|时长"),
+    ("concentration", "mol/L", r"(?:前驱体|溶液|质量|摩尔)?浓度"),
+    ("ph", "1", r"(?i)^ph$|酸碱度"),
+    ("flow_rate", "h^-1", r"空速|流速|流量"),
+    ("heating_rate", "°C/min", r"升温速率|降温速率"),
+    ("purity", "%", r"纯度"),
+    ("mass", "g", r"质量|称取量"),
+    ("volume", "mL", r"体积"),
+    ("voltage", "kV", r"(?:管)?电压"),
+    ("current", "mA", r"(?:管)?电流"),
+    ("significance_level", "1", r"显著性水平"),
 ]
 
 NUM_RE = re.compile(
@@ -244,13 +284,36 @@ def _yaml_scalar(raw):
     return v
 
 
+def _strip_yaml_comment(raw):
+    """Strip inline YAML `# ...` comments outside single or double quotes."""
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for i, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if in_dq and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if i == 0 or raw[i - 1].isspace():
+                return raw[:i]
+    return raw
+
+
 def parse_yaml(text):
     """Minimal indentation-based YAML reader.
 
-    Handles nested mappings, scalars, inline lists and block lists of scalars.
-    It does NOT handle anchors, multi-document streams, block scalars or flow
-    mappings - on those a config file falls back to the raw line scanner, and
-    the ledger says so through method="raw_line". PyYAML is used when present.
+    Handles nested mappings, scalars, inline comments, inline lists and block
+    lists of scalars. It does NOT handle anchors, multi-document streams, block
+    scalars or flow mappings - on those a config file falls back to the raw
+    line scanner, and the ledger says so through method="raw_line". PyYAML is
+    used when present.
     """
     try:  # prefer a real parser when the image ships one
         import yaml  # type: ignore
@@ -259,29 +322,39 @@ def parse_yaml(text):
         pass
 
     root = {}
-    stack = [(-1, root)]
+    # stack entries: (indent, container, parent_dict, parent_key)
+    stack = [(-1, root, None, None)]
     for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
+        stripped_comment = _strip_yaml_comment(raw)
+        if not stripped_comment.strip():
             continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        line = raw.strip()
+        indent = len(stripped_comment) - len(stripped_comment.lstrip(" "))
+        line = stripped_comment.strip()
         if line.startswith("- "):
-            continue  # block list item: handled by the raw scanner
+            item = _yaml_scalar(line[2:])
+            while len(stack) > 1 and indent < stack[-1][0]:
+                stack.pop()
+            top_indent, top_obj, p_dict, p_key = stack[-1]
+            if isinstance(top_obj, dict) and not top_obj and p_dict is not None and p_key is not None and indent >= top_indent:
+                lst = [item]
+                p_dict[p_key] = lst
+                stack[-1] = (indent, lst, p_dict, p_key)
+            elif isinstance(top_obj, list) and indent >= top_indent:
+                top_obj.append(item)
+            continue
         if ":" not in line:
             continue
         key, _, rest = line.partition(":")
         key = key.strip().strip("\"'")
-        while stack and indent <= stack[-1][0]:
+        while len(stack) > 1 and indent <= stack[-1][0]:
             stack.pop()
-        if not stack:
-            stack = [(-1, root)]
         parent = stack[-1][1]
         if not isinstance(parent, dict):
             continue
         if rest.strip() == "":
             child = {}
             parent[key] = child
-            stack.append((indent, child))
+            stack.append((indent, child, parent, key))
         else:
             parent[key] = _yaml_scalar(rest)
     return root
@@ -344,11 +417,24 @@ def parse_env(text):
 def load_structured(path, text):
     """Parse a config file by suffix; return (object, parser_name) or (None, None)."""
     low = path.lower()
-    if low.endswith(".json") or low.endswith(".jsonl"):
+    if low.endswith(".json"):
         try:
             return json.loads(text), "json"
         except ValueError:
             return None, None
+    if low.endswith(".jsonl"):
+        items = []
+        for raw in text.splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                items.append(json.loads(s))
+            except ValueError:
+                continue
+            if len(items) >= 200:
+                break
+        return (items, "jsonl") if items else (None, None)
     if low.endswith((".yaml", ".yml")):
         try:
             obj = parse_yaml(text)
@@ -442,6 +528,7 @@ def same_number(a, b, rel=1e-9):
 
 
 _DATASET_SCOPE = re.compile(r"(^|_)(data|dataset|corpus|benchmark)(_|$)")
+_ZH_DATASET_SCOPE = re.compile(r"数据|数据集|语料")
 _SPLIT_LEAVES = {"train", "val", "valid", "validation", "test", "dev", "holdout"}
 
 
@@ -459,20 +546,23 @@ def canonical_param(dotted_key):
     # and filing v0.9 of a baseline under `runtime` sends a reader looking at
     # the wrong part of the pipeline.
     if re.search(r"baseline|基线", full, re.I):
-        if "version" in key or re.fullmatch(r"v?\d+[.\d]*", str(dotted_key)):
+        if "version" in key or "版本" in leaf or re.fullmatch(r"v?\d+[.\d]*", str(dotted_key)):
             return "baseline_version", "version"
         return "baseline_statement", ""
-    if _DATASET_SCOPE.search(re.sub(r"[^a-z0-9]+", "_", full.lower())):
-        if "seed" in key:
+    if _DATASET_SCOPE.search(re.sub(r"[^a-z0-9]+", "_", full.lower())) or _ZH_DATASET_SCOPE.search(full):
+        if "seed" in key or "种子" in leaf:
             return "seed", "1"
-        if leaf.lower() in _SPLIT_LEAVES or re.search(r"split|ratio", key):
+        if leaf.lower() in _SPLIT_LEAVES or re.search(r"split|ratio", key) or re.search(r"划分|切分|训练集|验证集|测试集", leaf):
             return "split_ratio", "ratio"
-        if "version" in key or key in ("tag", "revision"):
+        if "version" in key or key in ("tag", "revision") or "版本" in leaf:
             return "dataset_version", "version"
-        if re.search(r"(name|dataset)$", key):
+        if re.search(r"(name|dataset)$", key) or re.search(r"名称|数据集", leaf):
             return "dataset_name", "name"
-        if re.search(r"(size|samples|count|rows|n)$", key):
+        if re.search(r"(size|samples|count|rows|n)$", key) or re.search(r"样本|规模|数量|条数", leaf):
             return "num_samples", "samples"
+    for canon, unit, pattern in ZH_PARAM_VOCAB:
+        if re.search(pattern, leaf):
+            return canon, unit
     for canon, unit, pattern in PARAM_VOCAB:
         if re.search(pattern, key):
             return canon, unit
@@ -480,9 +570,139 @@ def canonical_param(dotted_key):
 
 
 def param_leaf(dotted_key):
-    """The leaf of a key, normalised, used to keep distinct parameters apart."""
+    """The leaf of a key, normalised while preserving Unicode word characters."""
     leaf = str(dotted_key).split(".")[-1]
-    return re.sub(r"[^a-z0-9]+", "_", leaf.lower()).strip("_")
+    return re.sub(r"[^\w]+", "_", leaf.lower()).strip("_")
+
+
+def is_simulation(contract):
+    discipline = contract.get("discipline") or (contract.get("extra") or {}).get("discipline")
+    return str(discipline).strip().lower() in {
+        "simulation", "numerical simulation", "numerical_simulation", "数值模拟", "数值仿真",
+    }
+
+
+_EXP_DISCIPLINE_RE = re.compile(
+    r"experimental|wet[- ]?lab|chem(?:istry|ical)|materials?(?:\s+science)?|"
+    r"biolog|biochem|catalys|synthes|clinical|"
+    r"实验|湿实验|化学|化工|化学工程|材料|生物|催化|合成|临床",
+    re.I,
+)
+_ML_DISCIPLINE_RE = re.compile(
+    r"machine\s+learning|\bml\b|deep\s+learning|computational|机器学习|深度学习|计算",
+    re.I,
+)
+
+
+def is_experimental(contract):
+    if is_simulation(contract):
+        return False
+    discipline = str(contract.get("discipline") or (contract.get("extra") or {}).get("discipline") or "").strip()
+    if not discipline:
+        return False
+    if _ML_DISCIPLINE_RE.search(discipline):
+        return False
+    return bool(_EXP_DISCIPLINE_RE.search(discipline))
+
+
+def normalize_language(val):
+    if not isinstance(val, str):
+        return None
+    low = val.strip().lower()
+    if low in ("zh", "zh-cn", "zh_cn", "zh-hans", "chinese", "中文"):
+        return "zh"
+    if low in ("en", "en-us", "en_us", "english", "英文"):
+        return "en"
+    return None
+
+
+_CONTRACT_META_KEYS = {
+    "$schema", "$id", "$defs", "definitions", "type", "properties",
+    "required", "fields", "description", "title", "additionalProperties", "artifacts",
+}
+
+
+def parse_output_contract(raw):
+    """Normalise list / string / flat dict / JSON-Schema output_contract into {field: spec}."""
+    out = {}
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            out[s] = ""
+        return out
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                out[item.strip()] = ""
+            elif isinstance(item, dict):
+                name = item.get("name") or item.get("key") or item.get("field")
+                if isinstance(name, str) and name.strip():
+                    out[name.strip()] = item.get("description") or item
+        return out
+    if isinstance(raw, dict):
+        props = raw.get("properties")
+        if isinstance(props, dict) and props:
+            req = raw.get("required")
+            if isinstance(req, list) and req:
+                for name in req:
+                    if isinstance(name, str) and name.strip():
+                        out[name.strip()] = props.get(name, "")
+                for name, spec in props.items():
+                    if name not in out:
+                        out[name] = spec
+            else:
+                for name, spec in props.items():
+                    out[name] = spec
+        fields = raw.get("fields")
+        if isinstance(fields, list):
+            for item in fields:
+                if isinstance(item, str) and item.strip():
+                    out.setdefault(item.strip(), "")
+        elif isinstance(fields, dict):
+            for name, spec in fields.items():
+                out[name] = spec
+        for name, spec in raw.items():
+            if name not in _CONTRACT_META_KEYS and name not in out:
+                out[name] = spec
+        if not out:
+            req = raw.get("required")
+            if isinstance(req, list):
+                for name in req:
+                    if isinstance(name, str) and name.strip():
+                        out[name.strip()] = ""
+    return out
+
+
+def draft_questions(draft):
+    """Recover questions intentionally left open in the draft."""
+    pattern = re.compile(
+        r"^\s*\*\*TO-CONFIRM \[(steps|setup|params|datasets|baselines|repro|limitations)\]"
+        r"\s+[—-]\s+([^*\n]+)\*\*\s*(.+)$", re.I | re.S,
+    )
+    items = []
+    for block in re.split(r"\n\s*\n", draft or ""):
+        match = pattern.fullmatch(block)
+        if match:
+            items.append({
+                "id": "draft_question_%d" % (len(items) + 1),
+                "element": match[1].lower(),
+                "severity": "important",
+                "what": match[3].strip(),
+                "title": match[2].strip().rstrip("."),
+            })
+    return items
+
+
+def parameter_identity(name):
+    """Keep explicit seed scopes distinct when comparing claims with evidence."""
+    canon, _ = canonical_param(name)
+    key = re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_")
+    if canon == "seed" and (
+        re.search(r"(?:^|_)(split|dataset|data)(?:_|$)", key)
+        or re.search(r"划分|切分|数据集?", str(name))
+    ):
+        return "split_seed"
+    return canon or param_leaf(name) or str(name).split(".")[-1].strip().lower()
 
 
 # What a parameter acts on, by canonical meaning. The source column already says
@@ -514,8 +734,49 @@ TARGET_BY_CANON = {
     "num_samples": "data",
     "metric": "evaluation",
     "threshold": "evaluation",
+    "time_step": "discretization",
+    "tolerance": "convergence",
+    "temperature": "reaction/process",
+    "pressure": "reaction/process",
+    "duration": "reaction/process",
+    "concentration": "preparation",
+    "ph": "preparation",
+    "flow_rate": "reaction/process",
+    "heating_rate": "thermal treatment",
+    "purity": "reagents",
+    "mass": "preparation",
+    "volume": "preparation",
+    "voltage": "instrument",
+    "current": "instrument",
+    "significance_level": "statistics",
     "baseline_version": "comparison",
     "baseline_statement": "comparison",
+}
+
+
+_PARENT_TARGETS = {
+    "model": "model",
+    "arch": "model",
+    "net": "model",
+    "network": "model",
+    "train": "training loop",
+    "trainer": "training loop",
+    "training": "training loop",
+    "optim": "optimiser",
+    "optimizer": "optimiser",
+    "data": "data",
+    "dataset": "data",
+    "eval": "evaluation",
+    "evaluation": "evaluation",
+    "test": "evaluation",
+    "experiment": "experiment",
+    "exp": "experiment",
+    "run": "experiment",
+    "solver": "solver",
+    "sim": "solver",
+    "simulation": "solver",
+    "mesh": "discretization",
+    "grid": "discretization",
 }
 
 
@@ -531,6 +792,10 @@ def target_of(name, fallback=""):
         return "run metadata"
     if "version" in leaf:
         return "runtime"
+    parts = [re.sub(r"[^a-z0-9]+", "_", p.lower()).strip("_") for p in str(name).split(".")[:-1]]
+    for p in reversed(parts):
+        if p in _PARENT_TARGETS:
+            return _PARENT_TARGETS[p]
     return fallback or "-"
 
 
@@ -574,16 +839,26 @@ def norm_path_for_report(path, roots):
 # evidence ledger
 # ---------------------------------------------------------------------------
 
+_QUALIFIER_PREFIX_RE = re.compile(r"^(?:actual_|measured_|configured_|target_|实际|目标|设定|原)")
+
+
+def _conflict_leaf(name):
+    leaf = param_leaf(name)
+    stripped = _QUALIFIER_PREFIX_RE.sub("", leaf)
+    return stripped or leaf
+
+
 class Ledger:
     """Append-only evidence ledger with stable E-ids and no silent duplicates."""
 
     def __init__(self):
         self.rows = []
         self._seen = {}
+        self.same_file_variants = []
 
     def add(self, *, kind, name, value, source_file, source_locator,
             unit="", applies_to="", method="", confidence="high",
-            status="ok", note=""):
+            status="ok", note="", overrides_config_value=None):
         key = (kind, name, fmt_value(value), source_file, source_locator)
         if key in self._seen:
             return self._seen[key]
@@ -605,6 +880,8 @@ class Ledger:
             "cited_in_draft": False,
             "used_evidence_in_draft": None,
         }
+        if overrides_config_value is not None:
+            row["overrides_config_value"] = overrides_config_value
         self.rows.append(row)
         self._seen[key] = eid
         return eid
@@ -621,16 +898,17 @@ class Ledger:
         Grouping is by (canonical meaning, leaf key), not by canonical meaning
         alone: `experiment.seed` and `data.split_seed` are two different seeds,
         and calling that a conflict would train the reader to ignore real ones.
+        Return unexplained conflicts and documented overrides separately.
         """
         by_name = {}
         for r in self.rows:
             if not _is_param_row(r):
                 continue
-            canon, _ = canonical_param(r["name"])
-            leaf = param_leaf(r["name"])
-            key = (canon or leaf, leaf)
+            leaf = _conflict_leaf(r["name"])
+            key = (parameter_identity(r["name"]), leaf)
             by_name.setdefault(key, []).append(r)
-        conflicts = []
+        conflicts, overrides = [], []
+        self.same_file_variants = []
         for key, rows in by_name.items():
             nums = [(r, norm_number(r["value"])) for r in rows]
             have = [(r, n) for r, n in nums if n is not None]
@@ -639,7 +917,37 @@ class Ledger:
             base_r, base_v = have[0]
             differ = [(r, n) for r, n in have[1:] if not same_number(base_v, n, rel_tol)]
             if differ:
-                group = [base_r] + [r for r, _ in differ]
+                group = [r for r, _ in have]
+                unique_files = {r["source_file"] for r in group}
+                if len(unique_files) < 2:
+                    self.same_file_variants.append({
+                        "parameter": "%s (%s)" % (key[0], key[1]) if key[0] != key[1] else key[0],
+                        "source_file": next(iter(unique_files)),
+                        "eids": [r["eid"] for r in group],
+                        "values": [
+                            {"eid": r["eid"], "value": r["display"], "source": r["source_locator"]}
+                            for r in group
+                        ],
+                    })
+                    continue
+                logged = next((r for r in group if "overrides_config_value" in r), None)
+                if logged:
+                    old = norm_number(logged["overrides_config_value"])
+                    actual = norm_number(logged["value"])
+                    defaults = [r for r, n in have if r["kind"] in ("config_value", "code_default")
+                                and same_number(old, n, rel_tol)]
+                    if any(r["kind"] == "config_value" for r in defaults):
+                        overrides.append({
+                            "parameter": key[1],
+                            "runtime_eid": logged["eid"],
+                            "runtime_value": logged["display"],
+                            "runtime_source": logged["source_locator"],
+                            "configured_value": logged["overrides_config_value"],
+                            "config_eids": [r["eid"] for r in defaults if r["kind"] == "config_value"],
+                        })
+                        if all(r in defaults or (r["kind"] == "log_value" and same_number(n, actual, rel_tol))
+                               for r, n in have):
+                            continue
                 for r in group:
                     r["status"] = "conflict"
                     r["note"] = (r.get("note") or "") + (
@@ -661,7 +969,7 @@ class Ledger:
                             for r in group))
                     ),
                 })
-        return conflicts
+        return conflicts, overrides
 
     def to_dict(self):
         return {
@@ -676,7 +984,9 @@ class Ledger:
 
 
 def _is_param_row(row):
-    if row.get("kind") in ("config_value", "code_default", "log_value", "paper_statement"):
+    if row.get("method") == "measurement_re":
+        return False
+    if row.get("kind") in ("config_value", "code_default", "log_value", "paper_statement", "table_fact"):
         if canonical_param(row.get("name"))[0]:
             return True
     return False

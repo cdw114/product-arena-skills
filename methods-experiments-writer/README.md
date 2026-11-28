@@ -50,21 +50,23 @@ Optional, each detected at run time and each degrading to a recorded note:
 
 | package | used for | without it |
 |---|---|---|
-| `PyYAML` | real YAML config parsing | a built-in indentation reader handles flat/nested maps; flow maps fall back to line scanning |
-| `python-docx` | a `.docx` deliverable | markdown only; `previews.notes` records it |
-| `PyMuPDF` / `pypdf` / `pdfminer` | PDF text | the PDF is recorded as an unreadable gap; extract text yourself and use `--extra-text` |
+| `PyYAML` | real YAML config parsing | a built-in indentation reader handles nested maps, inline comments, inline lists, and block lists; flow maps fall back to line scanning |
+| `python-docx` | a `.docx` deliverable | markdown only; `previews.notes` records it (reading `.docx` inputs uses stdlib `zipfile` + XML and needs no package) |
+| `PyMuPDF` / `pypdf` / `pdftotext` / `pdfminer` | PDF text with page locators | the PDF is recorded as an unreadable gap; extract text yourself and use `--extra-text` |
 | LibreOffice (`soffice`) | PDF/PNG preview of the docx | docx is still produced; no preview, and that is stated |
 
 ## Use
 
 ```bash
-python3 scripts/scan_case.py  --input /input --work /app/work
-# read /app/work/scan_report.md, draft into /app/work/draft.md citing [E####]
-python3 scripts/audit_draft.py --draft /app/work/draft.md --work /app/work
-python3 scripts/emit_outputs.py --input /input --work /app/work --out /app/output
+python3 "$SKILL_DIR/scripts/scan_case.py"  --input /input --work /app/work
+# read /app/work/scan_report.md; optionally verify and append missed facts:
+# python3 "$SKILL_DIR/scripts/add_evidence.py" --input /input --work /app/work --file ... --line ... --name ... --value ...
+# draft into /app/work/draft.md citing [E####]
+python3 "$SKILL_DIR/scripts/audit_draft.py" --draft /app/work/draft.md --work /app/work --strict
+python3 "$SKILL_DIR/scripts/emit_outputs.py" --input /input --work /app/work --out /app/output
 ```
 
-Minimal invocation on the bundled toy case:
+Minimal invocation on the bundled toy case (`examples/input/` with `materials/train-log.txt`):
 
 ```bash
 python3 scripts/selftest.py --keep ./selftest_out
@@ -99,11 +101,14 @@ ls selftest_out/out          # the deliverables, including result.json
 | `--work` | `/app/work` | ledger, audit, optional `output_plan.json` |
 | `--out` | `/app/output` | where deliverables and `result.json` are written |
 | `--docx` | `auto` | `auto` builds docx + preview when the image supports it; `none` skips |
+| `--only-contract` | off | write `result.json` only, without extra deliverable files |
+| `--checkpoint` | off | emit an honest `partial` `result.json` before `draft.md` exists |
 
 ## What it outputs
 
-`result.json` carries `case_id` and **every field the case's `output_contract` names**,
-plus the fields the task asks of any writing skill:
+`result.json` carries `case_id` and **every field the case's `output_contract` names**
+(both at the top level and under `outputs`, including JSON-Schema or list contracts and
+native fields like `sources` or `status`), plus the fields the task asks of any writing skill:
 
 | field | content |
 |---|---|
@@ -128,15 +133,14 @@ can use. The ledger inverts the order: extract first, then write only what the e
 supports. Coverage is then a property of the materials plus the questions asked, not of
 the template.
 
-**Why conflicts are kept.** Preferring the config "because it is the source of truth" is
-wrong whenever a CLI override ran; preferring the log "because it is what happened" is
-wrong whenever the log is from a smoke test. Both choices look confident and are
-sometimes false. Reporting both costs one paragraph and is never false.
+**Config and run values.** When a log explicitly documents an override, the reports retain
+the configured value and the value recorded for the logged execution. The author question
+asks which run produced the result if that link is still missing. Unexplained disagreements
+remain in the conflict list with both sources.
 
-**Why block locality, not sentence locality.** The audit checks a number against the
-citations in its own paragraph (a table row counts as its own paragraph). Sentence-level
-matching looked stricter but reported a false positive every time a citation landed one
-line-break away from its number, which is how a numeric audit gets ignored.
+**Citation locality.** The numeric scan handles hard-wrapped paragraphs and table rows.
+For recognised scalar claims, the audit also checks the nearby citation against the named
+parameter and its scope. The writer reviews the surrounding source for all claims.
 
 **Why numbers that label structure are masked.** Section numbers, ordered-list markers,
 figures, citation brackets, versions and timestamps are all digits. Masking them is what
@@ -158,6 +162,5 @@ lets `unsourced_numbers: 0` mean something.
   class. Every rule must set a `source_locator`; a row without one is a bug.
 - Adding a coverage element or piece: `scripts/audit_draft.py`, `ELEMENT_SPECS`. Both
   Chinese and English patterns are required, because cases arrive in both.
-- After any change, `python3 scripts/selftest.py` must stay green. It asserts an exact
-  conflict count and an exact element count, so a rule change that shifts either is
-  visible rather than silent.
+- Run `python3 scripts/selftest.py` to check numeric provenance, same-valued parameters,
+  explicit overrides, unanswered author questions, bilingual contracts and simulation coverage.

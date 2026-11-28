@@ -6,7 +6,7 @@ property of polymer structures with a graph neural network.
 Materials available:
 
 - `materials/config.yaml` — the configuration the training entry point loads
-- `materials/train.log` — a captured training log
+- `materials/train-log.txt` — a captured training log
 - `materials/train.py` — the training entry point
 - `materials/README.md` — the dataset and baseline note
 

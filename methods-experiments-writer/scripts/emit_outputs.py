@@ -25,7 +25,9 @@ uncertainty. It is never filled with prose that looks finished.
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -76,8 +78,8 @@ def read_draft(work, plan):
     return path, (L.read_text(path) or "")
 
 
-TABLE_KIND_PRIORITY = {"config_value": 0, "code_default": 1, "log_value": 2, "dataset_fact": 3,
-                       "paper_statement": 4, "table_fact": 5, "raw_line": 6}
+TABLE_KIND_PRIORITY = {"log_value": 0, "config_value": 1, "code_default": 2, "dataset_fact": 3,
+                       "table_fact": 4, "paper_statement": 5, "raw_line": 6}
 TABLE_SKIP_NAMES = {"column", "row", "prose_claim", "pdf_text_layer"}
 
 
@@ -88,11 +90,23 @@ def _dedupe_key(name, display):
     """Collapse two spellings of one fact.
 
     A log line yields both `torch` and `torch_version` for the same 2.1.2, and
-    the ledger keeps both because they came from different rules. The table is
-    for the reader, so it keeps one row: the same value under a name that differs
-    only by a trailing `_version` / `_steps` / `_size` / `_seed` is one fact.
+    `lr = 3e-4` and `learning_rate = 0.0003` are the same setting. The table is
+    for the reader, so it keeps one row per canonical setting & value while
+    preserving distinct physical stages and differing values (0.01 vs 0.1).
     """
     leaf = L.param_leaf(name)
+    identity = L.parameter_identity(name)
+    if identity == "gpu_model":
+        norm_gpu = re.sub(r"^(?:nvidia|amd)\s+", "", str(display).lower()).strip()
+        return ("gpu_model", norm_gpu)
+    canon, _ = L.canonical_param(name)
+    num = L.norm_number(display)
+    if canon and num is not None:
+        if identity in ("temperature", "pressure", "duration", "concentration", "mass", "volume"):
+            return (L._conflict_leaf(name), round(num, 12))
+        return (identity, round(num, 12))
+    if identity in ("seed", "split_seed"):
+        return (identity, display)
     for suf in VERSION_SUFFIXES:
         if leaf.endswith(suf) and len(leaf) > len(suf):
             leaf = leaf[: -len(suf)]
@@ -150,17 +164,17 @@ def build_param_table(rows):
         kept.append(r)
     lines = ["| eid | parameter | value | unit | applies to | source | status |",
              "|---|---|---|---|---|---|---|"]
-    csv = ["eid,parameter,value,unit,applies_to,source_locator,status"]
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf, lineterminator="\n")
+    writer.writerow(["eid", "parameter", "value", "unit", "applies_to", "source_locator", "status"])
     for r in kept:
         target = L.target_of(r["name"], r.get("applies_to") or "")
         unit = _unit_for(r)
         lines.append("| %s | `%s` | `%s` | %s | %s | `%s` | %s |" % (
             r["eid"], _cell(r["name"]), _cell(r["display"]), unit,
             target, r["source_locator"], r["status"]))
-        csv.append('"%s","%s","%s","%s","%s","%s","%s"' % (
-            r["eid"], r["name"], str(r["display"]).replace('"', "'"), unit,
-            target, r["source_locator"], r["status"]))
-    return "\n".join(lines) + "\n", "\n".join(csv) + "\n", len(kept)
+        writer.writerow([r["eid"], r["name"], r["display"], unit, target, r["source_locator"], r["status"]])
+    return "\n".join(lines) + "\n", csv_buf.getvalue(), len(kept)
 
 
 def build_evidence_map(rows):
@@ -177,6 +191,11 @@ def build_evidence_map(rows):
     lines.append("")
     lines.append("Rows with `status: conflict` carry two different values for one parameter;")
     lines.append("both are kept on purpose and neither is chosen silently.")
+    for r in rows:
+        if "overrides_config_value" in r:
+            lines.append("- %s records runtime value `%s` and explicitly overrides configured value "
+                         "`%s` at `%s`." % (r["eid"], r["display"],
+                                              r["overrides_config_value"], r["source_locator"]))
     return "\n".join(lines) + "\n"
 
 
@@ -189,7 +208,10 @@ def build_coverage(contract, coverage, open_gaps, resolved_gaps, conflicts, audi
     o.append("| " + T("要素", "element") + " | " + T("状态", "status") + " | " + T("缺口", "missing pieces") + " |")
     o.append("|---|---|---|")
     for k, v in coverage.items():
-        o.append("| %s (`%s`) | %s | %s |" % (v["label"], k, v["status"], ", ".join(v.get("missing") or []) or "-"))
+        details = ", ".join(v.get("missing") or [])
+        if v.get("not_applicable"):
+            details = " · ".join(filter(None, [details, T("不适用", "N/A") + " — " + v["not_applicable"]]))
+        o.append("| %s (`%s`) | %s | %s |" % (v["label"], k, v["status"], details or "-"))
     o.append("")
     o.append("## " + T("仍然开放的缺口", "Gaps still open"))
     o.append("")
@@ -205,11 +227,8 @@ def build_coverage(contract, coverage, open_gaps, resolved_gaps, conflicts, audi
     if resolved_gaps:
         o.append("## " + T("已被草稿回答的扫描缺口", "Scan gaps the draft answered"))
         o.append("")
-        o.append(T("扫描阶段这些要素不完整；成稿通过写出步骤或标记 TO-CONFIRM 补上了它们，"
-                   "因此不再列为待确认项。",
-                   "These elements were incomplete at scan time. The draft covers them by "
-                   "stating the missing piece or by marking it TO-CONFIRM, so they are no "
-                   "longer open questions:"))
+        o.append(T("扫描阶段标为不完整、成稿覆盖检查中已出现的要素。",
+                   "These scan-time prompts were covered by the draft's checklist."))
         o.append("")
         for g in resolved_gaps:
             o.append("- `%s` — %s" % (g.get("id"), g.get("what", "")))
@@ -228,6 +247,8 @@ def build_coverage(contract, coverage, open_gaps, resolved_gaps, conflicts, audi
         c = audit.get("counts", {})
         o.append("- " + T("审计结论", "verdict") + ": `%s`" % audit.get("verdict"))
         o.append("- " + T("无来源数字", "unsourced numbers") + ": %s" % c.get("unsourced_numbers"))
+        o.append("- " + T("参数错引", "parameter citation mismatches") + ": %s" %
+                 c.get("parameter_citation_mismatches", 0))
         o.append("- " + T("参数表不一致", "table mismatches") + ": %s" % c.get("table_mismatches"))
         o.append("- " + T("要素完成度", "elements complete") + ": %s/%s" % (
             c.get("elements_complete"), c.get("elements_total")))
@@ -247,7 +268,8 @@ def build_questions(gaps, conflicts):
                  % (n, c.get("parameter"), c.get("question")))
     for g in gaps:
         n += 1
-        o.append("%d. **%s** (%s) — %s" % (n, g.get("id"), g.get("severity", "important"), g.get("what", "")))
+        o.append("%d. **%s** (%s) — %s" % (n, g.get("title") or g.get("id"),
+                                             g.get("severity", "important"), g.get("what", "")))
         if g.get("resolve_by"):
             o.append("   Resolve by: %s" % g["resolve_by"])
     if not n:
@@ -330,28 +352,51 @@ def try_docx(md_text, out_path):
         return False, "python-docx not importable (%s)" % exc.__class__.__name__
     try:
         doc = Document()
-        for raw in md_text.splitlines():
+        lines = md_text.splitlines()
+        i = 0
+        n = len(lines)
+        while i < n:
+            raw = lines[i]
             line = raw.rstrip()
             if not line.strip():
+                i += 1
                 continue
             m = re.match(r"^(#{1,6})\s+(.*)$", line)
             if m:
                 doc.add_heading(m.group(2).strip(), level=min(len(m.group(1)), 4))
+                i += 1
                 continue
-            if line.strip().startswith("|") and set(line.strip()) - set("|-: "):
-                cells = [c.strip() for c in line.strip().strip("|").split("|")]
-                p = doc.add_paragraph("  ·  ".join(cells))
-                p.paragraph_format.space_after = Pt(2)
+            if line.strip().startswith("|"):
+                table_rows = []
+                while i < n and lines[i].strip().startswith("|"):
+                    row_s = lines[i].strip()
+                    i += 1
+                    if set(row_s) <= set("|-: "):
+                        continue
+                    table_rows.append([c.strip().replace("`", "") for c in row_s.strip("|").split("|")])
+                if table_rows:
+                    ncols = max(len(r) for r in table_rows)
+                    tbl = doc.add_table(rows=len(table_rows), cols=ncols)
+                    for r_i, r_vals in enumerate(table_rows):
+                        for c_i in range(ncols):
+                            cell_txt = r_vals[c_i] if c_i < len(r_vals) else ""
+                            p = tbl.cell(r_i, c_i).paragraphs[0]
+                            p.text = cell_txt
+                            p.paragraph_format.space_after = Pt(2)
                 continue
             if re.match(r"^\s*[-*]\s+", line):
                 doc.add_paragraph(re.sub(r"^\s*[-*]\s+", "", line), style="List Bullet")
+                i += 1
                 continue
             if re.match(r"^\s*\d+\.\s+", line):
                 doc.add_paragraph(re.sub(r"^\s*\d+\.\s+", "", line), style="List Number")
+                i += 1
                 continue
             if line.strip().startswith("```"):
+                i += 1
                 continue
             doc.add_paragraph(line.replace("**", "").replace("`", ""))
+            i += 1
         doc.save(out_path)
         return True, "python-docx"
     except Exception as exc:
@@ -375,20 +420,36 @@ def try_pdf(docx_path, out_dir):
 
 
 def try_png(pdf_path, out_dir):
+    stem = os.path.splitext(os.path.basename(pdf_path))[0]
     try:
         import fitz  # type: ignore
-    except Exception:
-        return False, None
-    try:
         doc = fitz.open(pdf_path)
         if doc.page_count == 0:
-            return False, None
-        pix = doc[0].get_pixmap(dpi=110)
-        out = os.path.join(out_dir, os.path.splitext(os.path.basename(pdf_path))[0] + "_p1.png")
-        pix.save(out)
-        return True, out
+            return False, []
+        out_paths = []
+        for idx in range(min(5, doc.page_count)):
+            pix = doc[idx].get_pixmap(dpi=110)
+            out = os.path.join(out_dir, "%s_p%d.png" % (stem, idx + 1))
+            pix.save(out)
+            out_paths.append(out)
+        return bool(out_paths), out_paths
     except Exception:
-        return False, None
+        pass
+    pdftoppm = shutil.which("pdftoppm")
+    if pdftoppm:
+        try:
+            prefix = os.path.join(out_dir, "%s_p" % stem)
+            subprocess.run([pdftoppm, "-png", "-r", "110", "-f", "1", "-l", "5", pdf_path, prefix],
+                           check=True, timeout=120, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out_paths = sorted(
+                os.path.join(out_dir, fn) for fn in os.listdir(out_dir)
+                if fn.startswith(stem + "_p") and fn.endswith(".png")
+            )
+            if out_paths:
+                return True, out_paths
+        except Exception:
+            pass
+    return False, []
 
 
 # ---------------------------------------------------------------------------
@@ -396,29 +457,45 @@ def try_png(pdf_path, out_dir):
 # ---------------------------------------------------------------------------
 
 FIELD_RULES = [
-    (r"method|experiment|section|draft|manuscript|章节|方法|实验|正文|正文草稿", "draft"),
-    (r"param|parameter|参数", "params"),
-    (r"evidence|source|provenance|mapping|trace|证据|来源|映射", "evidence"),
-    (r"coverage|checklist|complete|integrity|覆盖|完整", "coverage"),
-    (r"question|gap|confirm|uncertain|待确认|缺口|追问|不确定", "questions"),
     (r"repro|reproducib|复现", "repro"),
-    (r"change|changelog|diff|修改|变更", "changelog"),
-    (r"table|表格", "params"),
+    (r"limitation|caveat|局限|限制|适用范围", "limitations"),
+    (r"question|gap|confirm|uncertain|待确认|缺口|追问|不确定", "questions"),
+    (r"change|changelog|diff|变更|修改(?:记录|日志|清单)", "changelog"),
+    (r"evidence|provenance|mapping|fact_source|证据|溯源|映射", "evidence"),
+    (r"coverage|checklist|complete|integrity|覆盖|完整", "coverage"),
+    (r"param|parameter|参数|table|表格", "params"),
+    (r"method|experiment|section|draft|manuscript|章节|方法|实验|正文|正文草稿", "draft"),
 ]
+
+NATIVE_KEYS = {
+    "case_id": "case_id",
+    "status": "status",
+    "sources": "sources",
+    "uncertainty": "uncertainty",
+    "uncertainties": "uncertainty",
+    "change_log": "change_log",
+    "changes": "change_log",
+    "fact_source_map": "fact_source_map",
+    "version_and_boundaries": "version_and_boundaries",
+    "artifacts": "artifacts",
+    "previews": "previews",
+}
 
 
 def resolve_field(key, spec):
     """Return the deliverable id that best matches a contract field key."""
-    k = str(key).lower()
+    k = str(key).lower().strip()
+    if k in NATIVE_KEYS:
+        return ("native", NATIVE_KEYS[k])
     for pattern, target in FIELD_RULES:
         if re.search(pattern, k):
-            return target
+            return ("deliverable", target)
     if isinstance(spec, str):
         s = spec.lower()
         for pattern, target in FIELD_RULES:
             if re.search(pattern, s):
-                return target
-    return None
+                return ("deliverable", target)
+    return (None, None)
 
 
 def main(argv=None):
@@ -430,6 +507,8 @@ def main(argv=None):
                     help="auto: build a .docx and a PDF/PNG preview when the image supports it")
     ap.add_argument("--only-contract", action="store_true",
                     help="write result.json fields only; do not create extra files")
+    ap.add_argument("--checkpoint", action="store_true",
+                    help="write an early partial result.json checkpoint even before draft.md exists")
     args = ap.parse_args(argv)
 
     L.ensure_dir(args.work)
@@ -443,12 +522,16 @@ def main(argv=None):
     lang = contract.get("deliverable_language") or "en"
     started = utcnow()
 
-    # A gap the finished draft already answers is not still open. This runs
-    # before any report is written: doing it at the end left coverage_report.md
-    # saying "7/7 complete" while the same file listed six open gaps, and
-    # open_questions.md asking about things the draft had already stated.
     raw_gaps = w["gaps"].get("gaps", [])
     audit_cov = (audit or {}).get("coverage") or {}
+    if not audit_cov and isinstance(w["gaps"].get("prefill_coverage"), dict):
+        audit_cov = {
+            k: {"label": k, "status": v, "missing": []}
+            for k, v in w["gaps"]["prefill_coverage"].items()
+        }
+    draft_path, draft_text = read_draft(args.work, plan)
+    author_questions = L.draft_questions(draft_text)
+    author_open_elements = {q["element"] for q in author_questions}
 
     def answered_by_draft(gap):
         gid = str(gap.get("id") or "")
@@ -462,18 +545,14 @@ def main(argv=None):
         return (audit_cov.get(element) or {}).get("status") == "complete"
 
     resolved_gaps = [g for g in raw_gaps if answered_by_draft(g)]
-    # A conflict reaches the reader through `conflicts`, which carries the eids
-    # and both values. scan_case.py also writes the same conflict into the gap
-    # list (so a bare scan is useful on its own), and keeping both would print
-    # every contested parameter twice in open_questions.md.
     open_gaps = [
         g for g in raw_gaps
         if not answered_by_draft(g) and not str(g.get("id") or "").startswith("conflict_")
-    ]
+        and not (str(g.get("id") or "").startswith("coverage_") and g.get("element") in author_open_elements)
+    ] + author_questions
     gaps = open_gaps
     conflicts = w["conflicts"].get("conflicts", [])
 
-    draft_path, draft_text = read_draft(args.work, plan)
     steps = [
         {"at": started, "what": "read the case contract from %s" % (contract.get("case_file") or "case.json")},
         {"at": started, "what": "scanned %d material file(s) into %d evidence rows" % (
@@ -481,12 +560,16 @@ def main(argv=None):
     ]
 
     files = {}
+    texts = {}
 
     def put(name, text):
-        p = os.path.join(args.out, name)
-        L.write_text(p, text)
-        files[name] = p
-        return p
+        texts[name] = text
+        if not args.only_contract:
+            p = os.path.join(args.out, name)
+            L.write_text(p, text)
+            files[name] = p
+            return p
+        return None
 
     if draft_text is not None:
         put("methods_and_experiments.md", draft_text)
@@ -496,10 +579,47 @@ def main(argv=None):
     put("parameter_table.md", params_md)
     put("parameter_table.csv", params_csv)
     put("evidence_map.md", build_evidence_map(rows))
-    put("coverage_report.md", build_coverage(contract, audit.get("coverage", {}),
-                                             open_gaps, resolved_gaps, conflicts, audit))
+    put("coverage_report.md", build_coverage(contract, audit_cov, open_gaps, resolved_gaps, conflicts, audit))
     put("open_questions.md", build_questions(open_gaps, conflicts))
     put("reproducibility_checklist.md", build_repro(rows, audit))
+    lim_lines = ["# Limitations and open boundaries", ""]
+    if draft_text:
+        in_lim = False
+        lim_lvl = 99
+        extracted_lim = []
+        for blk in re.split(r"\n\s*\n", draft_text):
+            s = blk.strip()
+            if not s:
+                continue
+            hm = re.match(r"^(#{1,6})\s+(.+)$", s.splitlines()[0])
+            if hm:
+                lvl = len(hm.group(1))
+                if re.search(r"limitation|caveat|scope|局限|限制|不足|适用范围", hm.group(2), re.I):
+                    in_lim = True
+                    lim_lvl = lvl
+                    extracted_lim.append(s)
+                    continue
+                elif in_lim and lvl <= lim_lvl:
+                    in_lim = False
+            if in_lim:
+                extracted_lim.append(s)
+        if extracted_lim:
+            lim_lines.extend(extracted_lim)
+            lim_lines.append("")
+    if open_gaps:
+        lim_lines.append("## Open gaps")
+        lim_lines.append("")
+        for g in open_gaps:
+            lim_lines.append("- `%s` (%s) — %s" % (g.get("id"), g.get("severity", "important"), g.get("what", "")))
+        lim_lines.append("")
+    if audit and isinstance(audit.get("limitations"), dict):
+        al = audit["limitations"]
+        lim_lines.append("## Audit check")
+        lim_lines.append("")
+        lim_lines.append("- status: `%s`, has_failure_condition: `%s`, ok: `%s`" % (
+            al.get("status"), al.get("has_failure_condition"), al.get("ok")))
+        lim_lines.append("")
+    put("limitations_and_gaps.md", "\n".join(lim_lines))
     steps.append({"at": utcnow(), "what": "built parameter table, evidence map, coverage report and question list"})
 
     run_meta = {
@@ -515,18 +635,25 @@ def main(argv=None):
     }
     put("change_log.md", build_changelog(run_meta, audit, rows))
 
-    previews = {"requested": args.docx, "docx": None, "pdf": None, "png": None, "notes": []}
-    if args.docx == "auto" and draft_text:
+    previews = {"requested": args.docx, "docx": None, "pdf": None, "png": None, "pngs": [], "notes": []}
+    if not args.only_contract and args.docx == "auto" and draft_text:
         docx_path = os.path.join(args.out, "methods_and_experiments.docx")
         ok, how = try_docx(draft_text, docx_path)
         if ok:
             previews["docx"] = "methods_and_experiments.docx"
-            okp, tool, pdf_path = try_pdf(docx_path, args.out)
+            files["methods_and_experiments.docx"] = docx_path
+            okp, _tool, pdf_path = try_pdf(docx_path, args.out)
             if okp:
-                previews["pdf"] = os.path.basename(pdf_path)
-                okg, png_path = try_png(pdf_path, args.out)
-                if okg:
-                    previews["png"] = os.path.basename(png_path)
+                pdf_name = os.path.basename(pdf_path)
+                previews["pdf"] = pdf_name
+                files[pdf_name] = pdf_path
+                okg, png_paths = try_png(pdf_path, args.out)
+                if okg and png_paths:
+                    png_names = [os.path.basename(pp) for pp in png_paths]
+                    previews["png"] = png_names[0]
+                    previews["pngs"] = png_names
+                    for pp, pn in zip(png_paths, png_names):
+                        files[pn] = pp
             else:
                 previews["notes"].append(
                     "no LibreOffice/soffice on PATH: the .docx is real but has no PDF preview")
@@ -537,33 +664,39 @@ def main(argv=None):
     outputs = {
         "draft": {"text": draft_text, "path": files.get("methods_and_experiments.md"),
                   "name": "methods_and_experiments.md"} if draft_text else None,
-        "params": {"text": params_md, "path": files["parameter_table.md"], "name": "parameter_table.md",
-                   "csv": files["parameter_table.csv"]},
-        "evidence": {"text": L.read_text(files["evidence_map.md"]),
-                     "path": files["evidence_map.md"], "name": "evidence_map.md"},
-        "coverage": {"text": L.read_text(files["coverage_report.md"]),
-                     "path": files["coverage_report.md"], "name": "coverage_report.md"},
-        "questions": {"text": L.read_text(files["open_questions.md"]),
-                      "path": files["open_questions.md"], "name": "open_questions.md"},
-        "repro": {"text": L.read_text(files["reproducibility_checklist.md"]),
-                  "path": files["reproducibility_checklist.md"], "name": "reproducibility_checklist.md"},
-        "changelog": {"text": L.read_text(files["change_log.md"]),
-                      "path": files["change_log.md"], "name": "change_log.md"},
+        "params": {"text": texts["parameter_table.md"], "path": files.get("parameter_table.md"),
+                   "name": "parameter_table.md", "csv": files.get("parameter_table.csv")},
+        "evidence": {"text": texts["evidence_map.md"],
+                     "path": files.get("evidence_map.md"), "name": "evidence_map.md"},
+        "coverage": {"text": texts["coverage_report.md"],
+                     "path": files.get("coverage_report.md"), "name": "coverage_report.md"},
+        "questions": {"text": texts["open_questions.md"],
+                      "path": files.get("open_questions.md"), "name": "open_questions.md"},
+        "repro": {"text": texts["reproducibility_checklist.md"],
+                  "path": files.get("reproducibility_checklist.md"), "name": "reproducibility_checklist.md"},
+        "limitations": {"text": texts["limitations_and_gaps.md"],
+                        "path": files.get("limitations_and_gaps.md"), "name": "limitations_and_gaps.md"},
+        "changelog": {"text": texts["change_log.md"],
+                      "path": files.get("change_log.md"), "name": "change_log.md"},
     }
 
     contract_fields = contract.get("output_contract") or {}
     plan_fields = plan.get("fields") if isinstance(plan.get("fields"), dict) else {}
     resolved, unresolved, field_manifest = {}, [], {}
+    native_requests = {}
     for key, spec in contract_fields.items():
-        target = None
+        kind, target = None, None
         override = plan_fields.get(key)
         if isinstance(override, str) and override in outputs:
-            target = override
+            kind, target = "deliverable", override
         elif isinstance(override, dict) and isinstance(override.get("deliverable"), str):
-            target = override["deliverable"]
+            kind, target = "deliverable", override["deliverable"]
         if target is None:
-            target = resolve_field(key, spec)
-        if target and outputs.get(target):
+            kind, target = resolve_field(key, spec)
+        if kind == "native":
+            native_requests[key] = target
+            field_manifest[key] = {"deliverable": "native:" + target, "path": None}
+        elif kind == "deliverable" and target and outputs.get(target):
             payload = outputs[target]
             if override and isinstance(override, dict) and isinstance(override.get("text"), str):
                 resolved[key] = override["text"]
@@ -577,9 +710,6 @@ def main(argv=None):
             field_manifest[key] = {"deliverable": None, "path": None}
 
     gaps = open_gaps
-    # One entry per id: a conflicting parameter shows up twice otherwise, once as
-    # a scan gap and once as a conflict, and the reader sees the same question
-    # twice with two different labels.
     uncertainty_by_id = {}
 
     def note(item):
@@ -621,15 +751,22 @@ def main(argv=None):
 
     audit_verdict = audit.get("verdict") or "not_run"
     if draft_text is None:
-        status = "failed"
-        status_detail = "no draft was written to work/draft.md, so there is no section to deliver"
+        if args.checkpoint:
+            status = "partial"
+            status_detail = "early checkpoint before work/draft.md was written"
+        else:
+            status = "failed"
+            status_detail = "no draft was written to work/draft.md, so there is no section to deliver"
     elif unresolved:
         status = "partial"
         status_detail = "%d of %d contract fields were filled; missing: %s" % (
             len(contract_fields) - len(unresolved), len(contract_fields), ", ".join(unresolved))
     elif audit_verdict == "blocked":
         status = "partial"
-        status_detail = "the draft still has numbers the ledger cannot source; see audit.json must_fix"
+        status_detail = "the draft has blocking citation or table issues; see audit.json must_fix"
+    elif audit_verdict == "not_run":
+        status = "partial"
+        status_detail = "audit_draft.py has not been run on the draft yet"
     else:
         status = "success"
         status_detail = "every contract field was filled and the draft audit did not block"
@@ -640,6 +777,54 @@ def main(argv=None):
             "path": it.get("relpath"), "class": it.get("class"),
             "bytes": it.get("bytes"), "sha256": it.get("sha256"),
         })
+
+    fact_source_map = [
+        {"eid": r["eid"], "fact": r["name"], "value": r["display"],
+         "locator": r["source_locator"], "confidence": r["confidence"], "status": r["status"]}
+        for r in rows
+    ]
+    version_and_boundaries = {
+        "materials_read": len(w["inventory"].get("files", [])),
+        "evidence_rows": len(rows),
+        "parameters_tabled": n_params,
+        "open_questions": len(gaps) + len(conflicts),
+        "audit_verdict": audit_verdict,
+        "audit_counts": audit.get("counts", {}),
+        "gaps_open": len(open_gaps),
+        "gaps_closed_by_draft": [str(g.get("id")) for g in resolved_gaps],
+        "conflicts": conflicts,
+        "recorded_overrides": w["conflicts"].get("overrides", []),
+        "same_file_variants": w["conflicts"].get("same_file_variants", []),
+        "limitations": [
+            "A value present in a config file is what the code would use by default; it is not "
+            "proof the run used it. Explicit log overrides describe that execution. "
+            "Unexplained disagreements remain open.",
+            "Parameters that no file records are absent from the table and appear in "
+            "open_questions.md. The section marks those spots TO-CONFIRM instead of filling them.",
+            "Prose sentences extracted from a paper are evidence for wording, not for a "
+            "machine-checked value; they carry confidence 'low'.",
+        ],
+    }
+    change_log = {
+        "steps": [s["what"] for s in run_meta["steps"]],
+        "artifact": files.get("change_log.md"),
+        "revisions_forced_by_audit": audit.get("must_fix", []),
+    }
+    artifacts_rel = {name: os.path.relpath(p, args.out).replace(os.sep, "/") for name, p in files.items()}
+
+    native_values = {
+        "case_id": case_id,
+        "status": status,
+        "sources": sources,
+        "uncertainty": uncertainty,
+        "change_log": change_log,
+        "fact_source_map": fact_source_map,
+        "version_and_boundaries": version_and_boundaries,
+        "artifacts": artifacts_rel,
+        "previews": previews,
+    }
+    for key, nat_key in native_requests.items():
+        resolved[key] = native_values.get(nat_key)
 
     result = {
         "case_id": case_id,
@@ -653,59 +838,38 @@ def main(argv=None):
         "field_manifest": field_manifest,
         "target_artifacts": {name: {"path": p, "sha256": L.sha256_file(p), "bytes": os.path.getsize(p)}
                              for name, p in files.items()},
-        "fact_source_map": [
-            {"eid": r["eid"], "fact": r["name"], "value": r["display"],
-             "locator": r["source_locator"], "confidence": r["confidence"], "status": r["status"]}
-            for r in rows
-        ],
-        "version_and_boundaries": {
-            "materials_read": len(w["inventory"].get("files", [])),
-            "evidence_rows": len(rows),
-            "parameters_tabled": n_params,
-            "open_questions": len(gaps) + len(conflicts),
-            "audit_verdict": audit_verdict,
-            "audit_counts": audit.get("counts", {}),
-            "gaps_open": len(open_gaps),
-            "gaps_closed_by_draft": [str(g.get("id")) for g in resolved_gaps],
-            "conflicts": conflicts,
-            "limitations": [
-                "A value present in a config file is what the code would use by default; it is not "
-                "proof the run used it. Where a log line disagrees, both values are kept as a conflict.",
-                "Parameters that no file records are absent from the table and appear in "
-                "open_questions.md. The section marks those spots TO-CONFIRM instead of filling them.",
-                "Prose sentences extracted from a paper are evidence for wording, not for a "
-                "machine-checked value; they carry confidence 'low'.",
-            ],
-        },
+        "fact_source_map": fact_source_map,
+        "version_and_boundaries": version_and_boundaries,
         "sources": sources,
         "uncertainty": uncertainty,
-        "change_log": {
-            "steps": [s["what"] for s in run_meta["steps"]],
-            "artifact": files["change_log.md"],
-            "revisions_forced_by_audit": audit.get("must_fix", []),
-        },
+        "change_log": change_log,
         "previews": previews,
-        "artifacts": {name: os.path.relpath(p, args.out).replace(os.sep, "/") for name, p in files.items()},
+        "artifacts": artifacts_rel,
     }
+    for key, val in resolved.items():
+        if key not in result:
+            result[key] = val
 
     result_path = os.path.join(args.out, "result.json")
     L.write_json(result_path, result)
 
-    # machine-readable companions
-    L.write_json(os.path.join(args.out, "open_questions.json"),
-                 {"questions": build_questions_machine(gaps, conflicts)})
-    L.write_json(os.path.join(args.out, "evidence.json"), w["evidence"])
-    if os.path.isfile(os.path.join(args.out, "parameter_table.csv")):
-        pass
-    manifest = {
-        "schema": "mew-output-manifest/v1",
-        "case_id": case_id,
-        "generated_at": result["generated_at"],
-        "files": [{"path": os.path.relpath(p, args.out).replace(os.sep, "/"),
-                   "bytes": os.path.getsize(p), "sha256": L.sha256_file(p)}
-                  for p in sorted(set(files.values()) | {result_path})],
-    }
-    L.write_json(os.path.join(args.out, "manifest.json"), manifest)
+    extra_written = set()
+    if not args.only_contract:
+        oq_path = os.path.join(args.out, "open_questions.json")
+        ev_path = os.path.join(args.out, "evidence.json")
+        L.write_json(oq_path, {"questions": build_questions_machine(gaps, conflicts)})
+        L.write_json(ev_path, w["evidence"])
+        extra_written.update({oq_path, ev_path})
+        manifest = {
+            "schema": "mew-output-manifest/v1",
+            "case_id": case_id,
+            "generated_at": result["generated_at"],
+            "files": [{"path": os.path.relpath(p, args.out).replace(os.sep, "/"),
+                       "bytes": os.path.getsize(p), "sha256": L.sha256_file(p)}
+                      for p in sorted(set(files.values()) | extra_written | {result_path})],
+        }
+        L.write_json(os.path.join(args.out, "manifest.json"), manifest)
+        extra_written.add(os.path.join(args.out, "manifest.json"))
 
     print(json.dumps({
         "status": status,
@@ -716,10 +880,7 @@ def main(argv=None):
         "unresolved_fields": unresolved,
         "audit_verdict": audit_verdict,
         "files": sorted(os.path.relpath(p, args.out).replace(os.sep, "/")
-                        for p in set(files.values()) | {result_path,
-                                                        os.path.join(args.out, "open_questions.json"),
-                                                        os.path.join(args.out, "evidence.json"),
-                                                        os.path.join(args.out, "manifest.json")}),
+                        for p in set(files.values()) | extra_written | {result_path}),
     }, ensure_ascii=False, indent=2))
     return 0
 
