@@ -1,9 +1,7 @@
-# Log fixtures — what they are and what they are not
+# Log fixtures
 
-These `.log` files (including `*-blg.log` for BibTeX/Biber `.blg` transcripts, using the `.log` extension so all static Skill resources remain within platform-supported text extensions) drive `scripts/selftest.py`. They are **hand-written transcripts
-that follow the published grammar of the TeX, BibTeX and Biber logs**, not files captured from
-a compiler run, because the machine this skill was authored on has no TeX distribution
-installed (`probe_engines()` reports `any_engine: false` there).
+`scripts/selftest.py` uses these hand-written UTF-8 transcripts of TeX, BibTeX and Biber logs.
+The submitted fixtures use `.txt` because the platform preflight rejected `.log` resources.
 
 That distinction matters and is not hidden anywhere:
 

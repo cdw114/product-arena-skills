@@ -9,7 +9,7 @@ Checks, in the order a reviewer would:
   1. SKILL.md exists, has YAML frontmatter, and declares name + description
   2. name matches ^[a-z0-9][a-z0-9-]*[a-z0-9]$ and is <= 64 chars
   3. description is present and <= 1024 chars
-  4. every file is UTF-8 decodable text with an allowed extension (no .diff, .blg, or extensionless files)
+  4. every file is UTF-8 decodable text with an allowed extension (no .diff, .log, .blg, or extensionless files)
   5. file count <= 50, each file <= 500 KB, total <= 2 MB
   6. no symlinks
   7. the scripts the docs advertise actually exist and are importable
@@ -29,7 +29,7 @@ MAX_FILE_BYTES = 500 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024
 ALLOWED_EXTS = {
     ".md", ".txt", ".py", ".sh", ".json", ".jsonl",
-    ".yaml", ".yml", ".log", ".tex", ".bib",
+    ".yaml", ".yml", ".tex", ".bib",
 }
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".selftest-tmp",
              ".example-work", ".probe"}

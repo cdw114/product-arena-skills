@@ -275,7 +275,7 @@ def test_log_classic():
     tmp = tmpdir()
     try:
         make_project(tmp)
-        diags = T.parse_log(fixture("undefined-cs-classic.log"), tmp)
+        diags = T.parse_log(fixture("undefined-cs-classic.txt"), tmp)
         T.annotate(diags, T.discover(tmp))
         errs = [d for d in diags if d.rule == "E-UNDEFINED-CS"]
         check("log/classic: undefined control sequence found", errs, [d.rule for d in diags])
@@ -297,7 +297,7 @@ def test_log_fileline():
     tmp = tmpdir()
     try:
         make_project(tmp)
-        diags = T.parse_log(fixture("undefined-cs-fileline.log"), tmp)
+        diags = T.parse_log(fixture("undefined-cs-fileline.txt"), tmp)
         T.annotate(diags, T.discover(tmp))
         cs = [d for d in diags if d.rule == "E-UNDEFINED-CS"]
         eq("log/file-line: three undefined macros parsed", len(cs), 3)
@@ -324,7 +324,7 @@ def test_log_scanning():
     tmp = tmpdir()
     try:
         make_project(tmp)
-        diags = T.parse_log(fixture("file-ended-scanning.log"), tmp)
+        diags = T.parse_log(fixture("file-ended-scanning.txt"), tmp)
         T.annotate(diags, T.discover(tmp))
         sc = [d for d in diags if d.rule == "E-FILE-ENDED-SCANNING"]
         check("log/scanning: 'File ended while scanning' recognised", sc,
@@ -346,7 +346,7 @@ def test_log_warnings():
     tmp = tmpdir()
     try:
         make_project(tmp)
-        diags = T.parse_log(fixture("mixed-warnings.log"), tmp)
+        diags = T.parse_log(fixture("mixed-warnings.txt"), tmp)
         T.annotate(diags, T.discover(tmp))
         rules = [d.rule for d in diags]
         check("log/warn: undefined reference captured", "W-UNDEF-REF" in rules, rules)
@@ -367,7 +367,7 @@ def test_log_warnings():
                   align, worst)
             if align:
                 eq("log/warn: alignment overflow amount", align[0]["amount_pt"], 12.5)
-        stats = T.parse_log_stats(fixture("mixed-warnings.log"))
+        stats = T.parse_log_stats(fixture("mixed-warnings.txt"))
         eq("log/warn: page count read", stats["pages"], 1)
         eq("log/warn: output bytes read", stats["output_bytes"], 19824)
         eq("log/warn: engine banner", stats["engine_banner"], "pdfTeX")
@@ -380,7 +380,7 @@ def test_log_missing_class():
     tmp = tmpdir()
     try:
         make_project(tmp)
-        diags = T.parse_log(fixture("missing-class.log"), tmp)
+        diags = T.parse_log(fixture("missing-class.txt"), tmp)
         T.annotate(diags, T.discover(tmp))
         mc = [d for d in diags if d.rule == "E-MISSING-CLASS"]
         check("log/class: missing .cls recognised", mc, [d.rule for d in diags])
@@ -398,9 +398,9 @@ def test_bib_logs():
     tmp = tmpdir()
     try:
         make_project(tmp)
-        diags = T.parse_log(fixture("bibtex-missing-db-blg.log"), tmp, source="bib")
+        diags = T.parse_log(fixture("bibtex-missing-db-blg.txt"), tmp, source="bib")
         check("log/bibtex: transcript parsed", isinstance(diags, list))
-        biber = __import__("doctor")._parse_biber_log(fixture("biber-errors-blg.log"))
+        biber = __import__("doctor")._parse_biber_log(fixture("biber-errors-blg.txt"))
         eq("log/biber: one ERROR line", len([d for d in biber if d.severity == "error"]), 1)
         eq("log/biber: two WARN lines", len([d for d in biber if d.severity == "warning"]), 2)
     finally:
@@ -841,7 +841,7 @@ def test_bib_edge_cases():
         eq("bib/edge: biblatex date+journaltitle satisfy year+journal",
            [f for f in c_findings if f["rule"] == "C-BIB-FIELD-MISSING"], [])
 
-        blg_diags = T.parse_bibtex_log(fixture("bibtex-missing-db-blg.log"), tmp)
+        blg_diags = T.parse_bibtex_log(fixture("bibtex-missing-db-blg.txt"), tmp)
         check("bib/edge: bibtex errors and warnings parsed",
               any(d.rule == "E-BIB-BIBTEX" for d in blg_diags)
               and any(d.rule == "W-BIB-BIBTEX" for d in blg_diags),
@@ -1259,7 +1259,8 @@ def test_live_repro_regressions():
             (Path(cwd) / "main.pdf").write_bytes(b"%PDF-1.4\nok\n")
             return {"cmd": " ".join(cmd), "returncode": 0, "output": ""}
 
-        with patch.object(T, "probe_engines", return_value=tools_cr), patch.object(T, "run_command", sim_cr):
+        with patch.object(T, "probe_engines", return_value=tools_cr), \
+             patch.object(T, "run_command", sim_cr), patch.object(D, "PREVIEW_TOOLS", ()):
             D.main(["--input", inp_cr, "--out", out_cr, "--work", work_cr, "--quiet"])
         res_cr = json.loads(T.read_text(os.path.join(out_cr, "result.json"))[0])
         eq("repro/crlf: applied R-ESCAPE-AMP without \\r in old/new",
@@ -1275,7 +1276,8 @@ def test_live_repro_regressions():
         edit_cr = os.path.join(tmp, "cr_edit")
         shutil.copytree(os.path.join(out_cr, "fixed"), edit_cr)
         out_cr2 = os.path.join(tmp, "cr_out2")
-        with patch.object(T, "probe_engines", return_value=tools_cr), patch.object(T, "run_command", sim_cr):
+        with patch.object(T, "probe_engines", return_value=tools_cr), \
+             patch.object(T, "run_command", sim_cr), patch.object(D, "PREVIEW_TOOLS", ()):
             rc2 = D.main(["--input", inp_cr, "--project", edit_cr, "--baseline", inp_cr,
                           "--out", out_cr2, "--work", work_cr, "--max-iter", "0", "--quiet"])
         eq("repro/baseline-narrow: exit 0", rc2, 0)
