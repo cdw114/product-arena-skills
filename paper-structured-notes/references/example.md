@@ -1,131 +1,114 @@
-# Worked example — **EXAMPLE ONLY**
+# Worked example (illustrative synthetic fixture)
 
-> This is a trimmed, illustrative example of the skill's output on a synthetic
-> two-section fixture (`scripts/selftest.py` builds the same one). It is **not** a
-> case answer, and its paper does not exist. Do not copy it as a result.
+This is a complete, synthetic minimal example illustrating inputs, commands,
+drafting, and outputs. It is not a real competition case or answer.
 
-## Input
+## 1. Sample inputs
+
+**`paper.md`** (or an equivalent PDF):
+```markdown
+# Attention Without Recurrence
+
+## 1 Introduction
+Most sequence models rely on recurrence, which prevents parallel training within a sequence.
+We propose a network architecture based solely on attention mechanisms.
+
+## 2 Method and Results
+Attention is computed as a softmax over scaled dot products of queries and keys.
+On our synthetic benchmark (N=500), attention reached 92.4% accuracy vs 88.1% for LSTM.
+
+Table 1: Benchmark comparison.
+| Model | Accuracy |
+|---|---|
+| LSTM | 88.1% |
+| Attention | 92.4% |
+```
+
+**`case.json`**:
+```json
+{
+  "case_id": "demo-attention",
+  "paper": "paper.md",
+  "questions": [
+    {"qid": "Q1", "question": "What accuracy does Attention achieve?"},
+    {"qid": "Q2", "question": "What is the training learning rate?"}
+  ],
+  "output_contract": {
+    "required": ["case_id", "status", "paper_title", "result"]
+  }
+}
+```
+
+## 2. Commands
 
 ```bash
-bash scripts/run.sh extract fixture.pdf /app/work
-# -> /app/work/skeleton.json, sections.md, extract_report.json
+python3 "$SKILL_DIR/scripts/run.py" prepare --case case.json --work work --checkpoint out
+python3 "$SKILL_DIR/scripts/run.py" inspect work --overview
+python3 "$SKILL_DIR/scripts/run.py" inspect work --tables
+python3 "$SKILL_DIR/scripts/run.py" locate work "92.4% accuracy vs 88.1% for LSTM"
+# Write work/notes_draft.json from work/notes_draft.template.json, then:
+python3 "$SKILL_DIR/scripts/run.py" validate work out case.json
+python3 "$SKILL_DIR/scripts/run.py" check out --case case.json
 ```
 
-`sections.md` excerpt (the `[page:block|kind]` prefixes are the anchors):
-
-```
-## s1 1 Introduction  (pp.1–1, anchor p1:b0)
-
-[p1:b0|heading] 1 Introduction
-
-[p1:b1|paragraph] Most sequence models rely on recurrence, which prevents parallel
-training within a sequence.
-
-[p1:b2|paragraph] We propose a network architecture based solely on attention mechanisms.
-```
-
-## The draft the agent writes
+## 3. Illustrative `notes_draft.json`
 
 ```json
 {
-  "run_status": {"status": "success"},
+  "run_status": {"status": "success", "reason": null},
+  "paper_type": "empirical",
   "paper_card": {
-    "research_question": {
-      "value": "Whether attention alone suffices without recurrence.",
-      "source": "reported",
-      "evidence": [{"anchor": "p1:b1", "quote": "Most sequence models rely on recurrence"}]
-    },
-    "data": {"value": null, "source": "not_reported"},
-    "method": {
-      "value": "Attention over scaled dot products.",
-      "source": "reported",
-      "evidence": [{"anchor": "p2:b1", "quote": "softmax over scaled dot products"}]
-    }
+    "research_question": {"value": "Can attention replace recurrence in sequence models?", "source": "reported",
+      "evidence": [{"anchor": "p1:b2", "quote": "We propose a network architecture based solely on attention mechanisms."}]},
+    "data": {"value": "Synthetic benchmark (N=500).", "source": "reported",
+      "evidence": [{"anchor": "p1:b5", "quote": "On our synthetic benchmark (N=500)"}]},
+    "method": {"value": "Softmax over scaled dot products of queries and keys.", "source": "reported",
+      "evidence": [{"anchor": "p1:b4", "quote": "softmax over scaled dot products"}]},
+    "main_findings": {"value": "Attention achieved 92.4% accuracy vs 88.1% for LSTM.", "source": "reported",
+      "evidence": [{"anchor": "p1:b5", "quote": "92.4% accuracy vs 88.1% for LSTM"}]},
+    "conclusion": {"value": "Attention replaces recurrence on the synthetic benchmark.", "source": "reported",
+      "evidence": [{"anchor": "p1:b2", "quote": "based solely on attention mechanisms"}]},
+    "limitations": {"value": null, "source": "not_reported"},
+    "scope_conditions": {"value": "Synthetic benchmark with N=500.", "source": "reported",
+      "evidence": [{"anchor": "p1:b5", "quote": "synthetic benchmark (N=500)"}]},
+    "open_questions": {"value": null, "source": "not_reported"}
   },
+  "findings": [{
+    "statement": "Attention outperformed LSTM on the synthetic benchmark.",
+    "conditions": "Synthetic benchmark, N=500",
+    "comparison": "LSTM (88.1%)",
+    "metric": "Accuracy",
+    "value": 92.4,
+    "unit": "%",
+    "review": "supported",
+    "evidence": [{"anchor": "p1:b5", "quote": "92.4% accuracy vs 88.1% for LSTM"}]
+  }],
   "sections": [
-    {
-      "sid": "s1",
-      "purpose": "Motivate dropping recurrence.",
-      "conclusion": "Recurrence blocks parallelism.",
-      "link_to_previous": "opening section",
-      "evidence": [{"anchor": "p1:b1", "quote": "prevents parallel training"}]
-    },
-    {
-      "sid": "s2",
-      "purpose": "Define attention.",
-      "evidence": [{"anchor": "p2:b1", "quote": "softmax over scaled dot products"},
-                   {"anchor": "F1", "quote": null}]
-    }
+    {"sid": "s1", "purpose": "Motivate replacing recurrence with attention.",
+     "conclusion": "Recurrence blocks parallel training.",
+     "evidence": [{"anchor": "p1:b2", "quote": "prevents parallel training within a sequence"}]},
+    {"sid": "s2", "purpose": "Define attention and evaluate against LSTM.",
+     "link_to_previous": "Implements the attention architecture proposed in §1.",
+     "method": "Scaled dot-product softmax attention on N=500.",
+     "results": "92.4% accuracy vs 88.1% for LSTM.", "figures": ["T1"],
+     "evidence": [{"anchor": "p1:b5", "quote": "92.4% accuracy vs 88.1% for LSTM"}]}
   ],
   "knowledge_points": [
-    {"id": "KP-001", "term": "Self-attention", "aliases": ["intra-attention"],
-     "type": "concept", "statement": "Attention within one sequence.",
-     "evidence": [{"anchor": "p1:b2", "quote": "solely on attention"}]},
-    {"id": "KP-002", "term": "Scaled dot-product attention", "type": "method",
-     "statement": "Softmax over scaled dot products.",
-     "evidence": [{"anchor": "p2:b1", "quote": "scaled dot products"}]}
+    {"id": "KP-001", "term": "Scaled dot-product attention", "aliases": ["attention"], "type": "method",
+     "statement": "Computed as softmax over scaled dot products of queries and keys.",
+     "evidence": [{"anchor": "p1:b4", "quote": "softmax over scaled dot products"}]}
   ],
-  "answers": [{"qid": "Q1", "question": "What replaces recurrence?",
-               "answer": "Attention.",
-               "evidence": [{"anchor": "p1:b2", "quote": "attention mechanisms"}]}]
+  "answers": [
+    {"qid": "Q1", "answer": "92.4% accuracy.", "evidence": [{"anchor": "p1:b5", "quote": "92.4% accuracy vs 88.1% for LSTM"}]},
+    {"qid": "Q2", "status": "not_reported", "reason": "The supplied text does not report the learning rate."}
+  ],
+  "case_outputs": {"paper_title": "Attention Without Recurrence"},
+  "change_log": ["v1: verified draft"]
 }
 ```
 
-## The validator's verdict
+## 4. Expected check output
 
-```bash
-bash scripts/run.sh validate /app/work /app/output
-```
-
-```
-{
- "status": "success",
- "problems": [],
- "anchors_checked": 9, "anchors_ok": 9, "anchors_coarse": 0, "anchors_failed": 0,
- "coverage": {"body_sections_total": 2, "body_sections_covered": 2,
-              "card_fields_filled": 8, "card_fields_total": 8,
-              "figures_total": 1, "figures_referenced": 0,
-              "knowledge_points": 2}
-}
-```
-
-## Output excerpt (`/app/output/notes.md`)
-
-```markdown
-Run status: **success** — ok
-Anchor check: 9/9 ok (0 coarse) · 0 failed
-
-## 1. Paper card
-
-| field | value | source | evidence |
-|---|---|---|---|
-| research_question | Whether attention alone suffices without recurrence. | reported | `p1:b1` p.1 |
-| data | — | not_reported | — |
-
-## 2. Section-by-section notes (2/2 body sections)
-
-### §1 Introduction (s1, pp.1–1)
-
-- **purpose**: Motivate dropping recurrence.
-- **conclusion**: Recurrence blocks parallelism.
-- **link_to_previous**: opening section
-- **evidence**: `p1:b1` p.1 “prevents parallel training…”
-```
-
-## What a failing variant looks like
-
-Changing the first quote to a paraphrase makes the validator refuse it:
-
-```json
-"evidence": [{"anchor": "p1:b1", "quote": "recurrence stops you training in parallel"}]
-```
-
-```
-"anchors_failed": 1,
-"failures": [{"where": "section:s1", "anchor": "p1:b1",
-              "issues": ["quote not found in anchored block"]}],
-"status": "partial"
-```
-
-That downgrade is the point: a claim whose text is not in the paper does not get
-to pass as a verified note.
+`validate` writes `out/result.json` (including auto-projected `status: "success"`),
+`out/notes.md`, and `out/validation.json` (`anchors_failed: 0`, `sections: 2/2`,
+`card: 8/8`). `check` exits with `0`.

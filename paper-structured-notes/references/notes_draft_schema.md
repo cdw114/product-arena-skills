@@ -1,12 +1,14 @@
 # notes_draft.json — the file the agent writes
 
-`build_notes.py` reads exactly this shape. All keys are optional except
-`run_status`; missing keys degrade to empty, and the validator then reports low
-coverage instead of failing silently.
+`prepare.py` writes `/app/work/notes_draft.template.json` pre-populated with
+every body section ID, figure hints, required task question IDs, and custom
+contract keys. Copy and complete it into `/app/work/notes_draft.json`.
 
 ```json
 {
+  "language": "en",
   "run_status": {"status": "success", "reason": null},
+  "paper_type": "mixed",
 
   "paper_card": {
     "research_question": {"value": "...", "source": "reported",
@@ -20,14 +22,27 @@ coverage instead of failing silently.
     "open_questions":   {"value": "...", "source": "reported", "evidence": [...]}
   },
 
+  "findings": [
+    {
+      "statement": "The treated films had higher tensile strength than the untreated films.",
+      "conditions": "Same film thickness and crosshead speed",
+      "comparison": "Untreated films",
+      "metric": "Tensile strength",
+      "value": 18,
+      "unit": "% relative increase",
+      "evidence": [{"anchor": "p4:b2", "quote": "tensile strength increased by 18% relative to untreated films"}],
+      "review": "supported"
+    }
+  ],
+
   "sections": [
     {
       "sid": "s3.2",
       "purpose": "Introduce attention as the sole mixing mechanism.",
-      "method": "",
-      "results": "",
-      "conclusion": "Attention replaces recurrence entirely.",
       "link_to_previous": "Solves the sequential-computation cost raised in §3.1.",
+      "method": "Compute scaled dot-product attention across all token pairs.",
+      "results": "Reaches 28.4 BLEU on WMT14 En-De.",
+      "conclusion": "Attention replaces recurrence entirely.",
       "limitations": "",
       "figures": ["F2"],
       "not_reported": null,
@@ -46,8 +61,10 @@ coverage instead of failing silently.
      "answer": "...", "evidence": [{"anchor": "p2:b1", "quote": "..."}]}
   ],
 
+  "case_outputs": {},
+  "case_output_reasons": {},
   "uncertainty": ["Figure 3 was a raster image; the axis values could not be read."],
-  "extraction_notes": ["Skeleton used the PDF outline; Appendix B merged into References."],
+  "extraction_notes": ["Skeleton used the PDF outline."],
   "change_log": ["v1: initial notes", "v2: added §5.4 after re-reading p.8"]
 }
 ```
@@ -56,21 +73,48 @@ coverage instead of failing silently.
 
 | key | type | rules |
 |---|---|---|
-| `run_status.status` | string | `success` \| `partial` \| `cannot_determine` \| `refused`. The validator may downgrade `success` to `partial` when checks fail; it never upgrades. |
+| `language` | string | optional `"zh"` \| `"en"`; auto-detected from task/notes if omitted |
+| `run_status.status` | string | `success` \| `partial` \| `cannot_determine` \| `refused`. Validator downgrades `success` to `partial` on failed checks; never upgrades. |
 | `run_status.reason` | string\|null | required when status is not `success` |
-| `paper_card.*` | object | all eight field names from `field_dictionary.md`; each with `value`, `source`, `evidence` |
+| `paper_card.*` | object | all eight fields from `field_dictionary.md`; each with `value`, `source`, `evidence` |
 | `paper_card.*.source` | enum | `reported` \| `not_reported` \| `uncertain` \| `conflicting` |
-| `sections[].sid` | string | must exist in `skeleton.json` — a typo is reported under `coverage.unknown_section_ids` and the note is dropped from coverage |
-| `sections[].evidence` | array | 1–3 `{anchor, quote}`; `[]` is allowed but the item counts as unverified |
+| `sections[].sid` | string | must exist in `skeleton.json` (private `_title_hint`/`_pages_hint` scaffold keys are stripped on build) |
+| `sections[].evidence` | array | matched excerpt(s); for missing expectations record `not_reported` |
+| `findings[].value` | number\|string | when `review: "supported"`, numeric value must appear in the cited matched evidence |
 | `knowledge_points[].id` | string | unique; `KP-001` style |
-| `knowledge_points[].aliases` | array | absorbs synonyms (this is how duplicates are avoided) |
-| `answers[].qid` | string | the task's question id when it has one, else `Q1`, `Q2`… |
-| `uncertainty` | array of strings | anything a human must confirm |
+| `knowledge_points[].aliases` | array | absorbs synonyms and abbreviations to prevent duplicate terms |
+| `answers[].qid` | string | exact task `qid` when provided, else `Q1`, `Q2`… |
+| `case_outputs` | object | custom fields declared in `case.json.output_contract` (nested or dotted paths) |
+| `case_output_reasons` | object | `{path: reason}` when a required `case_outputs` value is `null` |
+| `uncertainty` | array | list of strings noting anything a human must confirm |
 
-## Minimal valid draft
+## Refusal draft
 
 ```json
-{"run_status": {"status": "refused", "reason": "PDF is a scan and OCR is unavailable"}}
+{"run_status":{"status":"refused","reason":"PDF is a scan and OCR is unavailable"}}
 ```
-This is honoured: `build_notes.py` exits 2 and still writes a `result.json` that
-records the refusal, so a failure is machine-readable rather than an empty folder.
+
+Run validation even when extraction produced no skeleton (`prepare --checkpoint /app/output` does this automatically). It writes the three output files and exits with code 2.
+
+## Quantities and visual source review
+
+For a quantitative answer or finding, retain its structured value. Multiple values
+use `quantities`, each with `metric`, `value`, `unit`, and its own
+`evidence: [{anchor, quote}]`. Include point estimate and CI endpoints separately.
+For a table quantity add `source_row` and `source_column` with the exact
+source labels, and quote the value's row plus the header. Keep population,
+comparison direction and statistic type in the claim. A value must occur in its
+matched quote. Unrelated values elsewhere in a source block do not support it.
+
+Save original task questions in case.json before preparation. The generated work
+questions.json is a retained task manifest. Preserve it while repairing drafts.
+
+Formula questions use top-level `formula_checks` as documented in SKILL.md.
+A confirmed record includes qid, anchor, equation_id, source_transcription,
+used_transcription and the absolute image_path of the inspected page.
+Record every used equation and footnote condition separately. Matching records
+support traceability; mathematical interpretation still requires visual review.
+
+Top-level `source_discrepancies` contains objects with `description` and
+`evidence` from at least two distinct source blocks. Both descriptions stay
+visible in notes.md and result.json.

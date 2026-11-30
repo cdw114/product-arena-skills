@@ -1,101 +1,97 @@
 # Troubleshooting paper variants
 
-Check `extract_report.json` **before** writing notes. Most failures here are
-cheap to fix and expensive to discover after you have already written the notes.
+Check `extract_report.json` and `run.py inspect /app/work --overview` **before**
+writing notes.
 
 ## 1. Scanned / image-only PDF
 
-Symptom: `status: refused`, anomaly `NO_TEXT_LAYER`; `sections.md` empty or a few
-stray characters.
+Symptom: `status: refused`, anomaly `NO_TEXT_LAYER` / `OCR_UNAVAILABLE`.
 
-- With OCR available (`pip install pytesseract pillow`, plus the `tesseract`
-  binary): `python scripts/pdf_extract.py in.pdf work --force-ocr --ocr-lang eng+chi_sim`.
-- Without OCR: report `refused` with reason `no text layer and OCR unavailable`.
-  Do **not** invent content from the filename, and do not describe the paper from
-  prior knowledge — that is fabrication, not reading.
-- OCR notes: OCR text has no reliable block geometry, so anchors degrade to
-  page-level and every note is `coarse`. Say so in `uncertainty`.
+- With OCR available (`pytesseract`, `Pillow`, and the `tesseract` binary on PATH):
+  `python3 "$SKILL_DIR/scripts/run.py" extract in.pdf work --force-ocr --ocr-lang eng+chi_sim`.
+- Without OCR (or missing `tesseract` binary): emit `refused` with reason
+  `no text layer and OCR unavailable` (`prepare --checkpoint` does this
+  automatically). Do **not** fabricate content from filename or prior knowledge.
+- OCR anchors are coarser; record OCR limitations in `uncertainty`.
 
 ## 2. Encrypted / permission-restricted PDF
 
 Symptom: `status: refused`, anomaly `ENCRYPTED`.
 
-- `pdf_extract.py` first tries an empty user password (common for publisher PDFs).
-- Still encrypted → `refused`, reason "encrypted PDF requires a password". This is
-  the correct answer; ask the operator for the password or an unlocked copy.
-- Copy-protected but readable PDFs (owner password only) are fine: text extraction
-  is allowed, and the run proceeds normally.
+- `pdf_extract.py` first tries an empty user password.
+- If still locked, emit `refused` with reason `encrypted PDF requires a password`.
+- Copy-protected PDFs with an owner password only extract normally.
 
-## 3. Two columns read in the wrong order
+## 3. Multi-column reading order
 
-Symptom: paragraph text jumps between columns mid-sentence; section text contains
-fragments of two different topics.
+Symptom: text jumps between columns mid-sentence.
 
-- The extractor detects columns per page and reads column-major (with full-width
-  titles/figure bands as separators). If a page is misdetected, the report's
-  `layout` line says whether multi-column was detected at all.
-- Verify by reading one page of `sections.md` against the PDF image. If order is
-  still wrong, that page is likely a mixed layout (e.g. a wide table between two
-  column bands): treat its section as `partial` and anchor claims to the block you
-  can see is right, rather than trusting block neighbours.
-- Never "fix" reading order by reordering `skeleton.json` by hand — block ids are
-  the anchors; reordering silently breaks every quote check.
+- The extractor detects columns per page, avoids misclassifying centered
+  single-column pages with side-by-side author blocks as multi-column, and sorts
+  column-major around full-width and centered bands.
+- Running headers, venue/proceedings footers, standalone page numbers, and
+  vertical `arXiv` stamps are tagged `artifact` (`K_NOISE`); page-bottom
+  footnotes are tagged `footnote`.
+- Never reorder `skeleton.json` by hand — block IDs are the anchors.
 
-## 4. Figures, tables, equations not extractable
+## 4. Figures, tables, and equations
 
-Symptom: `figures` count low; `n embedded images but only N captions` warning;
-equation blocks appear as `attention(Q, K, V ) = softmax(...` fragments.
+Symptom: `sections.md` has axis tick noise, flattened tables, or missing image numbers.
 
-- Captions are matched by `Figure|Fig.|Table|图|表` + number. Missing captions mean
-  figures cannot be anchored precisely — anchor to the nearest paragraph and say
-  "figure not machine-readable" in `uncertainty`.
-- Vector figures (no raster image) still have captions; anchor to the caption block.
-- Equations: **never** transcribe an equation you cannot verify. If you must refer
-  to one, quote the surrounding sentence and note that the formula is an image.
-- If a number appears only inside a figure, record it as `uncertain` — not as a
-  reported value.
+- Vector-chart axis ticks/legends (above `Figure N:` captions or overlapping
+  vector drawing clusters) are tagged `figure_text` and collapsed in
+  `sections.md` and `inspect` (still valid `pN:bM` IDs if ever needed).
+- Grid tables (filtered to reject diagram/heatmap grids, with aligned multi-line
+  `booktabs` cell groups auto-expanded into separate rows) and multi-block
+  borderless tables (captions either above or below the table) are extracted as
+  `kind: "table"` with Markdown in `skeleton.tables`. View all tables cleanly with:
+  `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --tables`
+- Both Markdown rows copied from `--tables` and raw ` ; `-delimited table block
+  text are accepted by `validate`; scientific notation (`3.3e18`, `3.3×10^18`)
+  also matches PDF-spaced forms (`3.3 · 10 18`).
+- If a complex multi-level header or sparse spanning column leaves column
+  alignment ambiguous in text extraction, render that page to PNG (e.g., via
+  `pdftoppm` or `fitz.Page.get_pixmap()`) to verify visual column ownership
+  before claiming which column holds a value, and note any text-layer ambiguity
+  in `uncertainty`.
+- View a single block and its neighbors with `--block BID`.
+- View figure/table captions and which sections mention them:
+  `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --figures`
+- If a number only appears inside a raster plot and not in text/tables, record it
+  as `uncertain` or cite the caption and state which value is from visual inspection.
 
-## 5. Very long documents (60+ pages, theses, reviews)
+## 5. Very long or truncated sections
 
-Symptom: `warnings` includes a long-document note; `sections.md` is large.
+Symptom: `sections.md` shows `[TRUNCATED]` after 6,000 characters.
 
-- Read sections in batches by page range; write `notes_draft.json` incrementally
-  (add sections, rerun `validate`), so a budget cut-off still leaves a valid file.
-- Prioritise: abstract, each numbered top-level section, results, limitations.
-  Appendix/reference sections get a one-line note each, not a full read.
-- `sections.md` truncates a section at 6000 chars with an explicit
-  `[... truncated N chars]` marker — when you see it, read the rest from
-  `skeleton.json` before summarising, or mark the section `partial`.
+- Read the full section without truncation:
+  `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --section s3.2`
+- Or inspect by page or search keyword:
+  `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --page 5`
+  `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --search "CIFAR-100"`
 
-## 6. Non-Chinese / non-English papers
+## 6. Non-PDF inputs and missing PyMuPDF
 
-- Chinese papers: headings like `一、引言`, `第3章 方法`, and captions `图3`, `表1`
-  are recognised. `--ocr-lang chi_sim+eng` for scans.
-- Other languages: heading detection is font/size based and works without
-  language knowledge, but the note text should stay in the **language of the
-  task statement** unless the case says otherwise. Quote in the original language
-  and translate inside the note body — a translated quote will fail verification.
-- If the paper mixes languages (e.g. Chinese abstract, English body), note which
-  language each field came from in `uncertainty`.
+- Native structured inputs (`.md`, `.txt`, `.json`, `.jsonl`, JATS `.xml`) are
+  supported directly by `prepare.py` and `pdf_extract.py` into the same `skeleton.json`
+  schema (preserving `source_para_id` on JSON inputs).
+- If `pymupdf` is unavailable, `pdf_extract.py` automatically falls back to
+  `pdfplumber`, `pypdf`/`PyPDF2`, or `pdftotext`.
 
-## 7. Headings wrong or missing
+## 7. Chinese and bilingual papers
 
-Symptom: `heading_method: none`, or one giant section, or headings that are really
-paragraph fragments.
+- Chinese headings (`一、引言`, `第3章 方法`, `第一章引言`, `（一）...`) and
+  captions (`图3`, `表1`) are supported; CJK line wraps are joined without spurious spaces.
+- Write note text in the task's language (`"language": "zh"` or auto-detected),
+  while keeping `quote` in the original paper language so anchor checks pass.
 
-- `none` → no outline and no font-size signal: the document may use a uniform font
-  (some LaTeX exports), or the "headings" are only bold runs. Content is still
-  readable; produce a single-section note set with `heading_method` recorded, and
-  set `run_status: partial` because section alignment is not trustworthy.
-- Heading detected inside a paragraph (`... results. 4 Experiments`) → the paper
-  embeds headings in running text. Anchor by paragraph and reconstruct the section
-  list by hand in the notes only if the case asks for section alignment.
-- Duplicate or empty sections after extraction: see the printed `sections` count vs
-  the paper's table of contents; a mismatch of one or two is usually the preamble
-  or a merged appendix and is safe to note in `uncertainty`.
+## 8. Headings missing (`heading_method: none`)
 
-## 8. Budget or time exhausted mid-run
+- If no headings are detected, `build_notes.py` forces `status: partial` when
+  `success` was requested so section-alignment limitations are honestly surfaced.
 
-Write `notes_draft.json` after the **first** section, validate, and keep
-appending. A validated `partial` result at 60% beats an unvalidated draft at 95%:
-`build_notes.py` writes a complete `result.json` from whatever exists.
+## 9. Budget or time constraints
+
+- Run `prepare --work /app/work --checkpoint /app/output` first so `/app/output`
+  immediately holds valid `result.json`, `notes.md`, and `validation.json`.
+- Update `/app/work/notes_draft.json` incrementally and re-run `validate` + `check`.

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """selftest.py — offline self-test for the paper-structured-notes scripts.
 
-Runs without a network, without a real paper, and (for the validate stage)
-without PyMuPDF. It builds a tiny synthetic skeleton, feeds a draft with known
-good and known bad anchors, and asserts the validator's verdicts.
+Runs without a network, without a real paper, and without PyMuPDF.
+Tests extraction helpers, multi-format ingestion (Markdown/JSON/XML),
+prepare scaffolding & checkpoints, inspect/locate, anchor & numeric fidelity,
+Harbor output_contract projection/schema validation, bilingual rendering, and audit.py.
 
 Usage:
     python scripts/selftest.py [OUT_DIR]     # default: ./_selftest
@@ -11,13 +12,19 @@ Exit code 0 = all checks passed, 1 = a check failed.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import build_notes  # noqa: E402
+import pdf_extract  # noqa: E402
+import prepare  # noqa: E402
 
 
 def make_skeleton() -> dict:
@@ -26,7 +33,7 @@ def make_skeleton() -> dict:
         {"bid": "p1:b0", "page": 1, "idx": 0, "kind": "heading", "text": "1 Introduction",
          "bbox": [], "font_size": 12.0, "font": "X", "bold": True, "section_path": [], "column": 0},
         {"bid": "p1:b1", "page": 1, "idx": 1, "kind": "paragraph",
-         "text": "Most sequence models rely on recurrence, which prevents parallel training within a sequence.",
+         "text": "Most sequence models rely on recurrence, which prevents parallel training within a sequence. The observed effect was −0.35 units.",
          "bbox": [], "font_size": 10.0, "font": "X", "bold": False, "section_path": ["1"], "column": 0},
         {"bid": "p1:b2", "page": 1, "idx": 2, "kind": "paragraph",
          "text": "We propose a network architecture based solely on attention mechanisms.",
@@ -61,6 +68,7 @@ def make_skeleton() -> dict:
         "blocks": blocks,
         "figures": [{"fid": "F1", "kind": "figure", "number": "1",
                      "caption": "Figure 1: The overall architecture.", "anchor": "p2:b2", "page": 2}],
+        "tables": [],
         "page_meta": {},
     }
 
@@ -85,14 +93,23 @@ GOOD_CARD = {
 }
 
 
-def run_validate(tmp: str, draft: dict) -> tuple[int, dict]:
+def run_validate(tmp: str, draft: dict, case: dict | None = None, task_md: str = "", skeleton: dict | None = None) -> tuple[int, dict]:
     sk = os.path.join(tmp, "skeleton.json")
     dp = os.path.join(tmp, "notes_draft.json")
     out = os.path.join(tmp, "out")
-    json.dump(make_skeleton(), open(sk, "w", encoding="utf-8"), ensure_ascii=False)
-    json.dump(draft, open(dp, "w", encoding="utf-8"), ensure_ascii=False)
-    p = subprocess.run([sys.executable, os.path.join(HERE, "build_notes.py"),
-                        "--skeleton", sk, "--draft", dp, "--out", out],
+    with open(sk, "w", encoding="utf-8") as f:
+        json.dump(skeleton or make_skeleton(), f, ensure_ascii=False)
+    with open(dp, "w", encoding="utf-8") as f:
+        json.dump(draft, f, ensure_ascii=False)
+    case_path = os.path.join(tmp, "case.json")
+    task_path = os.path.join(tmp, "task.md")
+    with open(case_path, "w", encoding="utf-8") as f:
+        json.dump(case or {}, f, ensure_ascii=False)
+    with open(task_path, "w", encoding="utf-8") as f:
+        f.write(task_md)
+    p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "build_notes.py"),
+                        "--skeleton", sk, "--draft", dp, "--out", out,
+                        "--case-json", case_path, "--task-md", task_path],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     try:
         txt = (p.stdout or "").strip()
@@ -104,6 +121,11 @@ def run_validate(tmp: str, draft: dict) -> tuple[int, dict]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     out_dir = (argv or sys.argv[1:] or ["_selftest"])[0]
     checks: list[tuple[str, bool, str]] = []
     os.makedirs(out_dir, exist_ok=True)
@@ -113,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     # ---- 1. healthy draft verifies
     draft = {
         "run_status": {"status": "success"},
+        "required_questions": [{"qid": "Q1", "question": "What replaces recurrence?"}],
         "paper_card": GOOD_CARD,
         "sections": [
             {"sid": "s1", "purpose": "Motivate dropping recurrence.",
@@ -136,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     checks.append(("healthy draft -> success", s.get("status") == "success", f"status={s.get('status')} problems={s.get('problems')}"))
     checks.append(("healthy draft no failed anchors", s.get("anchors_failed") == 0, f"failed={s.get('anchors_failed')} {s.get('failures')}"))
     checks.append(("healthy draft full section coverage", s.get("coverage", {}).get("body_sections_covered") == 2, str(s.get("coverage", {}).get("body_sections_covered"))))
-    checks.append(("healthy draft card complete", s.get("coverage", {}).get("card_fields_filled", 0) + 3 == 8 or s.get("coverage", {}).get("card_fields_filled") == 8, f"filled={s.get('coverage', {}).get('card_fields_filled')}"))
+    checks.append(("healthy draft card complete", s.get("coverage", {}).get("card_fields_filled") == 8, f"filled={s.get('coverage', {}).get('card_fields_filled')}"))
 
     # ---- 2. a wrong quote is caught
     bad = json.loads(json.dumps(draft))
@@ -174,6 +197,541 @@ def main(argv: list[str] | None = None) -> int:
     part["sections"] = part["sections"][:1]
     rc6, s6 = run_validate(tmp, part)
     checks.append(("missing section reported", "s2" in (s6.get("coverage", {}).get("sections_missing") or []), str(s6.get("coverage", {}).get("sections_missing"))))
+
+    for label, evidence, failed, coarse in (
+        ("sign changes fail", {"anchor": "p1:b1", "quote": "The observed effect was +0.35 units."}, 1, 0),
+        ("unknown figure fails", {"anchor": "F999"}, 1, 0),
+        ("unknown section fails", {"anchor": "s99"}, 1, 0),
+        ("block location alone cannot support a claim", {"anchor": "p1:b1"}, 0, 1),
+    ):
+        candidate = deepcopy(draft)
+        candidate["sections"][0]["evidence"] = [evidence]
+        _, summary = run_validate(tmp, candidate)
+        passed = (summary.get("status") == "partial" and summary.get("anchors_failed") == failed
+                  and summary.get("anchors_coarse") == coarse + 1)
+        checks.append((label, passed, str(summary.get("problems"))))
+
+    candidate = deepcopy(draft)
+    candidate["findings"] = [{"statement": "Recurrence enables parallel training.", "review": "uncertain",
+                              "reason": "The source says prevents, the direction is reversed.",
+                              "evidence": [{"anchor": "p1:b1", "quote": "prevents parallel training"}]}]
+    _, review = run_validate(tmp, candidate)
+    checks.append(("adverse reading review is retained even with a matching quote",
+                   review.get("status") == "partial" and review.get("anchors_failed") == 0,
+                   str(review.get("problems"))))
+
+    case = {"questions": [{"qid": "Q1", "question": "What replaces recurrence?"}],
+            "output_contract": {"required": ["paper_title", "result"], "properties": {
+                "result": {"required": ["scope"]}}}}
+    task = "## 必答题\n\n- Q2：报告测试样本量。\n"
+    _, gaps = run_validate(tmp, draft, case, task)
+    cov = gaps.get("coverage") or {}
+    checks.append(("missing question and contract fields detected",
+                   gaps.get("status") == "partial" and cov.get("questions_missing") == ["Q2"]
+                   and set(cov.get("output_fields_missing", [])) == {"paper_title", "result.scope"}, str(cov)))
+
+    candidate = deepcopy(draft)
+    candidate["answers"].append({"qid": "Q2", "status": "not_reported", "reason": "No test set is described."})
+    candidate["case_outputs"] = {"paper_title": "Attention", "result": {"scope": "Sequence models."}}
+    _, full = run_validate(tmp, candidate, case, task)
+    with open(out_result, encoding="utf-8") as f:
+        output = json.load(f)
+    checks.append(("case fields rendered with exact names and reasoned unavailable answer accepted",
+                   full.get("status") == "success" and output.get("paper_title") == "Attention"
+                   and output["result"].get("scope") == "Sequence models.", str(full.get("problems"))))
+    for status in ("partial", "cannot_determine"):
+        candidate["run_status"] = {"status": status, "reason": "The task may require more evidence."}
+        _, preserved = run_validate(tmp, candidate, case, task)
+        checks.append((f"declared {status} is never promoted", preserved.get("status") == status, str(preserved.get("status"))))
+
+    # ---- 7. Heading & CJK extraction unit checks (pdf_extract)
+    checks.append(("CN_HEADING without space (第一章引言)", pdf_extract._parse_cn_heading("第一章引言") == ("第一章", "引言", 1), str(pdf_extract._parse_cn_heading("第一章引言"))))
+    checks.append(("CN_HEADING arabic chapter (第3章 方法)", pdf_extract._parse_cn_heading("第3章 方法") == ("第3章", "方法", 1), str(pdf_extract._parse_cn_heading("第3章 方法"))))
+    checks.append(("NUM_HEADING lowercase title (2.1 t-SNE projection)", pdf_extract._is_numbered_title("2.1 t-SNE projection") == ("2.1", "t-SNE projection", 2), str(pdf_extract._is_numbered_title("2.1 t-SNE projection"))))
+    checks.append(("NUM_HEADING rejects decimal unit (1.5 GHz clock)", pdf_extract._is_numbered_title("1.5 GHz clock") is None, str(pdf_extract._is_numbered_title("1.5 GHz clock"))))
+    checks.append(("ROMAN without dot (II RELATED WORK)", pdf_extract._parse_roman_heading("II RELATED WORK") == ("II", "RELATED WORK", 1), str(pdf_extract._parse_roman_heading("II RELATED WORK"))))
+    checks.append(("ROMAN rejects first-person I sentence", pdf_extract._parse_roman_heading("I propose a new method") is None, str(pdf_extract._parse_roman_heading("I propose a new method"))))
+    checks.append(("CJK _join_lines avoids spurious space", pdf_extract._join_lines([("我们提出了一种", []), ("新方法。", [])]) == "我们提出了一种新方法。", pdf_extract._join_lines([("我们提出了一种", []), ("新方法。", [])])))
+
+    # Outline Abstract does not collide with section 1
+    b_abs = pdf_extract.Block(bid="p1:b0", page=1, idx=0, kind="other", text="ABSTRACT", bold=True, font_size=12.0)
+    b_int = pdf_extract.Block(bid="p1:b1", page=1, idx=1, kind="other", text="1 INTRODUCTION", bold=True, font_size=12.0)
+    mapped = pdf_extract._map_outline_to_blocks(
+        [{"level": 1, "title": "Abstract", "page": 1}, {"level": 1, "title": "1 Introduction", "page": 1}],
+        {1: [b_abs, b_int]},
+    )
+    checks.append(("outline Abstract keeps empty number (no s1 collision)", len(mapped) == 2 and mapped[0][1] == "" and mapped[1][1] == "1", str([(m[1], m[2]) for m in mapped])))
+
+    # Noise & figure_text filtering
+    nb1 = pdf_extract.Block(bid="p1:b0", page=1, idx=0, kind="other", text="Journal of Demo Vol 1", bbox=[40, 10, 200, 22], font_size=8.0)
+    nb2 = pdf_extract.Block(bid="p1:b1", page=1, idx=1, kind="other", text="0.5", bbox=[40, 100, 60, 110], font_size=7.0)
+    nb3 = pdf_extract.Block(bid="p1:b2", page=1, idx=2, kind="other", text="Figure 1: Training loss.", bbox=[40, 130, 220, 145], font_size=9.0)
+    nb4 = pdf_extract.Block(bid="p1:b3", page=1, idx=3, kind="other", text="1", bbox=[280, 770, 295, 785], font_size=9.0)
+    nb_p2 = pdf_extract.Block(bid="p2:b0", page=2, idx=0, kind="other", text="Journal of Demo Vol 1", bbox=[40, 10, 200, 22], font_size=8.0)
+    nb_p3 = pdf_extract.Block(bid="p3:b0", page=3, idx=0, kind="other", text="Journal of Demo Vol 1", bbox=[40, 10, 200, 22], font_size=8.0)
+    bmap_noise = {1: [nb1, nb2, nb3, nb4], 2: [nb_p2], 3: [nb_p3]}
+    pdf_extract._tag_noise_and_figtext(bmap_noise, {1: {"n_drawings": 25}, 2: {}, 3: {}}, 10.0, {1: 800.0, 2: 800.0, 3: 800.0})
+    checks.append(("noise & figure_text separated", nb1.kind == "artifact" and nb4.kind == "artifact" and nb2.kind == "figure_text", f"{nb1.kind}/{nb2.kind}/{nb4.kind}"))
+
+    # heading_method == "none" enforces partial
+    no_head_skel = make_skeleton()
+    no_head_skel["heading_method"] = "none"
+    _, nh_sum = run_validate(tmp, draft, skeleton=no_head_skel)
+    checks.append(("heading_method=none downgrades success to partial", nh_sum.get("status") == "partial", str(nh_sum.get("problems"))))
+
+    # ---- 8. Quote normalization, CJK quote length, suggested_anchor, numeric grounding, resilience
+    norm_match = build_notes.has_quote("Author’s “micro” 5 µg/mL in 中国 科学", "Author's \"micro\" 5 μg/mL in 中国科学")
+    checks.append(("quote_text normalizes curly quotes, µ/μ, and CJK spaces", norm_match, str(norm_match)))
+
+    zh_skel = {
+        "source": "demo-zh.pdf",
+        "metadata": {"title": "中文测试论文"},
+        "pages": 1,
+        "body_font_size": 10.0,
+        "heading_method": "markdown",
+        "sections": [
+            {"sid": "s0", "number": "", "title": "Preamble", "level": 0, "anchor": "p1:b0", "page_start": 1, "page_end": 1, "block_ids": ["p1:b0"], "parent": ""},
+            {"sid": "s1", "number": "1", "title": "引言与方法", "level": 1, "anchor": "p1:b0", "page_start": 1, "page_end": 1, "block_ids": ["p1:b0", "p1:b1"], "parent": "s0"},
+        ],
+        "blocks": [
+            {"bid": "p1:b0", "page": 1, "idx": 0, "kind": "heading", "text": "1 引言与方法", "bbox": [], "font_size": 12.0, "font": "X", "bold": True, "section_path": [], "column": 0},
+            {"bid": "p1:b1", "page": 1, "idx": 1, "kind": "paragraph", "text": "实验表明模型准确率达92.4%，显著高于基线88.1%。", "bbox": [], "font_size": 10.0, "font": "X", "bold": False, "section_path": ["1"], "column": 0},
+        ],
+        "figures": [], "tables": [], "page_meta": {},
+    }
+    zh_draft = {
+        "run_status": {"status": "success"},
+        "paper_card": {
+            "research_question": {"value": "新方法能否提升准确率？", "source": "reported", "evidence": [{"anchor": "p1:b1", "quote": "准确率达92.4%"}]},
+            "data": {"value": None, "source": "not_reported"},
+            "method": {"value": "对比基线模型。", "source": "reported", "evidence": [{"anchor": "p1:b1", "quote": "显著高于基线88.1%"}]},
+            "main_findings": {"value": "准确率达92.4%。", "source": "reported", "evidence": [{"anchor": "p1:b1", "quote": "准确率达92.4%"}]},
+            "conclusion": {"value": "模型有效。", "source": "reported", "evidence": [{"anchor": "p1:b1", "quote": "准确率达92.4%"}]},
+            "limitations": {"value": None, "source": "not_reported"},
+            "scope_conditions": {"value": "实验数据集。", "source": "reported", "evidence": [{"anchor": "p1:b1", "quote": "实验表明模型准确率"}]},
+            "open_questions": {"value": None, "source": "not_reported"},
+        },
+        "sections": [{"sid": "s1", "purpose": "验证准确率。", "results": "准确率达92.4%。", "evidence": [{"anchor": "p1:b1", "quote": "准确率达92.4%"}]}],
+        "knowledge_points": [{"id": "KP-001", "term": "测试准确率", "type": "metric", "statement": "达到92.4%。", "evidence": [{"anchor": "p1:b1", "quote": "准确率达92.4%"}]}],
+        "answers": [{"qid": "Q1", "answer": "92.4%。", "evidence": [{"anchor": "p1:b1", "quote": "准确率达92.4%"}]}],
+    }
+    zh_draft["answers"][0]["value"] = 92.4
+    _, zh_sum = run_validate(tmp, zh_draft, {"questions": [{"qid": "Q1", "question": "准确率是多少？"}]}, "", skeleton=zh_skel)
+    zh_md = open(os.path.join(tmp, "out", "notes.md"), encoding="utf-8").read()
+    checks.append(("short CJK quote (>=6 chars) passes", zh_sum.get("status") == "success", str(zh_sum.get("problems"))))
+    checks.append(("Chinese notes.md renders Chinese headings, backticks, single-page, and quotes",
+                   "## 概览" in zh_md and "（第 1 页）" in zh_md and "`p1:b1`" in zh_md and "<code>" not in zh_md and "准确率达92.4%" in zh_md,
+                   zh_md[:250]))
+
+    # suggested_anchor on wrong block id
+    sug_draft = deepcopy(draft)
+    sug_draft["sections"][0]["evidence"] = [{"anchor": "p1:b1", "quote": "based solely on attention mechanisms"}]
+    _, sug_sum = run_validate(tmp, sug_draft)
+    failures = sug_sum.get("failures") or []
+    checks.append(("failed anchor suggests matching block", bool(failures and failures[0].get("suggested_anchor") == "p1:b2"), str(failures)))
+
+    # numeric grounding catches fabricated finding value
+    num_bad = deepcopy(draft)
+    num_bad["findings"] = [{
+        "statement": "Observed effect was 15.8 units.", "value": 15.8, "unit": "units", "review": "supported",
+        "evidence": [{"anchor": "p1:b1", "quote": "The observed effect was −0.35 units."}],
+    }]
+    _, num_sum = run_validate(tmp, num_bad)
+    checks.append(("numeric grounding rejects ungrounded finding value", num_sum.get("status") == "partial" and bool(num_sum.get("fidelity_issues")), str(num_sum.get("fidelity_issues"))))
+
+    num_ok = deepcopy(draft)
+    num_ok["findings"] = [{
+        "statement": "Observed effect was -0.35 units.", "value": -0.35, "unit": "units", "review": "supported",
+        "evidence": [{"anchor": "p1:b1", "quote": "The observed effect was −0.35 units."}],
+    }]
+    _, num_ok_sum = run_validate(tmp, num_ok)
+    checks.append(("numeric grounding accepts matching negative value (−0.35 == -0.35)", num_ok_sum.get("status") == "success" and not num_ok_sum.get("fidelity_issues"), str(num_ok_sum.get("problems"))))
+
+    # malformed null/string fields do not crash build_notes
+    mal = deepcopy(draft)
+    mal["findings"] = None
+    mal["sections"][0]["findings"] = None
+    mal["sections"][1]["evidence"] = ["p2:b1"]
+    rc_mal, mal_sum = run_validate(tmp, mal)
+    checks.append(("malformed null findings and string evidence do not crash", rc_mal == 0 and mal_sum.get("status") == "partial", str(mal_sum.get("problems"))))
+
+    # ---- 9. Multi-format extraction, prepare.py, inspect_skeleton.py, Harbor contracts, and audit.py
+    case_dir = os.path.join(tmp, "mf_case")
+    work_dir = os.path.join(tmp, "mf_work")
+    out_mf = os.path.join(tmp, "mf_out")
+    os.makedirs(case_dir, exist_ok=True)
+    md_paper = os.path.join(case_dir, "main_paper.md")
+    app_paper = os.path.join(case_dir, "appendix.md")
+    with open(app_paper, "w", encoding="utf-8") as f:
+        f.write("# Appendix\n\n## A.1 Extra\nSupplemental note.\n")
+    with open(md_paper, "w", encoding="utf-8") as f:
+        f.write(
+            "# Sample Study\n\n"
+            "## 1 Introduction\nWe test attention on N=500 samples.\n\n"
+            "## 2 Results\nFigure 1 shows the architecture and Table 1 lists accuracy.\n\n"
+            "Figure 1: Model diagram.\n\n"
+            "Table 1: Benchmark scores.\n"
+            "| Model | Accuracy |\n|---|---|\n| Baseline | 81.0% |\n| Ours | 91.5% |\n"
+        )
+    case_mf = {
+        "case_id": "mf-harbor-test",
+        "materials": [
+            {"path": "appendix.md", "role": "supplement"},
+            {"path": "main_paper.md", "role": "primary"},
+        ],
+        "output_contract": {
+            "required": ["case_id", "status", "changes", "sources", "paper_title", "result"],
+            "properties": {
+                "paper_title": {"type": "string", "minLength": 3},
+                "result": {"type": "object", "required": ["findings"]},
+            },
+        },
+    }
+    task_mf = "## 3. 需要回答的问题\n\n- **Q1**：What accuracy does Ours achieve?\n- 问题2：What is the batch size?\n"
+    case_mf_path = os.path.join(case_dir, "case.json")
+    task_mf_path = os.path.join(case_dir, "task.md")
+    with open(case_mf_path, "w", encoding="utf-8") as f:
+        json.dump(case_mf, f, ensure_ascii=False)
+    with open(task_mf_path, "w", encoding="utf-8") as f:
+        f.write(task_mf)
+
+    p_prep = subprocess.run(
+        [sys.executable, "-B", os.path.join(HERE, "prepare.py"),
+         "--case", case_mf_path, "--work", work_dir, "--checkpoint", out_mf],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    csum = json.load(open(os.path.join(work_dir, "case_summary.json"), encoding="utf-8"))
+    chk_res = json.load(open(os.path.join(out_mf, "result.json"), encoding="utf-8"))
+    tpl_exists = os.path.exists(os.path.join(work_dir, "notes_draft.template.json"))
+    checks.append(("prepare prioritizes primary over supplement", os.path.basename(csum.get("chosen_source") or "") == "main_paper.md", str(csum.get("chosen_source"))))
+    checks.append(("questions_from handles Chinese headings, **Q1**：, and 问题2：",
+                   [q["qid"] for q in csum.get("questions", [])] == ["Q1", "Q2"], str(csum.get("questions"))))
+    checks.append(("prepare writes scaffold template and early partial checkpoint",
+                   p_prep.returncode == 0 and tpl_exists and chk_res.get("status") == "partial",
+                   f"rc={p_prep.returncode} tpl={tpl_exists} st={chk_res.get('status')}"))
+
+    # inspect & locate on extracted Markdown skeleton
+    mf_skel = json.load(open(os.path.join(work_dir, "skeleton.json"), encoding="utf-8"))
+    checks.append(("Markdown extractor captures structured table and figure mentions",
+                   len(mf_skel.get("tables", [])) == 1 and "s2" in (mf_skel["figures"][0].get("mentioned_in_sids") or []),
+                   str(mf_skel.get("tables"))))
+    p_ins = subprocess.run([sys.executable, "-B", os.path.join(HERE, "inspect_skeleton.py"), "inspect", work_dir, "--tables"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    p_loc = subprocess.run([sys.executable, "-B", os.path.join(HERE, "inspect_skeleton.py"), "locate", work_dir, "test attention on N=500"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    loc_json = json.loads(p_loc.stdout or "{}")
+    checks.append(("inspect --tables prints Markdown table", "| Model | Accuracy |" in (p_ins.stdout or ""), (p_ins.stdout or "")[:120]))
+    checks.append(("locate returns exact block anchor", bool(loc_json.get("exact_matches")), str(loc_json)))
+
+    # Complete Harbor contract test + audit.py pass & fail cases
+    harbor_case = {
+        "case_id": "harbor-proj",
+        "output_contract": {
+            "required": ["case_id", "status", "changes", "sources", "result"],
+            "summary": "string",
+            "properties": {
+                "result": {"type": "object", "required": ["findings"]},
+            },
+        },
+    }
+    harbor_draft = deepcopy(draft)
+    harbor_draft["findings"] = [{
+        "statement": "Attention replaces recurrence.", "review": "supported",
+        "evidence": [{"anchor": "p1:b2", "quote": "based solely on attention mechanisms"}],
+    }]
+    _, h_sum = run_validate(tmp, harbor_draft, harbor_case)
+    h_res = json.load(open(os.path.join(tmp, "out", "result.json"), encoding="utf-8"))
+    p_aud_ok = subprocess.run([sys.executable, "-B", os.path.join(HERE, "audit.py"), os.path.join(tmp, "out")],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+    checks.append(("Harbor auto-projects status/changes/sources/summary -> success",
+                   h_sum.get("status") == "success" and h_res.get("status") == "success"
+                   and isinstance(h_res.get("sources"), list) and isinstance(h_res.get("summary"), str) and p_aud_ok.returncode == 0,
+                   f"st={h_sum.get('status')} probs={h_sum.get('problems')} audit_rc={p_aud_ok.returncode}"))
+
+    # Schema constraint check (minItems violation)
+    schema_bad_case = {
+        "case_id": "schema-bad",
+        "output_contract": {
+            "required": ["status", "result"],
+            "properties": {"result": {"type": "object", "required": ["findings"], "properties": {"findings": {"type": "array", "minItems": 5}}}},
+        },
+    }
+    _, sb_sum = run_validate(tmp, harbor_draft, schema_bad_case)
+    sb_res = json.load(open(os.path.join(tmp, "out", "result.json"), encoding="utf-8"))
+    p_aud_bad = subprocess.run([sys.executable, "-B", os.path.join(HERE, "audit.py"), os.path.join(tmp, "out")],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+    checks.append(("schema minItems violation downgrades & syncs status + fails audit",
+                   sb_sum.get("status") == "partial" and sb_res.get("status") == "partial"
+                   and bool(sb_sum.get("coverage", {}).get("output_schema_errors")) and p_aud_bad.returncode == 1,
+                   f"st={sb_sum.get('status')} errs={sb_sum.get('coverage', {}).get('output_schema_errors')} aud={p_aud_bad.returncode}"))
+
+    # JATS XML ingestion check
+    xml_path = os.path.join(tmp, "sample.xml")
+    with open(xml_path, "w", encoding="utf-8") as f:
+        f.write("<article><front><article-meta><title-group><article-title>XML Paper</article-title></title-group>"
+                "<abstract><p>Short abstract text here.</p></abstract></article-meta></front>"
+                "<body><sec><title>1 Methods</title><p>We measured 42 samples in triplicate.</p></sec></body></article>")
+    xml_res = pdf_extract.extract(xml_path)
+    checks.append(("JATS XML extracts into skeleton",
+                   xml_res.get("status") == "success" and xml_res["report"].get("heading_method") == "jats-xml"
+                   and xml_res["report"].get("sections") == 2, str(xml_res.get("report"))))
+
+    # prepare --checkpoint emits refused when no source exists
+    empty_in = os.path.join(tmp, "empty_in")
+    empty_work = os.path.join(tmp, "empty_work")
+    empty_out = os.path.join(tmp, "empty_out")
+    os.makedirs(empty_in, exist_ok=True)
+    empty_case = os.path.join(empty_in, "case.json")
+    with open(empty_case, "w", encoding="utf-8") as f:
+        json.dump({"case_id": "empty-case"}, f)
+    p_empty = subprocess.run(
+        [sys.executable, "-B", os.path.join(HERE, "prepare.py"), "--case", empty_case, "--work", empty_work, "--checkpoint", empty_out],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    empty_rj = json.load(open(os.path.join(empty_out, "result.json"), encoding="utf-8"))
+    checks.append(("prepare --checkpoint with no source exits 2 and emits refused result.json",
+                   p_empty.returncode == 2 and (empty_rj.get("run_status") or {}).get("status") == "refused",
+                   f"rc={p_empty.returncode} st={(empty_rj.get('run_status') or {}).get('status')}"))
+
+    # Round-2 extraction & rendering regression checks
+    # (1) Single-column wide-body page with 2 side-by-side author blocks stays ncols=1; centered spans col=-1
+    w_blocks = [
+        {"type": 0, "bbox": [90, 80, 270, 120], "lines": [{"spans": [{"text": "Author One, Department of Computer Science, University Alpha, Cityville USA"}]}]},
+        {"type": 0, "bbox": [330, 80, 520, 120], "lines": [{"spans": [{"text": "Author Two, Department of Machine Learning, Institute Beta, Metropolis USA"}]}]},
+        {"type": 0, "bbox": [90, 200, 520, 300], "lines": [{"spans": [{"text": " ".join(["word"] * 45)}]}]},
+        {"type": 0, "bbox": [90, 320, 520, 420], "lines": [{"spans": [{"text": " ".join(["word"] * 45)}]}]},
+        {"type": 0, "bbox": [90, 440, 520, 540], "lines": [{"spans": [{"text": " ".join(["word"] * 45)}]}]},
+    ]
+    checks.append(("_detect_columns keeps wide single-col body with 2 author cols as 1",
+                   pdf_extract._detect_columns(w_blocks, 612.0) == 1,
+                   str(pdf_extract._detect_columns(w_blocks, 612.0))))
+    checks.append(("_column_of returns -1 for centered heading in 2-col page",
+                   pdf_extract._column_of(240.0, 372.0, 2, 612.0) == -1,
+                   str(pdf_extract._column_of(240.0, 372.0, 2, 612.0))))
+
+    # (2) _is_table_candidate_valid rejects diagram/attention noise grids and keeps real tables
+    checks.append(("_is_table_candidate_valid rejects >15-col grid",
+                   not pdf_extract._is_table_candidate_valid([["a"] * 16, ["1"] * 16], [50, 50, 500, 200], [], []),
+                   "16 cols accepted"))
+    checks.append(("_is_table_candidate_valid rejects Figure-caption diagram box",
+                   not pdf_extract._is_table_candidate_valid(
+                       [["Token", "Val"], ["CLS", "1"]], [80, 100, 320, 260], [270.0], []),
+                   "diagram accepted"))
+    checks.append(("_is_table_candidate_valid accepts real 2x2 numeric table",
+                   pdf_extract._is_table_candidate_valid(
+                       [["Model", "Acc"], ["GELU", "92.4%"]], [80, 100, 320, 200], [], [90.0]),
+                   "valid table rejected"))
+    checks.append(("_is_table_candidate_valid rejects sparse 3x3 diagram on figure-only page",
+                   not pdf_extract._is_table_candidate_valid(
+                       [["T1", "...", "TN"], ["BERT", "", ""], ["E1", "", ""]], [350, 90, 470, 165], [450.0], []),
+                   "diagram-like 3x3 accepted"))
+
+    # (3) _reconstruct_borderless_tables handles caption-above multi-block & caption-below tables
+    b_cap_above = pdf_extract.Block("p1:b0", 1, 0, "caption", "Table 1: Caption above.", [80, 100, 420, 114], 10.0, "F", False, ["1"], 0)
+    b_hdr_above = pdf_extract.Block("p1:b1", 1, 1, "paragraph", "Model Acc", [80, 118, 340, 132], 10.0, "F", False, ["1"], 0)
+    b_dat_above = pdf_extract.Block("p1:b2", 1, 2, "paragraph", "GELU 92.4", [80, 136, 340, 152], 10.0, "F", False, ["1"], 0)
+    b_prose_after = pdf_extract.Block("p1:b3", 1, 3, "paragraph", "Residual Dropout We apply dropout to the output of each sub-layer before residual addition.", [80, 165, 500, 195], 10.0, "F", False, ["1"], 0)
+    b_head_after = pdf_extract.Block("p1:b4", 1, 4, "paragraph", "3.5 Positional Encoding", [80, 200, 260, 214], 10.0, "F", True, ["1"], 0)
+    b_dat_below = pdf_extract.Block("p2:b0", 2, 0, "paragraph", "Base 84.5", [80, 200, 340, 216], 10.0, "F", False, ["2"], 0)
+    b_cap_below = pdf_extract.Block("p2:b1", 2, 1, "caption", "Table 2: Caption below.", [80, 224, 420, 238], 10.0, "F", False, ["2"], 0)
+    b_hdr_below = pdf_extract.Block("p2:b2", 2, 2, "paragraph", "Sys Score", [80, 182, 340, 196], 10.0, "F", False, ["2"], 0)
+    item_lkp = {
+        id(b_hdr_above): {"raw_lines": [{"bbox": [80, 118, 340, 132], "spans": [{"bbox": [80, 118, 150, 132], "text": "Model"}, {"bbox": [240, 118, 310, 132], "text": "Acc"}]}]},
+        id(b_dat_above): {"raw_lines": [{"bbox": [80, 136, 340, 152], "spans": [{"bbox": [80, 136, 150, 152], "text": "GELU"}, {"bbox": [240, 136, 310, 152], "text": "92.4"}]}]},
+        id(b_prose_after): {"raw_lines": [{"bbox": [80, 165, 500, 180], "spans": [{"bbox": [80, 165, 160, 180], "text": "Residual Dropout"}, {"bbox": [175, 165, 500, 180], "text": "We apply dropout to the output of each sub-layer before residual addition."}]}]},
+        id(b_head_after): {"raw_lines": [{"bbox": [80, 200, 260, 214], "spans": [{"bbox": [80, 200, 100, 214], "text": "3.5"}, {"bbox": [115, 200, 260, 214], "text": "Positional Encoding"}]}]},
+        id(b_hdr_below): {"raw_lines": [{"bbox": [80, 182, 340, 196], "spans": [{"bbox": [80, 182, 150, 196], "text": "Sys"}, {"bbox": [240, 182, 310, 196], "text": "Score"}]}]},
+        id(b_dat_below): {"raw_lines": [{"bbox": [80, 200, 340, 216], "spans": [{"bbox": [80, 200, 150, 216], "text": "Base"}, {"bbox": [240, 200, 310, 216], "text": "84.5"}]}]},
+    }
+    ordered_bl, recon_tbls = pdf_extract._reconstruct_borderless_tables(
+        [b_cap_above, b_hdr_above, b_dat_above, b_prose_after, b_head_after, b_hdr_below, b_dat_below, b_cap_below],
+        item_lkp, [], 612.0,
+    )
+    tbl_blocks = [b for b in ordered_bl if b.kind == "table"]
+    checks.append(("_reconstruct_borderless_tables handles caption-above & caption-below without swallowing prose/headings",
+                   len(recon_tbls) == 2 and len(tbl_blocks) == 2
+                   and "92.4" in tbl_blocks[0].text and "Residual Dropout" not in tbl_blocks[0].text
+                   and "3.5" not in tbl_blocks[0].text and "84.5" in tbl_blocks[1].text,
+                   f"tbls={len(recon_tbls)} blk_kinds={[b.kind for b in ordered_bl]}"))
+
+    # (4) _tag_noise_and_figtext tags venue footer, footnote, and drawing-cluster figure_text
+    bbp = {
+        1: [
+            pdf_extract.Block("p1:b0", 1, 0, "paragraph", "Body sentence with regular text size.", [72, 100, 500, 120], 10.0, "F", False, [], 0),
+            pdf_extract.Block("p1:b1", 1, 1, "paragraph", "1Equal contribution during internship.", [72, 700, 480, 712], 8.0, "F", False, [], 0),
+            pdf_extract.Block("p1:b2", 1, 2, "paragraph", "Proceedings of NAACL-HLT 2019, pages 4171-4186", [72, 750, 480, 762], 8.0, "F", False, [], 0),
+        ],
+        2: [
+            pdf_extract.Block("p2:b0", 2, 0, "paragraph", "0.5", [100, 120, 120, 130], 7.0, "F", False, [], 0),
+            pdf_extract.Block("p2:b1", 2, 1, "paragraph", "Prose paragraph between graphic boxes should stay paragraph.", [72, 300, 520, 340], 10.0, "F", False, [], 0),
+        ],
+    }
+    pdf_extract._tag_noise_and_figtext(
+        bbp, {1: {}, 2: {}}, 10.0, {1: 792.0, 2: 792.0},
+        drawing_clusters_by_page={1: [], 2: [[80.0, 90.0, 300.0, 240.0]]},
+    )
+    checks.append(("_tag_noise_and_figtext tags footnote, venue footer artifact, and cluster figure_text",
+                   bbp[1][1].kind == "footnote" and bbp[1][2].kind == "artifact"
+                   and bbp[2][0].kind == "figure_text" and bbp[2][1].kind == "paragraph",
+                   f"kinds={[b.kind for b in bbp[1] + bbp[2]]}"))
+
+    # (5) empty is_container section is excluded from mandatory body coverage, zh formatting, and --block selector
+    c_skel = make_skeleton()
+    c_skel["blocks"][1]["text"] = "The observed effect reached 12.57% over baseline."
+    c_skel["sections"] = [
+        {"sid": "s0", "number": "", "title": "Preamble", "level": 0, "anchor": "p1:b0",
+         "page_start": 1, "page_end": 1, "block_ids": ["p1:b0"], "parent": ""},
+        {"sid": "s1", "number": "1", "title": "Introduction", "level": 1, "anchor": "p1:b0",
+         "page_start": 1, "page_end": 1, "block_ids": ["p1:b0", "p1:b1", "p1:b2"], "parent": "s0"},
+        {"sid": "s2", "number": "2", "title": "Method", "level": 1, "anchor": "p2:b0",
+         "page_start": 2, "page_end": 2, "block_ids": ["p2:b0"], "parent": "s0", "is_container": True},
+        {"sid": "s2.1", "number": "2.1", "title": "Scaled Attention", "level": 2, "anchor": "p2:b1",
+         "page_start": 2, "page_end": 2, "block_ids": ["p2:b1", "p2:b2"], "parent": "s2"},
+    ]
+    c_skel["section_stats"].append({"sid": "s2.1", "title": "Scaled Attention", "chars": 80, "blocks": 2,
+                                    "pages": [2, 2], "equations": False, "images_nearby": False})
+    c_draft = deepcopy(draft)
+    c_draft["paper_card"]["research_question"]["evidence"] = [{"anchor": "p1:b1", "quote": "12.57% over baseline"}]
+    c_draft["paper_card"]["scope_conditions"]["evidence"] = [{"anchor": "p1:b2", "quote": "based solely on attention"}]
+    c_draft["sections"] = [
+        {"sid": "s1", "purpose": "Intro.", "evidence": [{"anchor": "p1:b1", "quote": "12.57% over baseline"}]},
+        {"sid": "s2.1", "purpose": "Scaled dot products.", "evidence": [{"anchor": "p2:b1", "quote": "softmax over scaled dot products"}]},
+    ]
+    c_draft["findings"] = [{
+        "statement": "Accuracy improved by 12.57%", "value": "12.57", "unit": "%", "review": "supported",
+        "evidence": [{"anchor": "p1:b1", "quote": "12.57% over baseline"}],
+    }]
+    c_draft["answers"] = [{"qid": "Q1", "status": "not_reported", "reason": "论文未披露代码仓库。"}]
+    _, c_sum = run_validate(tmp, c_draft, task_md="请阅读论文并输出中文结构化笔记。\n## 任务问题\n1. Q1：是否开源代码？\n", skeleton=c_skel)
+    c_md = open(os.path.join(tmp, "out", "notes.md"), encoding="utf-8").read()
+    checks.append(("is_container parent excluded from missing sections & zh notes format cleanly",
+                   c_sum.get("status") == "success" and not (c_sum.get("coverage") or {}).get("sections_missing")
+                   and "12.57%" in c_md and "12.57 %" not in c_md and "**未报告**" in c_md,
+                   f"st={c_sum.get('status')} miss={c_sum.get('coverage', {}).get('sections_missing')} probs={c_sum.get('problems')}"))
+
+    p_blk = subprocess.run([sys.executable, "-B", os.path.join(HERE, "inspect_skeleton.py"), "inspect", work_dir, "--block", "p1:b0"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    checks.append(("inspect --block selector prints target block",
+                   p_blk.returncode == 0 and "p1:b0" in (p_blk.stdout or ""), (p_blk.stdout or "")[:120]))
+
+    # Round-3 DeepSeek blind-test regression checks
+    # (1) _expand_multiline_row splits aligned booktabs cells & _norm_table_cell collapses decimal spaces
+    exp_rows = pdf_extract._expand_multiline_row([
+        "(A)",
+        "1 512 512\n4 128 128",
+        "5.29 24.9\n5.00 25.5",
+    ])
+    checks.append(("_expand_multiline_row expands aligned multi-line booktabs cells",
+                   exp_rows == [["(A)", "1 512 512", "5.29 24.9"], ["", "4 128 128", "5.00 25.5"]],
+                   str(exp_rows)))
+    checks.append(("_norm_table_cell collapses spaced decimals (3 . 3 -> 3.3)",
+                   pdf_extract._norm_table_cell("3 . 3 · 10 18") == "3.3 · 10 18",
+                   pdf_extract._norm_table_cell("3 . 3 · 10 18")))
+
+    # (2) Case-insensitive has_quote, Markdown --tables quote normalization, and same-block hint
+    checks.append(("has_quote matches case-insensitively",
+                   build_notes.has_quote("The shorter these paths between positions.", "the shorter these paths"),
+                   "case-insensitive failed"))
+    checks.append(("has_quote accepts Markdown --tables excerpt against raw table block",
+                   build_notes.has_quote(
+                       "Model | EN-DE | EN-FR ; Transformer (base) | 27.3 | 38.1",
+                       "| Transformer (base) | 27.3 | 38.1 |",
+                   ),
+                   "markdown table excerpt failed"))
+    hint_res = build_notes.validate_anchor(
+        "p1:b1", "most sequence models rely on convolution",
+        {b["bid"]: b for b in make_skeleton()["blocks"]}, 2,
+    )
+    checks.append(("validate_anchor emits closest same-block hint when quote fails in block",
+                   not hint_res["ok"] and "closest in p1:b1" in " ".join(hint_res["issues"]),
+                   str(hint_res["issues"])))
+
+    # (3) Scientific notation numeric grounding against PDF-spaced exponent text
+    sci_blocks = {"p8:b1": {"bid": "p8:b1", "page": 8, "text": "Transformer (base) | 27.3 | 38.1 | 3 . 3 · 10 18"}}
+    sci_ev = [{"anchor": "p8:b1", "quote": "Transformer (base) | 27.3 | 38.1 | 3 . 3 · 10 18", "quote_matched": True}]
+    sci_issues_1, _ = build_notes.check_numeric_grounding({"review": "supported", "value": "3.3e18"}, sci_ev, sci_blocks)
+    sci_issues_2, _ = build_notes.check_numeric_grounding({"review": "supported", "value": "3.3×10^18"}, sci_ev, sci_blocks)
+    sci_issues_bad, _ = build_notes.check_numeric_grounding({"review": "supported", "value": "9.9e18"}, sci_ev, sci_blocks)
+    checks.append(("check_numeric_grounding accepts 3.3e18 & 3.3×10^18 against '3 . 3 · 10 18' and rejects 9.9e18",
+                   not sci_issues_1 and not sci_issues_2 and bool(sci_issues_bad),
+                   f"e={sci_issues_1} x={sci_issues_2} bad={sci_issues_bad}"))
+
+    # (4) run.py validate accepts flag-based invocation and prepare reports body_sections_expected
+    prep_stdout_json = json.loads((p_prep.stdout or "{}").strip())
+    checks.append(("prepare stdout reports sections_total and body_sections_expected",
+                   isinstance(prep_stdout_json.get("sections_total"), int)
+                   and isinstance(prep_stdout_json.get("body_sections_expected"), int),
+                   str(prep_stdout_json)))
+    flag_work = os.path.join(tmp, "flag_work")
+    flag_out = os.path.join(tmp, "flag_out")
+    os.makedirs(flag_work, exist_ok=True)
+    with open(os.path.join(flag_work, "skeleton.json"), "w", encoding="utf-8") as f:
+        json.dump(make_skeleton(), f, ensure_ascii=False)
+    with open(os.path.join(flag_work, "notes_draft.json"), "w", encoding="utf-8") as f:
+        json.dump(draft, f, ensure_ascii=False)
+    p_run_flag = subprocess.run(
+        [sys.executable, "-B", os.path.join(HERE, "run.py"), "validate", "--work", flag_work, "--out", flag_out],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    checks.append(("run.py validate accepts --work/--out flags",
+                   p_run_flag.returncode == 0 and os.path.exists(os.path.join(flag_out, "result.json")),
+                   f"rc={p_run_flag.returncode} err={(p_run_flag.stderr or '')[:120]}"))
+    checks.append(("Chinese notes.md localizes paper card labels (研究问题 / 论文报告)",
+                   "| 研究问题 |" in c_md and "| 论文报告 |" in c_md,
+                   "missing localized card labels"))
+
+
+    # Regression cases from multi-paper runs.
+    from quality import asset_index
+    checks.append(("PDF space near plus-minus matches full quote",
+                   build_notes.has_quote("radius 41\uf0a0±\uf0a02 μas", "radius 41 ± 2 μas"), ""))
+    checks.append(("unknown private glyph remains significant",
+                   not build_notes.has_quote("radius 41\ue1232", "radius 412"), ""))
+    checks.append(("middle-dot decimal keeps structured value",
+                   not build_notes.check_numeric_grounding({"review":"supported","value":1.59},
+                   [{"quote_matched":True,"quote":"rate ratio 1·59","anchor":"p1:b1"}], {})[0], ""))
+    checks.append(("a number in another sentence cannot support the quoted claim",
+                   bool(build_notes.check_numeric_grounding({"review":"supported","value":42},
+                   [{"quote_matched":True,"quote":"Group A rate was 8","anchor":"p1:b1"}],
+                   {"p1:b1":{"text":"Group A rate was 8. Group B had 42 participants."}})[0]), ""))
+    checks.append(("clearing value cannot skip a quantitative finding",
+                   bool(build_notes.check_numeric_grounding({"review":"supported","value":None,
+                   "statement":"The rate ratio was 1.59"}, [], {})[0]), ""))
+    checks.append(("plural figure prose is not a caption",
+                   pdf_extract._match_caption("Figures 12 and 13 compare images") is None, ""))
+    checks.append(("table registry accepts captionless table",
+                   "TAB-1" in asset_index({"tables":[{"tid":"TAB-1","page":6,"anchor":"p6:b7"}]}), ""))
+    missing = json.loads(json.dumps(draft))
+    missing["answers"] = []
+    _, missing_summary = run_validate(tmp, missing)
+    checks.append(("missing task answer cannot become success",
+                   missing_summary.get("coverage",{}).get("questions_missing")==["Q1"], str(missing_summary)))
+    no_manifest = json.loads(json.dumps(draft))
+    no_manifest.pop("required_questions", None)
+    _, manifest_summary = run_validate(tmp, no_manifest)
+    checks.append(("answers without task manifest are partial",
+                   manifest_summary.get("status")=="partial", str(manifest_summary)))
+    review_issue = __import__("quality").review_checks({"formula_checks":[
+        {"anchor":"p1:b1","source_transcription":"N/g ≫ 1","used_transcription":"N/g > 1",
+         "review":"confirmed","image_path":__file__}]}, {"p1:b1":{"text":"condition"}}, build_notes.has_quote, build_notes.quote_text)
+    checks.append(("visual transcription keeps strict inequality strength", bool(review_issue), str(review_issue)))
+
+
+    from quality import table_quantity_issues
+    table_source = {"tables":[{"tid":"T2","anchor":"p1:b1","rows":[
+        ["Endpoint", "Higher dose", "Usual care", "RR"],
+        ["Mortality", "123", "75", "1·59"],
+        ["Ventilation", "119", "85", "1·30"]]}]}
+    table_evidence = [{"anchor":"p1:b1","quote_matched":True,"quote":"Mortality | 123 | 75 | 1·59"}]
+    table_good = {"value":123, "source_row":"Mortality", "source_column":"Higher dose"}
+    table_bad = {**table_good,"source_column":"Usual care"}
+    checks.append(("table value stays in the correct group column",
+                   not table_quantity_issues(table_good, table_source, table_evidence, build_notes.quote_text, build_notes.check_numeric_grounding)
+                   and bool(table_quantity_issues(table_bad, table_source, table_evidence, build_notes.quote_text, build_notes.check_numeric_grounding)), ""))
+
+    checks.append(("scientific notation equals ordinary numeric value",
+                   not build_notes.check_numeric_grounding({"review":"supported","value":160000000},
+                   [{"quote_matched":True,"quote":"brightness 1.6 × 10^8 K"}], {})[0], ""))
 
     # ---- report
     os.makedirs(out_dir, exist_ok=True)

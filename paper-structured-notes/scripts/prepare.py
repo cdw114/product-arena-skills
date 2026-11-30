@@ -1,29 +1,54 @@
 #!/usr/bin/env python3
-"""prepare.py — read the case, find the paper, extract the skeleton.
+"""prepare.py — read the case, find the paper, extract the skeleton, and scaffold a draft.
 
-This is the step-0/step-1 helper so the agent does not have to guess where the
-PDF is or what the case wants. It is tolerant: case.json schemas differ per
-challenge, so it searches for the first PDF among the fields cases actually use.
+Stage 0/1 helper so the agent does not have to guess where the paper is, what
+questions or output_contract fields are required, or how to start notes_draft.json.
 
 Usage:
-    python scripts/prepare.py [--case /input/case.json] [--work /app/work] [--pdf PAPER.pdf]
-
-Writes WORK/case_summary.json (case id, questions, output fields, materials) and
-runs the extractor on the chosen PDF, writing WORK/skeleton.json + sections.md.
-Prints a short JSON report.
+    python scripts/prepare.py [--case /input/case.json] [--work /app/work] [--pdf PAPER] [--checkpoint /app/output]
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+from typing import Any
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from contract_utils import contract_field_specs, read_json  # noqa: E402
 
 PDF_MAGIC = b"%PDF"
+SUPPORTED_EXTS = (".pdf", ".xml", ".json", ".jsonl", ".md", ".txt")
+IGNORE_FILENAMES = {
+    "case.json", "task.md", "task.txt", "corpus-manifest.json", "material.json",
+    "resources.yaml", "resources.yml", "readme.md", "github_url.txt", "requirements.txt",
+    "skeleton.json", "extract_report.json", "case_summary.json", "result.json",
+    "validation.json", "notes.md", "notes_draft.json", "notes_draft.template.json",
+    "checkpoint_draft.json", "refusal_draft.json",
+}
+PRIMARY_ROLES = {
+    "paper", "main", "mainpaper", "primary", "primarypaper", "article",
+    "mainarticle", "maindocument", "sourcedocument", "正文", "论文", "原文",
+}
+SECONDARY_ROLES = {
+    "appendix", "attachment", "supplement", "supplementary",
+    "supplementarymaterial", "supplementarymaterials", "supportinginformation",
+    "secondary", "附件", "补充材料", "附录",
+}
+AUTO_PROJECTED_KEYS = {
+    "case_id", "run_status", "status", "status_reason", "result", "evidence",
+    "uncertainty", "change_log", "changes", "sources", "input", "notes_md",
+    "report_md", "artifacts",
+}
 
 
-def _walk_strings(obj, path=""):
+def _walk_strings(obj: Any, path: str = ""):
     """Yield (json_path, value) for every string in a nested structure."""
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -33,6 +58,10 @@ def _walk_strings(obj, path=""):
             yield from _walk_strings(v, f"{path}[{i}]")
     elif isinstance(obj, str):
         yield path, obj
+
+
+def _norm_role(role: Any) -> str:
+    return "".join(ch.lower() for ch in str(role or "") if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
 
 
 def find_case_file(explicit: str | None) -> str | None:
@@ -45,13 +74,13 @@ def find_case_file(explicit: str | None) -> str | None:
 
 
 def find_task_file(case_path: str | None) -> str | None:
-    for cand in ("/input/task.md", "input/task.md", "task.md"):
-        if os.path.exists(cand):
-            return cand
     if case_path:
         beside = os.path.join(os.path.dirname(case_path), "task.md")
         if os.path.exists(beside):
             return beside
+    for cand in ("/input/task.md", "input/task.md", "task.md"):
+        if os.path.exists(cand):
+            return cand
     return None
 
 
@@ -63,145 +92,487 @@ def is_pdf(path: str) -> bool:
         return False
 
 
-def candidate_pdfs(case: dict | None, case_path: str | None) -> list[str]:
-    """Every plausible PDF path mentioned by the case, most specific first."""
-    out: list[str] = []
-    bases = []
+def is_valid_source(path: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        return is_pdf(path)
+    return ext in SUPPORTED_EXTS
+
+
+def _resolve_path(val: str, bases: list[str]) -> str | None:
+    if not isinstance(val, str) or not val.strip() or "://" in val:
+        return None
+    if os.path.isabs(val) and os.path.exists(val):
+        return os.path.abspath(val)
+    for base in bases:
+        p = os.path.normpath(os.path.join(base, val))
+        if os.path.exists(p):
+            return os.path.abspath(p)
+    return None
+
+
+def _extract_path_str(item: Any) -> str | None:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        for key in ("local_path", "path", "file", "file_path", "name", "url"):
+            v = item.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+    return None
+
+
+def candidate_sources(case: dict | None, case_path: str | None) -> dict[str, list[str]]:
+    """Discover primary and supplementary source files across PDF and text/structured formats."""
+    bases: list[str] = []
     if case_path:
         bases.append(os.path.dirname(os.path.abspath(case_path)))
-    bases += [os.getcwd(), "/input", os.path.abspath(".")]
-    if case:
-        for jp, val in _walk_strings(case):
-            if not val.lower().endswith(".pdf"):
-                continue
-            if os.path.isabs(val) and os.path.exists(val):
-                out.append(val)
-                continue
-            for base in bases:
-                p = os.path.normpath(os.path.join(base, val))
-                if os.path.exists(p):
-                    out.append(p)
-                    break
-    # also anything pdf-ish sitting in the input dir
-    for base in bases:
+    for b in (os.getcwd(), "/input", os.path.abspath(".")):
+        if b not in bases:
+            bases.append(b)
+
+    primary: list[str] = []
+    neutral: list[str] = []
+    secondary: list[str] = []
+
+    if isinstance(case, dict):
+        for key in ("pdf", "pdf_path", "paper", "document", "file", "file_path", "input", "input_path", "source", "material"):
+            val = _extract_path_str(case.get(key))
+            if val and os.path.splitext(val)[1].lower() in SUPPORTED_EXTS:
+                resolved = _resolve_path(val, bases)
+                if resolved and is_valid_source(resolved):
+                    primary.append(resolved)
+
+        for key in ("materials", "files", "inputs", "attachments", "artifacts", "corpus"):
+            arr = case.get(key)
+            if isinstance(arr, list):
+                for item in arr:
+                    val = _extract_path_str(item)
+                    if not val or os.path.splitext(val)[1].lower() not in SUPPORTED_EXTS:
+                        continue
+                    resolved = _resolve_path(val, bases)
+                    if not resolved or not is_valid_source(resolved):
+                        continue
+                    role = _norm_role(item.get("role") if isinstance(item, dict) else "")
+                    if not role and key == "attachments":
+                        role = "attachment"
+                    if role in PRIMARY_ROLES:
+                        primary.append(resolved)
+                    elif role in SECONDARY_ROLES:
+                        secondary.append(resolved)
+                    else:
+                        neutral.append(resolved)
+
+        # Fallback: walk arbitrary nested strings for supported files
+        for _jp, val in _walk_strings(case):
+            if os.path.splitext(val)[1].lower() in SUPPORTED_EXTS:
+                resolved = _resolve_path(val, bases)
+                if resolved and is_valid_source(resolved):
+                    neutral.append(resolved)
+
+    # Scan input/case directories (up to depth 3), preferring primary directories first
+    scan_bases = [bases[0]] if case_path else [b for b in bases if os.path.isdir(b)]
+    scanned: list[str] = []
+    for base in scan_bases:
         if not os.path.isdir(base):
             continue
-        try:
-            for fn in sorted(os.listdir(base)):
-                if fn.lower().endswith(".pdf"):
-                    p = os.path.join(base, fn)
-                    if p not in out and os.path.isfile(p):
-                        out.append(p)
-        except OSError:
-            pass
-    # keep only real PDFs, dedup preserving order
-    seen, real = set(), []
-    for p in out:
-        rp = os.path.abspath(p)
-        if rp in seen or not is_pdf(rp):
-            continue
-        seen.add(rp)
-        real.append(rp)
-    return real
+        base_depth = base.rstrip(os.sep).count(os.sep)
+        for root, dirs, files in os.walk(base):
+            if root.rstrip(os.sep).count(os.sep) - base_depth >= 3:
+                dirs[:] = []
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+            for fn in sorted(files):
+                low = fn.lower()
+                if low in IGNORE_FILENAMES:
+                    continue
+                ext = os.path.splitext(low)[1]
+                if ext not in SUPPORTED_EXTS:
+                    continue
+                p = os.path.abspath(os.path.join(root, fn))
+                if is_valid_source(p):
+                    scanned.append(p)
+
+    # Sort scanned candidates by extension preference: pdf > xml > json/jsonl > md > txt
+    ext_rank = {ext: i for i, ext in enumerate(SUPPORTED_EXTS)}
+    scanned.sort(key=lambda p: (ext_rank.get(os.path.splitext(p)[1].lower(), 99), p))
+
+    def dedup(items: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for x in items:
+            ax = os.path.abspath(x)
+            if ax not in seen:
+                seen.add(ax)
+                out.append(ax)
+        return out
+
+    primary_d = dedup(primary)
+    secondary_d = [x for x in dedup(secondary) if x not in primary_d]
+    neutral_d = [x for x in dedup(neutral + scanned) if x not in primary_d and x not in secondary_d]
+    ordered = dedup(primary_d + neutral_d + secondary_d)
+    return {
+        "primary": primary_d,
+        "neutral": neutral_d,
+        "supplementary": secondary_d,
+        "all": ordered,
+    }
+
+
+def candidate_pdfs(case: dict | None, case_path: str | None) -> list[str]:
+    """Backward-compatible PDF-only candidate list."""
+    found = candidate_sources(case, case_path)["all"]
+    return [p for p in found if p.lower().endswith(".pdf") and is_pdf(p)]
+
+
+def question_id(value: Any) -> str:
+    if value is None:
+        return ""
+    value = str(value).strip().strip("[]()")
+    if value.isascii() and value.isdigit():
+        return f"Q{value}"
+    m_cn = re.fullmatch(r"问题\s*(\d+)", value)
+    if m_cn:
+        return f"Q{m_cn.group(1)}"
+    return value.upper() if re.fullmatch(r"q\d+", value, re.I) else value
 
 
 def questions_from(case: dict | None, task_md: str | None) -> list[dict]:
-    """Extract questions the case states, without assuming one schema."""
+    """Extract questions from case.json and task.md across common schema and Markdown variants."""
     qs: list[dict] = []
     if case:
-        for key in ("questions", "question", "queries", "tasks", "items"):
+        for key in ("questions", "question", "queries", "tasks", "items", "task", "asks", "required_questions"):
             v = case.get(key)
+            if isinstance(v, dict):
+                if any(k in v for k in ("question", "query", "text", "prompt", "title")):
+                    v = [v]
+                else:
+                    qs.extend(
+                        {"qid": qid, "question": question}
+                        for qid, question in v.items()
+                        if re.fullmatch(r"Q[\w.-]+", qid, re.I) and isinstance(question, str)
+                    )
+                    qs.extend(questions_from(v, None))
+                    continue
             if isinstance(v, list):
-                for i, item in enumerate(v, 1):
+                for item in v:
                     if isinstance(item, str):
-                        qs.append({"qid": f"Q{i}", "question": item})
+                        qs.append({"qid": None, "question": item})
                     elif isinstance(item, dict):
-                        qs.append({"qid": item.get("qid") or item.get("id") or f"Q{i}",
-                                   "question": item.get("question") or item.get("text") or item.get("prompt") or ""})
-            elif isinstance(v, str):
-                qs.append({"qid": "Q1", "question": v})
-    if not qs and task_md:
-        import re
-        for m in re.finditer(r"^\s*(?:\d+[.、)]|[-*])?\s*(.+\?)\s*$", task_md, re.M):
-            q = m.group(1).strip()
-            if 10 <= len(q) <= 300:
-                qs.append({"qid": f"Q{len(qs) + 1}", "question": q})
-    return qs[:20]
+                        qs.append({
+                            "qid": item.get("qid") or item.get("id"),
+                            "question": (
+                                item.get("question")
+                                or item.get("query")
+                                or item.get("text")
+                                or item.get("prompt")
+                                or item.get("title")
+                                or ""
+                            ),
+                        })
+            elif isinstance(v, str) and (key != "task" or v.rstrip().endswith(("?", "？"))):
+                qs.append({"qid": None, "question": v})
+
+    has_case_questions = bool(qs)
+    in_questions = False
+    in_code = False
+    for raw_line in (task_md or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith(("```", "~~~")):
+            in_code = not in_code
+            continue
+        if in_code or not line:
+            continue
+        if line.startswith("#"):
+            title = line.lstrip("# ").strip("*:： ").casefold()
+            title = re.sub(r"^(?:\d+(?:\.\d+)*[.、)\s]+|[一二三四五六七八九十]+[、.．)\s]+)", "", title).strip()
+            if re.search(r"\b(open questions|faq|frequently asked)\b|开放问题|常见问题", title):
+                in_questions = False
+            else:
+                in_questions = bool(re.fullmatch(
+                    r"(?:required |task |key |answer (?:the )?following )?questions?(?: to answer)?|"
+                    r"问题|必答题|任务问题|待回答的问题|需要回答的问题|具体问题|核心问题|问题清单",
+                    title,
+                ))
+            continue
+
+        bullet = re.match(r"^(?:[-*+]\s+|\d+[.、)]\s*)", line)
+        line = line[bullet.end():].strip() if bullet else line
+
+        explicit = (
+            re.match(r"^\*{0,2}(?:\[(Q[\w.-]*\d[\w.-]*)\]|\((Q[\w.-]*\d[\w.-]*)\)|(Q[\w.-]*\d[\w.-]*))\*{0,2}\s*[:：.、)]\s*\*{0,2}\s*(.+)$", line, re.I)
+            or re.match(r"^\*{0,2}(?:\[(Q[\w.-]*\d[\w.-]*)\]|\((Q[\w.-]*\d[\w.-]*)\)|(Q[\w.-]*\d[\w.-]*))\*{0,2}\s+(.+)$", line, re.I)
+            or re.match(r"^\*{0,2}(问题\s*\d+)\*{0,2}\s*[:：.、)]\s*\*{0,2}\s*(.+)$", line)
+        )
+        if explicit:
+            groups = [g for g in explicit.groups() if g is not None]
+            qid_raw, qtext = groups[0], groups[1].strip()
+            qs.append({"qid": qid_raw, "question": qtext})
+        elif (in_questions and bullet) or (line.endswith(("?", "？")) and (bullet or not has_case_questions)):
+            qs.append({"qid": None, "question": line})
+
+    unique: dict[str, dict] = {}
+    ids = {question_id(q["qid"]) for q in qs if q["qid"] is not None}
+    next_id = 1
+
+    def question_key(wording: str) -> str:
+        return " ".join(wording.strip().rstrip("?？。").split()).casefold()
+
+    explicit_text = {question_key(q["question"]) for q in qs if q["qid"] is not None}
+    seen_text: set[str] = set()
+    for q in qs:
+        wording = q["question"].strip()
+        key = question_key(wording)
+        if not wording or (q["qid"] is None and (key in explicit_text or key in seen_text)):
+            continue
+        qid = question_id(q["qid"])
+        if not qid:
+            while f"Q{next_id}" in ids:
+                next_id += 1
+            qid = f"Q{next_id}"
+            ids.add(qid)
+            next_id += 1
+        unique.setdefault(qid, {"qid": qid, "question": wording})
+        seen_text.add(key)
+    return list(unique.values())
 
 
-def read_json(path: str):
-    """JSON load tolerant of a UTF-8 BOM (files written by Windows tools)."""
-    with open(path, encoding="utf-8-sig") as f:
-        return json.load(f)
+def output_contract_fields(case: dict) -> list[str]:
+    """Return required field paths from the supported case declarations."""
+    fields, _ = contract_field_specs(case)
+    return fields
+
+
+def build_draft_template(skeleton: dict | None, summary: dict, case: dict | None, task_md: str | None) -> dict:
+    """Create a structured notes_draft.template.json scaffold aligned to the skeleton and task."""
+    blob = (task_md or "") + json.dumps(case or {}, ensure_ascii=False)
+    lang = "zh" if len(re.findall(r"[\u4e00-\u9fff]", blob)) >= 6 else "en"
+
+    from quality import expected_sections
+    sections_tpl = []
+    figs = (skeleton or {}).get("figures", [])
+    for s in expected_sections(skeleton or {}):
+        sid = s.get("sid", "")
+        if sid == "s0" or s.get("is_container") or re.match(r"^(?:references|bibliography|参考文献)\b", s.get("title", ""), re.I):
+            continue
+        sec_figs = [
+            f["fid"] for f in figs
+            if f.get("section_sid") == sid or sid in (f.get("mentioned_in_sids") or [])
+        ]
+        sec_entry: dict[str, Any] = {
+            "sid": sid,
+            "_title_hint": s.get("title"),
+            "_pages_hint": [s.get("page_start"), s.get("page_end")],
+            "purpose": "",
+            "link_to_previous": "",
+            "method": "",
+            "results": "",
+            "conclusion": "",
+            "limitations": "",
+            "evidence": [],
+        }
+        if sec_figs:
+            sec_entry["figures"] = sec_figs
+        sections_tpl.append(sec_entry)
+
+    answers_tpl = [
+        {
+            "qid": q["qid"],
+            "question": q["question"],
+            "answer": "",
+            "evidence": [],
+        }
+        for q in summary.get("questions", [])
+    ]
+
+    custom_outputs: dict[str, Any] = {}
+    for path in summary.get("output_contract_fields", []):
+        top = path.split(".")[0]
+        if top in AUTO_PROJECTED_KEYS:
+            continue
+        parts = path.split(".")
+        cur = custom_outputs
+        for p in parts[:-1]:
+            if p not in cur or not isinstance(cur[p], dict):
+                cur[p] = {}
+            cur = cur[p]
+        cur.setdefault(parts[-1], None)
+
+    card_fields = (
+        "research_question", "data", "method", "main_findings",
+        "conclusion", "limitations", "scope_conditions", "open_questions",
+    )
+    return {
+        "language": lang,
+        "run_status": {
+            "status": "partial",
+            "reason": "Initial draft scaffold; fill all card fields, section notes, findings, knowledge points, and task answers.",
+        },
+        "paper_type": "mixed",
+        "paper_card": {
+            k: {"value": "", "source": "reported", "evidence": []} for k in card_fields
+        },
+        "findings": [],
+        "sections": sections_tpl,
+        "knowledge_points": [],
+        "answers": answers_tpl,
+        "required_questions": summary.get("questions", []),
+        "formula_checks": [],
+        "source_discrepancies": [],
+        "case_outputs": custom_outputs,
+        "case_output_reasons": {},
+        "uncertainty": [],
+        "extraction_notes": list(summary.get("extraction_warnings") or []),
+        "change_log": ["v0: scaffold generated by prepare.py"],
+    }
+
+
+def _emit_checkpoint(work_dir: str, out_dir: str, draft_data: dict, draft_name: str, case_path: str | None, task_path: str | None) -> int:
+    draft_path = os.path.join(work_dir, draft_name)
+    with open(draft_path, "w", encoding="utf-8") as f:
+        json.dump(draft_data, f, ensure_ascii=False, indent=1)
+    cmd = [
+        sys.executable, "-B",
+        os.path.join(HERE, "build_notes.py"),
+        "--skeleton", os.path.join(work_dir, "skeleton.json"),
+        "--draft", draft_path,
+        "--out", out_dir,
+    ]
+    if case_path:
+        cmd += ["--case-json", case_path]
+    if task_path:
+        cmd += ["--task-md", task_path]
+    return subprocess.call(cmd, stdout=subprocess.DEVNULL)
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--case", default=None)
     ap.add_argument("--work", default="/app/work")
-    ap.add_argument("--pdf", default=None, help="override: use this PDF")
+    ap.add_argument("--pdf", default=None, help="override: use this source file (PDF, Markdown, JSON, XML, or TXT)")
     ap.add_argument("--max-pages", type=int, default=None)
     ap.add_argument("--force-ocr", action="store_true")
+    ap.add_argument("--checkpoint", default=None, help="optional output dir to emit an early partial/refused result")
     a = ap.parse_args(argv)
 
     os.makedirs(a.work, exist_ok=True)
     case_path = find_case_file(a.case)
     case = read_json(case_path) if case_path else None
     task_path = find_task_file(case_path)
-    task_md = open(task_path, encoding="utf-8").read() if task_path else None
+    task_md = open(task_path, encoding="utf-8-sig").read() if task_path else None
 
-    pdfs = [os.path.abspath(a.pdf)] if a.pdf else candidate_pdfs(case, case_path)
+    if a.pdf:
+        chosen = os.path.abspath(a.pdf)
+        sources = {"primary": [chosen], "neutral": [], "supplementary": [], "all": [chosen]}
+    else:
+        sources = candidate_sources(case, case_path)
+        chosen = sources["all"][0] if sources["all"] else None
+
     anomalies = []
-    if not pdfs:
-        anomalies.append({"kind": "NO_PDF_FOUND",
-                          "detail": "No PDF found in the case materials or the input directory."})
+    if not chosen:
+        anomalies.append({
+            "kind": "NO_SOURCE_FOUND",
+            "detail": "No readable PDF or text/structured paper found in the case materials or input directory.",
+        })
+
+    req_fields, _ = contract_field_specs(case or {})
+    pdf_only = [p for p in sources["all"] if p.lower().endswith(".pdf")]
     summary = {
         "case_path": case_path,
         "case": case,
         "task_path": task_path,
         "task_excerpt": (task_md or "")[:2000] or None,
         "questions": questions_from(case, task_md),
-        "pdf_candidates": pdfs,
-        "chosen_pdf": pdfs[0] if pdfs else None,
+        "output_contract_fields": req_fields,
+        "source_candidates": sources["all"],
+        "primary_candidates": sources["primary"],
+        "supplementary_materials": sources["supplementary"],
+        "chosen_source": chosen,
+        "pdf_candidates": pdf_only,
+        "chosen_pdf": chosen if (chosen and chosen.lower().endswith(".pdf")) else (pdf_only[0] if pdf_only else None),
         "anomalies": anomalies,
     }
-    if len(pdfs) > 1:
-        summary["note"] = (f"{len(pdfs)} PDFs found; using the first. If another is the main paper, "
-                           f"rerun with --pdf. Supplementary material can be extracted separately "
-                           f"into its own work dir.")
-    # expected output fields, if the case names them
-    if isinstance(case, dict):
-        oc = case.get("output_contract") or {}
-        if isinstance(oc, dict):
-            summary["output_contract_fields"] = list((oc.get("fields") or oc.get("required") or []) if isinstance(oc.get("fields") or oc.get("required"), (list, dict)) else [])
-        for k in ("output_fields", "required_fields", "expected_fields"):
-            if isinstance(case.get(k), list):
-                summary["output_contract_fields"] = case[k]
-                break
+    if len(sources["all"]) > 1:
+        summary["note"] = (
+            f"{len(sources['all'])} source files found; using {os.path.basename(chosen or '')}. "
+            f"If another is the main paper, rerun with --pdf. Supplementary files can be extracted separately."
+        )
 
     with open(os.path.join(a.work, "case_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=1)
 
-    if not pdfs:
-        print(json.dumps({"status": "refused", "reason": "no PDF found", "work": a.work,
-                          "anomalies": anomalies}, ensure_ascii=False, indent=1))
+    if not chosen:
+        if a.checkpoint:
+            _emit_checkpoint(
+                a.work, a.checkpoint,
+                {"run_status": {"status": "refused", "reason": "No readable source paper found in case materials."}},
+                "refusal_draft.json", case_path, task_path,
+            )
+        print(json.dumps({"status": "refused", "reason": "no source found", "work": a.work, "anomalies": anomalies}, ensure_ascii=False, indent=1))
         return 2
 
-    cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_extract.py"),
-           pdfs[0], a.work]
+    sub_env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    cmd = [sys.executable, "-B", os.path.join(HERE, "pdf_extract.py"), chosen, a.work]
     if a.max_pages:
         cmd += ["--max-pages", str(a.max_pages)]
     if a.force_ocr:
         cmd += ["--force-ocr"]
-    rc = subprocess.call(cmd)
+    rc = subprocess.call(cmd, stdout=subprocess.DEVNULL, env=sub_env)
     ext = os.path.join(a.work, "extract_report.json")
     rep = read_json(ext) if os.path.exists(ext) else {}
-    print(json.dumps({"status": rep.get("status", "unknown"), "chosen_pdf": pdfs[0],
-                      "work": a.work, "sections": rep.get("sections"),
-                      "heading_method": rep.get("heading_method"),
-                      "questions_found": len(summary["questions"]),
-                      "output_contract_fields": summary.get("output_contract_fields"),
-                      "anomalies": rep.get("anomalies", [])}, ensure_ascii=False, indent=1))
+
+    skel_path = os.path.join(a.work, "skeleton.json")
+    skel = read_json(skel_path) if os.path.exists(skel_path) else None
+    if rep.get("warnings") or rep.get("anomalies"):
+        summary["extraction_warnings"] = list(rep.get("warnings") or []) + [
+            f"{an.get('kind')}: {an.get('detail')}" for an in (rep.get("anomalies") or [])
+        ]
+    tpl = None
+    excluded_sids: list[str] = []
+    if skel is not None:
+        tpl = build_draft_template(skel, summary, case, task_md)
+        with open(os.path.join(a.work, "questions.json"), "w", encoding="utf-8") as stream:
+            json.dump(summary.get("questions", []), stream, ensure_ascii=False, indent=2)
+        body_sids = {s["sid"] for s in (tpl.get("sections") or []) if isinstance(s, dict) and s.get("sid")}
+        excluded_sids = [
+            f"{s['sid']} ({'container' if s.get('is_container') else ('preamble' if s.get('sid') == 's0' else 'back-matter')})"
+            for s in (skel.get("sections") or [])
+            if s.get("sid") not in body_sids
+        ]
+        with open(os.path.join(a.work, "notes_draft.template.json"), "w", encoding="utf-8") as f:
+            json.dump(tpl, f, ensure_ascii=False, indent=1)
+        if a.checkpoint:
+            _emit_checkpoint(a.work, a.checkpoint, tpl, "checkpoint_draft.json", case_path, task_path)
+    elif a.checkpoint:
+        reason = rep.get("reason") or "Source extraction failed or produced no usable text."
+        _emit_checkpoint(
+            a.work, a.checkpoint,
+            {"run_status": {"status": "refused", "reason": reason}},
+            "refusal_draft.json", case_path, task_path,
+        )
+
+    print(json.dumps({
+        "status": rep.get("status", "unknown"),
+        "chosen_source": chosen,
+        "chosen_pdf": summary["chosen_pdf"],
+        "work": a.work,
+        "sections": rep.get("sections"),
+        "sections_total": len(skel.get("sections") or []) if skel is not None else rep.get("sections"),
+        "body_sections_expected": len(tpl.get("sections") or []) if tpl is not None else None,
+        "excluded_sections": excluded_sids,
+        "heading_method": rep.get("heading_method"),
+        "backend": rep.get("backend"),
+        "questions_found": len(summary["questions"]),
+        "output_contract_fields": summary.get("output_contract_fields"),
+        "template": os.path.join(a.work, "notes_draft.template.json") if skel is not None else None,
+        "anomalies": rep.get("anomalies", []),
+    }, ensure_ascii=False, indent=1))
     return rc
 
 

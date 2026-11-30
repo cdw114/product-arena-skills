@@ -1,68 +1,41 @@
-# Anchor format and verification semantics
+# Anchor format and verification
 
-Every key note carries an anchor so a reader — or a script — can reopen the source
-at that exact place. Anchors are cheap to write and are checked mechanically; an
-anchor that cannot be checked is not an anchor.
-
-## 1. Forms
-
-| form | meaning | resolution | coarse? |
-|---|---|---|---|
-| `p7:b12` | page 7, block 12 (reading order on that page) | exact block; quote must be inside its text | no |
-| `p7` | page 7 only | page must exist; no text check | **yes** |
-| `s3.2` | section 3.2 | section must exist in `skeleton.json` | **yes** |
-| `F2`, `T1` | figure 2, table 1 | figure/table id from the skeleton's `figures` list | **no** |
-
-- Page and block indices are **1-based**; block index counts in the reading order
-  produced by the extractor (column-major on multi-column pages).
-- `p7:b12` uses a colon. A hyphen (`p7-b12`) or a space is rejected.
-- Only `p{page}:b{block}` plus a quote counts as a **verified** anchor. `p7`,
-  `s3.2` are accepted but reported as coarse, and a note whose only evidence is
-  coarse does not count as verified for the run status.
-
-## 2. Quote rules
-
-- 12–300 characters, copied **verbatim** from that block.
-- Matching is whitespace-normalised and hyphenation-normalised:
-  `attention weights` = `attention\nweights`; `multi-head` = `multihead` is **not**
-  equal (medial hyphens inside a word are handled, line-break hyphens are removed).
-- Punctuation beyond the block's own text is ignored on both sides; a paraphrase
-  fails. That is the point.
-- A quote may be a fragment (first half of a long paragraph). It must not span two
-  blocks — pick the block that actually contains the words.
-
-## 3. How much evidence
-
-| claim | evidence needed |
+| Form | Location |
 |---|---|
-| section note | 1–3 anchors covering its key claim |
-| card field | ≥1 anchor per distinct number or condition; 2 when the value combines two places |
-| knowledge point | ≥1 block anchor |
-| answer to a task question | ≥1 block anchor per part of the answer |
+| `p7:b12` | PDF or document page 7, extracted text block 12 |
+| `p7` | Page 7 |
+| `s3.2`, `h2` | Section identifier stored in `skeleton.json` |
+| `F2`, `T1` | Figure or table identifier stored in `skeleton.json` |
 
-Prefer `main_findings` numbers quoting the results block, not the abstract: the
-abstract is a coarser restatement and is where rounding mismatches come from.
+Page numbers start at 1. Block indices start at 0. Use the IDs from the same
+extraction. Copy a verbatim excerpt from a single block:
+- **English / Latin**: 12–300 characters after normalization.
+- **Chinese (≥4 CJK characters)**: 6–300 characters after normalization.
 
-## 4. What the validator reports
+The checker normalizes:
+- Unicode NFC, soft hyphens (`\u00ad`), and zero-width spaces;
+- Typographic ligatures (`ﬁ`→`fi`, `ﬂ`→`fl`, etc.), curly quotes (`’`/`‘`→`'`, `“`/`”`→`"`), micro sign (`µ`→`μ`), fullwidth `＋`/`％`, and dash glyphs (`−`/`–`/`—`→`-`);
+- Spurious spaces inserted between CJK characters across PDF line breaks.
 
-`build_notes.py` writes `validation.json`:
+It **preserves** hard hyphens, leading signs (`+` vs `-`), equality and
+inequality operators, decimal separators, trailing digits (`12.5` will not match
+`12.57`), and percentages (`%`).
 
-| key | meaning |
+Each evidence entry reports `location_exists`, `quote_matched`, and `verified`:
+
+| Value | Meaning |
 |---|---|
-| `anchors_checked` | total anchors seen |
-| `anchors_ok` | resolved and quote verified |
-| `anchors_coarse` | resolved but page/section only |
-| `anchors_failed` | unresolved, out-of-range, or quote not found |
-| `failures[]` | each failure with `where`, `anchor`, `quote`, `issues` |
-| `coverage` | sections covered/total, card fields filled, figures referenced, kp count |
-| `dup_kp_ids`, `dup_kp_terms` | duplicate knowledge points |
+| `ok` | Existing block with a matching excerpt |
+| `location_only` | Existing page, section, figure/table, or block without an excerpt |
+| `failed` | Unknown location or a supplied block excerpt that fails to match |
 
-Run status rules: any failed anchor or >25% missing body sections forces
-`partial`; nothing usable forces `refused`.
+When a block quote fails, `validation.json` checks other blocks and adds
+`suggested_anchor` if an exact match exists elsewhere. You can also run:
 
-## 5. Why block anchors and not character offsets
+```bash
+python3 "$SKILL_DIR/scripts/run.py" locate /app/work "exact phrase from paper"
+```
 
-Character offsets break the moment a PDF is re-extracted by another tool version,
-and page-only anchors cannot be checked at all. A block id is stable within one
-extraction, survives re-reading, and — combined with a verbatim quote — lets any
-checker prove the claim is really there without trusting the note writer.
+A key claim needs at least one matched block excerpt. For quantitative findings
+marked `review: "supported"`, the validator also checks that the numeric `value`
+appears in the matched evidence text (recorded under `fidelity_issues` if not).
