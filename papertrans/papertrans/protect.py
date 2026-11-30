@@ -19,6 +19,7 @@ Public API:
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
@@ -28,51 +29,59 @@ PLACEHOLDER_TMPL = "⟦{kind}#{idx:04d}⟧"
 # ---------------------------------------------------------------------------------------------
 # Patterns (ordered; first match wins for a given span)
 # ---------------------------------------------------------------------------------------------
-UNIT = (r"(?:mg|g|kg|μg|µg|ng|pg|mol|mmol|μmol|km|m|cm|mm|μm|µm|nm|pm|L|mL|μL|µL|"
-        r"s|ms|μs|ns|min|h|hr|hrs|day|days|week|weeks|year|years|kDa|Da|eV|keV|MeV|GeV|J|kJ|MJ|"
-        r"W|mW|kW|kWh|Wh|V|mV|kV|mA|A|Ω|Hz|kHz|MHz|GHz|THz|Pa|kPa|MPa|GPa|bar|atm|T|mT|K|°C|°F|N|"
-        r"rad|ppm|ppb|M|mM|μM|%|‰|bit|kb|MB|GB|TB|px|dpi|fps)")
-_ONE_UNIT = UNIT + r"(?:\s*[−\-]\s*\d+)?\b(?![A-Za-z])"
-# unit (+ optional 2nd unit: mg L−1), compound units mg/kg, per-unit mL/h
+UNIT = (r"(?:mg|g|kg|μg|µg|ug|ng|pg|mol|mmol|μmol|km|m|cm|mm|μm|µm|um|nm|pm|L|mL|μL|µL|uL|"
+        r"s|ms|μs|µs|us|ns|min|h|hr|hrs|d|day|days|wk|week|weeks|yr|year|years|dec|kDa|Da|eV|keV|MeV|GeV|J|kJ|MJ|kcal|cal|"
+        r"W|mW|kW|kWh|Wh|V|mV|kV|mA|μA|µA|uA|A|Ω|Hz|kHz|MHz|GHz|THz|Pa|kPa|MPa|GPa|bar|atm|T|mT|K|°C|°F|N|dB|"
+        r"rad|ppm|ppb|M|mM|μM|uM|nM|pM|%|‰|bit|kB|kb|MB|GB|TB|px|dpi|fps|FLOPs|TFLOPS|GFLOPS|BLEU)")
+_ONE_UNIT = UNIT + r"(?:(?:\^\{?[−\-+]?\d+\}?|\s*[−\-]\s*\d+|[²³])(?![A-Za-z])|\b(?![A-Za-z]))"
+_SLASH_UNIT = UNIT + r"\s*/\s*" + UNIT + r"(?:\s*/\s*" + UNIT + r")?(?:\^\{?[−\-]?\d+\}?|[²³])?\b(?![A-Za-z])"
+# compound slash-units first (mg/mL, mol/L, m/s), then simple/exponent units (mg L−1, mA∙cm^{−2}), then glued units (5mg)
 _UNIT_TAIL = (
-    r"(?:\s?(?:" + _ONE_UNIT + r"(?:\s+" + _ONE_UNIT + r")?"
-    r"|(?:mg|g|mL|L|mmol)\s*/\s*(?:kg|L|mL|d|day|h)\b"
-    r"|\d+\s*/\s*(?:mL|L|kg|g|h)\b)"
-    r"|(?<=[0-9])(?:mg|kg|ng|μg|µg|mL|kDa|°C|min|hrs|ppm)\b)?"   # glued units: 5mg
+    r"(?:\s?(?:" + _SLASH_UNIT +
+    r"|" + _ONE_UNIT + r"(?:(?:\s*[·∙⋅]\s*|\s+)" + _ONE_UNIT + r"){0,2}"
+    r"|\d+\s*/\s*(?:mL|L|kg|g|h|s)\b)"
+    r"|(?<=[0-9])(?:mg|kg|ng|μg|µg|mL|kDa|°C|min|hrs|ppm|FLOPs|TFLOPS)\b)?"
 )
 _NUM_CORE = (
     r"(?:"
-    r"\d+(?:\.\d+)?\s*[×x]\s*10\s*(?:[−\-]?\s*\{?\d+\}?|\^\{?[−\-]?\d+\}?)"  # 1.0 × 10−3 / 10^{−3}
-    r"|[−\-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?"
-    r"|[−\-+]?\d+(?:\.\d+)?(?:[eE][−\-+]?\d+)?"
+    r"\d+(?:[.·]\d+)?\s*[×x·]\s*10\s*(?:[−\-]?\s*\{?\d+\}?|\^\{?[−\-]?\d+\}?)"  # 1.0 × 10−3 / 1.0 · 10^{20}
+    r"|10\s*(?:\^\{?[−\-+]?\d+\}?|[−\-]\d+)"                                  # 10^{-3} / 10^{20} / 10−3
+    r"|[−\-+]?\d{1,3}(?:,\d{3})+(?:[.·]\d+)?"
+    r"|[−\-+]?\d+(?:[.·]\d+)?(?:[eE][−\-+]?\d+)?"
     r")"
 )
 NUM_UNIT_RE = re.compile(
     r"(?<![A-Za-z0-9.\-−])" + _NUM_CORE +
-    r"(?:\s*(?:[–\-~±]\s*[−\-+]?\d+(?:\.\d+)?))?" +     # ranges / ±
+    r"(?:\s*(?:[–\-~±]\s*[−\-+]?\d+(?:[.·]\d+)?))?" +     # ranges / ±
     _UNIT_TAIL +
-    r"|(?:pH|pKa)\s*[=:]?\s*\d+(?:\.\d+)?",             # pH 7.4
+    r"|(?:pH|pKa)\s*[=:]?\s*\d+(?:[.·]\d+)?",             # pH 7.4
     re.I)
 
-PCT_RE = re.compile(r"(?<![A-Za-z0-9.])[−\-+]?\d+(?:\.\d+)?(?:\s*[–\-~]\s*[−\-+]?\d+(?:\.\d+)?)?\s*[%‰]")
+PCT_RE = re.compile(r"(?<![A-Za-z0-9.])[−\-+]?\d+(?:[.·]\d+)?(?:\s*[–\-~]\s*[−\-+]?\d+(?:[.·]\d+)?)?\s*[%‰]")
 STAT_RE = re.compile(r"(?<![A-Za-z0-9])(?:[prR]|df|t|F|χ²|χ2|z|OR|HR|RR|CI|SE|SD)\s*(?:=|<|>|≤|≥)\s*[−\-+]?\d*\.?\d+(?:[eE][−\-+]?\d+)?")
 CITE_BRACKET_RE = re.compile(r"\[\d+(?:\s*[,;–\-]\s*\d+)*[a-z]?\](?:\s*[;,]\s*\[\d+(?:\s*[–\-]\s*\d+)*[a-z]?\])*")
 CITE_AUTHOR_YEAR_RE = re.compile(
     r"\(\s*[A-Z][^()]{1,80}?\d{4}[a-z]?(?:\s*[;,]\s*[A-Z]?[^()]{0,80}?\d{4}[a-z]?)*\s*\)")
-CITE_NUM_SUP_RE = re.compile(r"(?<![A-Za-z0-9\]])\^\s*\{\s*\d+(?:\s*[,–-]\s*\d+)*\s*\}")
+CITE_NUM_SUP_RE = re.compile(
+    r"(?<![0-9·×=+−\-*/^\]])"
+    r"(?:\^\s*\{\s*[1-9]\d*(?:\s*[,–-]\s*[1-9]\d*)+\s*\}"
+    r"|(?<![\s(\d][A-Za-z])\^\s*\{\s*[1-9]\d*\s*\}"
+    r"|(?<=[0-9][a-z])\^\s*\{\s*[1-9]\d*\s*\})"
+)
 XREF_RE = re.compile(
-    r"\b(?:(?:Fig(?:ure)?s?|Tables?|Eqs?\.?|Equations?|Sections?|Sec\.|Supplementary|Scheme|Algorithms?|Alg\.|Appendix|App\.|Chapters?|Chap\.|Refs?\.|Eqns?\.|Extended\s+Data|SI\s+Fig|SI\s+Table|SI\s+Note|SI\s+Section|Dataset|Data\s+Availability)\s*\.?\s*"
+    r"\b(?:(?:Extended\s+Data\s+(?:Fig(?:ure)?s?|Tables?)|(?:Supplementary|SI)\s+(?:Fig(?:ure)?s?|Tables?|Notes?|Sections?|Datasets?|Movies?|Videos?)|Fig(?:ure)?s?|Tables?|Eqs?\.?|Equations?|Sections?|Sec\.|Scheme|Algorithms?|Alg\.|Appendix|App\.|Chapters?|Chap\.|Refs?\.|Eqns?\.|Dataset|Data\s+Availability)(?![A-Za-z])\s*\.?\s*"
     r"(?:S?\d+(?:\.\d+)*(?:\s*[–\-]\s*\d+)?[a-zA-Z]?(?:\s*[–\-–]\s*[A-Z])?(?:\s*,\s*[a-z](?![A-Za-z]))*"
     r"|\(\s*\d+(?:\.\d+)*\s*\)(?:\s*[–\-]\s*\(\s*\d+\s*\))?"
-    r"|[IVX]+)"
+    r"|(?-i:[IVX]+|[A-Z])(?![A-Za-z]))"
     r"(?:\s*(?:[–\-–]|and|to|,)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+\s*\)))*"
     r"|(?:§|§§)\s*\d+(?:\.\d+)+(?:\s*(?:[–\-–]|and|to)\s*\d+(?:\.\d+)*)*)",
     re.I)
 MATH_SYM = "∫≈≤≥≠±×÷∂∇∞√∝∈ℝℕℤ⇌∑∏→←↔⋅∘≅≡≪≫∼~αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΦΨΩ"
 MATH_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z])(?:"
-    r"[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\}|\^\{?[-−]?\d+\}?)+"        # x_i, T_c, 10^{-3}
-    r"|[A-Za-z]\s*[=±<>≤≥≈∝∼]\s*[A-Za-z\d(]"                                   # x = 3
+    r"(?:"
+    r"(?<![A-Za-z0-9])(?!(?:a|an)\s+[∼~]\s*\d+[.·\d]*\s*(?:μas|µas|mm|cm|nm|kg|mg)\b)[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\})?\s*[=±<>≤≥≈∝∼]\s*"
+    r"(?:[−\-+]?\d+(?:[.·]\d+)?(?:\^\{?[-−]?\d+\}?)?(?:[eE][−\-+]?\d+)?|[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\})?[A-Za-z0-9_]*|\()"  # H = 768, d_k = 64, x = 3 (not 0x = x)
+    r"|(?<![A-Za-z])[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\}|\^\{?[-−]?\d+\}?)+"        # x_i, T_c, 0.044715x^{3}
     r"|[∑∏∫√∂∇∞±]\s*[\w{(]*"
     r"|[≤≥≠∝≅≡≪≫∼→←↔⇌]"
     r")")
@@ -104,9 +113,163 @@ def term_pattern(term: str) -> str:
     toks = re.split(r"[\s\-]+", term.strip())
     if not toks or not toks[0]:
         return re.escape(term)
-    toks[-1] = re.sub(r"(?<=.{3})s$", "", toks[-1])
-    parts = [re.escape(toks[0])] + [r"[\s\-]+" + re.escape(t) for t in toks[1:]]
-    return "".join(parts) + ("s?" if toks[-1][-1].isalpha() else "")
+    last = toks[-1]
+    low = last.lower()
+    if len(last) >= 4 and low.endswith("ies"):
+        last_pat = re.escape(last[:-3]) + "(?:y|ies)"
+    elif len(last) >= 4 and low.endswith("is"):
+        last_pat = re.escape(last[:-2]) + "(?:is|es)"
+    elif low.endswith(("matrix", "index", "vertex")):
+        last_pat = re.escape(last[:-2]) + "(?:ix|ex|ices)"
+    elif low.endswith(("ss", "us", "as", "os", "ch", "sh", "x", "z")):
+        last_pat = re.escape(last) + "(?:es)?"
+    elif len(last) >= 4 and low.endswith("y") and last[-2].lower() not in "aeiou":
+        last_pat = re.escape(last[:-1]) + "(?:y|ies)"
+    elif last.isupper():
+        last_pat = re.escape(last) if last.endswith("S") else re.escape(last) + "s?"
+    elif len(last) >= 4 and low.endswith("s"):
+        last_pat = re.escape(last[:-1]) + "s?"
+    elif last[-1].isalpha():
+        last_pat = re.escape(last) + "s?"
+    else:
+        last_pat = re.escape(last)
+    parts = [re.escape(t) for t in toks[:-1]] + [last_pat]
+    if len(parts) == 1:
+        return parts[0]
+    return parts[0] + "".join(r"[\s\-]+" + p for p in parts[1:])
+
+
+def _is_valid_sup_cite(text: str, start: int) -> bool:
+    left_long = text[max(0, start - 24):start].rstrip()
+    if re.search(r"\b(?:Fig(?:ure)?s?|Tables?)\.?\s*S?\d+[a-z]$", left_long, re.I):
+        return True
+    left = text[max(0, start - 16):start].rstrip()
+    if not left:
+        return False
+    if left.endswith(("·", "×", "=", "+", "-", "−", "*", "/", "^")):
+        return False
+    is_multi = bool(re.match(r"\^\s*\{\s*\d+\s*[,–-]", text[start:start + 24]))
+    if not is_multi and re.search(r"(?:^|[\s(,+\-−*/=\d·∙⋅])(?:10|cm|mm|nm|μm|µm|km|dm|mL|mol|dec|hr|min|[A-Za-zα-ωΑ-Ω])$", left):
+        return False
+    return True
+
+
+def extract_citations(text: str) -> list[str]:
+    out = CITE_BRACKET_RE.findall(text) + CITE_AUTHOR_YEAR_RE.findall(text)
+    for m in CITE_NUM_SUP_RE.finditer(text):
+        if _is_valid_sup_cite(text, m.start()):
+            out.append(m.group(0))
+    return out
+
+
+_ZH_REF_PREFIXES = (
+    (re.compile(r"^(?:Extended\s+Data\s+Fig(?:ure)?s?\.?)\s*", re.I), "扩展数据图 "),
+    (re.compile(r"^(?:Extended\s+Data\s+Tables?)\s*", re.I), "扩展数据表 "),
+    (re.compile(r"^(?:(?:Supplementary|SI)\s+Fig(?:ure)?s?\.?)\s*", re.I), "补充图 "),
+    (re.compile(r"^(?:(?:Supplementary|SI)\s+Tables?)\s*", re.I), "补充表 "),
+    (re.compile(r"^(?:(?:Supplementary|SI)\s+(?:Notes?|Sections?))\s*", re.I), "补充章节 "),
+    (re.compile(r"^(?:Fig(?:ure)?s?\.?)\s*", re.I), "图 "),
+    (re.compile(r"^(?:Tables?)\s*", re.I), "表 "),
+    (re.compile(r"^(?:Eq(?:uation|n)?s?\.?)\s*", re.I), "式 "),
+    (re.compile(r"^(?:Appendix|App\.?)\s*", re.I), "附录 "),
+    (re.compile(r"^(?:Algorithms?|Alg\.?)\s*", re.I), "算法 "),
+    (re.compile(r"^(?:Schemes?)\s*", re.I), "方案 "),
+)
+_ZH_SEC_RE = re.compile(r"^(?:Sections?|Sec\.?|§§?)\s*(.+)$", re.I)
+_ZH_CHAP_RE = re.compile(r"^(?:Chapters?|Chap\.?)\s*(.+)$", re.I)
+
+
+def localize_ref(original: str, lang: str = "zh") -> str:
+    """Translate cross-reference designators into natural target-language form while keeping numbers intact."""
+    if lang != "zh":
+        return original
+    s = original.strip()
+
+    def _connectors(body: str) -> str:
+        body = re.sub(r"\s+and\s+", " 和 ", body, flags=re.I)
+        body = re.sub(r"\s+to\s+", " 至 ", body, flags=re.I)
+        return body.strip()
+
+    m_sec = _ZH_SEC_RE.match(s)
+    if m_sec:
+        return f"第 {_connectors(m_sec.group(1))} 节"
+    m_chap = _ZH_CHAP_RE.match(s)
+    if m_chap:
+        return f"第 {_connectors(m_chap.group(1))} 章"
+    for pat, zh in _ZH_REF_PREFIXES:
+        m = pat.match(s)
+        if m:
+            rest = _connectors(s[m.end():])
+            return f"{zh}{rest}" if rest else original
+    return original
+
+
+_CANON_XREF_RE = re.compile(
+    r"(?:"
+    r"(?P<kind_en>\b(?:Extended\s+Data\s+(?:Fig(?:ure)?s?|Tables?)|(?:Supplementary|SI)\s+(?:Fig(?:ure)?s?|Tables?)|Fig(?:ure)?s?|Tables?|Eq(?:uation|n)?s?|Sections?|Sec\.|Algorithms?|Alg\.|Appendix|App\.|Schemes?|Chapters?|Chap\.)(?![A-Za-z])\s*\.?)"
+    r"\s*(?P<num_en>(?:(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[IVX]+|[A-Z](?![A-Za-z]))(?:\s*(?:[–\-–]|and|to|,)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[A-Z](?![A-Za-z])))*))"
+    r"|(?P<sec_sym>§§?\s*(?P<num_sym>\d+(?:\.\d+)*(?:\s*(?:[–\-–]|and|to)\s*\d+(?:\.\d+)*)*))"
+    r"|(?P<kind_zh>扩展数据图|扩展数据表|补充图|补充表|附图|附表|图|表|公式|方程|式|附录|算法|方案)\s*(?P<num_zh>(?:(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[IVX]+|[A-Z](?![A-Za-z]))(?:\s*(?:[–\-–]|和|至|与|,|、)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[A-Z](?![A-Za-z])))*))"
+    r"|第\s*(?P<num_zh_sec>\d+(?:\.\d+)*(?:\s*(?:[–\-–]|和|至|与)\s*\d+(?:\.\d+)*)*)\s*(?P<unit_zh>节|章)"
+    r")",
+    re.I,
+)
+
+
+def _norm_xref_kind(label: str) -> str:
+    low = re.sub(r"\s+", " ", label.strip().lower()).rstrip(".")
+    if "extended data" in low or low.startswith("扩展数据"):
+        return "ext_table" if ("table" in low or "表" in low) else "ext_fig"
+    if low.startswith(("app", "附录")):
+        return "app"
+    if low.startswith(("supplementary", "si ")) or low.startswith(("补充", "附图", "附表")):
+        return "sup_table" if ("table" in low or "表" in low) else "sup_fig"
+    if low.startswith(("fig", "图")):
+        return "fig"
+    if low.startswith(("table", "表")):
+        return "table"
+    if low.startswith(("eq", "公式", "方程", "式")):
+        return "eq"
+    if low.startswith(("sec", "§", "节")):
+        return "sec"
+    if low.startswith(("alg", "算法")):
+        return "alg"
+    if low.startswith(("scheme", "方案")):
+        return "scheme"
+    if low.startswith(("chap", "章")):
+        return "chap"
+    return low
+
+
+def _split_xref_nums(num_expr: str) -> list[str]:
+    parts = re.split(r"\s*(?:\band\b|\bto\b|[和至与,、])\s*", num_expr.strip(), flags=re.I)
+    out = []
+    for p in parts:
+        p = re.sub(r"[()\s]+", "", p).replace("–", "-").replace("—", "-").lower()
+        if p:
+            out.append(p)
+    return out
+
+
+def extract_canonical_xrefs(text: str) -> Counter:
+    """Extract normalized (kind, identifier) pairs across English and Chinese cross-references."""
+    counts: Counter = Counter()
+    for m in _CANON_XREF_RE.finditer(text):
+        if m.group("kind_en"):
+            kind = _norm_xref_kind(m.group("kind_en"))
+            nums = _split_xref_nums(m.group("num_en"))
+        elif m.group("sec_sym"):
+            kind = "sec"
+            nums = _split_xref_nums(m.group("num_sym"))
+        elif m.group("kind_zh"):
+            kind = _norm_xref_kind(m.group("kind_zh"))
+            nums = _split_xref_nums(m.group("num_zh"))
+        else:
+            kind = "chap" if m.group("unit_zh") == "章" else "sec"
+            nums = _split_xref_nums(m.group("num_zh_sec"))
+        for n in nums:
+            counts[(kind, n)] += 1
+    return counts
 
 
 def _find_spans(text: str, glossary_terms: list[tuple[str, str]]) -> list[Mark]:
@@ -124,10 +287,16 @@ def _find_spans(text: str, glossary_terms: list[tuple[str, str]]) -> list[Mark]:
     for m in CITE_AUTHOR_YEAR_RE.finditer(text):
         spans.append((m.start(), m.end(), "CITE", m.group(0), "", ""))
     for m in CITE_NUM_SUP_RE.finditer(text):
-        spans.append((m.start(), m.end(), "CITE", m.group(0), "", ""))
+        if _is_valid_sup_cite(text, m.start()):
+            spans.append((m.start(), m.end(), "CITE", m.group(0), "", ""))
     for m in XREF_RE.finditer(text):
         spans.append((m.start(), m.end(), "REF", m.group(0), "", ""))
     for m in STAT_RE.finditer(text):
+        spans.append((m.start(), m.end(), "MATH", m.group(0), "", ""))
+    probability = r"\bP\(\s*[\w.]+\s*(?:<=|>=|[≤≥<>])\s*[\w.−+-]+\s*\)"
+    distribution = (r"\b[A-Za-z]\s*[∼~]\s*(?:N|Bernoulli|Binomial|Normal|Uniform|Poisson|Gamma|Beta)"
+                    r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
+    for m in re.finditer(probability + "|" + distribution, text):
         spans.append((m.start(), m.end(), "MATH", m.group(0), "", ""))
     for m in NUM_UNIT_RE.finditer(text):
         s = m.group(0)
@@ -136,6 +305,10 @@ def _find_spans(text: str, glossary_terms: list[tuple[str, str]]) -> list[Mark]:
         # bare small integers (no unit / decimal / range / percent) are left in the text so that
         # translations like "two encoders" / "三组" stay natural; the verifier still checks digit multisets.
         if re.fullmatch(r"[−\-+]?\d{1,4}", s.strip()) and not re.match(r"^(?:19|20)\d{2}$", s.strip()):
+            continue
+        # Skip accidental single-letter unit after a fraction slash or before a math operand (e.g. "1/2 h 1 + erf")
+        m_single_u = re.match(r"^([−\-+]?\d+(?:[.·]\d+)?)\s+([A-Za-z])$", s.strip())
+        if m_single_u and ((m.start() > 0 and text[m.start() - 1] == "/") or re.match(r"^\s*\d+\s*[+\-−*/=]", text[m.end():])):
             continue
         spans.append((m.start(), m.end(), "NUM", s, "", ""))
     for m in PCT_RE.finditer(text):
@@ -230,3 +403,24 @@ def marks_to_json(marks: list[Mark]) -> list[dict[str, Any]]:
 
 def marks_from_json(items: list[dict[str, Any]]) -> list[Mark]:
     return [Mark(**{k: v for k, v in it.items() if k in Mark.__dataclass_fields__}) for it in items]
+
+
+_MONTH_NAMES = "January February March April May June July August September October November December".split()
+_DATE_RE = re.compile(r"\b(" + "|".join(_MONTH_NAMES) + r")\s+(\d{1,2}),?\s+(\d{4})\b")
+_TIME_UNITS = {"day": "天", "days": "天", "week": "周", "weeks": "周", "year": "年", "years": "年",
+               "hour": "小时", "hours": "小时", "minute": "分钟", "minutes": "分钟"}
+
+def normalize_quantities(text: str) -> str:
+    """Canonicalize dates and time units without changing numeric values."""
+    text = _DATE_RE.sub(lambda m: f"{m[3]}年{_MONTH_NAMES.index(m[1])+1}月{int(m[2])}日", text)
+    for source, target in _TIME_UNITS.items():
+        text = re.sub(r"(?<=\d)\s*" + source + r"\b", target, text)
+    return text.replace("·", ".")
+
+def localize_quantity(text: str, lang: str) -> str:
+    if lang != "zh":
+        return text
+    text = _DATE_RE.sub(lambda m: f"{m[3]}年{_MONTH_NAMES.index(m[1])+1}月{int(m[2])}日", text)
+    for source, target in _TIME_UNITS.items():
+        text = re.sub(r"(?<=\d)\s*" + source + r"\b", target, text)
+    return text

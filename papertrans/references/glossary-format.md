@@ -27,9 +27,9 @@
 
 | 字段 | 必填 | 说明 |
 |-|-|-|
-| `source` | ✓ | 原文术语，**单数形式、小写**（专有名词除外）。匹配时不区分大小写，末尾允许 `s` 复数，词间 `-`/空格互通 |
-| `target` | approved 必填 | 唯一译名。同一 `target` 不能被两个不同 `source` 使用（校验会报 `one-to-one violated`） |
-| `abbr` | | 原文缩写（程序自动从 "long form (ABBR)" 抽取）。译文若需保留缩写，直接写进 `target`，如 `"图神经网络（GNN）"` |
+| `source` | ✓ | 原文术语，**单数形式、小写**（专有名词除外）。匹配时不区分大小写，自动支持常见英语复数屈折（`-s/-es/-ies/-is→-es/-ix→-ices`），词间 `-`/空格互通 |
+| `target` | approved 必填 | 唯一译名。不同概念不能共用同一 `target`（否则报 `one-to-one violated`）；全称条目（设了 `abbr`）与其独立缩写条目可共享同一 `target` |
+| `abbr` | | 原文缩写（程序自动从 "long form (ABBR)" 抽取）。译文若需保留缩写，直接写进 `target`，如 `"图神经网络（GNN）"`；`assemble.backfill` 会自动折叠紧随其后的重复括注 `（GNN）` |
 | `pos` | | 词性提示，当前仅记录 |
 | `domain` | | 子领域标签，便于复用 |
 | `note` | | 候选自动生成：`weight`（角色加权和）、`count`（出现次数）、`roles`、`pages` |

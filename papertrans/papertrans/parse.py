@@ -23,7 +23,15 @@ from typing import Any
 # ---------------------------------------------------------------------------------------------
 # Role classification regexes
 # ---------------------------------------------------------------------------------------------
-CAPTION_RE = re.compile(r"^\s*(Fig(?:ure)?\.?|Table|Scheme|Chart|Algorithm|Box)\s*\.?\s*S?\d", re.I)
+CAPTION_RE = re.compile(
+    r"^\s*(?:Fig(?:ure)?\.?|Table|Scheme|Chart|Algorithm|Box)\s*\.?\s*(?:S?\d+[a-z]?|[IVXLCDM]+)"
+    r"(?:\s*[:.\-–—|]|\s+(?=(?-i:[A-Z])))",
+    re.I,
+)
+TABLE_LABEL_RE = re.compile(
+    r"^Table\s*\.?\s*(S?\d+[a-z]?|[IVXLCDM]+)(?:\s*[:.\-–—|]|\s+(?=(?-i:[A-Z])))",
+    re.I,
+)
 REF_START_RE = re.compile(r"^\s*(?:\[\d+\]|\d{1,3}\.\s+|[A-Z][A-Za-z'’\-]+\s+(?:et al\.|and\s+[A-Z]))")
 DOI_RE = re.compile(r"\b10\.\d{4,9}/\S+", re.I)
 ARXIV_RE = re.compile(r"arXiv:\d{4}\.\d{4,5}(v\d+)?", re.I)
@@ -40,6 +48,12 @@ HEADER_FOOT_RE = re.compile(
     r"Running head|in review|Not for distribution|page \d+ of \d+|hereby grants|attribution is provided|"
     r"licen[cs]ed under|open access|This article is|downloaded from)", re.I)
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
+NUMBERED_HEADING_RE = re.compile(r"^(?:(?:\d+(?:\.\d+)*|[A-Z]|[IVX]{1,5})\.?\s+)[A-Za-z]")
+JOURNAL_BANNER_RE = re.compile(
+    r"^(?:ARTICLES?|LETTERS?|REVIEWS?|RESEARCH\s+ARTICLES?|BRIEF\s+COMMUNICATIONS?|COMMUNICATIONS?|PERSPECTIVES?|ANALYSIS)$",
+    re.I,
+)
+GLYPH_STRIP_RE = re.compile(r"^1234567890[():,;.\s]*$")
 UPPER_RATIO_MIN = 0.85  # ALL CAPS detection
 
 
@@ -61,21 +75,61 @@ def _digits(text: str) -> list[str]:
     return re.findall(r"(?<![A-Za-z])[-−]?\d+(?:[.,]\d+)?", text)
 
 
+_LIGATURES = str.maketrans({
+    "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl",
+    "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st",
+})
+
+
 def _clean(text: str) -> str:
-    text = text.replace("\u00ad\n", "").replace("\u00ad", "")  # soft hyphen
+    text = text.translate(_LIGATURES).replace("\u00ad\n", "").replace("\u00ad", "")  # ligatures + soft hyphen
     text = re.sub(r"[ \t]+", " ", text)
     return text.strip()
 
 
-def _merge_lines(lines: list[str]) -> str:
-    """Join PDF lines into one paragraph; hyphen at EOL → join without space."""
+_KEEP_HYPHEN_PREFIX = {
+    "non", "pre", "post", "anti", "self", "cross", "over", "under", "multi", "semi", "sub", "inter", "intra",
+    "well", "high", "low", "five", "four", "three", "two", "one", "rate", "weak", "strong", "largely", "highly",
+    "defect", "oxide", "hydroxyl", "polymer", "catalyst", "proton", "electron", "metal", "carbon", "axial",
+    "inverse", "single", "double", "triple", "half", "full", "zero", "near", "far", "long", "short", "fine",
+    "open", "closed", "real", "solid", "state", "time", "step", "layer", "size", "scale", "based", "free", "rich",
+}
+_KEEP_HYPHEN_SUFFIX = {
+    "based", "rich", "free", "like", "dependent", "independent", "induced", "mediated", "catalyzed", "assisted",
+    "driven", "bound", "linked", "doped", "coated", "modified", "supported", "coordinated", "encapsulated",
+    "selective", "determining", "limiting", "scale", "level", "type", "step", "site", "sites", "atom", "atoms",
+    "layer", "layers", "coordinate", "coordination", "isotope", "transfer", "relay", "channel", "defect",
+    "defects", "oxide", "hydrophobic", "hydrophilic", "training", "tuning", "order", "term", "range", "distance",
+    "width", "length", "dimension", "dimensional",
+}
+
+
+def _merge_lines(lines: list[str], known_hyphenated: set[str] | None = None) -> str:
+    """Join PDF lines into one paragraph; keep compound/proper hyphens at EOL while stripping soft word breaks."""
     out = ""
     for ln in lines:
         ln = ln.rstrip()
         if not ln:
             continue
         if out.endswith("-") and not out.endswith(" -"):
-            out = out[:-1] + ln.lstrip()
+            nxt = ln.lstrip()
+            left_m = re.search(r"([A-Za-z0-9()]+)-$", out)
+            right_m = re.match(r"([A-Za-z0-9()]+)", nxt)
+            if right_m and right_m.group(1).lower() in ("and", "or"):
+                out = out + " " + nxt
+            elif left_m and right_m:
+                lw, rw = left_m.group(1), right_m.group(1)
+                keep = (
+                    (known_hyphenated and f"{lw}-{rw}".lower() in known_hyphenated)
+                    or any(c.isupper() or c.isdigit() for c in lw)
+                    or rw[0].isupper()
+                    or rw[0].isdigit()
+                    or lw.lower() in _KEEP_HYPHEN_PREFIX
+                    or rw.lower() in _KEEP_HYPHEN_SUFFIX
+                )
+                out = (out + nxt) if keep else (out[:-1] + nxt)
+            else:
+                out = out[:-1] + nxt
         else:
             out = (out + " " + ln).strip() if out else ln
     return _clean(out)
@@ -89,10 +143,76 @@ def _join_spans(spans: list[dict], gap_em: float = 0.18) -> str:
     (PyMuPDF often omits inter-word spaces in span text)."""
     out = ""
     prev = None
-    for s in spans:
+    base_span = None
+    i = 0
+    while i < len(spans):
+        s = spans[i]
         txt = s.get("text", "")
         if not txt:
+            i += 1
             continue
+        # Leading superscript footnote letter at start of line (e.g. 'a' + 'Polymer-catalyst...')
+        if prev is None and re.fullmatch(r"[a-z]", txt.strip()):
+            ns = next((spans[k] for k in range(i + 1, len(spans)) if spans[k].get("text", "").strip()), None)
+            if ns is not None:
+                lead_size = s.get("size") or 10.0
+                lead_origin = s.get("origin")
+                ns_size = ns.get("size") or lead_size
+                ns_origin = ns.get("origin")
+                if lead_size <= 0.88 * ns_size and lead_origin and ns_origin and lead_origin[1] < ns_origin[1] - 0.12 * ns_size:
+                    out += txt.strip() + " "
+                    prev = s
+                    i += 1
+                    continue
+        base_size = (base_span.get("size") if base_span else None) or (prev.get("size") if prev else None) or 10.0
+        base_y = (base_span.get("origin") or [None, None])[1] if base_span else None
+        s_size = s.get("size") or base_size
+        s_origin = s.get("origin")
+        is_elevated = (base_y is not None and s_origin is not None and s_origin[1] < base_y - 0.15 * base_size)
+        if not is_elevated and base_span is not None and s_size <= 0.82 * base_size and s.get("bbox") and base_span.get("bbox"):
+            is_elevated = (s["bbox"][3] < base_span["bbox"][3] - 0.15 * base_size
+                           and s["bbox"][1] <= base_span["bbox"][1] + 0.25 * base_size)
+        is_smaller = s_size <= 0.88 * base_size
+        is_sup_span = (
+            prev is not None
+            and out.rstrip() != ""
+            and ((bool(s.get("flags", 0) & 1) and is_smaller) or (is_elevated and s_size <= 0.85 * base_size))
+        )
+        if is_sup_span and re.fullmatch(r"[a-g]", txt.strip()):
+            ns = next((spans[k] for k in range(i + 1, len(spans)) if spans[k].get("text", "").strip()), None)
+            sep_after = " " if (ns is not None and re.match(r"^[−\-+0-9A-Z]", ns.get("text", "").lstrip())) else ""
+            out += txt.strip() + sep_after
+            prev = s
+            i += 1
+            continue
+        if is_sup_span:
+            sup_group = [s]
+            j = i + 1
+            while j < len(spans):
+                ns = spans[j]
+                ntxt = ns.get("text", "")
+                if not ntxt:
+                    j += 1
+                    continue
+                ns_size = ns.get("size") or base_size
+                ns_origin = ns.get("origin")
+                ns_elevated = (base_y is not None and ns_origin is not None and ns_origin[1] < base_y - 0.15 * base_size)
+                ns_smaller = ns_size <= 0.88 * base_size
+                if ((bool(ns.get("flags", 0) & 1) and ns_smaller) or (ns_elevated and ns_size <= 0.85 * base_size)) and re.fullmatch(r"[−\-+.\d,–]+", ntxt.strip()):
+                    sup_group.append(ns)
+                    j += 1
+                else:
+                    break
+            sup_txt = "".join(g.get("text", "").strip() for g in sup_group)
+            stripped_out = out.rstrip()
+            if re.fullmatch(r"[−\-]?\d+(?:[.,–\-]\d+)*", sup_txt) and not stripped_out.endswith(("·", "×", "=", "+", "(", "[", "/")):
+                if out and out[-1] in "-−" and len(out) >= 2 and re.search(r"(?:10|[A-Za-z)])$", out[:-1]):
+                    sup_txt = out[-1] + sup_txt
+                    out = out[:-1]
+                out += "^{" + sup_txt + "}"
+                prev = sup_group[-1]
+                i = j
+                continue
         if prev is not None and not txt[0].isspace() and out and not out[-1].isspace():
             size = s.get("size") or prev.get("size") or 10.0
             gap = s["bbox"][0] - prev["bbox"][2]
@@ -100,8 +220,275 @@ def _join_spans(spans: list[dict], gap_em: float = 0.18) -> str:
                 out += " "
         out += txt
         prev = s
+        if not (s.get("flags", 0) & 1) or not is_smaller:
+            base_span = s
+        i += 1
     return out
 
+
+def _table_regions(page, blocks: list[dict]) -> None:
+    """Label the text inside horizontally ruled tables anchored 1-to-1 by table captions."""
+    captions = [(b, TABLE_LABEL_RE.match(b["lines"][0])) for b in blocks if b.get("bbox")]
+    captions = [(b, m[1].upper()) for b, m in captions if m]
+    if not captions:
+        return
+    page_h = page.rect.height or 792.0
+    rules = sorted(
+        [drawing["rect"] for drawing in page.get_drawings()
+         if drawing["rect"].height <= 2.5 and drawing["rect"].width >= 50
+         and drawing["rect"].y0 >= 0.05 * page_h],
+        key=lambda r: (round(r.x0 / 3), round(r.x1 / 3), r.y0),
+    )
+    if len(rules) < 2:
+        return
+
+    # Cluster horizontal rules into candidate table grids (splitting across captions or large vertical gaps)
+    groups: list[list] = []
+    for r in rules:
+        if not groups or abs(r.x0 - groups[-1][0].x0) > 2.5 or abs(r.x1 - groups[-1][0].x1) > 2.5:
+            groups.append([r])
+        else:
+            prev_r = groups[-1][-1]
+            if abs(r.y0 - prev_r.y0) < 1.5:
+                continue  # skip double-stroked duplicate rules at the same y
+            split_here = (r.y0 < prev_r.y0 - 1.0) or ((r.y0 - prev_r.y0) > 180)
+            if not split_here:
+                for cap, _ in captions:
+                    cx, cy, cx1, cy1 = cap["bbox"]
+                    cap_mid = 0.5 * (cy + cy1)
+                    if prev_r.y0 < cap_mid < r.y0 and (min(cx1, r.x1) - max(cx, r.x0)) >= 20:
+                        split_here = True
+                        break
+            if split_here:
+                groups.append([r])
+            else:
+                groups[-1].append(r)
+
+    grids = [sorted(g, key=lambda r: r.y0) for g in groups if len(g) >= 2]
+    if not grids:
+        return
+
+    # Build valid (grid_idx, cap_idx, dist) pairs where no other caption separates grid and caption
+    pairs: list[tuple[int, int, float]] = []
+    for gi, g in enumerate(grids):
+        gx0 = min(r.x0 for r in g)
+        gx1 = max(r.x1 for r in g)
+        gy0, gy1 = g[0].y0, g[-1].y0
+        for ci, (cap, _) in enumerate(captions):
+            cx, cy, cx1, cy1 = cap["bbox"]
+            if min(cx1, gx1) - max(cx, gx0) < 20:
+                continue
+            if gy0 >= cy1 - 6:
+                dist = abs(gy0 - cy1)
+                lo, hi = cy1, gy0
+                box_y0 = cy1 + 1 if (gy0 > cy1 + 8 and gy0 - cy1 <= 55) else gy0 - 2
+            elif gy1 <= cy + 6:
+                dist = abs(cy - gy1)
+                lo, hi = gy1, cy
+                box_y0 = gy0 - 2
+            else:
+                continue
+            if dist > 55:
+                continue
+            has_content = any(
+                b is not cap and b.get("bbox")
+                and (min(b["bbox"][2], gx1 + 3) - max(b["bbox"][0], gx0 - 3)) >= 10
+                and (min(b["bbox"][3], gy1 + 2) - max(b["bbox"][1], box_y0)) >= 4
+                for b in blocks
+            )
+            if not has_content:
+                continue
+            blocked = any(
+                oi != ci
+                and lo < 0.5 * (ocap["bbox"][1] + ocap["bbox"][3]) < hi
+                and (min(ocap["bbox"][2], gx1) - max(ocap["bbox"][0], gx0)) >= 20
+                for oi, (ocap, _) in enumerate(captions)
+            )
+            if not blocked:
+                pairs.append((gi, ci, dist))
+
+    # 1-to-1 assignment: grids with fewer candidate captions first, then shortest distance
+    cand_count: dict[int, int] = {}
+    for gi, _, _ in pairs:
+        cand_count[gi] = cand_count.get(gi, 0) + 1
+    pairs.sort(key=lambda item: (cand_count[item[0]], item[2]))
+    used_grids: set[int] = set()
+    used_caps: set[int] = set()
+    assigned: list[tuple[list, dict, str]] = []
+    for gi, ci, _ in pairs:
+        if gi in used_grids or ci in used_caps:
+            continue
+        used_grids.add(gi)
+        used_caps.add(ci)
+        assigned.append((grids[gi], captions[ci][0], captions[ci][1]))
+
+    import fitz
+
+    for g, caption, label in assigned:
+        gx0 = min(r.x0 for r in g)
+        gx1 = max(r.x1 for r in g)
+        _, _, _, cap_y1 = caption["bbox"]
+        box_y0 = cap_y1 + 1 if (g[0].y0 > cap_y1 + 8 and g[0].y0 - cap_y1 <= 55) else g[0].y0 - 2
+        box = fitz.Rect(gx0 - 3, box_y0, gx1 + 3, g[-1].y0 + 2)
+        region = page.get_text("dict", clip=box)
+        spans = [s for block in region["blocks"] for line in block.get("lines", [])
+                 for s in line["spans"] if s["text"].strip()]
+        raw_baselines = sorted({round(s["origin"][1], 1) for s in spans if not s.get("flags", 0) & 1})
+        baselines: list[float] = []
+        for y in raw_baselines:
+            if not baselines or y - baselines[-1] > 3.5:
+                baselines.append(y)
+        rows = {}
+        for s in spans:
+            if not baselines:
+                break
+            y = min(baselines, key=lambda y: abs(y - s["origin"][1]))
+            rows.setdefault(y, []).append(s)
+        cells_by_row = []
+        for y, row in sorted(rows.items()):
+            groups_row = []
+            for s in sorted(row, key=lambda s: s["bbox"][0]):
+                if groups_row and s["bbox"][0] - groups_row[-1][-1]["bbox"][2] < 0.85 * s["size"]:
+                    groups_row[-1].append(s)
+                else:
+                    groups_row.append([s])
+            cells_by_row.append({"y": y, "cells": [
+                {"x": round(grp[0]["bbox"][0], 1), "text": _join_spans(grp).strip()} for grp in groups_row
+            ]})
+        if len(cells_by_row) < 2:
+            continue
+        consumed = []
+        for b in blocks:
+            if b is caption or not b.get("bbox"):
+                continue
+            bx0, by0, bx1, by1 = b["bbox"]
+            r = fitz.Rect(bx0, by0, bx1, by1)
+            inter_w = max(0.0, min(box.x1, bx1) - max(box.x0, bx0))
+            inter_h = max(0.0, min(box.y1, by1) - max(box.y0, by0))
+            area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+            if box.contains(r) or (inter_w * inter_h) / area >= 0.5:
+                consumed.append(b)
+        if not consumed:
+            continue
+        all_xs = sorted(cell["x"] for row in cells_by_row for cell in row["cells"])
+        col_clusters: list[list[float]] = []
+        for cx in all_xs:
+            if not col_clusters or cx - col_clusters[-1][-1] > 14.0:
+                col_clusters.append([cx])
+            else:
+                col_clusters[-1].append(cx)
+        col_xs = [statistics.median(cl) for cl in col_clusters]
+        lines = []
+        for row in cells_by_row:
+            slots = [""] * len(col_xs)
+            for cell in row["cells"]:
+                ci = min(range(len(col_xs)), key=lambda k: abs(col_xs[k] - cell["x"]))
+                slots[ci] = (slots[ci] + " " + cell["text"]).strip() if slots[ci] else cell["text"]
+            lines.append("\t".join(slots))
+        template = consumed[0]
+        blocks[:] = [b for b in blocks if b not in consumed]
+        blocks.append(dict(template, bbox=[round(box.x0, 1), round(box.y0, 1), round(box.x1, 1), round(box.y1, 1)],
+                           lines=lines, nchars=sum(map(len, lines)), table_id=label, table_rows=cells_by_row))
+
+
+def _make_raw_block(pno: int, W: float, H: float, bbox: list[float], line_records: list[dict]) -> dict[str, Any]:
+    lines = [rec["text"] for rec in line_records]
+    tab_lines: list[str] = []
+    prev_y0: float | None = None
+    prev_x1: float | None = None
+    for rec in line_records:
+        ly0, lx0, lx1 = rec["bbox"][1], rec["bbox"][0], rec["bbox"][2]
+        lsize = rec["size"] or 10.0
+        if tab_lines and prev_y0 is not None and abs(ly0 - prev_y0) <= 4.0 and prev_x1 is not None and (lx0 - prev_x1) >= max(6.0, 0.7 * lsize):
+            tab_lines[-1] = tab_lines[-1] + "\t" + rec["text"].strip()
+        else:
+            tab_lines.append(rec["text"].strip())
+        prev_y0 = ly0
+        prev_x1 = lx1
+    sizes = [s for rec in line_records for s in rec["sizes"]]
+    bold = sum(rec["bold"] for rec in line_records)
+    ital = sum(rec["ital"] for rec in line_records)
+    mono = sum(rec["mono"] for rec in line_records)
+    n = sum(rec["n"] for rec in line_records)
+    return {
+        "page": pno + 1,
+        "bbox": [round(x, 1) for x in bbox],
+        "first_x0": round(line_records[0]["bbox"][0], 1),
+        "last_x1": round(line_records[-1]["bbox"][2], 1),
+        "width": W, "height": H,
+        "lines": lines,
+        "_tabular_lines": tab_lines,
+        "size": round(sum(sizes) / len(sizes), 2) if sizes else None,
+        "bold": round(bold / n, 2) if n else 0.0,
+        "italic": round(ital / n, 2) if n else 0.0,
+        "mono": round(mono / n, 2) if n else 0.0,
+        "nchars": sum(len(x) for x in lines),
+    }
+
+
+
+def _recover_partial_table_grids(page, blocks):
+    """Join aligned native table fragments near a numbered caption."""
+    captions = [(b, TABLE_LABEL_RE.match(b["lines"][0])) for b in blocks if b.get("lines")]
+    captions = [(b, m[1].upper()) for b, m in captions if m]
+    if not captions or not hasattr(page, "find_tables"):
+        return
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        tables = page.find_tables().tables
+    for caption, label in captions:
+        if any(b.get("table_id") == label for b in blocks):
+            continue
+        cx, cy, cx1, cy1 = caption["bbox"]
+        candidates = [t for t in tables if t.col_count >= 3 and
+                      abs(t.bbox[0] - cx) < 20 and 0 < cy - t.bbox[3] < 160]
+        if not candidates:
+            continue
+        nearest = min(candidates, key=lambda t: cy - t.bbox[3])
+        aligned = sorted([t for t in candidates if abs(t.bbox[0] - nearest.bbox[0]) < 3
+                          and abs(t.bbox[2] - nearest.bbox[2]) < 3
+                          and t.col_count == nearest.col_count], key=lambda t: t.bbox[1])
+        top, bottom = aligned[0].bbox[1], aligned[-1].bbox[3]
+        x0, _, x1, _ = nearest.bbox
+        headers = [b for b in blocks if b is not caption and b.get("bbox") and
+                   x0 - 2 <= b["bbox"][0] < b["bbox"][2] <= x1 + 2 and
+                   top - 48 <= b["bbox"][1] < b["bbox"][3] <= top]
+        # A multi-column header above data is required to avoid absorbing prose.
+        header_cells = [b for b in headers if b["bbox"][2] - b["bbox"][0] < (x1 - x0) * .45]
+        if len(header_cells) < nearest.col_count - 1:
+            continue
+        boundaries = [cell[0] for cell in nearest.rows[0].cells if cell]
+        header = [""] * nearest.col_count
+        header_cells = [b for b in header_cells if b["bbox"][0] >= boundaries[1] - 3]
+        for b in header_cells:
+            column = max(i for i, x in enumerate(boundaries) if x <= b["bbox"][0] + 3)
+            header[column] = (header[column] + " " + _merge_lines(b["lines"])).strip()
+        if not header_cells:
+            continue
+        y0 = min(b["bbox"][1] for b in header_cells)
+        timed_rows = [(t.rows[i].bbox[1], [cell or "" for cell in row])
+                      for t in aligned for i, row in enumerate(t.extract())]
+        labels = [b for b in blocks if b.get("bbox") and b["bbox"][0] < boundaries[1] - 3
+                  and x0 - 2 <= b["bbox"][0] and b["bbox"][2] <= x1 + 2
+                  and y0 <= b["bbox"][1] < b["bbox"][3] <= bottom
+                  and not any(max(b["bbox"][1], t.bbox[1]) < min(b["bbox"][3], t.bbox[3]) for t in aligned)]
+        timed_rows.extend((b["bbox"][1], [_merge_lines(b["lines"])] + [""] * (nearest.col_count - 1)) for b in labels)
+        rows = [header] + [row for _, row in sorted(timed_rows, key=lambda pair: pair[0])]
+        consumed = [b for b in blocks if b is not caption and b.get("bbox") and
+                    x0 - 2 <= b["bbox"][0] < b["bbox"][2] <= x1 + 2
+                    and y0 - 1 <= b["bbox"][1] < b["bbox"][3] <= bottom + 2]
+        if not consumed:
+            continue
+        lines = ["\t".join(row) for row in rows]
+        template = consumed[0]
+        blocks[:] = [b for b in blocks if b not in consumed]
+        blocks.append(dict(template, bbox=[x0, y0, x1, bottom], lines=lines, nchars=sum(map(len, lines)),
+                           table_id=label, table_rows=[{"cells": [{"text": c} for c in row]} for row in rows]))
+        for b in blocks:
+            if b is not caption and b.get("bbox") and x0-2 <= b["bbox"][0] and b["bbox"][2] <= x1+2:
+                if bottom < b["bbox"][1] < b["bbox"][3] < cy:
+                    b["table_note_id"] = label
 
 def _parse_pymupdf(pdf: Path, max_pages: int | None) -> list[dict[str, Any]]:
     try:
@@ -121,37 +508,72 @@ def _parse_pymupdf(pdf: Path, max_pages: int | None) -> list[dict[str, Any]]:
         for b in d.get("blocks", []):
             if b.get("type") != 0:
                 continue
-            lines = []
-            sizes, bold, ital, mono, n = [], 0, 0, 0, 0
+            line_recs = []
             for ln in b.get("lines", []):
                 spans = [s for s in ln.get("spans", []) if s.get("text", "").strip()]
                 if not spans:
                     continue
-                lines.append(_join_spans(spans))
+                ln_bbox = list(ln.get("bbox") or (spans[0]["bbox"][0], spans[0]["bbox"][1], spans[-1]["bbox"][2], spans[-1]["bbox"][3]))
+                lsizes, lbold, lital, lmono, ln_n = [], 0, 0, 0, 0
                 for s in spans:
                     L = len(s["text"])
-                    sizes += [s["size"]] * max(1, L)
-                    if "bold" in s.get("font", "").lower() or (s.get("flags", 0) & 16):
-                        bold += L
+                    lsizes += [s["size"]] * max(1, L)
+                    if "bold" in s.get("font", "").lower() or "medi" in s.get("font", "").lower() or (s.get("flags", 0) & 16):
+                        lbold += L
                     if "italic" in s.get("font", "").lower() or "oblique" in s.get("font", "").lower() or (s.get("flags", 0) & 2):
-                        ital += L
+                        lital += L
                     if "mono" in s.get("font", "").lower() or "courier" in s.get("font", "").lower():
-                        mono += L
-                    n += max(1, L)
-            if not lines:
+                        lmono += L
+                    ln_n += max(1, L)
+                line_recs.append({
+                    "text": _join_spans(spans),
+                    "bbox": ln_bbox,
+                    "sizes": lsizes,
+                    "size": sum(lsizes) / len(lsizes) if lsizes else 10.0,
+                    "bold": lbold, "bold_ratio": lbold / max(1, ln_n),
+                    "ital": lital, "mono": lmono, "n": ln_n,
+                })
+            if not line_recs:
                 continue
-            x0, y0, x1, y1 = b["bbox"]
-            raw.append({
-                "page": pno + 1,
-                "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)],
-                "width": W, "height": H,
-                "lines": lines,
-                "size": round(sum(sizes) / len(sizes), 2) if sizes else None,
-                "bold": round(bold / n, 2) if n else 0.0,
-                "italic": round(ital / n, 2) if n else 0.0,
-                "mono": round(mono / n, 2) if n else 0.0,
-                "nchars": sum(len(x) for x in lines),
-            })
+            # Split leading bold/heading lines from following body lines if grouped in one PyMuPDF block
+            split_idx = None
+            if len(line_recs) >= 2:
+                cum_chars = 0
+                for idx in range(len(line_recs) - 1):
+                    cur_r = line_recs[idx]
+                    nxt_r = line_recs[idx + 1]
+                    cum_chars += len(cur_r["text"])
+                    same_band = abs(nxt_r["bbox"][1] - cur_r["bbox"][1]) <= 4.0
+                    bold_drop = cur_r["bold_ratio"] >= 0.7 and nxt_r["bold_ratio"] < 0.3
+                    size_drop = (cur_r["size"] - nxt_r["size"]) >= 0.8 and cur_r["size"] >= 10.5
+                    if not same_band and cum_chars <= 140 and (bold_drop or size_drop) and len(nxt_r["text"].strip()) >= 15:
+                        if all(line_recs[k]["bold_ratio"] >= 0.7 or (line_recs[k]["size"] - nxt_r["size"]) >= 0.8 for k in range(idx + 1)):
+                            split_idx = idx + 1
+            if split_idx is not None:
+                head_recs = line_recs[:split_idx]
+                body_recs = line_recs[split_idx:]
+                hb = [min(r["bbox"][0] for r in head_recs), min(r["bbox"][1] for r in head_recs),
+                      max(r["bbox"][2] for r in head_recs), max(r["bbox"][3] for r in head_recs)]
+                bb = [min(r["bbox"][0] for r in body_recs), min(r["bbox"][1] for r in body_recs),
+                      max(r["bbox"][2] for r in body_recs), max(r["bbox"][3] for r in body_recs)]
+                raw.append(_make_raw_block(pno, W, H, hb, head_recs))
+                raw.append(_make_raw_block(pno, W, H, bb, body_recs))
+            else:
+                raw.append(_make_raw_block(pno, W, H, list(b["bbox"]), line_recs))
+        _table_regions(page, raw)
+        _recover_partial_table_grids(page, raw)
+        if raw and page.rect.width > 0 and page.rect.height > 0:
+            page_area = page.rect.width * page.rect.height
+            try:
+                is_scanned = any(
+                    (ib.width * ib.height) >= 0.75 * page_area
+                    for img in page.get_images()
+                    for ib in page.get_image_rects(img[0])
+                )
+            except Exception:  # noqa: BLE001
+                is_scanned = False
+            if is_scanned:
+                raw[0]["_scanned_ocr"] = True
         pages.append(raw)
     doc.close()
     return pages
@@ -230,7 +652,7 @@ def classify(block: dict[str, Any], ctx: dict[str, Any]) -> str:
     page = block["page"]
     bbox = block.get("bbox")
 
-    if _is_ghost(text):
+    if _is_ghost(text) or GLYPH_STRIP_RE.match(text.strip()):
         return "boilerplate"
     if len(_words(text)) == 1 and _words(text)[0].lower() in _GHOST_SINGLE and not re.search(r"[.,;:!?()]", text):
         return "boilerplate"
@@ -238,28 +660,42 @@ def classify(block: dict[str, Any], ctx: dict[str, Any]) -> str:
     # Position: page header/footer bands (only if font info available); long text in bands = body/footnote
     if bbox and block.get("height") and ctx.get("body_size"):
         H = block["height"]
-        digits_n = len(re.findall(r"\d", text))
         is_running = bool(HEADER_FOOT_RE.search(text)) or bool(PAGE_NUM_RE.match(text))
-        if bbox[1] < 0.08 * H and size <= ctx["body_size"] * 1.05 and is_running:
+        if bbox[1] < 0.22 * H and JOURNAL_BANNER_RE.match(text.strip()):
             return "pageheader"
-        if bbox[3] > 0.93 * H and size <= ctx["body_size"] * 1.05 and n < 80:
+        if bbox[1] < 0.08 * H and bbox[3] < 0.14 * H and n < 200 and size <= ctx["body_size"] * 1.05 and is_running:
+            return "pageheader"
+        if bbox[3] > 0.93 * H and size <= ctx["body_size"] * 1.05 and (n < 80 or (is_running and n < 240)):
             return "pagefooter"
 
     if n <= 3 and PAGE_NUM_RE.match(text):
-        return "pagefooter"
+        if not bbox or not block.get("height") or bbox[1] < 0.10 * block["height"] or bbox[3] > 0.90 * block["height"]:
+            return "pagefooter"
     if EQUATION_HINT_RE.search(text) and (MATH_SYM_RE.search(text) or len(_words(text)) <= 4):
         return "equation"
-    if CAPTION_RE.match(text):
+    if CAPTION_RE.match(text) and not re.match(
+        r"^\s*(?:Fig(?:ure)?\.?|Table)\s+\d+\s+(?:shows|presents|summarizes|lists|compares|illustrates|demonstrates)\b",
+        text,
+    ):
         return "caption"
     if DOI_RE.search(text) and n < 400 and not CITE_RE.search(text[:60]):
         # DOI/isolated citation string
         pass
     if REF_START_RE.match(text) and (DOI_RE.search(text) or ARXIV_RE.search(text) or re.search(r"\d{4}[a-z]?\.", text[-200:])):
         return "reference"
-    if HEADER_FOOT_RE.search(text) and n < 250 and (EMAIL_RE.search(text) or n < 120) and page == 1:
+    if n < 400 and re.search(
+        r"(?:Copyright\s*©|©\s*\d{4}\s+The\s+Author|Published\s+by\s+Elsevier|Open\s+Access\s+article\s+under\s+the\s+CC\s+BY)",
+        text, re.I,
+    ):
+        return "boilerplate"
+    if HEADER_FOOT_RE.search(text) and n < 250 and (EMAIL_RE.search(text) or n < 120) and page <= 2:
         return "pageheader"
-    if page == 1 and bbox and block.get("height") and bbox[1] < 0.2 * block["height"] and HEADER_FOOT_RE.search(text) and n < 400:
-        return "pageheader"  # arXiv / license banner at top of first page
+    if page <= 2 and n < 600 and (
+        re.match(r"^(?:Published\s+Online|Lancet\s+\d{4}|N\s+Engl\s+J\s+Med|BMJ\s+\d{4}|JAMA\s+\d{4})\b", text, re.I)
+        or (HEADER_FOOT_RE.search(text) and DOI_RE.search(text))
+        or (bbox and block.get("height") and bbox[1] < 0.2 * block["height"] and HEADER_FOOT_RE.search(text) and n < 400)
+    ):
+        return "pageheader"  # arXiv / license / journal banner at top of first pages
     # Title / headings by font
     if HEADING_KEYWORDS.match(text.strip()) and n < 60:
         return "heading"
@@ -267,16 +703,26 @@ def classify(block: dict[str, Any], ctx: dict[str, Any]) -> str:
         return "heading"
     if size >= 1.15 * ctx.get("body_size", 10) and n < 80 and not text.endswith((".", ",", ";", ":")) and _words(text) and _words(text)[0][0].isupper():
         return "heading"
-    if bold >= 0.8 and 20 <= n <= 200 and not text.endswith((".", ",", ";")):
+    if bold >= 0.75 and size >= 0.92 * ctx.get("body_size", 10) and 4 <= n <= 180 and not text.endswith((".", ",", ";", ":")) and (NUMBERED_HEADING_RE.match(text) or n >= 12):
         return "heading"
     if _upper_ratio(text) >= UPPER_RATIO_MIN and 10 <= n <= 200:
         return "heading"
     if LIST_RE.match(text) or text.startswith(("\u2022", "\u25aa", "\u2013")):
         return "list"
-    if size < 0.9 * ctx.get("body_size", 10) and n < 600 and bbox and block.get("height") and bbox[1] > 0.6 * block["height"]:
-        return "footnote"
-    if bbox and block.get("height") and bbox[1] > 0.85 * block["height"] and n < 800:
-        return "footnote"
+    is_eq_num = bool(re.search(r"\(\d+\)\s*$", text))
+    has_eq_func = bool(re.search(r"(?:softmax|erf|tanh|min|max|log|exp)\s*\(", text))
+    if (n < 220 and bold < 0.6 and "=" in text and not text.endswith((".", "!", "?", ",", ";"))
+            and (is_eq_num or MATH_SYM_RE.search(text) or has_eq_func or len(_words(text)) <= 6)):
+        return "equation"
+    body_size = ctx.get("body_size", 10.0)
+    if bbox and block.get("height"):
+        H = block["height"]
+        if size < 0.93 * body_size and n < 700 and bbox[1] > 0.60 * H:
+            return "footnote"
+        if bbox[1] > 0.78 * H and n < 600 and bold < 0.6 and re.match(r"^(?:[*†‡§¶∗]|\d+[A-Z]|\[\d+\])", text):
+            return "footnote"
+        if bbox[1] > 0.88 * H and size < 0.97 * body_size and n < 300 and bold < 0.5:
+            return "footnote"
     if RELATION_RE.search(text) or SUBSCRIPT_RE.search(text):
         return "body"  # body with math — still body, marked by flag
     return "body"
@@ -310,7 +756,71 @@ def _same_column(a: dict, b: dict, W: float) -> bool:
     return (ax1 <= mid + 15 and bx1 <= mid + 15) or (ax0 >= mid - 15 and bx0 >= mid - 15)
 
 
+def _has_unclosed_delim(text: str) -> bool:
+    for left, right in (("(", ")"), ("[", "]"), ("{", "}")):
+        depth = 0
+        for ch in text:
+            if ch == left:
+                depth += 1
+            elif ch == right and depth > 0:
+                depth -= 1
+        if depth > 0:
+            return True
+    return False
+
+
+def _merge_inline_formula_fragments(raw: list[dict], W: float, body_size: float, line_h: float) -> list[dict]:
+    """Rejoin horizontally adjacent or stacked formula fragments broken across PyMuPDF blocks."""
+    out: list[dict] = []
+    for raw_b in raw:
+        b = dict(raw_b)
+        b["lines"] = list(raw_b["lines"])
+        if out and not out[-1].get("table_id") and not b.get("table_id") and out[-1].get("bbox") and b.get("bbox"):
+            a = out[-1]
+            ax0, ay0, ax1, ay1 = a["bbox"]
+            bx0, by0, bx1, by1 = b["bbox"]
+            ta = _merge_lines(a["lines"]).rstrip()
+            tb = _merge_lines(b["lines"]).strip()
+            ha, hb = max(1.0, ay1 - ay0), max(1.0, by1 - by0)
+            ov_y = min(ay1, by1) - max(ay0, by0)
+            horiz_adj = (ov_y >= 0.4 * min(ha, hb) and bx0 >= ax1 - 5 and (bx0 - ax1) <= 3.0 * body_size
+                         and not ((ax1 - ax0) > 0.55 * W and (bx1 - bx0) > 0.55 * W))
+            a_open = _has_unclosed_delim(ta) or bool(re.search(r"[=<>≤≥≈+\-−*/·×√(]\s*$", ta))
+            a_frac_num = bool(re.search(r"[·×=+\-−(]\s*\d+$", ta))
+            b_close = bool(re.match(r"^(?:[)\]}√/=]|[\d.]+\s*[)\]}]|h\s+1\s*\+)", tb))
+            same_x_band = (min(ax1, bx1) - max(ax0, bx0) >= -20) and not (ax1 <= W / 2 - 10 and bx0 >= W / 2 + 10 and (bx0 - ax1) > 20)
+            stacked_denom = (a_frac_num and re.fullmatch(r"\d+", tb)
+                             and -1.2 * line_h <= by0 - ay1 <= 1.2 * line_h
+                             and bx0 >= ax1 - 25 and bx1 <= ax1 + 15)
+            stacked_eq = (-1.6 * line_h <= by0 - ay1 <= 1.4 * line_h and same_x_band and a_open
+                          and (tb.startswith(("√", ")", "]", "}")) or bool(re.match(r"^\d+/\s*[π\w(]", tb)) or bool(re.fullmatch(r"\d+", tb))))
+            if stacked_denom:
+                a["lines"][-1] = a["lines"][-1].rstrip() + "/" + tb
+                a["bbox"] = [round(min(ax0, bx0), 1), round(min(ay0, by0), 1),
+                             round(max(ax1, bx1), 1), round(max(ay1, by1), 1)]
+                a["last_x1"] = round(max(a.get("last_x1") or ax1, b.get("last_x1") or bx1), 1)
+                a["nchars"] = sum(len(x) for x in a["lines"])
+                continue
+            if (horiz_adj and (a_open or b_close or bool(re.search(r"\d+/\d+$", ta)))) or stacked_eq:
+                last_line = a["lines"][-1].rstrip()
+                sep = "" if last_line.endswith(("√", "(", "[", "{", "/")) or tb.startswith((")", "]", "}", ",", ".", ";", ":")) else " "
+                if stacked_eq and not horiz_adj and len(b["lines"]) > 1:
+                    a["lines"][-1] = (last_line + sep + b["lines"][0].strip()).strip()
+                    a["lines"].extend(b["lines"][1:])
+                else:
+                    a["lines"][-1] = (last_line + sep + tb).strip()
+                a["bbox"] = [round(min(ax0, bx0), 1), round(min(ay0, by0), 1),
+                             round(max(ax1, bx1), 1), round(max(ay1, by1), 1)]
+                a["last_x1"] = round(max(a.get("last_x1") or ax1, b.get("last_x1") or bx1), 1)
+                a["nchars"] = sum(len(x) for x in a["lines"])
+                continue
+        out.append(b)
+    return out
+
+
 def _should_merge(a: dict, b: dict, W: float, body_size: float, line_h: float) -> bool:
+    if a.get("table_id") or b.get("table_id"):
+        return False
     if not a.get("bbox") or not b.get("bbox"):
         return False
     if not _same_column(a, b, W):
@@ -328,6 +838,10 @@ def _should_merge(a: dict, b: dict, W: float, body_size: float, line_h: float) -
     # don't merge across role boundaries: caption, heading-ish (bold), list start, equation, numbered sub-heading
     if CAPTION_RE.match(tb) or CAPTION_RE.match(ta):
         return False
+    if (a.get("bold", 0) >= 0.7 and b.get("bold", 0) < 0.35 and a["nchars"] < 140) or (
+        NUMBERED_HEADING_RE.match(ta) and a.get("bold", 0) >= 0.5 and a["nchars"] < 140 and b.get("bold", 0) < 0.35
+    ):
+        return False
     if b.get("bold", 0) > 0.6 and b["nchars"] < 120:
         return False
     if re.match(r"^\d+(?:\.\d+)+\s+[A-Z]", tb) and b.get("bold", 0) >= 0.25 and len(tb) < 120:
@@ -340,10 +854,18 @@ def _should_merge(a: dict, b: dict, W: float, body_size: float, line_h: float) -
         return False
     if _upper_ratio(tb) >= UPPER_RATIO_MIN and 10 <= len(tb) <= 120:
         return False
-    # indent-start (new paragraph starts with indented x0) — compare left edges
-    if b["bbox"][0] - a["bbox"][0] > 6 and b["bbox"][0] > a["bbox"][0] and len(tb) > 40:
+    # indent-start (new paragraph starts with indented x0), unless continuing an incomplete sentence into a centered formula
+    b_x0 = b.get("first_x0") if b.get("first_x0") is not None else b["bbox"][0]
+    centered_formula = (
+        b_x0 > a["bbox"][0] + 20
+        and not ta.rstrip().endswith((".", "!", "?", ":", '."', '.”'))
+        and (bool(RELATION_RE.search(tb)) or bool(MATH_SYM_RE.search(tb)) or bool(re.match(r"^(?:\d|[A-Za-z]\(|[=+\-−(])", tb)))
+    )
+    if b_x0 - a["bbox"][0] > 6 and len(tb) > 40 and not centered_formula:
         return False
-    # short previous line (< 55% of block width) = paragraph ended
+    if re.match(r"^(?:Background|Methods|Findings|Interpretation|Funding)\s+[A-Z]", tb) and (b.get("size") or body_size) <= body_size * 1.05:
+        return False
+    # short previous line (< 78% of column width with terminal punctuation) = paragraph ended
     if a.get("_short_last") and not ta.endswith(("-", ",")):
         return False
     return True
@@ -356,21 +878,43 @@ def _merge_fragments(raw: list[dict], W: float, body_size: float) -> list[dict]:
         return raw
     hs = [b["bbox"][3] - b["bbox"][1] for b in geo if len(b["lines"]) == 1]
     line_h = statistics.median(hs) if hs else 12.0
-    # mark blocks whose last line is short relative to column width
-    for b in raw:
-        if len(b["lines"]) >= 1 and b.get("bbox"):
-            # estimate char width from the block itself
-            est = b["bbox"][2] - b["bbox"][0]
-            last = b["lines"][-1]
-            b["_short_last"] = False
+    raw = _merge_inline_formula_fragments(raw, W, body_size, line_h)
+
+    col_bounds: dict[str, tuple[float, float]] = {}
+    mid = W / 2
+    for col_key, col_blocks in (
+        ("L", [b for b in raw if b.get("bbox") and b["nchars"] >= 15 and (b.get("size") or body_size) >= 0.9 * body_size and b["bbox"][2] <= mid + 15]),
+        ("R", [b for b in raw if b.get("bbox") and b["nchars"] >= 15 and (b.get("size") or body_size) >= 0.9 * body_size and b["bbox"][0] >= mid - 15]),
+        ("F", [b for b in raw if b.get("bbox") and b["nchars"] >= 15 and (b.get("size") or body_size) >= 0.9 * body_size]),
+    ):
+        if len(col_blocks) >= 2:
+            cx0 = min(b["bbox"][0] for b in col_blocks)
+            cx1 = max(b["bbox"][2] for b in col_blocks)
+            if cx1 - cx0 >= 0.35 * W:
+                col_bounds[col_key] = (cx1, max(80.0, cx1 - cx0))
+
+    def _is_short_last(blk: dict) -> bool:
+        if not blk.get("bbox"):
+            return False
+        bx0, _, bx1, _ = blk["bbox"]
+        col_key = "L" if bx1 <= mid + 15 and "L" in col_bounds else ("R" if bx0 >= mid - 15 and "R" in col_bounds else "F")
+        if col_key not in col_bounds:
+            return False
+        cx1, cw = col_bounds[col_key]
+        lx1 = blk.get("last_x1") if blk.get("last_x1") is not None else bx1
+        t = _merge_lines(blk["lines"]).rstrip()
+        return lx1 < cx1 - 0.22 * cw and t.endswith((".", "!", "?", '."', '.”', ".)", ".]"))
+
     merged: list[dict] = []
     for b in raw:
         b = dict(b)
-        b["_short_last"] = False
+        b["_short_last"] = _is_short_last(b)
         if merged and _should_merge(merged[-1], b, W, body_size, line_h):
             a = merged[-1]
             a["lines"] = a["lines"] + b["lines"]
             a["bbox"] = [min(a["bbox"][0], b["bbox"][0]), a["bbox"][1], max(a["bbox"][2], b["bbox"][2]), b["bbox"][3]]
+            a["last_x1"] = b.get("last_x1") if b.get("last_x1") is not None else b["bbox"][2]
+            a["_short_last"] = b["_short_last"]
             a["nchars"] += b["nchars"]
             # weighted averages for font hints
             na, nb = len(" ".join(a["lines"])), b["nchars"]
@@ -387,8 +931,69 @@ def _detect_line_height(raw: list[dict]) -> float:
     return statistics.median(hs) if hs else 12.0
 
 
-SUBHEAD_RE = re.compile(r"^(\d+(?:\.\d+)+\s+[A-Z][^\n]{2,70}?)(?=\s+[A-Z][a-z]|\s+[A-Z]{2,}\b|$)")
-NUM_ONLY_RE = re.compile(r"^\d+(?:\.\d+)+\.?$")
+SUBHEAD_RE = re.compile(r"^((?:\d+(?:\.\d+)+|[A-Z]\.\d+)\s+[A-Z][^\n]{2,70}?)(?=\s+[A-Z][a-z]|\s+[A-Z]{2,}\b|$)")
+NUM_ONLY_RE = re.compile(r"^\d+(?:\.\d+)*\.?$")
+
+
+def _merge_drop_caps(page: list[dict], body_size: float) -> list[dict]:
+    """Attach oversized single-letter drop-caps (e.g. Nature's 'T' + 'he selective...') to the following body block."""
+    drop_indices: set[int] = set()
+    for idx, dc in enumerate(page):
+        lines = dc.get("lines") or []
+        t = " ".join(lines).strip()
+        if not (len(t) == 1 and t.isupper() and (dc.get("size") or 0) >= 2.0 * body_size and dc.get("bbox")):
+            continue
+        dx0, dy0, dx1, dy1 = dc["bbox"]
+        best = None
+        best_dist = 1e9
+        for j, b in enumerate(page):
+            if j == idx or not b.get("bbox") or b["nchars"] < 40 or not b.get("lines"):
+                continue
+            bx0, by0, bx1, by1 = b["bbox"]
+            first_ln = b["lines"][0].lstrip()
+            if not (first_ln[:1].islower() and dy0 - 6 <= by0 <= dy1 + 4 and dx0 - 6 <= bx0 <= dx1 + 18):
+                continue
+            dist = abs(by0 - dy0) + max(0.0, bx0 - dx1)
+            if dist < best_dist:
+                best_dist = dist
+                best = b
+        if best is not None:
+            best["lines"] = [t + best["lines"][0].lstrip(), *best["lines"][1:]]
+            best["nchars"] = sum(len(x) for x in best["lines"])
+            bx0, by0, bx1, by1 = best["bbox"]
+            best["bbox"] = [round(min(dx0, bx0), 1), round(min(dy0, by0), 1), round(max(dx1, bx1), 1), round(max(dy1, by1), 1)]
+            drop_indices.add(idx)
+    return [b for i, b in enumerate(page) if i not in drop_indices]
+
+
+def _split_structured_abstract(page: list[dict]) -> list[dict]:
+    """Split multi-section medical abstract blocks (Background/Methods/Findings/Interpretation/Funding) at inline section labels."""
+    out: list[dict] = []
+    sub_re = re.compile(r"^(?:Background|Methods|Findings|Interpretation|Funding)\s+[A-Z]")
+    for b in page:
+        lines = b.get("lines") or []
+        if not b.get("bbox") or len(lines) < 2 or not sub_re.match(lines[0].strip()):
+            out.append(b)
+            continue
+        cuts = [i for i in range(1, len(lines)) if sub_re.match(lines[i].strip())]
+        if not cuts:
+            out.append(b)
+            continue
+        pts = [0, *cuts, len(lines)]
+        bx0, by0, bx1, by1 = b["bbox"]
+        total_h = max(1.0, by1 - by0)
+        for s_idx, e_idx in zip(pts, pts[1:]):
+            chunk = dict(b)
+            chunk["lines"] = lines[s_idx:e_idx]
+            chunk["nchars"] = sum(len(x) for x in chunk["lines"])
+            chunk["bbox"] = [
+                round(bx0, 1),
+                round(by0 + total_h * s_idx / len(lines), 1),
+                round(bx1, 1),
+                round(by0 + total_h * e_idx / len(lines), 1),
+            ]
+            out.append(chunk)
+    return out
 
 
 def _split_leading_subheading(page: list[dict]) -> list[dict]:
@@ -401,7 +1006,13 @@ def _split_leading_subheading(page: list[dict]) -> list[dict]:
             l0 = lines[0].strip()
             l1 = lines[1].strip()
             consumed = 1
-            if NUM_ONLY_RE.match(l0) and re.match(r"^[A-Z]", l1):
+            if (re.fullmatch(r"(?:\d+(?:\.\d+)*\.?\s+)?[A-Z][A-Z –-]{4,75}", l0)
+                    and (re.match(r"^\d", l0) or l0 == "ABSTRACT")
+                    and re.match(r"^[A-Z]", l1)):
+                head_txt, rest_first = l0, ""
+            elif HEADING_KEYWORDS.match(l0) and len(l0) < 60 and not l0.endswith((".", ":", ";")):
+                head_txt, rest_first = l0, ""
+            elif NUM_ONLY_RE.match(l0) and re.match(r"^[A-Z]", l1):
                 l1_is_title = 3 <= len(l1) <= 90 and not l1.endswith((".", ";", ":")) and not re.search(r"[.:;]\s+[a-z]", l1)
                 if l1_is_title:
                     # number on its own line: the whole next line is the title (never split inside it)
@@ -437,18 +1048,19 @@ def _split_leading_subheading(page: list[dict]) -> list[dict]:
             head = dict(b)
             head["lines"] = [head_txt]
             head["nchars"] = len(head_txt)
-            head["bbox"] = [b["bbox"][0], b["bbox"][1], b["bbox"][2], b["bbox"][1] + (b["bbox"][3] - b["bbox"][1]) * consumed / max(1, len(lines))]
+            head["bbox"] = [round(b["bbox"][0], 1), round(b["bbox"][1], 1), round(b["bbox"][2], 1),
+                            round(b["bbox"][1] + (b["bbox"][3] - b["bbox"][1]) * consumed / max(1, len(lines)), 1)]
             head["bold"] = 1.0
             body = dict(b)
             body["lines"] = ([rest_first] if rest_first else []) + lines[consumed:]
             body["nchars"] = sum(len(x) for x in body["lines"])
-            body["bbox"] = [b["bbox"][0], head["bbox"][3], b["bbox"][2], b["bbox"][3]]
+            body["bbox"] = [round(b["bbox"][0], 1), head["bbox"][3], round(b["bbox"][2], 1), round(b["bbox"][3], 1)]
             out.append(head)
             if body["nchars"] > 0:
                 out.append(body)
             continue
         out.append(b)
-    return out
+    return _split_structured_abstract(out)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -459,6 +1071,7 @@ HEADING_KEYWORDS = re.compile(
     r"Methodology|Experiments?|Experimental Setup|Results(?: and Discussion)?|Discussion|Conclusions?|"
     r"Acknowledg(e)?ments?|References|Bibliography|Supplementary(?: Material| Information)?|Appendix|"
     r"Limitations|Data Availability|Author Contributions?|Conflict of Interest|Declaration|Funding|"
+    r"Additional Information|Competing Interests?|"
     r"Theoretical Background|Model|Architecture|Training|Inference|Evaluation|Ablation Stud(?:y|ies)|"
     r"Analysis|Implementation Details?|Future Work|Keywords)\b\.?\s*$", re.I)
 AUTHOR_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\b(?:University|Institute|Research|Laborator|Department|Dept\.|College|School of|Inc\.|Corp\.|GmbH|Academy|Centre|Center)\b")
@@ -474,6 +1087,74 @@ def _page_geometry(raw: list[dict]) -> tuple[float, float]:
     W = next((b["width"] for b in raw if b.get("width")), 612.0)
     H = next((b["height"] for b in raw if b.get("height")), 792.0)
     return W, H
+
+
+def _mark_figure_regions(doc_pages: list[dict], body_size: float) -> None:
+    """Mark small/numeric/rotated plot labels and diagram tokens above Figure captions as figure_text."""
+    for p in doc_pages:
+        W = p.get("width") or 612.0
+        blks = p["blocks"]
+        for cap in blks:
+            if cap["role"] != "caption" or not re.match(r"^\s*Fig(?:ure)?\.?", cap["text"], re.I) or not cap.get("bbox"):
+                continue
+            cx, cy, cx1, cy1 = cap["bbox"]
+            c_mid = 0.5 * (cx + cx1)
+            full_width_cap = bool(p.get("two_column")) and (
+                (cx < W / 2 - 20 and cx1 > W / 2 + 20) or (cx1 - cx) > 0.55 * W
+            )
+            narrow_side_cap = (not p.get("two_column")) and ((cx1 - cx) < 0.65 * W)
+            cands = []
+            for b in blks:
+                if b is cap or not b.get("bbox"):
+                    continue
+                bx0, by0, bx1, by1 = b["bbox"]
+                if by1 > cy + 4 or cy - by1 > 580:
+                    continue
+                if narrow_side_cap and not (bx1 > cx - 4 and bx0 < cx1 + 4):
+                    continue
+                if p.get("two_column") and not full_width_cap:
+                    b_span = (bx0 < W / 2 - 20 and bx1 > W / 2 + 20)
+                    if not b_span and (0.5 * (bx0 + bx1) < W / 2) != (c_mid < W / 2):
+                        continue
+                cands.append(b)
+            cands.sort(key=lambda b: -b["bbox"][3])
+            stopped_cols: set[str] = set()
+            for b in cands:
+                bx0, by0, bx1, by1 = b["bbox"]
+                if full_width_cap:
+                    col = "full" if (bx0 < W / 2 - 20 and bx1 > W / 2 + 20) else ("L" if 0.5 * (bx0 + bx1) < W / 2 else "R")
+                else:
+                    col = "single"
+                if "full" in stopped_cols or col in stopped_cols:
+                    continue
+                t = b["text"].strip()
+                bsize = b.get("size") or body_size
+                is_prose_stop = (
+                    b["role"] in ("heading", "caption", "table")
+                    or (bsize >= 0.93 * body_size and t.endswith((".", "!", "?", ":")) and (b["n_chars"] >= 80 or len(t.split()) >= 8))
+                )
+                if is_prose_stop:
+                    if col == "full":
+                        stopped_cols.update(("L", "R", "full"))
+                    else:
+                        stopped_cols.add(col)
+                    continue
+                is_plot_label = (
+                    bsize < 0.88 * body_size
+                    or len(re.sub(r"\W+", "", t)) == 0
+                    or (b["n_chars"] <= 40 and (
+                        bool(PAGE_NUM_RE.match(t))
+                        or bool(re.fullmatch(r"[+\-−.\d\s,]+", t))
+                        or (not t.endswith((".", "!", "?")) and len(t.split()) <= 6)
+                    ))
+                )
+                if is_plot_label:
+                    b["role"] = "figure_text"
+        for b in blks:
+            t = b["text"].strip()
+            bsize = b.get("size") or body_size
+            if b["role"] in ("body", "footnote") and bsize < 0.78 * body_size and b["n_chars"] <= 30 and re.fullmatch(r"[+\-−.\d\s,]+", t):
+                b["role"] = "figure_text"
 
 
 def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
@@ -525,21 +1206,34 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
                     ocr_used.append(pno + 1)
 
     all_blocks = [b for p in pages_raw for b in p]
+    known_hyphenated = {
+        m.lower()
+        for b in all_blocks
+        for ln in b.get("lines", [])
+        for m in re.findall(r"[A-Za-z0-9()]+-[A-Za-z0-9()]+", ln)
+    }
     body_size = _estimate_body_size(all_blocks) if used == "pymupdf" else 10.0
     ctx = {"body_size": body_size}
 
     # merge line-level fragments into paragraphs (PyMuPDF only; pypdf/pdftotext already give paragraphs)
     if used == "pymupdf":
+        pages_raw = [_merge_drop_caps(p, body_size) for p in pages_raw]
         pages_raw = [_merge_fragments(p, W, body_size) for p in pages_raw for W, H in [_page_geometry(p)]]
         pages_raw = [_split_leading_subheading(p) for p in pages_raw]
     all_blocks = [b for p in pages_raw for b in p]
+    known_hyphenated = {
+        m.lower()
+        for b in all_blocks
+        for ln in b.get("lines", [])
+        for m in re.findall(r"[A-Za-z0-9()]+-[A-Za-z0-9()]+", ln)
+    }
     body_size = _estimate_body_size(all_blocks) if used == "pymupdf" else 10.0
     ctx = {"body_size": body_size}
 
     doc_pages = []
     for pno, raw in enumerate(pages_raw):
         W, H = _page_geometry(raw)
-        # Column detection: body blocks on a page clustering into 2 x-ranges
+        # Column detection: body blocks on a page clustering into 2 x-ranges (or vertically overlapping L/R columns)
         x0s = sorted(b["bbox"][0] for b in raw if b.get("bbox") and b["nchars"] > 100)
         two_col = False
         if x0s:
@@ -547,19 +1241,45 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
             left = [x for x in x0s if x < mid - 20]
             right = [x for x in x0s if x > mid + 20]
             two_col = bool(left and right and len(left) >= 2 and len(right) >= 2)
+        if not two_col:
+            l_prose = [b["bbox"] for b in raw if b.get("bbox") and b["nchars"] >= 150 and b["bbox"][2] <= W / 2 + 15]
+            r_prose = [b["bbox"] for b in raw if b.get("bbox") and b["nchars"] >= 150 and b["bbox"][0] >= W / 2 - 15]
+            two_col = any(min(lb[3], rb[3]) > max(lb[1], rb[1]) for lb in l_prose for rb in r_prose)
+
+        def _is_fw_band(b: dict) -> bool:
+            bb = b.get("bbox")
+            if not bb or not two_col:
+                return False
+            return (
+                bb[0] < W / 2 - 20 and bb[2] > W / 2 + 20 and (bb[2] - bb[0]) > 0.55 * W
+                and bb[1] >= 0.08 * H and bb[3] <= 0.93 * H
+            )
+
+        fw_bands: list[list[float]] = []
+        for y0, y1 in sorted((b["bbox"][1], b["bbox"][3]) for b in raw if _is_fw_band(b)):
+            if fw_bands and y0 <= fw_bands[-1][1] + 6:
+                fw_bands[-1][1] = max(fw_bands[-1][1], y1)
+            else:
+                fw_bands.append([y0, y1])
 
         def key(b):
             bb = b["bbox"] or [0, 0, 0, 0]
-            if two_col and bb[2] > W / 2 + 15 and bb[0] > W / 2 - 40 and b["nchars"] > 40:
-                return (1, bb[1])
-            return (0, bb[1])
+            if not two_col:
+                return (0, 0, bb[1])
+            ymid = 0.5 * (bb[1] + bb[3])
+            if _is_fw_band(b):
+                fw_idx = next((idx for idx, (fy0, fy1) in enumerate(fw_bands) if fy0 - 1 <= ymid <= fy1 + 1), 0)
+                return (fw_idx * 2 + 1, 0, bb[1])
+            slot = sum(1 for _, fy1 in fw_bands if fy1 <= ymid + 2) * 2
+            col = 1 if (bb[2] > W / 2 + 15 and bb[0] > W / 2 - 25) else 0
+            return (slot, col, bb[1])
 
         blocks = []
         for b in sorted(raw, key=key):
-            text = _merge_lines(b["lines"])
+            text = "\n".join(b["lines"]) if b.get("table_id") else _merge_lines(b["lines"], known_hyphenated)
             if not text:
                 continue
-            role = classify(b, ctx)
+            role = "table" if b.get("table_id") else classify(b, ctx)
             bid = f"P{b['page']:02d}B{len(blocks)+1:02d}"
             blocks.append({
                 "id": bid,
@@ -577,8 +1297,28 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
                     "citations": len(CITE_RE.findall(text)),
                     "digits": len(_digits(text)),
                     "caption_label": bool(CAPTION_RE.match(text)),
+                    **({"table_id": b["table_note_id"]} if b.get("table_note_id") else {}),
+                    **({"table_id": b["table_id"], "table_rows": b["table_rows"]} if b.get("table_rows") else {}),
                 },
+                **({"_tabular_lines": b["_tabular_lines"]} if b.get("_tabular_lines") else {}),
             })
+        structured = []
+        for block in blocks:
+            text = block["text"]
+            # Split numbered subsection labels from their first body sentence.
+            match = re.match(r"^(\d+(?:\.\d+)+)\.?\s+(.{3,100}?)\s+(?=(?:We|The|Our|Each|In|To|A)\s)", text)
+            if match and block["role"] in ("body", "list"):
+                head = dict(block, id=block["id"] + "H", text=match[0].strip(), role="heading",
+                            n_chars=len(match[0].strip()))
+                body = dict(block, text=text[match.end():], n_chars=len(text[match.end():]))
+                structured.extend([head, body])
+                continue
+            if re.fullmatch(r"\d+(?:\.\d+)*\.?\s+[A-Z][^.!?]{3,100}", text) and len(text.split()) <= 13:
+                block["role"] = "heading"
+            if block["role"] == "heading" and re.search(r"(?:=|≤|≥)", text) and re.search(r"[_^]|[₀-₉]", text):
+                block["role"] = "equation"
+            structured.append(block)
+        blocks = structured
         doc_pages.append({"page": pno + 1, "width": W, "height": H,
                           "two_column": two_col, "blocks": blocks})
 
@@ -630,17 +1370,23 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
             if b is title:
                 seen_title = True
                 continue
-            if not seen_title or b["role"] in ("pageheader", "pagefooter", "heading", "title", "boilerplate"):
+            if not seen_title or b["role"] in ("pageheader", "pagefooter", "title", "boilerplate"):
                 continue
             t = b["text"].strip()
+            if HEADING_KEYWORDS.match(t) or NUMBERED_HEADING_RE.match(t):
+                if HEADING_KEYWORDS.match(t):
+                    b["role"] = "heading"
+                break
             t1 = re.sub(r"\s+", " ", t)
             FUNC_RATIO = 0.35
             words = re.findall(r"[A-Za-z]+", t)
             func = sum(1 for w in words if w.lower() in _FUNC_WORDS)
+            single_name = bool(re.match(r"^[A-Z][\w.'’\-]+(?:\s+[A-Z]\.?)?(?:\s+[A-Z][\w.'’\-]+){1,2}(?:\s*[∗†‡§¶\d,]{1,4})?$", t1))
             looks_author = (
                 (AUTHOR_RE.search(t) and not t.endswith((".", "?", "!")))       # emails / institutions
                 or (bool(NAME_LINE_RE.match(t1)) and len(t1) <= 120
                     and not re.search(r"\b(?:Is|Are|Was|The|Of|And|For|To|In|On|With|By|A|An)\b", t1))  # "Jacob Devlin Ming-Wei Chang ..."
+                or (single_name and len(t1) <= 60 and not re.search(r"\b(?:Is|Are|Was|The|Of|And|For|To|In|On|With|By|A|An)\b", t1))
                 or (b.get("bbox") and title.get("bbox") and b["bbox"][1] < title["bbox"][3] + 0.22 * (doc_pages[0].get("height") or 792) and not t.endswith((".", "?", "!", ":"))
                     and b["n_chars"] < 300 and words and func / len(words) <= FUNC_RATIO
                     and sum(1 for w in re.findall(r"\b[A-Z][\w.'’\-]+", t)) >= 2)
@@ -648,16 +1394,13 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
             if looks_author:
                 b["role"] = "author"
                 continue
-            if HEADING_KEYWORDS.match(t):
-                b["role"] = "heading"
-                break
-            if b["n_chars"] > 400:
+            if b["role"] == "heading" or b["n_chars"] > 400:
                 break
 
     # ---- Headings by keyword (e.g. "3.2 Applications") on all pages; mark "Abstract" paragraph
     for p in doc_pages:
         for b in p["blocks"]:
-            if b["role"] in ("pageheader", "pagefooter", "caption", "reference", "equation"):
+            if b["role"] in ("pageheader", "pagefooter", "caption", "reference", "equation", "table"):
                 continue
             t = b["text"].strip()
             if HEADING_KEYWORDS.match(t) and b["n_chars"] < 60:
@@ -665,10 +1408,39 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
             elif t.startswith("Abstract") and b["n_chars"] > 60 and b["page"] == 1:
                 b["role"] = "abstract"
 
+    # ---- Reclassify small-font section body paragraphs (e.g. Nature Methods) mistakenly flagged as footnote
+    for p in doc_pages:
+        W = p.get("width") or 612.0
+        last_body: dict[str, dict] = {}
+        for b in p["blocks"]:
+            if not b.get("bbox"):
+                continue
+            bx0, by0, bx1, by1 = b["bbox"]
+            col = "F" if not p.get("two_column") else ("L" if 0.5 * (bx0 + bx1) < W / 2 else "R")
+            if b["role"] == "body":
+                last_body[col] = b
+            elif b["role"] == "footnote" and col in last_body:
+                pb = last_body[col]
+                if (abs((b.get("size") or body_size) - (pb.get("size") or body_size)) <= 0.4
+                        and by0 - pb["bbox"][3] <= 3.0 * body_size
+                        and not re.match(r"^(?:[*†‡§¶∗]|\d+\s+[A-Z]|\[?\d+\]?|[a-f]\s+[A-Z])", b["text"].strip())):
+                    b["role"] = "body"
+                    last_body[col] = b
+
+    # ---- Figure-internal plot ticks & axis labels
+    _mark_figure_regions(doc_pages, body_size)
+
     # ---- Table grids: rows of ≥3 short blocks side by side (same y-band, different x) on ≥3 rows → role "table"
     for p in doc_pages:
+        table_captions = []
+        for b in p["blocks"]:
+            match = TABLE_LABEL_RE.match(b["text"])
+            if match and b["role"] == "caption":
+                b["flags"]["table_id"] = match.group(1).upper()
+                if b["bbox"]:
+                    table_captions.append(b)
         shorts = [b for b in p["blocks"] if b["role"] in ("body", "list") and 0 < b["n_chars"] <= 60 and b["bbox"]]
-        if len(shorts) >= 9:
+        if table_captions and len(shorts) >= 9:
             rows: dict[int, list] = {}
             for b in shorts:
                 rows.setdefault(round(b["bbox"][1] / 6), []).append(b)   # 6pt y-bands
@@ -680,6 +1452,72 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
                     if b["id"] in cell_ids:
                         b["role"] = "table"
                         b["flags"]["table_cell"] = True
+                        x, y, x1, y1 = b["bbox"]
+                        nearby = []
+                        for caption in table_captions:
+                            cx, cy, cx1, cy1 = caption["bbox"]
+                            distance = max(cy - y1, y - cy1, 0)
+                            if distance <= 150:
+                                if not p["two_column"] or (x + x1 < p["width"]) == (cx + cx1 < p["width"]):
+                                    nearby.append((distance, caption["flags"]["table_id"]))
+                        nearby.sort()
+                        if nearby and (len(nearby) == 1 or nearby[1][0] - nearby[0][0] > 15):
+                            b["flags"]["table_id"] = nearby[0][1]
+        # Fallback for unruled tables (e.g., narrow/centered table blocks immediately below Table N caption)
+        existing_table_ids = {b["flags"].get("table_id") for b in p["blocks"] if b["role"] == "table" and b["flags"].get("table_id")}
+        for caption in table_captions:
+            tid = caption["flags"]["table_id"]
+            if tid in existing_table_ids:
+                continue
+            cx, cy, cx1, cy1 = caption["bbox"]
+            candidates = []
+            for b in p["blocks"]:
+                if b is caption or not b.get("bbox") or b["role"] in ("pageheader", "pagefooter", "caption", "table", "figure_text"):
+                    continue
+                bx0, by0, bx1, by1 = b["bbox"]
+                if by0 < cy1 - 4 or by0 - cy1 > 260:
+                    continue
+                if p["two_column"] and (bx0 + bx1 < p["width"]) != (cx + cx1 < p["width"]):
+                    continue
+                t = b["text"].strip()
+                if b["role"] == "heading" and (HEADING_KEYWORDS.match(t) or NUMBERED_HEADING_RE.match(t) or (b.get("size") or 10) > body_size * 1.03):
+                    break
+                if not candidates:
+                    if by0 - cy1 <= 28 and (b["role"] == "heading" or bx0 > 125 or bx1 < p["width"] - 125):
+                        candidates.append(b)
+                    else:
+                        break
+                else:
+                    prev_y1 = candidates[-1]["bbox"][3]
+                    if by0 - prev_y1 <= 45 and (bx0 > 125 or bx1 < p["width"] - 125 or not t.endswith((".", "!", "?"))):
+                        candidates.append(b)
+                    else:
+                        break
+            if candidates and (len(candidates) >= 2 or (candidates[0]["n_chars"] >= 40 and candidates[0]["flags"].get("digits", 0) >= 4)):
+                for b in candidates:
+                    b["role"] = "table"
+                    b["flags"]["table_id"] = tid
+                    tab_lines = b.pop("_tabular_lines", None)
+                    if tab_lines and any("\t" in ln for ln in tab_lines):
+                        b["text"] = "\n".join(tab_lines)
+                        b["n_chars"] = len(b["text"])
+                        b["flags"]["table_rows"] = len(tab_lines)
+                existing_table_ids.add(tid)
+        for b in p["blocks"]:
+            b.pop("_tabular_lines", None)
+        tbl_blocks = [b for b in p["blocks"] if b["role"] == "table" and b.get("bbox")]
+        if tbl_blocks:
+            for b in p["blocks"]:
+                if b["role"] != "body" or not b.get("bbox") or (b.get("size") or body_size) > 0.85 * body_size:
+                    continue
+                bx0, by0, bx1, by1 = b["bbox"]
+                bw = max(1.0, bx1 - bx0)
+                for tb in tbl_blocks:
+                    tx0, ty0, tx1, ty1 = tb["bbox"]
+                    tw = max(1.0, tx1 - tx0)
+                    if 0 <= by0 - ty1 <= 18 and (min(bx1, tx1) - max(bx0, tx0)) >= 0.5 * min(bw, tw):
+                        b["role"] = "footnote"
+                        break
 
     # ---- Reference section: everything after the "References" heading is reference material
     in_refs = False
@@ -693,6 +1531,7 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
             if in_refs and b["role"] not in ("pageheader", "pagefooter", "heading"):
                 b["role"] = "reference"
 
+    scanned_pages = sorted({b["page"] for p in pages_raw for b in p if b.pop("_scanned_ocr", False)})
     n_blocks = sum(len(p["blocks"]) for p in doc_pages)
     empty_pages = [p["page"] for p in doc_pages if not p["blocks"]]
     warnings: list[str] = []
@@ -701,6 +1540,8 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
     low_text = [p["page"] for p in doc_pages if sum(b["n_chars"] for b in p["blocks"]) < 200 and p["blocks"]]
     if low_text:
         warnings.append(f"very little extractable text on pages {low_text} (scanned/figure-heavy?)")
+    if scanned_pages:
+        warnings.append(f"scanned PDF with embedded OCR text layer detected on pages {scanned_pages} (verify equations/symbols against page images)")
     if used != "pymupdf":
         warnings.append(f"layout analysis degraded: backend={used} (no font/position info)")
     if ocr_used:

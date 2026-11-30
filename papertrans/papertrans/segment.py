@@ -27,9 +27,12 @@ from pathlib import Path
 from typing import Any
 
 TERMINAL = (".", "!", "?", ":", "。", "！", "？")
-DEFAULT_EXCLUDE_ROLES = ("pageheader", "pagefooter", "reference", "author", "boilerplate")
+BODY_ROLES = ("body", "list", "abstract")
+MATH_OPERATOR = r"(?:[=<>≤≥≈≠±×÷∼∝√]|\b(?:tanh|erf|softmax)\s*[(\[])"
+TICKS_RE = re.compile(r"[+\-−]?\d+(?:\.\d+)?(?:\s+[+\-−]?\d+(?:\.\d+)?)+")
+DEFAULT_EXCLUDE_ROLES = ("pageheader", "pagefooter", "reference", "author", "boilerplate", "figure_text")
 HEADING_ROLES = ("title", "heading")
-KEEP_ROLES = ("title", "heading", "body", "abstract", "caption", "equation", "list", "footnote", "table")
+KEEP_ROLES = ("title", "heading", "body", "abstract", "caption", "equation", "list", "footnote", "table", "reference")
 
 SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(\"'(])")
 _GHOST_WORDS = set("""the just this are will but my we be its in is of a and to it that for on with as was at by an or not from have has had you
@@ -53,6 +56,7 @@ class Segment:
     role: str
     text: str
     source_blocks: list[str]
+    locators: list[dict] = field(default_factory=list)
     part: str = ""          # "" | "a" | "b" ...
     parent: str = ""        # parent segment id when split
     flags: dict[str, Any] = field(default_factory=dict)
@@ -71,6 +75,143 @@ class Batch:
 def _split_sentences(text: str) -> list[str]:
     parts = SENT_SPLIT_RE.split(text)
     return [p.strip() for p in parts if p.strip()]
+
+
+def source_fragment(text: str) -> str:
+    """Find strong evidence of an incomplete formula in the extracted text."""
+    cleaned = re.sub(r"<[A-Za-z0-9_/\-.]{1,24}>", "", text).strip()
+    if not cleaned:
+        return ""
+    tail = cleaned[-180:].rstrip()
+    if re.search(MATH_OPERATOR + r"$", tail):
+        return tail
+    for left, right in (("(", ")"), ("[", "]"), ("{", "}")):
+        depth = 0
+        start = 0
+        for i, ch in enumerate(tail):
+            if ch == left:
+                if not depth:
+                    start = i
+                depth += 1
+            elif ch == right and depth:
+                depth -= 1
+        if depth and re.search(MATH_OPERATOR, tail[max(0, start - 16):]):
+            return tail
+    return ""
+
+
+_DANGLING_END_RE = re.compile(
+    r"(?:,|\b(?:and|or|of|the|a|an|in|on|at|to|for|with|by|from|as|that|which|where|"
+    r"into|onto|between|within|through|over|under|than|versus|vs\.|discrete|specific|such))\s*$",
+    re.I,
+)
+
+
+def _can_continue(prev: Segment, block: dict, page: dict, previous_page: dict,
+                  first_body_on_page: bool = False) -> bool:
+    box, last = block.get("bbox"), prev.locators[-1]["bbox"]
+    if prev.text.endswith(TERMINAL) or not box or not last:
+        return False
+    # Only join neighboring columns or a page break with plausible reading order.
+    new_page = block["page"] == prev.pages[-1] + 1
+    same_page = block["page"] == prev.pages[-1]
+    mid = page["width"] / 2
+    new_column = same_page and page.get("two_column") and last[2] <= mid + 15 and box[0] >= mid - 15
+    dangling = bool(_DANGLING_END_RE.search(prev.text.rstrip()))
+    min_y_frac = 0.55 if dangling else 0.70
+    if not ((new_page and last[3] >= previous_page["height"] * min_y_frac) or new_column):
+        return False
+    max_y0 = page["height"] * (0.65 if (new_page and first_body_on_page) else 0.25)
+    if box[1] > max_y0:
+        return False
+    if not new_column and not (page.get("two_column") or previous_page.get("two_column")):
+        if abs(box[0] - last[0]) > 18:
+            return False
+    text = block["text"].strip()
+    if source_fragment(prev.text):
+        # A closing delimiter or the right operand of an operator is stronger
+        # evidence than the first letter of the next paragraph.
+        return bool(re.match(r"(?:[\w.−+]+\s*[)\]}]|[)\]}]|[\d−+√])", text))
+    return bool(re.match(r"^[a-z(]", text)) or dangling
+
+
+def _locator(block: dict) -> dict:
+    return {"page": block["page"], "bbox": block["bbox"], "block": block["id"]}
+
+
+def correct_source(seg: dict, corrections: dict) -> None:
+    """Apply PDF-verified transcriptions to the exact extracted revision."""
+    by_id = {s["id"]: s for s in seg["segments"]}
+    changes = []
+    for sid, correction in corrections.items():
+        s = by_id.get(sid)
+        if not s or not isinstance(correction, dict) or correction.get("before") != s["text"]:
+            raise ValueError(f"source correction {sid} does not match the extracted segment")
+        after, reason = correction.get("after"), correction.get("reason")
+        if not all(isinstance(v, str) and v.strip() for v in (after, reason)) or not s["locators"]:
+            raise ValueError(f"source correction {sid} requires a transcription, reason and source locator")
+        changes.append({"step": "source_correction", "segments": [sid], "before": s["text"], "after": after,
+                        "reason": reason, "locators": s["locators"]})
+        old_locators = list(s["locators"])
+        if "locators" in correction:
+            locators = correction["locators"]
+            if not isinstance(locators, list) or not locators or any(
+                not isinstance(loc, dict) or not isinstance(loc.get("page"), int) or loc["page"] < 1
+                or not isinstance(loc.get("bbox"), list) or len(loc["bbox"]) != 4
+                or any(not isinstance(v, (int, float)) for v in loc["bbox"])
+                or loc["bbox"][0] >= loc["bbox"][2] or loc["bbox"][1] >= loc["bbox"][3]
+                for loc in locators):
+                raise ValueError(f"invalid corrected locators for {sid}")
+            s["locators"] = locators
+            s["pages"] = list(dict.fromkeys(loc["page"] for loc in locators))
+            s["page"], s["bbox"] = locators[0]["page"], locators[0]["bbox"]
+            changes[-1]["before_locators"] = old_locators
+            changes[-1]["locators"] = locators
+        if "role" in correction:
+            if correction["role"] not in KEEP_ROLES:
+                raise ValueError(f"invalid corrected role for {sid}")
+            s["role"] = correction["role"]
+            s["flags"]["verbatim"] = s["role"] == "equation"
+        if correction.get("merged_segments"):
+            merged_sources = [by_id.get(other) for other in correction["merged_segments"]]
+            if any(other is None or other is s for other in merged_sources):
+                raise ValueError(f"invalid merged segment ID for {sid}")
+            if "locators" not in correction:
+                for other in merged_sources:
+                    for loc in other["locators"]:
+                        if loc not in s["locators"]:
+                            s["locators"].append(loc)
+                s["pages"] = list(dict.fromkeys(loc["page"] for loc in s["locators"]))
+                if len(s["pages"]) == 1:
+                    boxes = [loc["bbox"] for loc in s["locators"] if loc.get("bbox")]
+                    if boxes:
+                        s["bbox"] = [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                                     max(b[2] for b in boxes), max(b[3] for b in boxes)]
+                changes[-1]["locators"] = list(s["locators"])
+            changes[-1]["merged_segments"] = correction["merged_segments"]
+            s["flags"]["merged_segments"] = correction["merged_segments"]
+        if "table_rows" in correction:
+            s["flags"]["table_rows"] = correction["table_rows"]
+            s["role"] = "table"
+        if after != s["text"] and len(s.get("pages", [])) > 1:
+            s["flags"]["source_parts_stale"] = True
+        s["text"] = after
+        if s["role"] == "table" and "table_rows" not in correction:
+            lines = [line for line in after.splitlines() if line.strip().startswith("|") or "\t" in line]
+            s["flags"]["table_rows"] = [
+                {"cells": [{"text": cell.strip()} for cell in
+                           (line.strip().strip("|").split("|") if "|" in line else line.split("\t"))]}
+                for line in lines if not re.fullmatch(r"[| :\-]+", line)]
+        fragment = source_fragment(after)
+        if fragment:
+            s["flags"]["source_formula_incomplete"] = fragment
+        else:
+            s["flags"].pop("source_formula_incomplete", None)
+    seg["change_records"] = changes
+    seg["total_chars"] = sum(len(s["text"]) for s in seg["segments"])
+    for previous, current in zip(seg["segments"], seg["segments"][1:]):
+        if current.get("context"):
+            current["context"] = previous["text"][-240:]
 
 
 def _split_long(text: str, max_chars: int) -> list[str]:
@@ -114,6 +255,8 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
     excluded: list[dict[str, Any]] = []
     verbatim: list[dict[str, Any]] = []
     prev_body: Segment | None = None
+    seen_body_pages: set[int] = set()
+    pages_by_number = {p["page"]: p for p in doc["pages"]}
     counter = 0
 
     def new_id() -> str:
@@ -130,56 +273,76 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
                 continue
             if b["role"] not in KEEP_ROLES:
                 continue
-            text = b["text"].strip()
+            text = b["text"].strip("\r\n ") if b["role"] == "table" else b["text"].strip()
             if not text or _is_ghost(text):
                 continue
-            # cross-page / cross-column continuation: previous body without terminal punctuation
-            # and current starts lowercase (or with a connector) and previous was the last segment
-            if (prev_body is not None and prev_body.role in ("body", "list", "abstract") and b["role"] in ("body", "abstract")
-                    and not prev_body.text.rstrip().endswith(TERMINAL)
-                    and re.match(r"^[a-z(]", text) is not None):
-                prev_body.text = prev_body.text + " " + text
-                prev_body.pages.append(b["page"])
-                if prev_body.bbox and b["bbox"]:
-                    prev_body.bbox = [min(prev_body.bbox[0], b["bbox"][0]), prev_body.bbox[1],
-                                      max(prev_body.bbox[2], b["bbox"][2]), b["bbox"][3]]
+            first_body_on_page = b["page"] not in seen_body_pages
+            if (prev_body is not None and b["role"] in ("body", "abstract")
+                    and _can_continue(prev_body, b, page, pages_by_number[prev_body.pages[-1]], first_body_on_page)):
+                prev_body.flags.setdefault("source_parts", [{"page": prev_body.page, "text": prev_body.text,
+                                                               "locators": list(prev_body.locators)}])
+                prev_body.flags["source_parts"].append({"page": b["page"], "text": text, "locators": [_locator(b)]})
+                if prev_body.text.endswith("-") and not prev_body.text.endswith(" -"):
+                    prev_body.text = prev_body.text[:-1] + text
+                else:
+                    prev_body.text = prev_body.text + " " + text
+                if b["page"] != prev_body.pages[-1]:
+                    prev_body.pages.append(b["page"])
                 prev_body.source_blocks.append(b["id"])
+                prev_body.locators.append(_locator(b))
                 prev_body.flags["continued"] = True
+                seen_body_pages.add(b["page"])
                 continue
             # list items: merge consecutive list blocks; table cells: merge consecutive cells on the page into one unit
             if b["role"] == "list" and segs and segs[-1].role == "list" and segs[-1].pages[-1] == b["page"]:
                 segs[-1].text += "\n" + text
                 segs[-1].source_blocks.append(b["id"])
+                segs[-1].locators.append(_locator(b))
+                prev_body = segs[-1]
                 continue
             if b["role"] == "table" and segs and segs[-1].role == "table" and segs[-1].pages[-1] == b["page"] \
+                    and segs[-1].flags.get("table_id") == b.get("flags", {}).get("table_id") \
                     and len(segs[-1].text) + len(text) < max_chars:
                 segs[-1].text += "\n" + text
                 segs[-1].source_blocks.append(b["id"])
+                segs[-1].locators.append(_locator(b))
                 segs[-1].flags.setdefault("table_cells", 1)
                 segs[-1].flags["table_cells"] += 1
                 continue
             # split long segments
-            pieces = _split_long(text, max_chars)
+            flags = dict(b.get("flags", {}))
+            if b["role"] == "equation" or (b["role"] == "body" and TICKS_RE.fullmatch(text)):
+                flags["verbatim"] = True
+            pieces = [text] if flags.get("verbatim") or b["role"] == "table" else _split_long(text, max_chars)
             base = new_id()
+            is_float = b["role"] in ("footnote", "caption", "table") or bool(flags.get("verbatim"))
+            if b["role"] in BODY_ROLES and not flags.get("verbatim"):
+                seen_body_pages.add(b["page"])
             if len(pieces) == 1:
                 seg = Segment(id=base, page=b["page"], pages=[b["page"]], bbox=b["bbox"], role=b["role"],
-                              text=text, source_blocks=[b["id"]], flags=dict(b.get("flags", {})))
+                              text=text, source_blocks=[b["id"]], locators=[_locator(b)], flags=flags)
                 segs.append(seg)
-                prev_body = seg if b["role"] in ("body", "list", "abstract") else None
+                if not is_float:
+                    prev_body = seg if b["role"] in BODY_ROLES else None
             else:
-                letters = "abcdefghij"
                 for i, piece in enumerate(pieces):
-                    seg = Segment(id=f"{base}{letters[i]}", page=b["page"], pages=[b["page"]], bbox=b["bbox"],
-                                  role=b["role"], text=piece, source_blocks=[b["id"]], part=letters[i], parent=base,
-                                  flags=dict(b.get("flags", {}), split=True))
+                    part = chr(ord("a") + i) if i < 26 else f"-{i + 1}"
+                    seg = Segment(id=f"{base}{part}", page=b["page"], pages=[b["page"]], bbox=b["bbox"],
+                                  role=b["role"], text=piece, source_blocks=[b["id"]], locators=[_locator(b)],
+                                  part=part, parent=base, flags=dict(flags, split=True))
                     segs.append(seg)
-                prev_body = segs[-1] if b["role"] in ("body", "list", "abstract") else None
+                if not is_float:
+                    prev_body = segs[-1] if b["role"] in BODY_ROLES else None
 
     # drop ghost segments produced by continuation-merging of scattered filler words
     segs = [s for s in segs if not _is_ghost(s.text)]
 
     # carry context: previous segment tail for non-heading segments
     for i, s in enumerate(segs):
+        if s.role in BODY_ROLES or s.role == "equation":
+            fragment = source_fragment(s.text)
+            if fragment:
+                s.flags["source_formula_incomplete"] = fragment
         if i > 0 and s.role not in HEADING_ROLES and not s.flags.get("continued"):
             prev = segs[i - 1]
             tail = prev.text[-240:]
@@ -207,6 +370,8 @@ def make_batches(segments: list[dict[str, Any]], budget_tokens: int = 3000, char
     cur_ids: list[str] = []
     cur_tok = 0
     for s in segments:
+        if s.get("flags", {}).get("verbatim"):
+            continue
         tok = math.ceil((len(s["text"]) + context_chars) / chars_per_token)
         if cur_ids and (cur_tok + tok > budget_tokens or len(cur_ids) >= max_segments):
             batches.append({"id": f"B{len(batches)+1:02d}", "segment_ids": cur_ids, "est_tokens": cur_tok})

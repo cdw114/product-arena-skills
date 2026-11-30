@@ -29,6 +29,8 @@ every number+unit, citation, figure/table/equation reference, inline math expres
 term is replaced by an opaque token like ⟦NUM#0012⟧. These tokens MUST be copied verbatim into the
 translation at the position where the original span belongs (respecting {lang_name} word order).
 Do NOT translate, transliterate, split, merge, renumber or delete any ⟦..⟧ token.
+Note: ⟦REF#..⟧ tokens are automatically localized during assembly (e.g. "参见 ⟦REF#0001⟧" → "参见 图 1");
+do NOT add a duplicate "图/表/第/节/公式" word right in front of ⟦REF#..⟧.
 
 Glossary (locked; already masked as ⟦TERM#..⟧ — just copy the token):
 {glossary_block}
@@ -42,10 +44,14 @@ Rules:
 4. `context` is the end of the previous segment for continuity only — do NOT translate or repeat it.
 5. If a span is genuinely untranslatable or ambiguous, keep the source wording and append
    the marker [待确认: 原因] / [UNSURE: reason] right after it. Never silently guess.
-6. Keep list-item line breaks (one line per bullet) and heading brevity.
+6. Keep list-item line breaks (one line per bullet), table row breaks and tabs between cells,
+   and heading brevity. In JSON, escape line breaks and tabs inside strings.
 7. Before writing each segment, re-check every ⟦NUM#..⟧/⟦MATH#..⟧: it must sit next to the same quantity or
    predicate as in the source (e.g. "score of X after training for Y days" → X by "score", Y by "days").
-   The tokens are opaque; the program can only verify presence and order, not which noun they belong to.
+8. Pay particular attention to the entity paired with each value in respectively constructions, and to
+   the direction of comparisons and scope of negation or conditions.
+9. When source_issue is present, translate only the visible text. Preserve the fragment, mark it as
+   uncertain, and use the source locators to check the PDF before claiming that the formula is complete.
 """
 
 
@@ -78,6 +84,8 @@ def build_batches(seg: dict[str, Any], glossary: dict[str, Any], out_dir: Path, 
             items.append({
                 "id": sid, "role": s["role"], "page": s["page"], "pages": s.get("pages"),
                 "context": s.get("context", "")[:240],
+                "locators": s.get("locators", []),
+                "source_issue": s.get("flags", {}).get("source_formula_incomplete"),
                 "masked": res.masked,
                 "marks": [{"surface": m.surface, "kind": m.kind, "original": m.original} for m in res.marks],
             })

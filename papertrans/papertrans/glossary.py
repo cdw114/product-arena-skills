@@ -48,6 +48,7 @@ high low higher lower large small larger smaller increase decrease increased dec
 shown show shows showing suggest suggests suggested demonstrate demonstrates demonstrated
 propose proposed present presents presented provide provides provided report reports reported
 observe observes observed found find finds found
+conference proceedings international workshop symposium journal university institute
 """.split())
 
 # Domain-bearing suffixes (English)
@@ -93,6 +94,8 @@ def _is_candidate(phrase: str) -> bool:
         return False
     if words[-1].lower() in GENERIC_ING:
         return False
+    if len(words) >= 2 and all(sum(1 for c in w if c.isupper()) >= 2 for w in words):
+        return False
     has_domain = bool(SUFFIX.search(words[-1].lower())) or bool(SUFFIX.search(words[0].lower())) or ("-" in phrase)
     has_abbr = any(w.isupper() and len(w) >= 2 for w in words) or any(w.isdigit() for w in words)
     has_cap = all(w[0].isupper() for w in words if w[0].isalpha())
@@ -131,9 +134,15 @@ def extract_candidates(segments: list[dict[str, Any]], top_k: int = 40, min_weig
                        min_count: int = 2) -> list[dict[str, Any]]:
     weighted: Counter = Counter()
     counts: Counter = Counter()
+    counts_lower: Counter = Counter()
     roles: dict[str, set] = defaultdict(set)
     pages: dict[str, set] = defaultdict(set)
     abbrs: dict[str, str] = {}
+    single_weighted: Counter = Counter()
+    single_counts: Counter = Counter()
+    single_roles: dict[str, set] = defaultdict(set)
+    single_pages: dict[str, set] = defaultdict(set)
+    ignore_acronyms = {"PDF", "URL", "DOI", "USA", "III", "II", "IV", "VI", "VII", "VIII", "RGB", "API", "JSON", "EOS", "PAD"}
     # first body block on page 1 = abstract proxy
     abstract_ids = [s["id"] for s in segments if s["page"] == 1 and s["role"] == "body"][:2]
     for s in segments:
@@ -148,13 +157,38 @@ def extract_candidates(segments: list[dict[str, Any]], top_k: int = 40, min_weig
             key = ph
             weighted[key] += w
             counts[key] += 1
+            counts_lower[key.lower()] += 1
             roles[key].add(s["role"])
             pages[key].add(s["page"])
+        s_words = re.findall(r"[A-Za-z]+", s["text"])
+        all_caps_seg = bool(s_words) and (sum(1 for w in s_words if len(w) > 1 and w.isupper()) / len(s_words) >= 0.8)
+        for m in re.finditer(r"\b([A-Za-z][A-Za-z0-9\-]{1,18})\b", s["text"]):
+            tok = m.group(1)
+            low = tok.lower()
+            if low in STOP or low in BAD_EDGE or low in GENERIC_ING or low in VERB_HEADS:
+                continue
+            if all_caps_seg and tok.isupper():
+                continue
+            if len(tok) > 3 and tok.endswith("s") and sum(1 for c in tok[:-1] if c.isupper()) >= 2:
+                tok = tok[:-1]
+                low = tok.lower()
+            is_acro = (
+                not tok.isdigit()
+                and tok not in ignore_acronyms
+                and sum(1 for c in tok if c.isupper()) >= 2
+                and ((tok.isupper() and 2 <= len(tok) <= 8) or (not tok.isupper() and 2 <= len(tok) <= 12))
+            )
+            is_tech = len(tok) >= 11 and tok.isalpha() and not tok.isupper() and bool(SUFFIX.search(low))
+            if is_acro or is_tech:
+                single_weighted[tok] += w
+                single_counts[tok] += 1
+                single_roles[tok].add(s["role"])
+                single_pages[tok].add(s["page"])
         for m in ABBR_PAIR_RE.finditer(s["text"]):
             abbrs.setdefault(m.group(1).lower(), m.group(2))
         for m in ABBR_PAIR_RE2.finditer(s["text"]):
             k = m.group(1).lower()
-            if k in abbrs or counts[k]:
+            if k in abbrs or counts_lower[k]:
                 abbrs.setdefault(k, m.group(2))
     # collapse case variants: keep most frequent casing
     by_lower: dict[str, list[str]] = defaultdict(list)
@@ -179,9 +213,45 @@ def extract_candidates(segments: list[dict[str, Any]], top_k: int = 40, min_weig
             "roles": sorted(rs), "n_pages": len(ps), "pages": sorted(ps)[:6],
             "abbr": abbrs.get(low, ""),
         })
-    cands.sort(key=lambda c: (-c["weight"], -c["count"], c["source"]))
+    cands.sort(key=lambda c: (-c["weight"], -len(c["source"]), -c["count"], c["source"]))
     cands = _collapse_nested(cands)
-    return cands[:top_k]
+
+    # single-word acronyms and high-salience technical terms
+    existing_low = {c["source"].lower() for c in cands}
+    single_by_lower: dict[str, list[str]] = defaultdict(list)
+    for k in single_weighted:
+        single_by_lower[k.lower()].append(k)
+    singles: list[dict[str, Any]] = []
+    for low, variants in single_by_lower.items():
+        if low in existing_low:
+            continue
+        best = max(variants, key=lambda v: (single_weighted[v], single_counts[v]))
+        total_w = sum(single_weighted[v] for v in variants)
+        total_c = sum(single_counts[v] for v in variants)
+        rs: set = set()
+        ps: set = set()
+        for v in variants:
+            rs |= single_roles[v]
+            ps |= single_pages[v]
+        is_acro = sum(1 for c in best if c.isupper()) >= 2
+        if is_acro:
+            if total_c < 2 and total_w < 3:
+                continue
+        else:
+            if total_w < max(5, min_weight) or total_c < 3 or len(rs) < 2:
+                continue
+        singles.append({
+            "source": best, "weight": total_w, "count": total_c,
+            "roles": sorted(rs), "n_pages": len(ps), "pages": sorted(ps)[:6],
+            "abbr": best if is_acro else "",
+        })
+    singles.sort(key=lambda c: (-c["weight"], -c["count"], c["source"]))
+    single_cap = max(6, top_k // 4)
+    picked_singles = singles[:single_cap]
+    phrase_cap = max(0, top_k - len(picked_singles))
+    merged_out = cands[:phrase_cap] + picked_singles
+    merged_out.sort(key=lambda c: (-c["weight"], -len(c["source"]), -c["count"], c["source"]))
+    return merged_out[:top_k]
 
 
 def _collapse_nested(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -190,6 +260,7 @@ def _collapse_nested(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
     Also merge simple plural variants ('training cost' ≡ 'training costs')."""
     # merge plural variants
     merged: dict[str, dict[str, Any]] = {}
+    best_counts: dict[str, int] = {}
     for c in cands:
         key = re.sub(r"(?:s|es)$", "", c["source"].lower().split()[-1]) + "|" + " ".join(c["source"].lower().split()[:-1])
         if key in merged:
@@ -198,13 +269,18 @@ def _collapse_nested(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
             m["count"] += c["count"]
             m["roles"] = sorted(set(m["roles"]) | set(c["roles"]))
             m["pages"] = sorted(set(m["pages"]) | set(c["pages"]))
-            if c["count"] > m["count"] or (c["count"] == m["count"] and not c["source"].endswith("s")):
+            if not c["source"].lower().endswith("s") and m["source"].lower().endswith("s"):
                 m["source"] = c["source"]
+                best_counts[key] = c["count"]
+            elif (c["source"].lower().endswith("s") == m["source"].lower().endswith("s")) and c["count"] > best_counts[key]:
+                m["source"] = c["source"]
+                best_counts[key] = c["count"]
             if c.get("abbr") and not m.get("abbr"):
                 m["abbr"] = c["abbr"]
         else:
             merged[key] = dict(c)
-    cands = sorted(merged.values(), key=lambda c: (-c["weight"], -c["count"], c["source"]))
+            best_counts[key] = c["count"]
+    cands = sorted(merged.values(), key=lambda c: (-c["weight"], -len(c["source"]), -c["count"], c["source"]))
     kept: list[dict[str, Any]] = []
     for c in cands:
         low = " " + re.sub(r"\s+", " ", c["source"].lower()) + " "
@@ -231,6 +307,61 @@ def build_glossary(cands: list[dict[str, Any]], target_lang: str = "zh") -> dict
     return gl
 
 
+def merge_case_glossary(candidates_gl: dict[str, Any], case_data: dict[str, Any]) -> dict[str, Any]:
+    """Merge pre-supplied case glossary/terminology entries on top of extracted candidates."""
+    raw = case_data.get("glossary") or case_data.get("terminology") or case_data.get("terms")
+    if not raw:
+        return candidates_gl
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and item.get("source"):
+                entries.append(item)
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict) and v.get("source"):
+                entries.append(v)
+            elif isinstance(v, str) and k.strip():
+                entries.append({"source": k.strip(), "target": v.strip()})
+    if not entries:
+        return candidates_gl
+    out = {k: dict(v) for k, v in candidates_gl.items()}
+    by_src = {v.get("source", "").strip().lower(): k for k, v in out.items() if v.get("source")}
+    next_idx = 1
+    for item in entries:
+        src = str(item.get("source", "")).strip()
+        if not src:
+            continue
+        tgt = str(item.get("target", "")).strip()
+        status = str(item.get("status", "")).strip().lower()
+        if status not in ("approved", "keep", "proposed", "rejected"):
+            status = "keep" if (not tgt or tgt.lower() == src.lower()) else "approved"
+        if status == "keep":
+            tgt = ""
+        tid = by_src.get(src.lower())
+        if tid:
+            out[tid].update({"target": tgt, "status": status, "abbr": item.get("abbr", out[tid].get("abbr", ""))})
+        else:
+            while f"C{next_idx:03d}" in out:
+                next_idx += 1
+            cid = f"C{next_idx:03d}"
+            next_idx += 1
+            out[cid] = {
+                "source": src, "target": tgt, "abbr": str(item.get("abbr", "")),
+                "pos": str(item.get("pos", "noun")), "domain": str(item.get("domain", "")),
+                "note": str(item.get("note", "from case")), "status": status,
+            }
+            by_src[src.lower()] = cid
+    locked_lows = [v.get("source", "").strip().lower() for v in out.values()
+                   if v.get("status") in ("approved", "keep") and len(v.get("source", "").split()) >= 2]
+    for tid in list(out):
+        if out[tid].get("status") == "proposed":
+            low = " " + out[tid].get("source", "").strip().lower() + " "
+            if any(low != f" {lk} " and low in f" {lk} " for lk in locked_lows):
+                del out[tid]
+    return out
+
+
 def load_glossary(path: Path) -> dict[str, Any]:
     if not Path(path).exists():
         return {}
@@ -251,17 +382,24 @@ def active_terms(glossary: dict[str, Any]) -> list[tuple[str, str]]:
 
 def validate_glossary(glossary: dict[str, Any]) -> list[str]:
     errs = []
-    seen_targets: dict[str, str] = {}
+    seen_targets: dict[str, list[tuple[str, str]]] = {}
     for tid, t in glossary.items():
         if t.get("status") == "approved":
             if not t.get("target"):
                 errs.append(f"{tid} approved but target is empty")
-            src = t.get("source", "").lower()
+            src = t.get("source", "").strip().lower()
+            abbr = (t.get("abbr") or "").strip().lower()
             tgt = t.get("target", "").strip()
-            if tgt and tgt in seen_targets and seen_targets[tgt] != src:
-                errs.append(f"{tid} target '{tgt}' already used for '{seen_targets[tgt]}' (one-to-one violated)")
+            if tgt and tgt in seen_targets:
+                conflict = next(
+                    (ps for ps, pa in seen_targets[tgt]
+                     if not (src == ps or (pa and src == pa) or (abbr and abbr == ps))),
+                    None,
+                )
+                if conflict is not None:
+                    errs.append(f"{tid} target '{tgt}' already used for '{conflict}' (one-to-one violated)")
             if tgt:
-                seen_targets[tgt] = src
+                seen_targets.setdefault(tgt, []).append((src, abbr))
             if t.get("abbr") and t["abbr"].lower() == tgt.lower():
                 errs.append(f"{tid} target equals abbreviation")
         if t.get("status") not in ("approved", "keep", "proposed", "rejected"):

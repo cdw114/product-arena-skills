@@ -21,35 +21,67 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .protect import marks_from_json, PLACEHOLDER_RE
+from .protect import marks_from_json, PLACEHOLDER_RE, localize_ref, term_pattern, localize_quantity
+from . import contract
 
-ROLE_ZH = {"title": "标题", "heading": "小标题", "body": "正文", "caption": "图表题注", "equation": "公式",
-           "list": "列表", "footnote": "脚注", "table": "表格", "reference": "参考文献"}
+ROLE_ZH = {"title": "标题", "heading": "小标题", "abstract": "摘要", "body": "正文",
+           "caption": "图表题注", "equation": "公式", "list": "列表",
+           "footnote": "脚注", "table": "表格", "reference": "参考文献"}
 
 
-def backfill(target_raw: str, marks_json: list[dict], glossary: dict[str, Any]) -> tuple[str, list[dict], list[dict]]:
-    """Replace placeholders in the raw translation: TERM → locked target; others → original span."""
+def backfill(target_raw: str, marks_json: list[dict], glossary: dict[str, Any],
+             lang: str = "zh") -> tuple[str, list[dict], list[dict]]:
+    """Replace placeholders in the raw translation: TERM → locked target; REF → localized ref; others → original."""
     marks = marks_from_json(marks_json)
     by_ph = {m.surface: m for m in marks}
     log: list[dict] = []
     issues: list[dict] = []
 
-    def sub(m: re.Match) -> str:
-        mk = by_ph.get(m.group(0))
+    def _render(ph_text: str) -> tuple[Any, str]:
+        mk = by_ph.get(ph_text)
         if mk is None:
-            return m.group(0)
+            return None, ph_text
         if mk.kind == "TERM":
             t = glossary.get(mk.term_id, {})
             tgt = (t.get("target") or "").strip()
             if t.get("status") == "keep" or not tgt:
                 log.append({"ph": mk.surface, "kind": "TERM", "src": mk.original, "tgt": mk.original, "action": "keep"})
-                return mk.original
+                return mk, mk.original
             log.append({"ph": mk.surface, "kind": "TERM", "src": mk.original, "tgt": tgt, "action": "backfill"})
-            return tgt
-        log.append({"ph": mk.surface, "kind": mk.kind, "src": mk.original, "tgt": mk.original, "action": "restore"})
-        return mk.original
+            return mk, tgt
+        if mk.kind == "REF":
+            loc = localize_ref(mk.original, lang)
+            action = "localize" if loc != mk.original else "restore"
+            log.append({"ph": mk.surface, "kind": "REF", "src": mk.original, "tgt": loc, "action": action})
+            return mk, loc
+        localized = localize_quantity(mk.original, lang) if mk.kind == "NUM" else mk.original
+        log.append({"ph": mk.surface, "kind": mk.kind, "src": mk.original, "tgt": localized, "action": "restore"})
+        return mk, localized
 
-    out = PLACEHOLDER_RE.sub(sub, target_raw)
+    parts: list[str] = []
+    pos = 0
+    prev_end: int | None = None
+    prev_mark: Any = None
+    prev_rendered = ""
+    for m in PLACEHOLDER_RE.finditer(target_raw):
+        parts.append(target_raw[pos:m.start()])
+        mk, rendered = _render(m.group(0))
+        if (prev_end is not None and m.start() == prev_end and prev_mark is not None and mk is not None
+                and prev_mark.end < mk.start
+                and prev_rendered and rendered
+                and prev_rendered[-1].isascii() and prev_rendered[-1].isalnum()
+                and rendered[0].isascii() and rendered[0].isalnum()):
+            parts.append(" ")
+        parts.append(rendered)
+        pos = m.end()
+        prev_end, prev_mark, prev_rendered = m.end(), mk, rendered
+    parts.append(target_raw[pos:])
+    out = "".join(parts)
+    # Collapse duplicate parenthetical abbreviation when locked target already includes it, e.g. "单元（GELU）（GELU）"
+    for tgt_val in {m["tgt"] for m in log if m.get("kind") == "TERM" and m.get("action") == "backfill"}:
+        m_abbr = re.search(r"[（(]([A-Za-z0-9\-]{2,16})[）)]\s*$", tgt_val)
+        if m_abbr:
+            out = re.sub(re.escape(tgt_val) + r"\s*[（(]" + re.escape(m_abbr.group(1)) + r"[）)]", tgt_val, out)
     leftover = PLACEHOLDER_RE.findall(out)
     if leftover:
         issues.append({"type": "placeholder_leftover", "severity": "fail", "tokens": sorted(set(leftover))[:5]})
@@ -58,17 +90,32 @@ def backfill(target_raw: str, marks_json: list[dict], glossary: dict[str, Any]) 
 
 def term_consistency(targets: list[str], glossary: dict[str, Any]) -> dict[str, Any]:
     """For each active term: occurrences of locked target vs. leaked source surfaces in the whole output."""
-    from .protect import term_pattern
-
+    approved_targets = sorted(
+        {(v.get("target") or "").strip() for v in glossary.values()
+         if v.get("status") == "approved" and (v.get("target") or "").strip()},
+        key=len, reverse=True,
+    )
     report = {}
     for tid, t in glossary.items():
         if t.get("status") not in ("approved", "keep") or not t.get("source"):
             continue
         src_re = re.compile(r"(?<![A-Za-z])(?:" + term_pattern(t["source"]) + r")(?![A-Za-z])", re.I)
         tgt = (t.get("target") or t["source"]).strip()
-        n_src_leak = sum(len(src_re.findall(x)) for x in targets)
-        n_tgt = sum(x.count(tgt) for x in targets) if t.get("status") == "approved" else n_src_leak
-        consistent = (n_src_leak == 0) if t.get("status") == "approved" else True
+        if t.get("status") == "approved":
+            n_tgt = sum(x.count(tgt) for x in targets)
+            # Exclude source occurrences intentionally embedded inside locked bilingual targets (e.g. "随机失活（dropout）", "累积分布函数（CDF）")
+            mask_targets = [at for at in approved_targets if src_re.search(at)]
+            n_src_leak = 0
+            for x in targets:
+                cleaned = x
+                for at in mask_targets:
+                    cleaned = cleaned.replace(at, "")
+                n_src_leak += len(src_re.findall(cleaned))
+            consistent = (n_src_leak == 0)
+        else:
+            n_src_leak = sum(len(src_re.findall(x)) for x in targets)
+            n_tgt = n_src_leak
+            consistent = True
         report[tid] = {"source": t["source"], "target": tgt, "status": t["status"],
                        "n_target": n_tgt, "n_source_leak": n_src_leak, "consistent": consistent}
     n_terms = len(report)
@@ -77,9 +124,25 @@ def term_consistency(targets: list[str], glossary: dict[str, Any]) -> dict[str, 
             "terms": report}
 
 
+def _render_table_markdown(text: str) -> str:
+    """Render tab-separated table rows as a Markdown pipe table when tabular columns are present."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines or not any("\t" in ln for ln in lines):
+        return text
+    rows = [[cell.strip().replace("|", "\\|") for cell in ln.split("\t")] for ln in lines]
+    ncols = max(len(r) for r in rows)
+    if ncols < 2:
+        return text
+    padded = [r + [""] * (ncols - len(r)) for r in rows]
+    md = ["| " + " | ".join(padded[0]) + " |", "| " + " | ".join(["---"] * ncols) + " |"]
+    for r in padded[1:]:
+        md.append("| " + " | ".join(r) + " |")
+    return "\n".join(md)
+
+
 def assemble(seg: dict[str, Any], translations: dict[str, str], verify_res: dict[str, Any], marks: dict[str, list],
               glossary: dict[str, Any], doc_meta: dict[str, Any], out_dir: Path, case: dict[str, Any],
-              lang: str = "zh", refs_md: str = "") -> dict[str, Any]:
+              lang: str = "zh", refs_md: str = "", publish_dir: Path | None = None) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     verdict_by_id = {r["id"]: r for r in verify_res["segments"]}
     verbatim = [v for v in seg.get("verbatim_blocks", []) if v.get("role") == "author"]
@@ -88,24 +151,46 @@ def assemble(seg: dict[str, Any], translations: dict[str, str], verify_res: dict
     for s in seg["segments"]:
         raw = translations.get(s["id"], "")
         v = verdict_by_id.get(s["id"], {})
-        if not raw.strip():
-            rows.append({"id": s["id"], "page": s["page"], "pages": s.get("pages"), "bbox": s["bbox"], "role": s["role"],
-                         "source": s["text"], "target": "", "verdict": "fail", "issues": [{"type": "missing_translation"}],
-                         "marks": [], "backfill": []})
-            continue
-        final, log, extra_issues = backfill(raw, marks.get(s["id"], []), glossary)
-        issues = list(v.get("issues", [])) + extra_issues
+        if s.get("flags", {}).get("verbatim"):
+            final, log, extra_issues = s["text"], [], []
+        else:
+            final, log, extra_issues = backfill(raw if isinstance(raw, str) else "", marks.get(s["id"], []), glossary, lang=lang)
+        issues = list(v.get("issues", []))
+        existing_types = {i.get("type") for i in issues}
+        for ei in extra_issues:
+            if ei.get("type") not in existing_types:
+                issues.append(ei)
         verdict = v.get("verdict", "fail")
-        if extra_issues and verdict != "fail":
+        if any(i.get("severity") == "fail" for i in issues):
             verdict = "fail"
+        elif any(i.get("severity") == "warn" for i in issues) and verdict == "pass":
+            verdict = "warn"
         rows.append({"id": s["id"], "page": s["page"], "pages": s.get("pages"), "bbox": s["bbox"], "role": s["role"],
+                     "source_blocks": s.get("source_blocks", []), "locators": s.get("locators", []),
+                     "verbatim": bool(s.get("flags", {}).get("verbatim")),
                      "source": s["text"], "target": final, "verdict": verdict, "issues": issues,
                      "marks": [{k: m[k] for k in ("ph", "kind", "src", "tgt", "action")} for m in log],
                      "backfill": [m["tgt"] for m in log if m["kind"] == "TERM"]})
+        if s.get("flags", {}).get("table_rows"):
+            rows[-1]["table_rows"] = s["flags"]["table_rows"]
     # term consistency over final targets
     tcons = term_consistency([r["target"] for r in rows], glossary)
     s = verify_res["summary"]
-    status = "success" if s["verdicts"]["fail"] == 0 and not s["missing"] else ("partial" if s["n_translated"] else "failed")
+    verdicts = {
+        "pass": sum(r["verdict"] == "pass" for r in rows),
+        "warn": sum(r["verdict"] == "warn" for r in rows),
+        "fail": sum(r["verdict"] == "fail" for r in rows),
+    }
+    scope = seg.get("scope", {})
+    selected_pages = {p for row in rows for p in (row.get("pages") or [row["page"]])}
+    empty_pages = [p for p in doc_meta.get("empty_pages", []) if not scope
+                   or (selected_pages and min(selected_pages) <= p <= max(selected_pages))]
+    non_verbatim = [r for r in rows if not r["verbatim"]]
+    non_verbatim_translated = sum(1 for r in non_verbatim if r["target"].strip() and r["id"] not in set(s["missing"]))
+    status = "failed"
+    if rows and (non_verbatim_translated > 0 if non_verbatim else s["n_translated"] > 0):
+        incomplete = any(r["verdict"] == "fail" for r in rows) or bool(scope.get("unresolved") or empty_pages)
+        status = "partial" if incomplete else "success"
     # ---- bilingual.md
     lines = [f"# {doc_meta.get('title') or case.get('title') or 'Bilingual translation'}"]
     if author_lines:
@@ -113,18 +198,26 @@ def assemble(seg: dict[str, Any], translations: dict[str, str], verify_res: dict
         lines.append("> 作者（按原文保留，不翻译）：" + " · ".join(a.strip() for a in author_lines if a.strip()))
     lines += [
              f"- 源文件: `{doc_meta.get('source')}` · 页数 {doc_meta.get('n_pages')} · 解析后端 {doc_meta.get('backend')}",
-             f"- 目标语言: {lang} · 段落 {s['n_segments']} · 已译 {s['n_translated']} · 结论 pass/warn/fail = {s['verdicts']['pass']}/{s['verdicts']['warn']}/{s['verdicts']['fail']}",
+             f"- 目标语言: {lang} · 段落 {s['n_segments']} · 已译 {s['n_translated']} · 结论 pass/warn/fail = {verdicts['pass']}/{verdicts['warn']}/{verdicts['fail']}",
              f"- 占位符完整性: {s['placeholder_integrity']['found']}/{s['placeholder_integrity']['expected']} · 术语一致率: {tcons['consistency_rate']:.0%} ({tcons['n_consistent']}/{tcons['n_terms']}) · 译者标注不确定: {s['unsure_markers']}",
              "", "每段格式：`[段号 | 角色 | 页 | 位置 | 核验]`，原文在前，译文在后。`⟦..⟧` 为保护标记（数字/引用/交叉引用/公式/锁定术语），译文中原样还原。", ""]
     for r in rows:
         pages = ",".join(str(p) for p in (r.get("pages") or [r["page"]]))
-        bbox = ",".join(str(x) for x in r["bbox"]) if r["bbox"] else "-"
+        bbox_parts = []
+        for loc in r["locators"]:
+            bb = [round(float(x), 1) for x in loc["bbox"]] if loc.get("bbox") else "-"
+            bbox_parts.append(f"p.{loc['page']} {bb}")
+        bbox = " / ".join(bbox_parts)
+        if not bbox:
+            bbox = ",".join(str(round(float(x), 1)) for x in r["bbox"]) if r["bbox"] else "-"
         flag = {"pass": "✓", "warn": "⚠", "fail": "✗"}[r["verdict"]]
         lines.append(f"### [{r['id']} | {ROLE_ZH.get(r['role'], r['role'])} | p.{pages} | {bbox} | {flag}]")
         lines.append("")
-        lines.append(r["source"])
+        src_render = _render_table_markdown(r["source"]) if r["role"] == "table" else r["source"]
+        tgt_render = (_render_table_markdown(r["target"]) if r["role"] == "table" else r["target"]) if r["target"] else "（未翻译）"
+        lines.append(src_render)
         lines.append("")
-        lines.append(r["target"] or "（未翻译）")
+        lines.append(tgt_render)
         if r["issues"]:
             iss = "; ".join(f"{i['type']}" + (f"({','.join(map(str, i.get('values', [])))})" if i.get("values") else "") for i in r["issues"])
             lines.append("")
@@ -134,6 +227,36 @@ def assemble(seg: dict[str, Any], translations: dict[str, str], verify_res: dict
     (out_dir / "bilingual.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
     gl_out = {"terms": glossary, "consistency": tcons["terms"], "consistency_rate": tcons["consistency_rate"]}
     (out_dir / "glossary_used.json").write_text(json.dumps(gl_out, ensure_ascii=False, indent=1), encoding="utf-8")
+    if refs_md:
+        (out_dir / "references.md").write_text(refs_md, encoding="utf-8")
+    # ---- change records (deduplicate auto source_corrections and exact repeats)
+    extra_changes_path = out_dir / "change_records.json"
+    extra_changes: list[dict] = []
+    if extra_changes_path.is_file():
+        loaded = json.loads(extra_changes_path.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, list):
+            extra_changes = loaded
+    merged_changes = [*case.get("change_records", []), *seg.get("change_records", [])]
+    auto_src_corr_segs = {
+        sid
+        for rec in seg.get("change_records", [])
+        if str(rec.get("step", "")).replace("-", "_") == "source_correction"
+        for sid in rec.get("segments", [])
+    }
+    seen_exact = {
+        (str(r.get("step", "")).replace("-", "_"), tuple(r.get("segments", [])), r.get("before", ""), r.get("after", ""))
+        for r in merged_changes
+    }
+    for rec in extra_changes:
+        step_norm = str(rec.get("step", "")).replace("-", "_")
+        segs_tuple = tuple(rec.get("segments", []))
+        if step_norm == "source_correction" and segs_tuple and set(segs_tuple) <= auto_src_corr_segs:
+            continue
+        key = (step_norm, segs_tuple, rec.get("before", ""), rec.get("after", ""))
+        if key in seen_exact:
+            continue
+        seen_exact.add(key)
+        merged_changes.append(rec)
     # ---- result.json (contract)
     result = {
         "case_id": case.get("case_id"),
@@ -143,21 +266,28 @@ def assemble(seg: dict[str, Any], translations: dict[str, str], verify_res: dict
         "summary": {
             "segments_total": s["n_segments"], "segments_translated": s["n_translated"],
             "coverage": round(s["n_translated"] / s["n_segments"], 4) if s["n_segments"] else 0,
-            "verdicts": s["verdicts"], "placeholder_integrity": s["placeholder_integrity"],
+            "verdicts": verdicts, "placeholder_integrity": s["placeholder_integrity"],
             "term_consistency_rate": tcons["consistency_rate"], "term_count": tcons["n_terms"],
             "unsure_markers": s["unsure_markers"], "issue_counts": s["issue_counts"],
             "duplicate_groups": s["duplicate_groups"],
+            "semantic_review": s.get("semantic_review", {}),
+            "verbatim_segments": sum(r["verbatim"] for r in rows),
         },
         "result": {"bilingual": "bilingual.md", "bilingual_json": "bilingual.json", "glossary": "glossary_used.json",
+                   "review_report": "review.md" if (out_dir / "review.md").is_file() else None,
                    "references": "references.md" if refs_md else None},
         "evidence": {
             "source_file": doc_meta.get("source"), "n_pages": doc_meta.get("n_pages"), "parser": doc_meta.get("backend"),
             "title_source": doc_meta.get("title"),
             "authors_verbatim": [{"page": v["page"], "block": v["block"], "text": v["text"]} for v in verbatim],
-            "segment_locator": "bilingual.json[].{page,pages,bbox,source_blocks}",
+            "segment_locator": "bilingual.json[].locators",
+            "scope": scope,
             "per_segment_verdicts": "verify.json", "per_segment_marks": "bilingual.json[].marks",
         },
         "uncertainty": {
+            "untranslated_pages": empty_pages,
+            "unresolved_scope": scope.get("unresolved", []),
+            "pending_semantic_review": [r["id"] for r in verify_res.get("review_queue", [])],
             "missing_segments": s["missing"], "translator_unsure_markers": s["unsure_markers"],
             "warn_segments": [r["id"] for r in rows if r["verdict"] == "warn"],
             "fail_segments": [r["id"] for r in rows if r["verdict"] == "fail"],
@@ -165,12 +295,24 @@ def assemble(seg: dict[str, Any], translations: dict[str, str], verify_res: dict
             "excluded_blocks_not_translated": [{"page": e["page"], "block": e["block"], "role": e["role"]} for e in seg.get("excluded_blocks", [])][:200],
             "parser_warnings": doc_meta.get("warnings", []),
         },
-        "change_records": case.get("change_records", []),
+        "change_records": merged_changes,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    contract_errs = contract.project_and_validate(case, result, out_dir)
+    if contract_errs:
+        result["uncertainty"]["contract_errors"] = contract_errs
+        result["summary"]["contract_errors"] = contract_errs
     (out_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    if refs_md:
-        (out_dir / "references.md").write_text(refs_md, encoding="utf-8")
+    if publish_dir is not None:
+        import shutil
+        publish_dir = Path(publish_dir)
+        publish_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("bilingual.md", "bilingual.json", "glossary_used.json", "verify.json",
+                      "review.md", "plan.json", "result.json", "translations.json",
+                      "references.md", "glossary_reviewed.json"):
+            src_f = out_dir / fname
+            if src_f.is_file():
+                shutil.copy2(src_f, publish_dir / fname)
     return result
 
 

@@ -20,7 +20,8 @@
 | reference | 不翻译，原样进 `references.md` |
 | pageheader / pagefooter / boilerplate | 丢弃（记录在 `excluded_blocks`） |
 
-- **跨页/跨栏续段**：上一个正文段结尾无终止标点，且下一块以小写或 `(` 开头 → 合并为同一段，`pages` 记录跨的页，`flags.continued=true`。
+- **跨页/跨栏续段**：上一个正文段结尾无终止标点，且下一块以小写或 `(` 开头（即使跨页顶部有浮动图表题注或脚注）→ 合并为同一段（自动处理行末连字符断词），`pages` 记录跨的页，`flags.continued=true`。
+- **局部范围选择**：`scope.py` 支持数字章节（`3`、`3.2`）、附录章节（`A`、`Appendix A`）、`Abstract`、编号表格（`2`、`Table 2`）、页码区间（`2-4`、`1,3..5`）与段号范围（`S003..S005`）。
 - **长段切分**：> `max_chars`（默认 1400）在句边界切成 `S012a / S012b`，单句超 2× 在分号边界硬切；`parent` 指回原段。
 - **列表合并**：同页相邻 list 块合并为一段，行间用换行分隔。
 - 每段携带：`page, pages, bbox, source_blocks[]`（原 PDF 块 ID，如 `P03B07`）。

@@ -13,16 +13,17 @@ Python ≥ 3.9，无其他依赖。脚本在 `papertrans/`，入口 `python3 -m 
 ## 三条命令
 
 ```bash
-# 1. 解析 + 分段 + 术语候选 + 翻译批次（< 3 s）
+# 1. 解析 + 分段 + 术语候选 + 翻译批次（< 3 s；传 --case 时可省略 PDF 路径）
 python3 -m papertrans.cli prepare paper.pdf --out out --lang zh --case case.json
 #    → out/plan.json  out/glossary_candidates.json  out/batches/B01..Bnn.json
 
 # 2.（模型）审核术语 → out/glossary_reviewed.json，重新 prepare 带上 --reviewed
-#    （模型）逐批翻译 out/batches/Bnn.json 的 masked 文本，写 out/translations.json
+#    （模型）逐批翻译 out/batches/Bnn.json 的 masked 文本，用 merge-translations 合并
+python3 -m papertrans.cli merge-translations out batch_resp.json
 
-# 3. 核验 + 装配
+# 3. 核验 + 装配（可选 --publish /app/output 发布交付物并自动校验 output_contract）
 python3 -m papertrans.cli verify  out
-python3 -m papertrans.cli assemble out --case case.json
+python3 -m papertrans.cli assemble out --case case.json --publish /app/output
 #    → out/bilingual.md  out/bilingual.json  out/glossary_used.json  out/verify.json  out/result.json
 ```
 
@@ -31,8 +32,8 @@ python3 -m papertrans.cli assemble out --case case.json
 ## 输入
 
 - 论文 PDF（有文字层最佳；扫描页需外部 OCR，见 `references/segment-rules.md`）。
-- `--lang`：`zh`（默认）/ `en` / `ja` …
-- 可选 `case.json`：只用于把 `case_id`、`task` 写进 result.json。
+- `--lang`：`zh`（默认）/ `en` / `ja` …（也可由 `case.json` 推断）。
+- 可选 `case.json`：提供 `case_id`、`task`、`translation_scope`、`glossary` 与 `output_contract`。局部翻译也可用 `--section 3 --table 2 --pages 2-4` 或 `--segments S003..S005`。
 
 ## 输出
 
@@ -41,8 +42,9 @@ python3 -m papertrans.cli assemble out --case case.json
 | `bilingual.md` | 标题 + 作者（原文）+ 统计行 + 每段 `[段号 \| 角色 \| 页 \| bbox \| ✓⚠✗]` + 原文 + 译文 + 核验备注 |
 | `bilingual.json` | 同上的结构化形式，含 `marks[]`（每个占位符 原文→译文）与 `issues[]` |
 | `glossary_used.json` | 术语表 + 每术语出现次数/泄漏次数/一致性 |
-| `verify.json` | 每段核验结论与问题清单 |
-| `references.md` | 参考文献（原文，不翻译） |
+| `verify.json` | 每段核验结论与待语义复核队列 |
+| `review.md` | 按严重程度列出原文与译文、页码、问题和修改建议 |
+| `references.md` | 参考文献（原文，不翻译；局部范围不含参考文献时不生成，对应 `result.json.result.references` 为 `null`） |
 | `result.json` | `case_id, status, summary, evidence, uncertainty, change_records` |
 | `plan.json` | 段数/批数/占位符数/术语数/请求预算估计/解析警告 |
 | `segments.json` `doc.json` `batches/` | 中间产物（定位与复现用） |
@@ -58,10 +60,10 @@ python3 -m papertrans.cli assemble out --case case.json
 ## 自检
 
 ```bash
-bash tests/run_tests.sh            # 需要测试 PDF（见脚本内说明），含 4 种故障注入
+bash tests/run_tests.sh /path/to/paper.pdf
 ```
 
-模拟翻译器 `tests/sim_translate.py` 不需要模型，用于验证核验器能抓住：丢占位符、漏段、复制段、术语泄漏。
+脚本先运行回归测试，再用模拟译文检查 PDF 解析、装配和报告输出。`tests/sim_translate.py` 也可单独用来注入占位符缺失、漏段、重复译文或术语泄漏，后者需要先启用术语锁定。
 
 ## 限制
 
