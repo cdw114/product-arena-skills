@@ -22,7 +22,10 @@
     "anchor_status": "sentence-end",
     "claim": "深度学习方法在诸多领域取得了突破[3]。",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R003"
+    ]
   },
   {
     "cid": "C002",
@@ -47,7 +50,10 @@
     "anchor_status": "mid-sentence",
     "claim": "Transformer 架构摒弃了循环结构[1]，并已成为主流骨架。",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R001"
+    ]
   },
   {
     "cid": "C003",
@@ -74,7 +80,11 @@
     "anchor_status": "sentence-end",
     "claim": "许多后续工作对其进行了扩展[2,4]。",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R002",
+      "R004"
+    ]
   },
   {
     "cid": "C004",
@@ -93,13 +103,16 @@
     "pre": "",
     "post": "",
     "resolved": [
-      "R001"
+      "R007"
     ],
     "unresolved": [],
     "anchor_status": "mid-sentence",
     "claim": "近年来，大规模预训练模型[5] 引起了广泛关注。",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R007"
+    ]
   },
   {
     "cid": "C005",
@@ -124,7 +137,10 @@
     "anchor_status": "mid-sentence",
     "claim": "图注中的引用如图 1 所示（数据来源[2]）。",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R002"
+    ]
   },
   {
     "cid": "C006",
@@ -146,10 +162,13 @@
       "R001"
     ],
     "unresolved": [],
-    "anchor_status": "mid-sentence",
+    "anchor_status": "caption",
     "claim": "图 1 示意图（引自[1]）",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R001"
+    ]
   },
   {
     "cid": "C007",
@@ -174,7 +193,10 @@
     "anchor_status": "sentence-end",
     "claim": "我们采用注意力机制[1]。",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R001"
+    ]
   },
   {
     "cid": "C008",
@@ -199,7 +221,10 @@
     "anchor_status": "sentence-end",
     "claim": "中文文献亦有相关报道[6]。",
     "match_basis": "",
-    "needs_review": []
+    "needs_review": [],
+    "original_ref_ids": [
+      "R005"
+    ]
   },
   {
     "cid": "C009",
@@ -218,14 +243,15 @@
     "pre": "",
     "post": "",
     "resolved": [
-      "U007"
+      "U008"
     ],
     "unresolved": [],
     "anchor_status": "mid-sentence",
     "claim": "此外，一些研究[7] 探讨了效率问题。",
     "match_basis": "",
-    "needs_review": [
-      "list item [7] has no library match"
+    "needs_review": [],
+    "original_ref_ids": [
+      "U008"
     ]
   }
 ]

@@ -1,27 +1,33 @@
 [
   {
     "ref_id": "R001",
-    "type": "journal-article",
+    "type": "conference-paper",
     "title": "Attention is All you Need",
     "authors": [
       "Vaswani, Ashish",
-      "Shazeer, Noam"
+      "Shazeer, Noam",
+      "Parmar, Niki",
+      "Uszkoreit, Jakob",
+      "Jones, Llion",
+      "Gomez, Aidan N.",
+      "Kaiser, Lukasz",
+      "Polosukhin, Illia"
     ],
     "year": "2017",
     "journal": "Advances in Neural Information Processing Systems",
-    "volume": "",
+    "volume": "30",
     "issue": "",
     "pages": "",
     "publisher": "",
     "address": "",
-    "doi": "10.48550/arXiv.1706.03762",
-    "url": "",
+    "doi": "",
+    "url": "https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
     "isbn": "",
     "issn": "",
     "language": "en",
     "arxiv_id": "",
     "note": "",
-    "abstract": "",
+    "abstract": "We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.",
     "keywords": [],
     "source_file": "library.bib",
     "source_key": "vaswani2017",
@@ -97,10 +103,10 @@
   },
   {
     "ref_id": "R004",
-    "type": "other",
+    "type": "preprint",
     "title": "Language Models are Few-Shot Learners",
     "authors": [
-      "Brown, Tom B",
+      "Brown, Tom B.",
       "others"
     ],
     "year": "2020",
@@ -115,12 +121,12 @@
     "isbn": "",
     "issn": "",
     "language": "en",
-    "arxiv_id": "",
+    "arxiv_id": "2005.14165",
     "note": "",
     "abstract": "",
     "keywords": [],
     "source_file": "library.bib",
-    "source_key": "brown2020arxiv",
+    "source_key": "brown2020",
     "extra": {},
     "merged_from": [
       "R006"
@@ -129,17 +135,19 @@
       {
         "merged": "R006",
         "signals": {
+          "arxiv_exact": 1,
           "title_exact": 1,
           "authors_overlap": 1.0,
           "authors_same_first": 1,
           "year_same": 1
         },
-        "score": 5.5,
+        "score": 10.0,
         "title": "Language Models are Few-Shot Learners",
         "year": "2020",
         "doi": "",
-        "type": "other",
-        "source_key": "brown2020arxiv"
+        "type": "preprint",
+        "source_key": "brown2020arxiv",
+        "source_file": "library.bib"
       }
     ],
     "verification": {}
@@ -176,12 +184,51 @@
     "verification": {}
   },
   {
-    "ref_id": "U007",
-    "type": "other",
-    "title": "Unknown Author. Nonexistent Paper on Efficiency[J]. Journal of Nothing, 2099.",
-    "authors": [],
-    "year": "2099",
+    "ref_id": "R007",
+    "type": "preprint",
+    "title": "Attention Is All You Need",
+    "authors": [
+      "Vaswani, Ashish",
+      "Shazeer, Noam",
+      "Parmar, Niki",
+      "Uszkoreit, Jakob",
+      "Jones, Llion",
+      "Gomez, Aidan N.",
+      "Kaiser, Lukasz",
+      "Polosukhin, Illia"
+    ],
+    "year": "2017",
     "journal": "",
+    "volume": "",
+    "issue": "",
+    "pages": "",
+    "publisher": "",
+    "address": "",
+    "doi": "",
+    "url": "https://arxiv.org/abs/1706.03762",
+    "isbn": "",
+    "issn": "",
+    "language": "en",
+    "arxiv_id": "1706.03762",
+    "note": "",
+    "abstract": "",
+    "keywords": [],
+    "source_file": "library.bib",
+    "source_key": "vaswani2017arxiv",
+    "extra": {},
+    "merged_from": [],
+    "merge_basis": [],
+    "verification": {}
+  },
+  {
+    "ref_id": "U008",
+    "type": "journal-article",
+    "title": "Nonexistent Paper on Efficiency",
+    "authors": [
+      "Unknown Author"
+    ],
+    "year": "2099",
+    "journal": "Journal of Nothing",
     "volume": "",
     "issue": "",
     "pages": "",
@@ -191,7 +238,7 @@
     "url": "",
     "isbn": "",
     "issn": "",
-    "language": "",
+    "language": "en",
     "arxiv_id": "",
     "note": "",
     "abstract": "",
@@ -199,6 +246,7 @@
     "source_file": "manuscript.md#reflist",
     "source_key": "n7",
     "extra": {
+      "raw_ref_text": "Unknown Author. Nonexistent Paper on Efficiency[J]. Journal of Nothing, 2099.",
       "reflist_n": "7"
     },
     "merged_from": [],

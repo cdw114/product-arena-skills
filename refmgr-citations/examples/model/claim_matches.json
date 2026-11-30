@@ -1,62 +1,44 @@
 [
   {
-    "cid": "C001",
-    "ref_id": "R003",
-    "verdict": "supports",
-    "basis": "LeCun 2015 Nature 综述系统梳理深度学习在各领域的突破，与句中综述性论断一致"
+    "cid": "C001", "ref_id": "R003", "claim_focus": "深度学习方法在诸多领域取得了突破",
+    "verdict": "insufficient", "basis": "文献库中缺少能核对这一论断的摘要或正文。"
   },
   {
-    "cid": "C002",
-    "ref_id": "R001",
-    "verdict": "supports",
-    "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致"
+    "cid": "C002", "ref_id": "R001", "claim_focus": "Transformer 架构摒弃了循环结构",
+    "verdict": "supports", "basis": "会议版摘要明确说明该架构舍弃了循环和卷积。此判定只覆盖标记之前的论断。",
+    "evidence": {
+      "kind": "abstract",
+      "source": "https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
+      "locator": "Abstract",
+      "excerpt": "dispensing with recurrence and convolutions entirely"
+    }
   },
   {
-    "cid": "C003",
-    "ref_id": "R002",
-    "verdict": "supports",
-    "basis": "BERT 是对 Transformer 的预训练扩展，属'后续工作扩展'之一"
+    "cid": "C003", "ref_id": "R002", "claim_focus": "许多后续工作对其进行了扩展",
+    "verdict": "insufficient", "basis": "需要核对 BERT 对应的具体扩展，以及这组引用共同覆盖的论断范围。"
   },
   {
-    "cid": "C003",
-    "ref_id": "R004",
-    "verdict": "supports",
-    "basis": "GPT-3 是大规模预训练语言模型，与'大规模预训练模型'论断一致"
+    "cid": "C003", "ref_id": "R004", "claim_focus": "许多后续工作对其进行了扩展",
+    "verdict": "insufficient", "basis": "题名没有说明该工作对 Transformer 的具体扩展。"
   },
   {
-    "cid": "C004",
-    "ref_id": "R001",
-    "verdict": "supports",
-    "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致"
+    "cid": "C004", "ref_id": "R007", "claim_focus": "大规模预训练模型[5] 引起了广泛关注",
+    "verdict": "insufficient", "basis": "需要能说明关注度的证据，例如覆盖多项工作的综述。"
   },
   {
-    "cid": "C005",
-    "ref_id": "R002",
-    "verdict": "supports",
-    "basis": "BERT 是对 Transformer 的预训练扩展，属'后续工作扩展'之一"
+    "cid": "C005", "ref_id": "R002", "claim_focus": "图注中的引用如图 1 所示（数据来源[2]）",
+    "verdict": "insufficient", "basis": "稿件材料缺少图 1 及数据出处，无法比对。"
   },
   {
-    "cid": "C006",
-    "ref_id": "R001",
-    "verdict": "supports",
-    "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致"
+    "cid": "C006", "ref_id": "R001", "claim_focus": "图 1 示意图（引自[1]）",
+    "verdict": "insufficient", "basis": "需要稿件中的图及会议论文中的对应图号或出处。"
   },
   {
-    "cid": "C007",
-    "ref_id": "R001",
-    "verdict": "supports",
-    "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致"
+    "cid": "C007", "ref_id": "R001", "claim_focus": "我们采用注意力机制",
+    "verdict": "insufficient", "basis": "摘要能说明文献采用的架构，核对稿件采用的具体方法及来源仍需方法说明。"
   },
   {
-    "cid": "C008",
-    "ref_id": "R005",
-    "verdict": "supports",
-    "basis": "该文研究基于注意力机制的中文文本分类，与'中文文献亦有相关报道'一致"
-  },
-  {
-    "cid": "C009",
-    "ref_id": "U007",
-    "verdict": "not_in_library",
-    "basis": "引用指向库中不存在的条目，无法核验"
+    "cid": "C008", "ref_id": "R005", "claim_focus": "中文文献亦有相关报道",
+    "verdict": "insufficient", "basis": "需要摘要或正文来确定所称的相关报道具体指什么。"
   }
 ]

@@ -15,7 +15,7 @@
 [1] Vaswani A, Shazeer N. Attention is All you Need[C]. NeurIPS, 2017.
 [2] Devlin J, Chang M W. BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding[J]. NAACL, 2019: 4171-4186.
 [3] LeCun Y, Bengio Y, Hinton G. Deep learning[J]. Nature, 2015, 521(7553): 436-444.
-[4] Brown T B, et al. Language Models are Few-Shot Learners[J]. NeurIPS, 2020.
+[4] Brown T B, et al. Language Models are Few-Shot Learners. arXiv:2005.14165, 2020.
 [5] Vaswani A, Shazeer N. Attention Is All You Need[J]. arXiv preprint arXiv:1706.03762, 2017.
 [6] 张英, 李明. 基于注意力机制的中文文本分类研究[J]. 计算机学报, 2020, 43(5): 888-899.
 [7] Unknown Author. Nonexistent Paper on Efficiency[J]. Journal of Nothing, 2099.

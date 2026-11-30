@@ -1,17 +1,28 @@
 {
   "case_id": "synthetic-01",
-  "generated_at": "2026-11-26T00:02:50+08:00",
+  "generated_at": "2026-11-29T21:19:15+08:00",
   "status": "partial",
   "inputs": {
-    "manuscript": "D:\\DSH default\\writing04-skill\\submission\\examples\\input\\manuscript.md",
+    "manuscript": "examples/input/manuscript.md",
     "libraries": [
       {
-        "path": "D:\\DSH default\\writing04-skill\\submission\\examples\\input\\library.bib",
+        "path": "examples/input/library.bib",
         "format": "bibtex",
-        "n": 6
+        "n": 7
       }
     ],
-    "task_excerpt": "任务：请对稿件进行参考文献整理：对文献库去重并说明合并依据；按首次出现顺序重排正文编号并同步文末列表；\n转换为 GB/T 7714—2015 格式；核验条目元数据；逐句检查正文论断与所引文献是否对应，并标记证据不足的句子。\n"
+    "task_excerpt": "renumber+dedup+convert:gbt7714+verify+consistency"
+  },
+  "sources": {
+    "manuscript": "examples/input/manuscript.md",
+    "libraries": [
+      {
+        "path": "examples/input/library.bib",
+        "format": "bibtex",
+        "n": 7
+      }
+    ],
+    "supporting_materials": []
   },
   "actions": [
     "renumber",
@@ -27,29 +38,28 @@
   "stats": {
     "citations": 9,
     "library_in": 7,
-    "library_out": 6,
     "merged": 1,
     "review_pairs": 0,
-    "edits": 9,
+    "library_out": 7,
     "uncited": 0,
     "unresolved": 0,
     "consistency_issues": 0,
+    "edits": 6,
     "verify_errors": 1,
     "claim_pairs": 10,
     "claim_pending": 0
   },
   "log": [
-    "[2026-11-26T00:02:50+08:00] case.json: D:\\DSH default\\writing04-skill\\submission\\examples\\input\\case.json",
-    "[2026-11-26T00:02:50+08:00] task: D:\\DSH default\\writing04-skill\\submission\\examples\\input\\task.md",
-    "[2026-11-26T00:02:50+08:00] manuscript: 818 chars, sections=3, citations=9, style=numeric-bracket",
-    "[2026-11-26T00:02:50+08:00] library D:\\DSH default\\writing04-skill\\submission\\examples\\input\\library.bib: 6 entries (bibtex)",
-    "[2026-11-26T00:02:50+08:00] reflist item [7] has no library match → U007 (flagged)",
-    "[2026-11-26T00:02:50+08:00] resolved 10 refs, unresolved 0",
-    "[2026-11-26T00:02:50+08:00] actions=['renumber', 'dedup', 'convert:gbt7714', 'verify', 'consistency'] style=numeric/gbt",
-    "[2026-11-26T00:02:50+08:00] dedup: {'input': 7, 'output': 6, 'merged': 1}",
-    "[2026-11-26T00:02:50+08:00] renumber: 9 marker edits, uncited=0, unresolved=0, issues=0",
-    "[2026-11-26T00:02:50+08:00] convert → gbt7714",
-    "[2026-11-26T00:02:50+08:00] verify: {'n': 6, 'errors': 1, 'warnings': 3, 'verified': 0, 'mismatch': 0, 'unverified': 5}"
+    "[2026-11-29T21:19:15+08:00] case.json: examples/input\\case.json",
+    "[2026-11-29T21:19:15+08:00] task: examples/input\\task.md",
+    "[2026-11-29T21:19:15+08:00] manuscript: 824 chars, sections=3, citations=9, style=numeric-bracket",
+    "[2026-11-29T21:19:15+08:00] library examples/input\\library.bib: 7 entries (bibtex)",
+    "[2026-11-29T21:19:15+08:00] actions=['renumber', 'dedup', 'convert:gbt7714', 'verify', 'consistency'] style=numeric/gbt exports=['gbt7714']",
+    "[2026-11-29T21:19:15+08:00] dedup: {'input': 7, 'output': 6, 'merged': 1}; version links: 1",
+    "[2026-11-29T21:19:15+08:00] reflist item [7] has no library match → U008 (flagged)",
+    "[2026-11-29T21:19:15+08:00] resolved 10 refs, unresolved 0",
+    "[2026-11-29T21:19:15+08:00] verify: {'n': 7, 'errors': 1, 'warnings': 4, 'verified': 0, 'mismatch': 0, 'unverified': 6}",
+    "[2026-11-29T21:19:15+08:00] DONE status=partial → examples/output"
   ],
   "dedup": {
     "stats": {
@@ -67,22 +77,58 @@
           {
             "merged": "R006",
             "signals": {
+              "arxiv_exact": 1,
               "title_exact": 1,
               "authors_overlap": 1.0,
               "authors_same_first": 1,
               "year_same": 1
             },
-            "score": 5.5,
+            "score": 10.0,
             "title": "Language Models are Few-Shot Learners",
             "year": "2020",
             "doi": "",
-            "type": "other",
-            "source_key": "brown2020arxiv"
+            "type": "preprint",
+            "source_key": "brown2020arxiv",
+            "source_file": "library.bib"
           }
         ]
       }
     ],
-    "needs_review": []
+    "needs_review": [],
+    "version_links": [
+      {
+        "preprint_ref_id": "R007",
+        "published_ref_id": "R001",
+        "signals": {
+          "title_exact": 1,
+          "authors_overlap": 1.0,
+          "authors_same_first": 1,
+          "year_same": 1
+        },
+        "score": 5.5
+      }
+    ]
+  },
+  "consistency": {
+    "issues": [],
+    "anchor_positions": {
+      "sentence-end": 4,
+      "mid-sentence": 4,
+      "paragraph-end": 0,
+      "after-punctuation": 0,
+      "caption": 1,
+      "unknown": 0
+    },
+    "crossrefs_in_captions": [
+      {
+        "text": "数据来源[3]",
+        "numbers": [
+          "3"
+        ]
+      }
+    ],
+    "multi_citation_count": 1,
+    "n_citations": 9
   },
   "renumber": {
     "order": [
@@ -90,40 +136,20 @@
       "R001",
       "R002",
       "R004",
+      "R007",
       "R005",
-      "U007"
+      "U008"
     ],
     "numbering": {
       "R003": 1,
       "R001": 2,
       "R002": 3,
       "R004": 4,
-      "R005": 5,
-      "U007": 6
+      "R007": 5,
+      "R005": 6,
+      "U008": 7
     },
     "edits": [
-      {
-        "cid": "C009",
-        "before": "[7]",
-        "after": "[6]",
-        "ref_ids": [
-          "U007"
-        ],
-        "numbers": [
-          6
-        ]
-      },
-      {
-        "cid": "C008",
-        "before": "[6]",
-        "after": "[5]",
-        "ref_ids": [
-          "R005"
-        ],
-        "numbers": [
-          5
-        ]
-      },
       {
         "cid": "C007",
         "before": "[1]",
@@ -155,17 +181,6 @@
         ],
         "numbers": [
           3
-        ]
-      },
-      {
-        "cid": "C004",
-        "before": "[5]",
-        "after": "[2]",
-        "ref_ids": [
-          "R001"
-        ],
-        "numbers": [
-          2
         ]
       },
       {
@@ -207,74 +222,313 @@
     "uncited": [],
     "unresolved": []
   },
-  "consistency": {
-    "issues": [],
-    "anchor_positions": {
-      "sentence-end": 4,
-      "mid-sentence": 5,
-      "paragraph-end": 0,
-      "caption": 0,
-      "unknown": 0
-    },
-    "crossrefs_in_captions": [
-      {
-        "text": "数据来源[2]",
-        "numbers": [
-          "2"
-        ]
-      }
-    ],
-    "multi_citation_count": 1,
-    "n_citations": 9
-  },
   "conversion": {
     "style": "gbt7714",
     "items": [
       {
         "n": 1,
-        "ref_id": "R005",
-        "text": "[1] 张英, 李明 基于注意力机制的中文文本分类研究[J]. 计算机学报, 2020, 43(5): 888-899."
+        "ref_id": "R003",
+        "text": "[1] LECUN Y, BENGIO Y, HINTON G. Deep learning[J]. Nature, 2015, 521(7553): 436-444. DOI: 10.1038/nature14539.",
+        "entry": {
+          "ref_id": "R003",
+          "type": "journal-article",
+          "title": "Deep learning",
+          "authors": [
+            "LeCun, Yann",
+            "Bengio, Yoshua",
+            "Hinton, Geoffrey"
+          ],
+          "year": "2015",
+          "journal": "Nature",
+          "volume": "521",
+          "issue": "7553",
+          "pages": "436-444",
+          "publisher": "",
+          "address": "",
+          "doi": "10.1038/nature14539",
+          "url": "",
+          "isbn": "",
+          "issn": "",
+          "language": "en",
+          "arxiv_id": "",
+          "note": "",
+          "abstract": "",
+          "keywords": [],
+          "source_file": "library.bib",
+          "source_key": "lecun2015",
+          "extra": {},
+          "merged_from": [],
+          "merge_basis": [],
+          "verification": {}
+        }
       },
       {
         "n": 2,
         "ref_id": "R001",
-        "text": "[2] VASWANI A, SHAZEER N Attention is All you Need[J]. Advances in Neural Information Processing Systems, 2017. DOI: 10.48550/arXiv.1706.03762."
+        "text": "[2] VASWANI A, SHAZEER N, PARMAR N, et al. Attention is All you Need[C/OL]//Advances in Neural Information Processing Systems. 2017. https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html.",
+        "entry": {
+          "ref_id": "R001",
+          "type": "conference-paper",
+          "title": "Attention is All you Need",
+          "authors": [
+            "Vaswani, Ashish",
+            "Shazeer, Noam",
+            "Parmar, Niki",
+            "Uszkoreit, Jakob",
+            "Jones, Llion",
+            "Gomez, Aidan N.",
+            "Kaiser, Lukasz",
+            "Polosukhin, Illia"
+          ],
+          "year": "2017",
+          "journal": "Advances in Neural Information Processing Systems",
+          "volume": "30",
+          "issue": "",
+          "pages": "",
+          "publisher": "",
+          "address": "",
+          "doi": "",
+          "url": "https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
+          "isbn": "",
+          "issn": "",
+          "language": "en",
+          "arxiv_id": "",
+          "note": "",
+          "abstract": "We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.",
+          "keywords": [],
+          "source_file": "library.bib",
+          "source_key": "vaswani2017",
+          "extra": {},
+          "merged_from": [],
+          "merge_basis": [],
+          "verification": {}
+        }
       },
       {
         "n": 3,
         "ref_id": "R002",
-        "text": "[3] DEVLIN J, CHANG MW, LEE K, et al BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding[C]// NAACL-HLT. 2019. 4171-4186. DOI: 10.18653/v1/N19-1423."
+        "text": "[3] DEVLIN J, CHANG M W, LEE K, et al. BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding[C]//NAACL-HLT. 2019: 4171-4186. DOI: 10.18653/v1/N19-1423.",
+        "entry": {
+          "ref_id": "R002",
+          "type": "conference-paper",
+          "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+          "authors": [
+            "Devlin, Jacob",
+            "Chang, Ming-Wei",
+            "Lee, Kenton",
+            "Toutanova, Kristina"
+          ],
+          "year": "2019",
+          "journal": "NAACL-HLT",
+          "volume": "",
+          "issue": "",
+          "pages": "4171-4186",
+          "publisher": "",
+          "address": "",
+          "doi": "10.18653/v1/N19-1423",
+          "url": "",
+          "isbn": "",
+          "issn": "",
+          "language": "en",
+          "arxiv_id": "",
+          "note": "",
+          "abstract": "",
+          "keywords": [],
+          "source_file": "library.bib",
+          "source_key": "devlin2019",
+          "extra": {},
+          "merged_from": [],
+          "merge_basis": [],
+          "verification": {}
+        }
       },
       {
         "n": 4,
-        "ref_id": "R003",
-        "text": "[4] LECUN Y, BENGIO Y, HINTON G Deep learning[J]. Nature, 2015, 521(7553): 436-444. DOI: 10.1038/nature14539."
+        "ref_id": "R004",
+        "text": "[4] BROWN T B, et al. Language Models are Few-Shot Learners[Z]. arXiv:2005.14165, 2020.",
+        "entry": {
+          "ref_id": "R004",
+          "type": "preprint",
+          "title": "Language Models are Few-Shot Learners",
+          "authors": [
+            "Brown, Tom B.",
+            "others"
+          ],
+          "year": "2020",
+          "journal": "",
+          "volume": "",
+          "issue": "",
+          "pages": "",
+          "publisher": "",
+          "address": "",
+          "doi": "",
+          "url": "",
+          "isbn": "",
+          "issn": "",
+          "language": "en",
+          "arxiv_id": "2005.14165",
+          "note": "",
+          "abstract": "",
+          "keywords": [],
+          "source_file": "library.bib",
+          "source_key": "brown2020",
+          "extra": {},
+          "merged_from": [
+            "R006"
+          ],
+          "merge_basis": [
+            {
+              "merged": "R006",
+              "signals": {
+                "arxiv_exact": 1,
+                "title_exact": 1,
+                "authors_overlap": 1.0,
+                "authors_same_first": 1,
+                "year_same": 1
+              },
+              "score": 10.0,
+              "title": "Language Models are Few-Shot Learners",
+              "year": "2020",
+              "doi": "",
+              "type": "preprint",
+              "source_key": "brown2020arxiv",
+              "source_file": "library.bib"
+            }
+          ],
+          "verification": {}
+        }
       },
       {
         "n": 5,
-        "ref_id": "R004",
-        "text": "[5] BROWN TB Language Models are Few-Shot Learners[Z]. 2020."
+        "ref_id": "R007",
+        "text": "[5] VASWANI A, SHAZEER N, PARMAR N, et al. Attention Is All You Need[Z/OL]. arXiv:1706.03762, 2017. https://arxiv.org/abs/1706.03762.",
+        "entry": {
+          "ref_id": "R007",
+          "type": "preprint",
+          "title": "Attention Is All You Need",
+          "authors": [
+            "Vaswani, Ashish",
+            "Shazeer, Noam",
+            "Parmar, Niki",
+            "Uszkoreit, Jakob",
+            "Jones, Llion",
+            "Gomez, Aidan N.",
+            "Kaiser, Lukasz",
+            "Polosukhin, Illia"
+          ],
+          "year": "2017",
+          "journal": "",
+          "volume": "",
+          "issue": "",
+          "pages": "",
+          "publisher": "",
+          "address": "",
+          "doi": "",
+          "url": "https://arxiv.org/abs/1706.03762",
+          "isbn": "",
+          "issn": "",
+          "language": "en",
+          "arxiv_id": "1706.03762",
+          "note": "",
+          "abstract": "",
+          "keywords": [],
+          "source_file": "library.bib",
+          "source_key": "vaswani2017arxiv",
+          "extra": {},
+          "merged_from": [],
+          "merge_basis": [],
+          "verification": {}
+        }
       },
       {
         "n": 6,
-        "ref_id": "U007",
-        "text": "[6] Unknown Author. Nonexistent Paper on Efficiency[J]. Journal of Nothing, 2099  [⚠ 未在文献库中找到对应条目，需人工核验]"
+        "ref_id": "R005",
+        "text": "[6] 张英, 李明. 基于注意力机制的中文文本分类研究[J]. 计算机学报, 2020, 43(5): 888-899.",
+        "entry": {
+          "ref_id": "R005",
+          "type": "journal-article",
+          "title": "基于注意力机制的中文文本分类研究",
+          "authors": [
+            "张英",
+            "李明"
+          ],
+          "year": "2020",
+          "journal": "计算机学报",
+          "volume": "43",
+          "issue": "5",
+          "pages": "888-899",
+          "publisher": "",
+          "address": "",
+          "doi": "",
+          "url": "",
+          "isbn": "",
+          "issn": "",
+          "language": "zh",
+          "arxiv_id": "",
+          "note": "",
+          "abstract": "",
+          "keywords": [],
+          "source_file": "library.bib",
+          "source_key": "zhang2020",
+          "extra": {},
+          "merged_from": [],
+          "merge_basis": [],
+          "verification": {}
+        }
+      },
+      {
+        "n": 7,
+        "ref_id": "U008",
+        "text": "[7] Unknown Author. Nonexistent Paper on Efficiency[J]. Journal of Nothing, 2099.  [⚠ 未在文献库中找到对应条目，需人工核验]",
+        "entry": {
+          "ref_id": "U008",
+          "type": "journal-article",
+          "title": "Nonexistent Paper on Efficiency",
+          "authors": [
+            "Unknown Author"
+          ],
+          "year": "2099",
+          "journal": "Journal of Nothing",
+          "volume": "",
+          "issue": "",
+          "pages": "",
+          "publisher": "",
+          "address": "",
+          "doi": "",
+          "url": "",
+          "isbn": "",
+          "issn": "",
+          "language": "en",
+          "arxiv_id": "",
+          "note": "",
+          "abstract": "",
+          "keywords": [],
+          "source_file": "manuscript.md#reflist",
+          "source_key": "n7",
+          "extra": {
+            "raw_ref_text": "Unknown Author. Nonexistent Paper on Efficiency[J]. Journal of Nothing, 2099.",
+            "reflist_n": "7"
+          },
+          "merged_from": [],
+          "merge_basis": [],
+          "verification": {
+            "status": "no_library_match",
+            "fabrication_risk": "high"
+          }
+        }
       }
     ],
     "field_report": [
       {
-        "ref_id": "R005",
+        "ref_id": "R003",
         "missing": [],
         "type": "journal-article",
-        "language": "zh"
+        "language": "en"
       },
       {
         "ref_id": "R001",
-        "missing": [
-          "volume/issue",
-          "pages"
-        ],
-        "type": "journal-article",
+        "missing": [],
+        "type": "conference-paper",
         "language": "en"
       },
       {
@@ -284,24 +538,31 @@
         "language": "en"
       },
       {
-        "ref_id": "R003",
-        "missing": [],
-        "type": "journal-article",
-        "language": "en"
-      },
-      {
         "ref_id": "R004",
         "missing": [],
-        "type": "other",
+        "type": "preprint",
         "language": "en"
       },
       {
-        "ref_id": "U007",
+        "ref_id": "R007",
+        "missing": [],
+        "type": "preprint",
+        "language": "en"
+      },
+      {
+        "ref_id": "R005",
+        "missing": [],
+        "type": "journal-article",
+        "language": "zh"
+      },
+      {
+        "ref_id": "U008",
         "missing": [
-          "authors"
+          "volume/issue",
+          "pages"
         ],
-        "type": "other",
-        "language": ""
+        "type": "journal-article",
+        "language": "en"
       }
     ]
   },
@@ -310,6 +571,48 @@
       {
         "ref_id": "R001",
         "status": "unverified_offline",
+        "problems": [],
+        "online": null,
+        "fabrication_risk": "low"
+      },
+      {
+        "ref_id": "R002",
+        "status": "unverified_offline",
+        "problems": [],
+        "online": null,
+        "fabrication_risk": "low"
+      },
+      {
+        "ref_id": "R003",
+        "status": "unverified_offline",
+        "problems": [],
+        "online": null,
+        "fabrication_risk": "low"
+      },
+      {
+        "ref_id": "R004",
+        "status": "unverified_offline",
+        "problems": [],
+        "online": null,
+        "fabrication_risk": "low"
+      },
+      {
+        "ref_id": "R005",
+        "status": "unverified_offline",
+        "problems": [],
+        "online": null,
+        "fabrication_risk": "low"
+      },
+      {
+        "ref_id": "R007",
+        "status": "unverified_offline",
+        "problems": [],
+        "online": null,
+        "fabrication_risk": "low"
+      },
+      {
+        "ref_id": "U008",
+        "status": "not_in_library",
         "problems": [
           {
             "field": "volume/issue",
@@ -320,46 +623,16 @@
             "field": "pages",
             "issue": "missing_field",
             "severity": "warn"
-          }
-        ],
-        "online": null,
-        "fabrication_risk": "low"
-      },
-      {
-        "ref_id": "R002",
-        "status": "unverified_offline",
-        "problems": [],
-        "online": null,
-        "fabrication_risk": "low"
-      },
-      {
-        "ref_id": "R003",
-        "status": "unverified_offline",
-        "problems": [],
-        "online": null,
-        "fabrication_risk": "low"
-      },
-      {
-        "ref_id": "R004",
-        "status": "unverified_offline",
-        "problems": [],
-        "online": null,
-        "fabrication_risk": "low"
-      },
-      {
-        "ref_id": "R005",
-        "status": "unverified_offline",
-        "problems": [],
-        "online": null,
-        "fabrication_risk": "high"
-      },
-      {
-        "ref_id": "U007",
-        "status": "not_in_library",
-        "problems": [
+          },
           {
-            "field": "authors",
-            "issue": "missing_field",
+            "field": "year",
+            "issue": "future_year",
+            "value": "2099",
+            "severity": "warn"
+          },
+          {
+            "field": "entry",
+            "issue": "suspicious_placeholder",
             "severity": "warn"
           },
           {
@@ -370,16 +643,16 @@
           }
         ],
         "online": null,
-        "fabrication_risk": "low"
+        "fabrication_risk": "high"
       }
     ],
     "summary": {
-      "n": 6,
+      "n": 7,
       "errors": 1,
-      "warnings": 3,
+      "warnings": 4,
       "verified": 0,
       "mismatch": 0,
-      "unverified": 5
+      "unverified": 6
     }
   },
   "claim_citation": {
@@ -389,12 +662,17 @@
         "ref_id": "R003",
         "claim": "深度学习方法在诸多领域取得了突破[3]。",
         "anchor": "sentence-end",
+        "evidence_needed": "claim_support",
         "ref_title": "Deep learning",
         "ref_year": "2015",
         "ref_abstract": null,
+        "ref_doi": "10.1038/nature14539",
+        "ref_url": "",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "LeCun 2015 Nature 综述系统梳理深度学习在各领域的突破，与句中综述性论断一致",
+        "verdict": "insufficient",
+        "basis": "文献库中缺少能核对这一论断的摘要或正文。",
+        "claim_focus": "深度学习方法在诸多领域取得了突破",
+        "evidence": null,
         "sentence": "深度学习方法在诸多领域取得了突破[3]。"
       },
       {
@@ -402,12 +680,22 @@
         "ref_id": "R001",
         "claim": "Transformer 架构摒弃了循环结构[1]，并已成为主流骨架。",
         "anchor": "mid-sentence",
+        "evidence_needed": "claim_support",
         "ref_title": "Attention is All you Need",
         "ref_year": "2017",
-        "ref_abstract": null,
+        "ref_abstract": "We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.",
+        "ref_doi": "",
+        "ref_url": "https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
         "ref_keywords": [],
         "verdict": "supports",
-        "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致",
+        "basis": "会议版摘要明确说明该架构舍弃了循环和卷积。此判定只覆盖标记之前的论断。",
+        "claim_focus": "Transformer 架构摒弃了循环结构",
+        "evidence": {
+          "kind": "abstract",
+          "source": "https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
+          "locator": "Abstract",
+          "excerpt": "dispensing with recurrence and convolutions entirely"
+        },
         "sentence": "Transformer 架构摒弃了循环结构[1]，并已成为主流骨架。"
       },
       {
@@ -415,12 +703,17 @@
         "ref_id": "R002",
         "claim": "许多后续工作对其进行了扩展[2,4]。",
         "anchor": "sentence-end",
+        "evidence_needed": "claim_support",
         "ref_title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
         "ref_year": "2019",
         "ref_abstract": null,
+        "ref_doi": "10.18653/v1/N19-1423",
+        "ref_url": "",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "BERT 是对 Transformer 的预训练扩展，属'后续工作扩展'之一",
+        "verdict": "insufficient",
+        "basis": "需要核对 BERT 对应的具体扩展，以及这组引用共同覆盖的论断范围。",
+        "claim_focus": "许多后续工作对其进行了扩展",
+        "evidence": null,
         "sentence": "许多后续工作对其进行了扩展[2,4]。"
       },
       {
@@ -428,25 +721,35 @@
         "ref_id": "R004",
         "claim": "许多后续工作对其进行了扩展[2,4]。",
         "anchor": "sentence-end",
+        "evidence_needed": "claim_support",
         "ref_title": "Language Models are Few-Shot Learners",
         "ref_year": "2020",
         "ref_abstract": null,
+        "ref_doi": "",
+        "ref_url": "",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "GPT-3 是大规模预训练语言模型，与'大规模预训练模型'论断一致",
+        "verdict": "insufficient",
+        "basis": "题名没有说明该工作对 Transformer 的具体扩展。",
+        "claim_focus": "许多后续工作对其进行了扩展",
+        "evidence": null,
         "sentence": "许多后续工作对其进行了扩展[2,4]。"
       },
       {
         "cid": "C004",
-        "ref_id": "R001",
+        "ref_id": "R007",
         "claim": "近年来，大规模预训练模型[5] 引起了广泛关注。",
         "anchor": "mid-sentence",
-        "ref_title": "Attention is All you Need",
+        "evidence_needed": "claim_support",
+        "ref_title": "Attention Is All You Need",
         "ref_year": "2017",
         "ref_abstract": null,
+        "ref_doi": "",
+        "ref_url": "https://arxiv.org/abs/1706.03762",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致",
+        "verdict": "insufficient",
+        "basis": "需要能说明关注度的证据，例如覆盖多项工作的综述。",
+        "claim_focus": "大规模预训练模型[5] 引起了广泛关注",
+        "evidence": null,
         "sentence": "近年来，大规模预训练模型[5] 引起了广泛关注。"
       },
       {
@@ -454,25 +757,35 @@
         "ref_id": "R002",
         "claim": "图注中的引用如图 1 所示（数据来源[2]）。",
         "anchor": "mid-sentence",
+        "evidence_needed": "figure_or_table_source",
         "ref_title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
         "ref_year": "2019",
         "ref_abstract": null,
+        "ref_doi": "10.18653/v1/N19-1423",
+        "ref_url": "",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "BERT 是对 Transformer 的预训练扩展，属'后续工作扩展'之一",
+        "verdict": "insufficient",
+        "basis": "需核对原图或原表出处。稿件材料缺少图 1 及数据出处，无法比对。",
+        "claim_focus": "图注中的引用如图 1 所示（数据来源[2]）",
+        "evidence": null,
         "sentence": "图注中的引用如图 1 所示（数据来源[2]）。"
       },
       {
         "cid": "C006",
         "ref_id": "R001",
         "claim": "图 1 示意图（引自[1]）",
-        "anchor": "mid-sentence",
+        "anchor": "caption",
+        "evidence_needed": "figure_or_table_source",
         "ref_title": "Attention is All you Need",
         "ref_year": "2017",
-        "ref_abstract": null,
+        "ref_abstract": "We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.",
+        "ref_doi": "",
+        "ref_url": "https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致",
+        "verdict": "insufficient",
+        "basis": "需核对原图或原表出处。需要稿件中的图及会议论文中的对应图号或出处。",
+        "claim_focus": "图 1 示意图（引自[1]）",
+        "evidence": null,
         "sentence": "图 1 示意图（引自[1]）"
       },
       {
@@ -480,12 +793,17 @@
         "ref_id": "R001",
         "claim": "我们采用注意力机制[1]。",
         "anchor": "sentence-end",
+        "evidence_needed": "claim_support",
         "ref_title": "Attention is All you Need",
         "ref_year": "2017",
-        "ref_abstract": null,
+        "ref_abstract": "We propose a new simple network architecture, the Transformer, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.",
+        "ref_doi": "",
+        "ref_url": "https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "Vaswani 2017 提出 Transformer，摒弃循环与卷积，仅用注意力，与'摒弃循环结构'一致",
+        "verdict": "insufficient",
+        "basis": "摘要能说明文献采用的架构，核对稿件采用的具体方法及来源仍需方法说明。",
+        "claim_focus": "我们采用注意力机制",
+        "evidence": null,
         "sentence": "我们采用注意力机制[1]。"
       },
       {
@@ -493,49 +811,280 @@
         "ref_id": "R005",
         "claim": "中文文献亦有相关报道[6]。",
         "anchor": "sentence-end",
+        "evidence_needed": "claim_support",
         "ref_title": "基于注意力机制的中文文本分类研究",
         "ref_year": "2020",
         "ref_abstract": null,
+        "ref_doi": "",
+        "ref_url": "",
         "ref_keywords": [],
-        "verdict": "supports",
-        "basis": "该文研究基于注意力机制的中文文本分类，与'中文文献亦有相关报道'一致",
+        "verdict": "insufficient",
+        "basis": "需要摘要或正文来确定所称的相关报道具体指什么。",
+        "claim_focus": "中文文献亦有相关报道",
+        "evidence": null,
         "sentence": "中文文献亦有相关报道[6]。"
       },
       {
         "cid": "C009",
-        "ref_id": "U007",
+        "ref_id": "U008",
         "claim": "此外，一些研究[7] 探讨了效率问题。",
         "anchor": "mid-sentence",
-        "ref_title": "Unknown Author. Nonexistent Paper on Efficiency[J]. Journal of Nothing, 2099.",
+        "evidence_needed": "claim_support",
+        "ref_title": "Nonexistent Paper on Efficiency",
         "ref_year": "2099",
         "ref_abstract": null,
+        "ref_doi": "",
+        "ref_url": "",
         "ref_keywords": [],
         "verdict": "not_in_library",
-        "basis": "引用指向库中不存在的条目，无法核验",
+        "basis": "所引条目在文献库中无可确认的匹配。",
+        "claim_focus": "",
+        "evidence": null,
         "sentence": "此外，一些研究[7] 探讨了效率问题。"
       }
     ],
     "pending": 0,
-    "supported": 9,
+    "supported": 1,
     "mismatch": 0,
-    "insufficient_evidence": 0
+    "insufficient_evidence": 8,
+    "not_in_library": 1
   },
-  "insertions": [],
-  "artifacts": {
-    "manuscript_revised": "manuscript_revised.md",
-    "reference_list": "references_gbt7714.txt",
-    "library_canonical": "library_canonical.json",
-    "citation_map": "citation_map.json",
-    "changes": "changes.json",
-    "snapshots": "D:\\DSH default\\writing04-skill\\submission\\examples\\output\\work\\snapshots"
-  },
-  "status_reason": "unresolved citations or verification errors need human confirmation",
-  "human_review": [],
-  "change_log": [
+  "status_reason": "manuscript entries without a confirmed library match need review; metadata verification found issues; some claims need source review",
+  "human_review": [
     {
-      "step": "parse",
-      "what": "9 citations, 7 library entries"
+      "kind": "not_in_library",
+      "ref_id": "U008"
     },
+    {
+      "kind": "claim_review",
+      "cid": "C001",
+      "ref_id": "R003",
+      "claim": "深度学习方法在诸多领域取得了突破[3]。",
+      "verdict": "insufficient",
+      "why": "文献库中缺少能核对这一论断的摘要或正文。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C003",
+      "ref_id": "R002",
+      "claim": "许多后续工作对其进行了扩展[2,4]。",
+      "verdict": "insufficient",
+      "why": "需要核对 BERT 对应的具体扩展，以及这组引用共同覆盖的论断范围。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C003",
+      "ref_id": "R004",
+      "claim": "许多后续工作对其进行了扩展[2,4]。",
+      "verdict": "insufficient",
+      "why": "题名没有说明该工作对 Transformer 的具体扩展。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C004",
+      "ref_id": "R007",
+      "claim": "近年来，大规模预训练模型[5] 引起了广泛关注。",
+      "verdict": "insufficient",
+      "why": "需要能说明关注度的证据，例如覆盖多项工作的综述。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C005",
+      "ref_id": "R002",
+      "claim": "图注中的引用如图 1 所示（数据来源[2]）。",
+      "verdict": "insufficient",
+      "why": "需核对原图或原表出处。稿件材料缺少图 1 及数据出处，无法比对。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C006",
+      "ref_id": "R001",
+      "claim": "图 1 示意图（引自[1]）",
+      "verdict": "insufficient",
+      "why": "需核对原图或原表出处。需要稿件中的图及会议论文中的对应图号或出处。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C007",
+      "ref_id": "R001",
+      "claim": "我们采用注意力机制[1]。",
+      "verdict": "insufficient",
+      "why": "摘要能说明文献采用的架构，核对稿件采用的具体方法及来源仍需方法说明。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C008",
+      "ref_id": "R005",
+      "claim": "中文文献亦有相关报道[6]。",
+      "verdict": "insufficient",
+      "why": "需要摘要或正文来确定所称的相关报道具体指什么。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C009",
+      "ref_id": "U008",
+      "claim": "此外，一些研究[7] 探讨了效率问题。",
+      "verdict": "not_in_library",
+      "why": "所引条目在文献库中无可确认的匹配。"
+    }
+  ],
+  "uncertainty": [
+    {
+      "kind": "not_in_library",
+      "ref_id": "U008"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C001",
+      "ref_id": "R003",
+      "claim": "深度学习方法在诸多领域取得了突破[3]。",
+      "verdict": "insufficient",
+      "why": "文献库中缺少能核对这一论断的摘要或正文。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C003",
+      "ref_id": "R002",
+      "claim": "许多后续工作对其进行了扩展[2,4]。",
+      "verdict": "insufficient",
+      "why": "需要核对 BERT 对应的具体扩展，以及这组引用共同覆盖的论断范围。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C003",
+      "ref_id": "R004",
+      "claim": "许多后续工作对其进行了扩展[2,4]。",
+      "verdict": "insufficient",
+      "why": "题名没有说明该工作对 Transformer 的具体扩展。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C004",
+      "ref_id": "R007",
+      "claim": "近年来，大规模预训练模型[5] 引起了广泛关注。",
+      "verdict": "insufficient",
+      "why": "需要能说明关注度的证据，例如覆盖多项工作的综述。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C005",
+      "ref_id": "R002",
+      "claim": "图注中的引用如图 1 所示（数据来源[2]）。",
+      "verdict": "insufficient",
+      "why": "需核对原图或原表出处。稿件材料缺少图 1 及数据出处，无法比对。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C006",
+      "ref_id": "R001",
+      "claim": "图 1 示意图（引自[1]）",
+      "verdict": "insufficient",
+      "why": "需核对原图或原表出处。需要稿件中的图及会议论文中的对应图号或出处。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C007",
+      "ref_id": "R001",
+      "claim": "我们采用注意力机制[1]。",
+      "verdict": "insufficient",
+      "why": "摘要能说明文献采用的架构，核对稿件采用的具体方法及来源仍需方法说明。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C008",
+      "ref_id": "R005",
+      "claim": "中文文献亦有相关报道[6]。",
+      "verdict": "insufficient",
+      "why": "需要摘要或正文来确定所称的相关报道具体指什么。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C009",
+      "ref_id": "U008",
+      "claim": "此外，一些研究[7] 探讨了效率问题。",
+      "verdict": "not_in_library",
+      "why": "所引条目在文献库中无可确认的匹配。"
+    }
+  ],
+  "uncertainties": [
+    {
+      "kind": "not_in_library",
+      "ref_id": "U008"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C001",
+      "ref_id": "R003",
+      "claim": "深度学习方法在诸多领域取得了突破[3]。",
+      "verdict": "insufficient",
+      "why": "文献库中缺少能核对这一论断的摘要或正文。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C003",
+      "ref_id": "R002",
+      "claim": "许多后续工作对其进行了扩展[2,4]。",
+      "verdict": "insufficient",
+      "why": "需要核对 BERT 对应的具体扩展，以及这组引用共同覆盖的论断范围。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C003",
+      "ref_id": "R004",
+      "claim": "许多后续工作对其进行了扩展[2,4]。",
+      "verdict": "insufficient",
+      "why": "题名没有说明该工作对 Transformer 的具体扩展。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C004",
+      "ref_id": "R007",
+      "claim": "近年来，大规模预训练模型[5] 引起了广泛关注。",
+      "verdict": "insufficient",
+      "why": "需要能说明关注度的证据，例如覆盖多项工作的综述。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C005",
+      "ref_id": "R002",
+      "claim": "图注中的引用如图 1 所示（数据来源[2]）。",
+      "verdict": "insufficient",
+      "why": "需核对原图或原表出处。稿件材料缺少图 1 及数据出处，无法比对。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C006",
+      "ref_id": "R001",
+      "claim": "图 1 示意图（引自[1]）",
+      "verdict": "insufficient",
+      "why": "需核对原图或原表出处。需要稿件中的图及会议论文中的对应图号或出处。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C007",
+      "ref_id": "R001",
+      "claim": "我们采用注意力机制[1]。",
+      "verdict": "insufficient",
+      "why": "摘要能说明文献采用的架构，核对稿件采用的具体方法及来源仍需方法说明。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C008",
+      "ref_id": "R005",
+      "claim": "中文文献亦有相关报道[6]。",
+      "verdict": "insufficient",
+      "why": "需要摘要或正文来确定所称的相关报道具体指什么。"
+    },
+    {
+      "kind": "claim_review",
+      "cid": "C009",
+      "ref_id": "U008",
+      "claim": "此外，一些研究[7] 探讨了效率问题。",
+      "verdict": "not_in_library",
+      "why": "所引条目在文献库中无可确认的匹配。"
+    }
+  ],
+  "change_log": [
     {
       "step": "dedup",
       "what": {
@@ -546,7 +1095,10 @@
     },
     {
       "step": "renumber",
-      "what": "9 markers rewritten, list rebuilt (6 entries)"
+      "what": {
+        "edits": 6,
+        "entries": 7
+      }
     },
     {
       "step": "convert",
@@ -555,20 +1107,50 @@
     {
       "step": "verify",
       "what": {
-        "n": 6,
+        "n": 7,
         "errors": 1,
-        "warnings": 3,
+        "warnings": 4,
         "verified": 0,
         "mismatch": 0,
-        "unverified": 5
+        "unverified": 6
       }
     }
   ],
-  "uncertainties": [],
+  "artifacts": {
+    "snapshots": "work/snapshots",
+    "library_canonical": "library_canonical.json",
+    "citation_map": "citation_map.json",
+    "manuscript_revised": "manuscript_revised.md",
+    "changes": "changes.json",
+    "reference_list": "references_gbt7714.txt"
+  },
+  "work_artifacts": {
+    "snapshots": "examples/output/work/snapshots"
+  },
   "environment": {
     "python": "3.14.6",
-    "refmgr": "1.0.0",
+    "refmgr": "1.1.0",
     "dependencies": "stdlib only",
     "online": false
+  },
+  "output_contract_check": {
+    "declared": [
+      "status",
+      "dedup",
+      "renumber",
+      "conversion",
+      "verification",
+      "claim_citation"
+    ],
+    "filled": [
+      "status",
+      "dedup",
+      "renumber",
+      "conversion",
+      "verification",
+      "claim_citation"
+    ],
+    "missing": [],
+    "artifact_errors": []
   }
 }
