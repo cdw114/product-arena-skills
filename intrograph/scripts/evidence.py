@@ -135,3 +135,119 @@ def conflict(claim, source):
         if budget and source_budget and budget != source_budget:
             return "标注预算"
     return None
+
+
+# --------------------------------------------------------------------------- #
+# comparison substance
+# --------------------------------------------------------------------------- #
+# A connective ("相比之下", "however", "whereas") is a *hint*, never evidence.
+# Substantive comparison needs two things at once: at least two distinct works
+# brought into contact, and a shared dimension on which they differ. A paragraph
+# that mentions two works in separate sentences and never puts them on one
+# dimension is a per-paper summary wearing a transition word.
+
+CONNECTIVE_RE = re.compile(
+    r"(?:相比之下|相较之下|相比|相对|however|whereas|by\s+contrast|in\s+contrast|"
+    r"on\s+the\s+other\s+hand|conversely|unlike|instead|rather\s+than)", re.I)
+
+#: Wording that asserts a difference on a dimension, not just a sequence.
+DIFFERENCE_RE = re.compile(
+    r"(?:优于|劣于|高于|低于|不如|超过|互补|取舍|代价|差异|区别|不同|前者|后者|"
+    r"outperform\w*|superior|inferior|better\s+than|worse\s+than|higher\s+than|"
+    r"lower\s+than|trade-?off|complementary|differ\w*|distinct|"
+    r"one\s+.{0,40}the\s+other|前者|后者)", re.I)
+
+#: Explicit pairing of two works without repeating both citations: legitimate
+#: comparison prose relies on it ("the first ... the second", "前者/后者").
+PAIRING_RE = re.compile(
+    r"(?:前者|后者|二者|两者|one\s+.{0,60}the\s+other|the\s+first\s+.{0,120}the\s+second|"
+    r"the\s+former|the\s+latter|these\s+(?:two|routes|lines|approaches|groups)\s+"
+    r"(?:differ|contrast)|their\s+(?:routes|settings|objectives|assumptions)\s+differ|"
+    r"分别|前者.{0,80}后者)", re.I)
+
+#: Generic dimension nouns. Ledger-declared dimensions are added at call time.
+DIMENSION_TERMS = (
+    "环节", "对象", "依据", "数据", "规模", "评价", "指标", "成本", "预算", "假设", "边界",
+    "任务", "基线", "标注", "语料", "目标", "范围", "机制", "representation", "objective",
+    "budget", "cost", "baseline", "metric", "dataset", "scale", "assumption", "scope",
+    "granularity", "stage", "signal", "supervision",
+)
+
+
+def comparison_structure(sentences, dimensions=()):
+    """Judge whether sentences form a comparison, not a list.
+
+    `sentences` is a list of {"text", "ref_ids"} dicts (one per sentence).
+    Returns a dict with the verdict plus the concrete reason, so the audit can
+    say *why* connective-only prose is not a comparison.
+    """
+    works = []
+    two_work_sentences = []
+    paired_sentences = []
+    single_work_sentences = 0
+    connective_sentences = 0
+    difference_sentences = 0
+    dimension_sentences = 0
+    terms = [t.lower() for t in DIMENSION_TERMS if t]
+    terms.extend(str(d).lower() for d in dimensions if str(d or "").strip())
+    terms = [t for t in terms if t]
+
+    for row in sentences:
+        text = row.get("text") or ""
+        ids = [r for r in (row.get("ref_ids") or []) if r]
+        for rid in ids:
+            if rid not in works:
+                works.append(rid)
+        distinct = list(dict.fromkeys(ids))
+        if len(distinct) >= 2:
+            two_work_sentences.append(text)
+        elif len(distinct) == 1:
+            single_work_sentences += 1
+        if CONNECTIVE_RE.search(text):
+            connective_sentences += 1
+        if DIFFERENCE_RE.search(text):
+            difference_sentences += 1
+        # Anaphoric pairing ("the first ... the second") puts two works on one
+        # dimension without repeating both citation markers in the same sentence.
+        if PAIRING_RE.search(text):
+            paired_sentences.append(text)
+        low = text.casefold()
+        if any(term in low for term in terms):
+            dimension_sentences += 1
+
+    # Anaphoric pairing ("the first ... the second") often straddles two
+    # sentences, so pair-check the paragraph, not just each sentence.
+    joined = " ".join(row.get("text") or "" for row in sentences)
+    if not paired_sentences and len(works) >= 2 and PAIRING_RE.search(joined):
+        paired_sentences.append(joined)
+    paired = bool(two_work_sentences) or (bool(paired_sentences) and len(works) >= 2)
+    substantive = paired and bool(dimension_sentences or difference_sentences)
+    connective_only = bool(connective_sentences) and not substantive
+
+    if substantive:
+        reason = "两项以上工作被放进同一句或同一对照结构，并落在共同维度上。"
+    elif len(works) < 2:
+        reason = "本段只涉及 %d 项工作，没有比较对象。" % len(works)
+    elif connective_only:
+        reason = ("本段只有连接词（相比之下/however/whereas），没有把两项工作放到同一维度上，"
+                  "仍是逐篇摘要。")
+    elif not dimension_sentences and not difference_sentences:
+        reason = "两项工作分别出现在不同句子中，没有共同的比较维度或差异判断。"
+    else:
+        reason = "有差异措辞，但没有把两项工作配成一组对照，读者看不出差异落在哪一对工作之间。"
+
+    return {"works": works, "n_works": len(works),
+            "two_work_sentences": len(two_work_sentences),
+            "paired_sentences": len(paired_sentences),
+            "one_work_sentences": single_work_sentences,
+            "connective_sentences": connective_sentences,
+            "difference_sentences": difference_sentences,
+            "dimension_sentences": dimension_sentences,
+            "substantive": substantive, "connective_only": connective_only,
+            "reason": reason}
+
+
+def sentence_rows(paragraph):
+    """Adapter: a parsed draft paragraph -> the rows comparison_structure wants."""
+    return [{"text": s.get("text") or "", "ref_ids": list(s.get("ref_ids") or [])}
+            for s in (paragraph.get("sentences") or [])]

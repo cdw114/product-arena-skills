@@ -40,8 +40,9 @@ if HERE not in sys.path:
 import introlib as L          # noqa: E402
 import audit_rules as A       # noqa: E402
 import render as R            # noqa: E402
+import quality as Q           # noqa: E402
 
-SKILL_VERSION = "1.3.0"
+SKILL_VERSION = "1.4.0"
 NOW_YEAR = datetime.date.today().year
 
 LOG = []
@@ -348,16 +349,37 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
             m["kind"] = "manuscript"
             m["note"] = "classified as manuscript by size fallback"
 
+    primary = raw_case.get("manuscript") or raw_case.get("source")
+    if isinstance(primary, dict):
+        primary = primary.get("path") or primary.get("file")
+    if isinstance(primary, str):
+        selected = os.path.normcase(os.path.abspath(os.path.join(input_dir, primary)))
+        manus.sort(key=lambda m: os.path.normcase(os.path.abspath(m["path"])) != selected)
     if manus:
         manuscript = L.parse_manuscript(manus[0]["text"], manus[0]["path"])
-        for m in manus[1:]:
-            extra = L.parse_manuscript(m["text"], m["path"])
-            manuscript["figures"] += extra["figures"]
-            manuscript["tables"] += extra["tables"]
-            manuscript["sections"] += extra["sections"]
-            manuscript["numbers"] = sorted(set(manuscript["numbers"]) | set(extra["numbers"]))
-            manuscript["text"] += "\n\n" + m["text"]
-        manuscript["all_materials"] = [m["path"] for m in manus]
+        if manus[0]["ext"] == ".pdf":
+            try:
+                from pdf_index import index_pdf
+                manuscript = index_pdf(manus[0]["path"])
+            except (ImportError, OSError, ValueError) as exc:
+                manuscript["extraction"] = {"warnings": [str(exc)]}
+        manuscript["all_materials"] = [manus[0]["path"]]
+        manuscript["other_documents"] = [L.parse_manuscript(m["text"], m["path"]) for m in manus[1:]]
+        for material in materials:
+            if material["kind"] not in ("notes", "supplement", "correction", "supplementary"):
+                continue
+            document = L.parse_manuscript(material["text"], material["path"])
+            if material["ext"] == ".pdf":
+                try:
+                    from pdf_index import index_pdf
+                    document = index_pdf(material["path"])
+                except (ImportError, OSError, ValueError):
+                    pass
+            document["material_role"] = "correction" if re.search(r"更正|correction|amendment", material["name"], re.I) else "supplement"
+            manuscript["other_documents"].append(document)
+            manuscript["all_materials"].append(material["path"])
+        manuscript["selection_note"] = ("case.json 指定主稿" if primary else
+                                       "按材料发现顺序选择首份主稿，请在 intake.json 确认")
     else:
         manuscript = L.parse_manuscript("", "")
 
@@ -386,10 +408,21 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
             pass
 
     library = L.link_reflist(manuscript, library)
+    for document in manuscript.get("other_documents", []):
+        if document.get("material_role") != "supplement":
+            continue
+        for reference in document.get("reflist", []):
+            number = reference["reflist_number"]
+            key = "D" + L.sha256_text(document["path"])[:8] + "R%d" % number
+            library["entries"].append(dict(reference, ref_id=key, key=key,
+                                            index=number, source_file=document["path"],
+                                            citation_namespace=document["path"]))
     if library.get("reflist_links"):
         log("reflist links: %s" % json.dumps(library["reflist_links"]))
 
-    effective_task = (case["task"] or "").strip() or task_md.strip()
+    req = Q.requirements(case, task_md)
+    case["requirements"] = req
+    effective_task = req["text"]
     draft_path = os.path.join(work, "draft.md")
     intent = detect_intent(effective_task, manuscript, os.path.isfile(draft_path))
     lang_raw = (case.get("target_lang") or "").strip() or L.infer_lang_from_task(effective_task) or manuscript.get("lang") or "zh"
@@ -410,14 +443,15 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
     elif style == "key" and not render_style:
         render_style = "bibtex"
 
-    req_parts = list(required_parts or L.PART_ORDER)
+    req_parts = list(required_parts or req["parts"] or L.PART_ORDER)
 
     intake = {
         "case_id": case["case_id"], "skill_version": SKILL_VERSION, "generated_at": _now_iso(),
         "task": effective_task[:4000],
-        "task_source": "case.json" if case["task"] else ("task.md" if task_md else "none"),
+        "task_source": "+".join(req["sources"]) or "none",
         "intent": intent, "lang": lang, "citation_style": style, "render_style": render_style,
         "required_parts": req_parts,
+        "requirements": req,
         "target_genre": case.get("target_genre") or "", "length_limit": case.get("length_limit"),
         "output_contract": case.get("output_contract"),
         "output_contract_fields": contract_field_names(case.get("output_contract")),
@@ -484,6 +518,7 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
 
     ctx = _build_ctx(case, work, manuscript, library, lang, style, intent,
                      render_style=render_style, effective_task=effective_task, required_parts=req_parts)
+    write_json(os.path.join(work, "coverage_candidates.json"), Q.coverage_candidates(ctx))
     res = _result_skeleton(case, ctx, work)
     _fill_contract(case, res, work=work)
     res["status"]["state"] = "partial"
@@ -669,6 +704,7 @@ def _build_ctx(case, work, manuscript, library, lang, style, intent,
         "ledgers": ledgers, "ledger_problems": problems,
         "lang": lang, "target_citation_style": style, "render_style": render_style,
         "effective_task": effective_task or (case.get("task") or ""),
+        "requirements": case.get("requirements") or Q.requirements(case, ""),
         "required_parts": list(required_parts or L.PART_ORDER),
         "intent": intent,
         "now_year": NOW_YEAR,
@@ -736,9 +772,74 @@ def _result_skeleton(case, ctx, work):
     }
 
 
+POINTER_KEYS = ("file", "files", "path", "paths", "_file", "_path", "_dir")
+
+
+def _is_pointer_key(key):
+    low = str(key).lower()
+    return any(low == p or low.endswith(p) for p in POINTER_KEYS)
+
+
+def _value_is_blank(value):
+    """A field counts as unfilled when it carries no usable content.
+
+    `None` is the obvious case. The leak this closes: `""`, `"   "`, `[]`, `{}`
+    and `[null]` all "exist", so a presence check made a broken delivery look
+    complete. A dict of pointers ("table_file": "x.md") is not content either —
+    the file name only says where the content would be, not that it is there.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip() or value.strip() in ("null", "None", "nan", "-", "—")
+    if isinstance(value, (list, tuple, set)):
+        return not value or all(_value_is_blank(item) for item in value)
+    if isinstance(value, dict):
+        if not value:
+            return True
+        content = [(k, v) for k, v in value.items() if not _is_pointer_key(k)]
+        if not content:
+            return True
+        return all(_value_is_blank(v) for _k, v in content)
+    return False
+
+
+def contract_specs(contract):
+    """Per-field sub-contracts, so a nested requirement is not lost one level down."""
+    if not isinstance(contract, dict):
+        return {}
+    for key in ("properties",):
+        sub = contract.get(key)
+        if isinstance(sub, dict):
+            return {str(k): v for k, v in sub.items() if isinstance(v, dict)}
+    for key in ("schema", "json_schema"):
+        sub = contract.get(key)
+        if isinstance(sub, dict) and isinstance(sub.get("properties"), dict):
+            return {str(k): v for k, v in sub["properties"].items() if isinstance(v, dict)}
+    for key in ("required", "fields", "must_have", "required_fields"):
+        sub = contract.get(key)
+        if isinstance(sub, dict):
+            return {str(k): v for k, v in sub.items() if isinstance(v, dict)}
+    return {}
+
+
+def _nested_contract_gaps(value, spec):
+    """Missing required subfields inside a nested contract value."""
+    if not isinstance(spec, dict):
+        return []
+    names = contract_field_names(spec)
+    if not names:
+        return []
+    if not isinstance(value, dict):
+        return names
+    return [name for name in names if _value_is_blank(value.get(name))]
+
+
 def _fill_contract(case, res, work=None):
-    """Guarantee every contract field name exists at the top level."""
-    names = contract_field_names(case.get("output_contract"))
+    """Guarantee every contract field name exists *and* actually carries content."""
+    contract = case.get("output_contract")
+    names = contract_field_names(contract)
+    contracts = contract_specs(contract)
     custom_values = {}
     if work:
         cv_path = os.path.join(work, "contract_values.json")
@@ -749,31 +850,52 @@ def _fill_contract(case, res, work=None):
                     custom_values = loaded
             except Exception:
                 custom_values = {}
-    for k, v in custom_values.items():
-        if k in names or (v is not None and k not in res):
-            res[k] = v
 
-    added, missing = [], []
+    added, filled_from_custom = [], []
+    # Only declared contract names may be injected from contract_values.json. An
+    # undeclared key used to be copied in whenever it was non-null, which let a
+    # stray value stand in as if it were the required deliverable.
     for n in names:
-        if n in res and res[n] is not None:
+        if n not in custom_values or _value_is_blank(custom_values[n]):
             continue
-        if n in custom_values:
+        if _value_is_blank(res.get(n)):
             res[n] = custom_values[n]
-            added.append(n)
+            filled_from_custom.append(n)
+        added.append(n)
+
+    for n in names:
+        if not _value_is_blank(res.get(n)):
             continue
         src = FIELD_SYNONYMS.get(n.lower().strip())
-        if src and src in res:
+        if src and src in res and not _value_is_blank(res[src]):
             res[n] = res[src]
             added.append(n)
         elif n not in res:
             res[n] = None
-            missing.append(n)
-        else:
-            missing.append(n)
+
     if names:
-        # always present when a contract was declared, so a reviewer can see "nothing
-        # was unfilled" rather than having to interpret a missing key
-        res.setdefault("inputs", {})["contract_filling"] = {"aliased": added, "unfilled": missing}
+        provenance = {name: ("result" if not _value_is_blank(res.get(name)) else "empty")
+                      for name in names}
+        for name in filled_from_custom:
+            provenance[name] = "contract_values.json"
+        for name in added:
+            if provenance.get(name) == "empty":
+                provenance[name] = "alias"
+        unfilled = [name for name in names if _value_is_blank(res.get(name))]
+        nested = {}
+        for name in names:
+            gap = _nested_contract_gaps(res.get(name), contracts.get(name))
+            if gap:
+                nested[name] = gap
+                if name not in unfilled:
+                    unfilled.append(name)
+        res.setdefault("inputs", {})["contract_filling"] = {
+            "aliased": sorted(set(added)),
+            "unfilled": sorted(set(unfilled)),
+            "provenance": provenance,
+            "nested_unfilled": nested,
+            "declared": names,
+        }
 
 
 def _assemble(case, ctx, work, out, audit=None):
@@ -784,11 +906,13 @@ def _assemble(case, ctx, work, out, audit=None):
     lang = ctx["lang"]
 
     draft_path = os.path.join(work, "draft.md")
-    clean, rnotes = (R.strip_slots(L.read_text(draft_path)) if os.path.isfile(draft_path) else ("", []))
+    rendered = ctx.get("render_text") or d["text"]
+    clean, rnotes = R.strip_slots(rendered) if rendered else ("", [])
+    rendered_parts = L.parse_draft(rendered, lang)
 
     parts = {}
     for p in L.PART_ORDER:
-        info = d["parts"][p]
+        info = rendered_parts["parts"][p]
         parts[p] = {"present": info["present"], "chars": info["chars"],
                     "paragraphs": len(info["paragraphs"]),
                     "text": info["text"].strip()}
@@ -820,6 +944,7 @@ def _assemble(case, ctx, work, out, audit=None):
         citation_map.append({
             "part": para["part"], "para": para["index"], "sentence": s["text"][:300],
             "markers": [c["raw"] for c in s["citations"]],
+            "rendered_numbers": sorted((s.get("ref_numbers") or {}).values()),
             "ref_ids": s.get("ref_ids") or [],
             "unresolved": s.get("unresolved") or [],
             "resolution": s["citations"][0]["kind"],
@@ -882,6 +1007,7 @@ def _assemble(case, ctx, work, out, audit=None):
          "apa7": R.render_apa7(entries[rid])}
         for rid in cited_ids if rid in entries]
     res["result"]["reference_numbering"] = {rid: numbering[rid] for rid in cited_ids if rid in numbering}
+    res["result"]["original_to_output_numbers"] = ctx.get("renumbering") or {}
 
     res["evidence"] = {
         "group_ledger": [{"group_id": g.get("group_id"), "dimension": g.get("dimension"),
@@ -1005,10 +1131,18 @@ def stage_audit(case, ctx, work, out):
     if not d["text"].strip():
         log("WARN no draft at %s" % d["path"])
     report = A.run_audit(ctx)
+    report["semantic_review"] = Q.semantic_review(ctx)
+    report["gap_assessments"] = Q.gap_assessments(ctx)
+    write_json(os.path.join(work, "review.template.json"), Q.review_template(ctx))
     report["draft_chars"] = len(d["text"])
+    report["draft_sha256"] = L.sha256_text(d["text"])
     report["part_method"] = d.get("method")
     write_json(os.path.join(work, "audit.json"), report)
     write_json(os.path.join(out, "audit_report.json"), report)
+    archive = os.path.join(work, "audits", L.sha256_text(d["text"])[:16])
+    os.makedirs(archive, exist_ok=True)
+    write_json(os.path.join(archive, "audit_report.json"), report)
+    write_text(os.path.join(archive, "draft.md"), d["text"])
     write_text(os.path.join(out, "audit_report.md"), R.render_audit_md(report, ctx["lang"]))
     log("audit gate=%s errors=%d warnings=%d"
         % (report["gate"], report["summary"]["errors"], report["summary"]["warnings"]))
@@ -1017,9 +1151,61 @@ def stage_audit(case, ctx, work, out):
     return report
 
 
+PROSE_MIN_CHARS = 200
+
+
+def _prose_gaps(ctx, res):
+    """Reasons the delivery has no usable prose yet.
+
+    Tables and ledgers are support material; the deliverable is the writing. A
+    result that carries a perfect ledger and an empty section must not be able to
+    reach `success`.
+    """
+    gaps = []
+    parts = (res.get("result") or {}).get("parts") or {}
+    required = ctx.get("required_parts") or L.PART_ORDER
+    for name in required:
+        info = parts.get(name) or {}
+        text = (info.get("text") or "").strip()
+        if not info.get("present") or not text:
+            gaps.append("缺少 %s 部分（%s）。" % (name, L.PART_LABEL.get(ctx["lang"], {}).get(name, name)))
+        elif len(text) < PROSE_MIN_CHARS:
+            gaps.append("%s 部分只有 %d 字符，不足一段成文文字。" % (name, len(text)))
+    clean = (res.get("introduction_related_work") or "").strip()
+    if not clean:
+        gaps.append("introduction_related_work.md 没有正文。")
+    return gaps
+
+
 def stage_finalize(case, ctx, work, out, audit):
+    _load_draft(ctx)
+    if audit.get("draft_sha256") != L.sha256_text(ctx["draft"]["text"]):
+        audit = stage_audit(case, ctx, work, out)
+    # Check the draft that is actually being delivered, even for direct callers.
+    audit["semantic_review"] = Q.semantic_review(ctx)
+    Q.renumber(ctx)
     res, clean, cited_ids, entries = _assemble(case, ctx, work, out, audit)
     _fill_contract(case, res, work=work)
+    pending = list((audit.get("semantic_review") or {}).get("issues") or [])
+    pending.extend("必填结果尚未完成：%s" % field for field in res.get("inputs", {}).get("contract_filling", {}).get("unfilled", []))
+    pending.extend("空白 %s 的证据覆盖复核尚未完成。" % row["gap_id"]
+                   for row in audit.get("gap_assessments", []) if not row["valid"])
+    pending.extend(ctx["requirements"]["conflicts"])
+    if not ctx["manuscript"].get("chars"):
+        pending.append("缺少主稿，本文贡献无法核实。")
+    pending.extend("账本 %s 缺失或格式错误。" % kind for kind, errors in ctx["ledger_problems"].items() if errors)
+    # Ledgers are scaffolding. A delivery whose tables are complete but whose
+    # prose is absent has not delivered the thing that was asked for.
+    prose_gaps = _prose_gaps(ctx, res)
+    pending.extend("正文尚无可交付的文字：%s" % item for item in prose_gaps)
+    res["review"] = audit.get("semantic_review")
+    if not ctx["library"]["entries"] and ctx["manuscript"].get("path", "").lower().endswith(".pdf"):
+        pending.append("PDF 文献库为空，请确认参考文献抽取结果。")
+    if pending:
+        res["status"]["limits"].extend(pending)
+        if res["status"]["state"] == "success":
+            res["status"]["state"] = "partial"
+            res["status"]["reason"] = "已交付可编辑稿件，仍有任务要求或证据复核待完成。"
 
     write_text(os.path.join(out, "introduction_related_work.md"), clean)
     write_text(os.path.join(out, "related_work_table.md"),
@@ -1055,10 +1241,35 @@ def stage_finalize(case, ctx, work, out, audit):
     else:
         write_text(os.path.join(out, "refs_cited.bib"), "")
         write_text(os.path.join(out, "refs_cited.txt"), "")
+    res["artifacts"]["primary_delivery"] = "introduction_related_work.md"
+    if cited_ids:
+        reference_text = L.read_text(os.path.join(out, "refs_cited.txt")).strip()
+        combined = clean.rstrip() + "\n\n## References\n\n" + reference_text + "\n"
+        write_text(os.path.join(out, "introduction_with_references.md"), combined)
+        res["artifacts"]["manuscript_with_references"] = "introduction_with_references.md"
+        if ctx.get("renumbering"):
+            # A new numbering namespace is usable with its bibliography attached.
+            res["artifacts"]["primary_delivery"] = "introduction_with_references.md"
+            res["result"]["citation_delivery"] = {
+                "body": "introduction_related_work.md", "references": "refs_cited.txt",
+                "combined": "introduction_with_references.md",
+                "original_to_output_numbers": ctx["renumbering"],
+            }
+            rendered_numbers = {int(number) for number in re.findall(r"(?m)^\[(\d+)\]", reference_text)}
+            if rendered_numbers != set(numbered.values()):
+                res["status"]["state"] = "partial"
+                res["status"]["limits"].append("重排后的正文与文献表编号尚未完全对应。")
     for kind, spec in L.LEDGER_SPEC.items():
         p = os.path.join(work, "ledgers", spec["file"])
         if os.path.isfile(p):
             shutil.copy2(p, os.path.join(out, spec["file"]))
+    source_map = Q.delivery_sources(ctx, clean)
+    if source_map["unmapped_claims"]:
+        res["status"]["state"] = "partial"
+        res["status"]["limits"].append("部分复核论断无法对应最终正文，请更新复核后重新交付。")
+    write_json(os.path.join(out, "source-map.json"), source_map)
+    res["artifacts"]["source_map"] = "source-map.json"
+    res["artifacts"]["body_sha256"] = source_map["body_sha256"]
     write_json(os.path.join(out, "result.json"), res)
     st = res["status"]
     log("finalize state=%s gate=%s chars=%d refs=%d groups=%d gaps=%d contribs=%d"
@@ -1193,6 +1404,8 @@ def _rebuild_ctx(case, input_dir, work, required_parts=None):
     style = state.get("style") or "numeric"
     render_style = state.get("render_style") or ""
     effective_task = state.get("effective_task") or case.get("task") or ""
+    task_path = os.path.join(input_dir, "task.md")
+    case["requirements"] = Q.requirements(case, L.read_text(task_path) if os.path.isfile(task_path) else "")
     req_parts = required_parts or state.get("required_parts") or L.PART_ORDER
     intent = state.get("intent") or {"intents": ["draft"], "mode": "draft"}
     return _build_ctx(case, work, manuscript, library, lang, style, intent,

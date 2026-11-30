@@ -1,0 +1,479 @@
+"""Regression tests for task compliance, evidence scope and writing-review gates."""
+
+import copy
+import json
+from pathlib import Path
+import shutil
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "src"))
+import audit_rules as A
+import introlib as L
+import quality as Q
+import run_case as C
+import scratch
+import compare as B
+
+
+class BaseCase(unittest.TestCase):
+    """Shared scaffolding.
+
+    Uses `scratch.make_scratch` rather than `tempfile.TemporaryDirectory`: under a
+    Windows restricted-token sandbox the 0700 directory `mkdtemp` creates is not
+    writable by the sandbox token, which made every test fail for reasons that had
+    nothing to do with the behaviour under test.
+    """
+
+    def setUp(self):
+        self._scratch = scratch.make_scratch("intrograph_test_")
+        self.root = Path(self._scratch)
+        self.input = self.root / "input"
+        shutil.copytree(ROOT / "examples/input", self.input)
+        self.work, self.out = self.root / "work", self.root / "out"
+
+    def tearDown(self):
+        scratch.cleanup(self._scratch)
+
+    def plan(self):
+        self.case = C.load_case(str(self.input))
+        self.ctx = C.stage_plan(self.case, str(self.input), str(self.work), str(self.out))
+        for path in (ROOT / "examples/ledgers").glob("*.json"):
+            shutil.copy2(path, self.work / "ledgers" / path.name)
+        shutil.copy2(ROOT / "examples/fixtures/draft_good.md", self.work / "draft.md")
+        self.ctx = C._rebuild_ctx(self.case, str(self.input), str(self.work))
+        C._load_draft(self.ctx)
+        A.resolve_draft(self.ctx)
+        return self.ctx
+
+
+class DeliveryTests(BaseCase):
+    def test_prose_count_excludes_metadata_references_and_formula_tokens(self):
+        text = ("# Introduction and Related Work\n\n*Revision v1 — delivery metadata.*\n\n"
+                "## Background\n\nWe use $O(n^2 \\cdot d)$ attention [1].\n\n"
+                "## References\n\n[1] A long reference entry.\n")
+        counts, _ = Q.validate_length(L.parse_draft(text, "en"), [])
+        self.assertEqual(counts["words"], 4)
+
+    def test_nearest_method_cannot_be_supplied_only_as_ablation(self):
+        ctx = self.plan()
+        ctx["effective_task"] = "Compare the nearest pretraining approaches."
+        review = Q.review_template(ctx)
+        review["direct_comparisons"] = [{"role": "ablation", "work": "internal control"}]
+        C.write_json(str(self.work / "review.json"), review)
+        result = Q.semantic_review(ctx)
+        self.assertTrue(any("最接近" in issue for issue in result["issues"]))
+
+    def test_direct_comparison_must_appear_in_related_work_body(self):
+        ctx = self.plan()
+        review = Q.review_template(ctx)
+        review["direct_comparisons"] = [{"work": "GPT", "role": "prior_work",
+                                         "draft_excerpt": "GPT is the closest prior method.",
+                                         "source": {}}]
+        C.write_json(str(self.work / "review.json"), review)
+        self.assertTrue(any("相关工作正文" in issue for issue in Q.semantic_review(ctx)["issues"]))
+
+    def test_both_task_files_and_local_scope(self):
+        (self.input / "task.md").write_text("Only revise the Research Gap. Preserve citation numbering. 80-120 words.", encoding="utf-8")
+        case = json.loads((self.input / "case.json").read_text(encoding="utf-8"))
+        case["task"] = "Revise the introduction."
+        case.pop("length_limit")
+        (self.input / "case.json").write_text(json.dumps(case), encoding="utf-8")
+        ctx = self.plan()
+        self.assertEqual(ctx["required_parts"], ["gap"])
+        self.assertIn("Preserve", ctx["effective_task"])
+        self.assertTrue(ctx["requirements"]["preserve_numbering"])
+
+    def test_short_output_is_an_error(self):
+        ctx = self.plan()
+        ctx["draft"] = L.parse_draft("<!-- part:background -->\nA short paragraph.\n<!-- /part:background -->", "en")
+        codes = {row["code"] for row in A.r14_structure(ctx).findings}
+        self.assertIn("length_out_of_range", codes)
+
+    def test_length_keeps_prose_after_grouped_citations(self):
+        draft = L.parse_draft(
+            "<!-- part:background -->\n"
+            "Prior work (Peters et al., 2018a; Radford et al., 2018) "
+            "used distinct objectives in the same setting [3].\n"
+            "<!-- /part:background -->",
+            "en",
+        )
+        counts, failures = Q.validate_length(draft, [{"unit": "words", "min": 9, "max": 9}])
+        self.assertEqual(counts["words"], 9)
+        self.assertEqual(failures, [])
+
+    def test_null_required_field_is_partial(self):
+        self.plan()
+        self.case["output_contract"]["required"].append("revision_diff")
+        C.write_json(str(self.work / "contract_values.json"), {"revision_diff": None})
+        report = C.stage_audit(self.case, self.ctx, str(self.work), str(self.out))
+        result = C.stage_finalize(self.case, self.ctx, str(self.work), str(self.out), report)
+        self.assertEqual(result["status"]["state"], "partial")
+        self.assertIn("revision_diff", result["inputs"]["contract_filling"]["unfilled"])
+
+    def test_secondary_paper_does_not_supply_own_results(self):
+        case = json.loads((self.input / "case.json").read_text(encoding="utf-8"))
+        case["manuscript"] = "manuscript.md"
+        case["materials"].append({"path": "secondary.md", "kind": "reference_paper"})
+        (self.input / "case.json").write_text(json.dumps(case), encoding="utf-8")
+        (self.input / "secondary.md").write_text("# Secondary paper\n\n## 4 Experiments\n\nTable 9 reports accuracy 99.9%.", encoding="utf-8")
+        ctx = self.plan()
+        self.assertNotIn("99.9|%", ctx["manuscript"]["numbers"])
+        ctx["ledgers"]["contributions"]["contributions"] = [{
+            "contribution_id": "C1", "text": "Result", "evidence": [{
+                "locator_type": "table", "locator": "Table 9", "source_file": str(self.input / "secondary.md")}]}]
+        self.assertIn("evidence_source_wrong_document", {row["code"] for row in A.r12_contribution_evidence(ctx).findings})
+
+    def test_frozen_review_rejected_after_edit(self):
+        ctx = self.plan()
+        review = Q.review_template(ctx)
+        C.write_json(str(self.work / "review.json"), review)
+        ctx["draft"]["text"] += "\nEdited."
+        self.assertIn("正文已修改", Q.semantic_review(ctx)["issues"][0])
+
+    def test_comparison_words_do_not_complete_review(self):
+        ctx = self.plan()
+        review = Q.review_template(ctx)
+        for row in review["paragraphs"]:
+            row.update(verdict="supported", rationale="Compared the evidence",
+                       sources=[{"locator_type": "section", "locator": "3",
+                                 "excerpt": "The selection budget is the only new hyperparameter."}])
+        C.write_json(str(self.work / "review.json"), review)
+        self.assertTrue(any("共同维度" in issue for issue in Q.semantic_review(ctx)["issues"]))
+
+    def test_candidates_independent_of_must_cite(self):
+        ctx = self.plan()
+        ctx["ledgers"]["refs"]["entries"] = []
+        ids = {item["ref_id"] for item in Q.coverage_candidates(ctx)}
+        self.assertIn("R0001", ids)
+        self.assertIn("R0002", ids)
+
+    def test_new_draft_renumbers_but_revision_preserves(self):
+        ctx = self.plan()
+        Q.renumber(ctx)
+        self.assertEqual(L.parse_citations(ctx["render_text"])[0]["nums"], [1])
+        self.assertEqual(ctx["renumbering"]["2"], 1)
+        ctx.pop("render_text")
+        ctx["intent"]["mode"] = "revise"
+        Q.renumber(ctx)
+        self.assertNotIn("render_text", ctx)
+
+    def gap_record(self, ctx, coverage):
+        return {"gap_id": "PG1", "scope": "reviewed molecular studies",
+                "needed_conditions": ["same_label_budget", "compute_comparison"],
+                "tested_conditions": ["same_label_budget", "compute_comparison"],
+                "missing_evidence": "performance and compute evaluated together",
+                "actual_test": "low-label experiments with compute measurements",
+                "coverage": coverage, "rationale": "The source reports both quantities.",
+                "sources": [{"locator_type": "result", "locator": "abstract",
+                             "excerpt": "reduces pretraining cost by 62.4%"}]}
+
+    def test_gap_covered(self):
+        ctx = self.plan()
+        row = self.gap_record(ctx, "covered")
+        C.write_json(str(self.work / "review.json"), {"draft_sha256": L.sha256_text(ctx["draft"]["text"]), "gap_assessments": [row]})
+        self.assertTrue(Q.gap_assessments(ctx)[0]["valid"])
+
+    def test_gap_unresolved_abstract_does_not_cover(self):
+        ctx = self.plan()
+        row = self.gap_record(ctx, "unresolved")
+        C.write_json(str(self.work / "review.json"), {"draft_sha256": L.sha256_text(ctx["draft"]["text"]), "gap_assessments": [row]})
+        self.assertFalse(Q.gap_assessments(ctx)[0]["valid"])
+
+    def test_partial_gap_requires_narrowed_prose(self):
+        ctx = self.plan()
+        row = self.gap_record(ctx, "partial")
+        row.update(remaining_limits="cross-domain tests absent", revised_claim="The evidence is restricted to same-domain ablation.")
+        C.write_json(str(self.work / "review.json"), {"draft_sha256": L.sha256_text(ctx["draft"]["text"]), "gap_assessments": [row]})
+        self.assertIn("gap_revision_not_in_draft", {item["code"] for item in A.r11_gap_filled(ctx).findings})
+
+    def test_mismatched_gap_evidence_stays_partial(self):
+        ctx = self.plan()
+        row = self.gap_record(ctx, "covered")
+        row["sources"][0]["excerpt"] = "Cross-domain performance improves by 62.4%."
+        C.write_json(str(self.work / "review.json"), {"draft_sha256": L.sha256_text(ctx["draft"]["text"]), "gap_assessments": [row]})
+        self.assertFalse(Q.gap_assessments(ctx)[0]["valid"])
+
+    def test_same_domain_cannot_mark_cross_domain_covered(self):
+        ctx = self.plan()
+        row = self.gap_record(ctx, "covered")
+        row["needed_conditions"] = ["cross_domain"]
+        row["tested_conditions"] = ["same_domain_ablation"]
+        C.write_json(str(self.work / "review.json"), {"draft_sha256": L.sha256_text(ctx["draft"]["text"]), "gap_assessments": [row]})
+        self.assertFalse(Q.gap_assessments(ctx)[0]["valid"])
+
+
+class ContractCompletenessTests(BaseCase):
+    """Leak 1: a required field that exists but carries nothing is not delivered."""
+
+    def _finalize(self):
+        report = C.stage_audit(self.case, self.ctx, str(self.work), str(self.out))
+        return C.stage_finalize(self.case, self.ctx, str(self.work), str(self.out), report)
+
+    def test_whitespace_only_field_is_unfilled(self):
+        self.plan()
+        self.case["output_contract"]["required"].append("revision_diff")
+        C.write_json(str(self.work / "contract_values.json"), {"revision_diff": "   \n\t "})
+        result = self._finalize()
+        self.assertIn("revision_diff", result["inputs"]["contract_filling"]["unfilled"])
+        self.assertEqual(result["status"]["state"], "partial")
+
+    def test_empty_list_field_is_unfilled(self):
+        self.plan()
+        self.case["output_contract"]["required"].append("revision_diff")
+        C.write_json(str(self.work / "contract_values.json"), {"revision_diff": []})
+        self.assertIn("revision_diff", self._finalize()["inputs"]["contract_filling"]["unfilled"])
+
+    def test_undeclared_contract_value_is_not_injected(self):
+        self.plan()
+        C.write_json(str(self.work / "contract_values.json"), {"invented_extra": "some text"})
+        result = self._finalize()
+        self.assertNotIn("invented_extra", result)
+        self.assertNotIn("invented_extra", result["inputs"]["contract_filling"]["declared"])
+
+    def test_nested_contract_blank_subfield_is_unfilled(self):
+        self.plan()
+        self.case["output_contract"] = {
+            "required": ["evidence"],
+            "properties": {"evidence": {"required": ["locator", "excerpt"]}},
+        }
+        result = self._finalize()
+        filling = result["inputs"]["contract_filling"]
+        self.assertIn("evidence", filling["unfilled"])
+        self.assertEqual(sorted(filling["nested_unfilled"]["evidence"]), ["excerpt", "locator"])
+
+    def test_contract_provenance_records_where_each_field_came_from(self):
+        self.plan()
+        result = self._finalize()
+        provenance = result["inputs"]["contract_filling"]["provenance"]
+        for name in result["inputs"]["contract_filling"]["declared"]:
+            self.assertIn(provenance[name], ("result", "alias", "contract_values.json", "empty"))
+
+    def test_table_only_delivery_has_no_prose(self):
+        """A complete ledger set with an empty body must not look finished."""
+        self.plan()
+        (self.work / "draft.md").write_text(
+            "<!-- part:background -->\n<!-- /part:background -->\n"
+            "<!-- part:related_work -->\n<!-- /part:related_work -->\n"
+            "<!-- part:gap -->\n<!-- /part:gap -->\n"
+            "<!-- part:contributions -->\n<!-- /part:contributions -->\n", encoding="utf-8")
+        self.ctx = C._rebuild_ctx(self.case, str(self.input), str(self.work))
+        C._load_draft(self.ctx)
+        A.resolve_draft(self.ctx)
+        result = self._finalize()
+        self.assertNotEqual(result["status"]["state"], "success")
+        self.assertTrue(any("正文尚无可交付的文字" in item for item in result["status"]["limits"]))
+
+    def test_prose_gap_detected_for_stub_sections(self):
+        """The prose gate is what stops 'ledgers done, sections empty' being success."""
+        ctx = self.plan()
+        res = {"result": {"parts": {name: {"present": True, "text": "Only a stub."}
+                                    for name in L.PART_ORDER}},
+               "introduction_related_work": "Only a stub."}
+        gaps = C._prose_gaps(ctx, res)
+        self.assertEqual(len(gaps), len(L.PART_ORDER))
+        self.assertTrue(all("不足一段成文文字" in gap for gap in gaps))
+
+    def test_prose_gap_detected_for_missing_part(self):
+        ctx = self.plan()
+        res = {"result": {"parts": {"background": {"present": True, "text": "x" * 400}}},
+               "introduction_related_work": "x" * 400}
+        gaps = C._prose_gaps(ctx, res)
+        self.assertTrue(any("related_work" in gap for gap in gaps))
+
+
+class CitationDeliveryTests(BaseCase):
+    def finalize(self):
+        report = C.stage_audit(self.case, self.ctx, str(self.work), str(self.out))
+        return C.stage_finalize(self.case, self.ctx, str(self.work), str(self.out), report)
+
+    def test_renumbered_primary_delivery_includes_all_references(self):
+        self.plan()
+        result = self.finalize()
+        target = self.out / result["artifacts"]["primary_delivery"]
+        self.assertEqual(target.name, "introduction_with_references.md")
+        combined = target.read_text(encoding="utf-8")
+        bibliography = (self.out / "refs_cited.txt").read_text(encoding="utf-8").strip()
+        self.assertTrue(combined.startswith(result["introduction_related_work"].rstrip()))
+        self.assertTrue(combined.endswith(bibliography + "\n"))
+        self.assertEqual(result["result"]["citation_delivery"]["original_to_output_numbers"],
+                         result["result"]["original_to_output_numbers"])
+
+    def test_revision_keeps_section_as_primary_delivery(self):
+        self.plan()
+        self.ctx["intent"]["mode"] = "revise"
+        result = self.finalize()
+        self.assertEqual(result["artifacts"]["primary_delivery"], "introduction_related_work.md")
+        self.assertEqual(result["result"]["original_to_output_numbers"], {})
+
+    def test_blind_review_gets_citation_identity_without_version(self):
+        self.plan()
+        result = self.finalize()
+        shutil.copytree(self.out, self.root / "output")
+        blind = self.root / "blind"
+        blind.mkdir()
+        B.export_reference_context(self.root, blind)
+        context = json.loads((blind / "reference_context.json").read_text(encoding="utf-8"))
+        self.assertEqual(context["references_used"], result["references_used"])
+        self.assertEqual(context["original_to_output_numbers"], result["result"]["original_to_output_numbers"])
+        self.assertNotIn("skill", context)
+        self.assertNotIn("condition", context)
+        self.assertEqual((blind / "refs_cited.txt").read_bytes(), (self.out / "refs_cited.txt").read_bytes())
+
+
+class FactMeaningTests(BaseCase):
+    """Leak 2: a locator that resolves does not prove the sentence is true."""
+
+    METHOD_EXCERPT = "The selection budget is the only new hyperparameter."
+
+    def _row(self, claim, dimension="architecture"):
+        return {"verdict": "supported", "rationale": "checked",
+                "sources": [{"locator_type": "section", "locator": "3",
+                             "excerpt": self.METHOD_EXCERPT}],
+                "facts": [{"claim": claim, "dimension": dimension,
+                           "source": {"locator_type": "section", "locator": "3",
+                                      "excerpt": self.METHOD_EXCERPT}}]}
+
+    def test_encoder_decoder_attention_claim_is_flagged(self):
+        """The known bug: the source has a decoder only, the draft adds encoder-decoder."""
+        ctx = self.plan()
+        claim = "The encoder uses encoder-decoder attention over atom pairs."
+        ok, issues = Q.fact_check(ctx, self._row(claim),
+                                  {"index": 0, "part": "background", "text": claim})
+        self.assertFalse(ok)
+        self.assertTrue(any("找不到" in issue for issue in issues), issues)
+
+    def test_true_claim_passes(self):
+        ctx = self.plan()
+        claim = "The selection budget is the only new hyperparameter."
+        ok, issues = Q.fact_check(ctx, self._row(claim, "method_step"),
+                                  {"index": 0, "part": "background", "text": claim})
+        self.assertTrue(ok, issues)
+
+    def test_facts_must_name_a_dimension_for_detected_claims(self):
+        ctx = self.plan()
+        paragraph = next(p for p in ctx["draft"]["paragraphs"] if p["part"] == "related_work")
+        row = {"verdict": "supported", "rationale": "checked",
+               "sources": [{"locator_type": "section", "locator": "3",
+                            "excerpt": self.METHOD_EXCERPT}]}
+        ok, issues = Q.fact_check(ctx, row, paragraph)
+        self.assertFalse(ok)
+        self.assertTrue(any("facts" in issue for issue in issues), issues)
+
+    def test_claim_absent_from_paragraph_is_flagged(self):
+        ctx = self.plan()
+        claim = "The encoder uses encoder-decoder attention over atom pairs."
+        ok, issues = Q.fact_check(ctx, self._row(claim),
+                                  {"index": 0, "part": "background",
+                                   "text": "The encoder is trained on a coverage-selected coreset."})
+        self.assertFalse(ok)
+        self.assertTrue(any("并非正文中的表述" in issue for issue in issues), issues)
+
+    def test_paragraph_without_fact_claims_needs_no_facts(self):
+        ctx = self.plan()
+        ok, issues = Q.fact_check(ctx, {}, {"index": 0, "part": "background",
+                                            "text": "This question matters for practice."})
+        self.assertTrue(ok, issues)
+
+
+class ComparisonSubstanceTests(BaseCase):
+    """Leak 3: transition words must not stand in for a shared-dimension comparison."""
+
+    def _related_ctx(self, sentences):
+        body = "\n\n".join(sentences)
+        draft = L.parse_draft(
+            "<!-- part:related_work -->\n" + body + "\n<!-- /part:related_work -->", "en")
+        return {"draft": draft, "ledgers": {"groups": {"groups": []}}}
+
+    def test_connective_only_paragraph_still_warns(self):
+        ctx = self._related_ctx([
+            "Spectral propagation smooths the graph signal [1].",
+            "However, message passing aggregates neighbours directly [2].",
+            "SchNet uses continuous filters for each interaction [3].",
+        ])
+        codes = {row["code"] for row in A.r08_serial_summary(ctx).findings}
+        self.assertTrue(codes & {"comparison_word_without_comparison", "no_shared_dimension",
+                                 "related_work_not_comparative"}, codes)
+
+    def test_shared_dimension_comparison_passes(self):
+        ctx = self._related_ctx([
+            "Spectral propagation [1] and message passing [2] both restrict one update to a neighbourhood, "
+            "but they differ in whether the restriction comes from the basis or from the radius.",
+            "SchNet instead encodes continuous distances, which changes the cost of one update [3].",
+        ])
+        codes = {row["code"] for row in A.r08_serial_summary(ctx).findings}
+        self.assertFalse(codes & {"comparison_word_without_comparison", "no_shared_dimension"}, codes)
+
+    def test_anaphoric_pairing_counts_as_comparison(self):
+        ctx = self._related_ctx([
+            "Coverage in a representation space guides image sample selection [1].",
+            "Expected informativeness guides molecular pretraining selection [2].",
+            "The first targets image tasks; the second targets molecular pretraining on a shared budget.",
+        ])
+        codes = {row["code"] for row in A.r08_serial_summary(ctx).findings}
+        self.assertFalse(codes & {"comparison_word_without_comparison", "no_shared_dimension"}, codes)
+
+    def test_review_comparison_block_cannot_be_satisfied_by_a_connective(self):
+        ctx = self.plan()
+        review = Q.review_template(ctx)
+        for row in review["paragraphs"]:
+            row.update(verdict="supported", rationale="compared",
+                       sources=[{"locator_type": "section", "locator": "3",
+                                 "excerpt": "The selection budget is the only new hyperparameter."}],
+                       facts=[])
+            if row["part"] == "related_work":
+                row["comparison"] = {"question": "q", "dimension": "d", "works": ["R0001", "R0002"],
+                                     "difference": "however", "condition": "c"}
+        C.write_json(str(self.work / "review.json"), review)
+        ctx["draft"] = L.parse_draft(
+            "<!-- part:related_work -->\n"
+            "Spectral propagation smooths the graph signal [1].\n\n"
+            "However, message passing aggregates neighbours directly instead [2].\n\n"
+            "SchNet uses continuous filters for each interaction [3].\n"
+            "<!-- /part:related_work -->", "en")
+        review["draft_sha256"] = L.sha256_text(ctx["draft"]["text"])
+        C.write_json(str(self.work / "review.json"), review)
+        issues = Q.semantic_review(ctx)["issues"]
+        self.assertTrue(any("共同维度" in issue or "比较" in issue for issue in issues), issues)
+
+    def test_context_paragraph_can_precede_sourced_comparison(self):
+        ctx = self.plan()
+        opening = "<!-- part:related_work -->\n"
+        closing = "\n<!-- /part:related_work -->"
+        context = "Kipf and Welling [1] study semi-supervised learning on graphs."
+        comparison = ("The tasks differ in their data and objectives: Kipf and Welling [1] study semi-supervised "
+                      "graph learning, whereas Gilmer et al. [2] study supervised learning on molecules.")
+        ctx["draft"] = L.parse_draft(opening + context + "\n\n" + comparison + closing, "en")
+        A.resolve_draft(ctx)
+        review = Q.review_template(ctx)
+        review["coverage_decisions"] = [
+            {"ref_id": row["ref_id"], "decision": "omit", "reason": "Outside this comparison of graph and molecule tasks."}
+            for row in review["coverage_decisions"]
+        ]
+        first_source = {"ref_id": "R0001", "excerpt": "semi-supervised learning on graph-structured data"}
+        review["paragraphs"][0].update(verdict="supported", rationale="Introduces the graph learning task.",
+                                        sources=[first_source], comparison={"context_reason": "Defines the first task."})
+        review["paragraphs"][1].update(
+            verdict="supported", rationale="Compares the learning setting on each task.",
+            sources=[first_source, {"ref_id": "R0002", "excerpt": "Supervised learning on molecules"}],
+            comparison={"question": "What problems do the approaches address?", "dimension": "data",
+                        "works": ["R0001", "R0002"], "difference": "Semi-supervised graph learning versus supervised molecular learning.",
+                        "condition": "Each paper's task."})
+        C.write_json(str(self.work / "review.json"), review)
+        findings = Q.semantic_review(ctx)
+        self.assertTrue(findings["complete"], findings)
+
+        ctx["draft"] = L.parse_draft(opening + context + closing, "en")
+        A.resolve_draft(ctx)
+        review["draft_sha256"] = L.sha256_text(ctx["draft"]["text"])
+        review["paragraphs"].pop()
+        C.write_json(str(self.work / "review.json"), review)
+        findings = Q.semantic_review(ctx)
+        self.assertFalse(findings["complete"])
+        self.assertTrue(any("全节还缺少" in issue for issue in findings["issues"]), findings)
+
+
+if __name__ == "__main__":
+    unittest.main()

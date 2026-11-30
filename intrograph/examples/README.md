@@ -48,7 +48,9 @@ python3 scripts/run_case.py --input examples/input --out /tmp/out --work /tmp/wo
              "reference_numbering": {"R0001": 1, "R0002": 2, "...": "..."}},
   "audit": {"gate": "pass", "errors": 0, "warnings": 0, "report_file": "audit_report.md"},
   "inputs": {"library": {"n": 10, "fallback": "none"},
-             "contract_filling": {"aliased": [], "unfilled": []}}
+             "contract_filling": {"declared": ["introduction_related_work"],
+                                  "aliased": [], "unfilled": [],
+                                  "provenance": {"introduction_related_work": "result"}}}
 }
 ```
 
@@ -75,6 +77,8 @@ python3 scripts/run_case.py --input examples/input --out /tmp/out --work /tmp/wo
 ```
 
 自测运行的关键产物在 `execution/results/clean_en/`（由 `python3 src/reproduce.py` 生成）：`result.json`、`audit_report.json`、`introduction_related_work.md`、`related_work_table.md`、`refs_cited.txt`。自己按上面三条命令跑一遍，会得到完整的一套（含 `citation_map.json`、`contribution_table.md`、`refs_cited.bib`、四本账副本）。
+
+> 注意：`status.state` 为 `success` 要求四个部分都有成文段落（每部分至少 200 字符），而非只有账本表格。只交表格或只写占位句的交付会停在 `partial`，并在 `status.limits` 里写明「正文尚无可交付的文字」及具体缺哪部分。
 
 ## 4. 缺陷稿对照（题集的用法）
 

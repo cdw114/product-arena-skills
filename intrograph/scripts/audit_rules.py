@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 
 import evidence as E
+import quality as Q
 import introlib as L
 
 SEV_ERROR = "error"
@@ -303,6 +304,8 @@ def r02_uncited_claim(ctx):
         kinds = _is_claim(s["text"])
         if not kinds:
             continue
+        if kinds == ["numeric"] and Q.reviewed_numeric_fact(ctx, s["text"]):
+            continue
         r.warn("uncited_claim",
                "该句含 %s 类论断但没有任何引用，也没有标注为作者判断。" % "/".join(kinds),
                kinds=kinds, sentence=s["text"][:200], part=p["part"], para=p["index"])
@@ -498,18 +501,25 @@ def r08_serial_summary(ctx):
     if not paras:
         r.note = "成稿没有相关工作部分，跳过。"
         return r
+    groups = [g for g in (ctx["ledgers"]["groups"].get("groups") or []) if isinstance(g, dict)]
+    declared = [(g.get("comparison") or {}).get("dimension") or g.get("dimension") for g in groups]
     dist = []
+    structures = []
     for p in paras:
         ids = []
         for s in p["sentences"]:
             ids.extend(s.get("ref_ids") or [])
         dist.append(list(dict.fromkeys(ids)))
+        # A transition word must not be able to switch the check off: judge the
+        # shape of the paragraph (two works in one sentence, on a shared
+        # dimension), not the presence of "however"/"相比之下".
+        structures.append(E.comparison_structure(E.sentence_rows(p), declared))
     r.checked = len(paras)
     run = 0
     max_run = 0
     worst = []
     for i, ids in enumerate(dist):
-        single = len(ids) == 1 and not COMPARATIVE_RE.search(paras[i]["text"])
+        single = len(ids) == 1 and not structures[i]["substantive"]
         run = run + 1 if single else 0
         max_run = max(max_run, run)
         if run >= 3:
@@ -517,7 +527,7 @@ def r08_serial_summary(ctx):
     if worst:
         seg = dist[worst[0] - 2:worst[0] + 1]
         r.warn("serial_summary_pattern",
-               "相关工作中连续 %d 段各自只讲一篇文献且没有比较词，属于逐篇摘要拼接，不是按维度比较。"
+               "相关工作中连续 %d 段各自只讲一篇文献且没有形成实质比较，属于逐篇摘要拼接，不是按维度比较。"
                % max_run,
                paragraphs=[i + 1 for i in worst[:8]],
                works=[[x for x in s] for s in seg])
@@ -526,12 +536,28 @@ def r08_serial_summary(ctx):
         r.warn("no_cross_work_comparison",
                "相关工作 %d 段中没有任何一段同时讨论两篇及以上文献，缺少横向比较。"
                % len(dist))
+    # Paragraph-level: enough works to compare, but the prose never compares them.
+    for i, (p, info) in enumerate(zip(paras, structures)):
+        if info["n_works"] < 2 or info["substantive"]:
+            continue
+        if info["connective_only"]:
+            r.warn("comparison_word_without_comparison",
+                   "相关工作第 %d 段用了比较词，但两项工作没有落在同一维度上，删掉连接词后仍是各自简介。"
+                   % (i + 1), part="related_work", para=p["index"],
+                   works=info["works"], reason=info["reason"])
+        else:
+            r.warn("no_shared_dimension",
+                   "相关工作第 %d 段涉及 %d 项工作，却没有一句把它们放在同一维度上比较。"
+                   % (i + 1, info["n_works"]), part="related_work", para=p["index"],
+                   works=info["works"], reason=info["reason"])
+    if len(dist) >= 2 and not any(info["substantive"] for info in structures):
+        r.warn("related_work_not_comparative",
+               "相关工作共 %d 段，没有任何一段在共同维度上形成实质比较；"
+               "这样的“相关工作”读者无法判断本文相对已有工作的位置。" % len(dist))
     # sentence-level: three consecutive sentences each citing one work, in a paragraph
-    # that never compares anything. Gated on the paragraph having no comparative
-    # vocabulary at all, so an ordinary "one citation per sentence" paragraph in a
-    # properly comparative section is not flagged.
-    for p in paras:
-        if COMPARATIVE_RE.search(p["text"]):
+    # that never compares anything.
+    for p, info in zip(paras, structures):
+        if info["substantive"]:
             continue
         sents = p["sentences"]
         streak = 0
@@ -540,7 +566,7 @@ def r08_serial_summary(ctx):
             streak = streak + 1 if one else 0
             if streak >= 3:
                 r.warn("sentence_serial_summary",
-                       "同一段内连续 3 句各引一篇且整段没有任何比较词，读起来像文献罗列。",
+                       "同一段内连续 3 句各引一篇且整段没有形成实质比较，读起来像文献罗列。",
                        part="related_work", para=p["index"], sentence=s["text"][:160])
                 break
     return r
@@ -691,6 +717,14 @@ def r11_gap_filled(ctx):
     if gaps and gap_text and not OUR_WORK_RE.search(gap_text):
         r.warn("gap_not_linked_to_own_work",
                "研究空白段落没有出现“本文/本研究/we/our work”之类的衔接，读者看不出本文如何填补它。")
+    for row in Q.gap_assessments(ctx):
+        assessment = row["assessment"]
+        if row["valid"] and assessment["coverage"] == "covered" and assessment.get("remaining_limits"):
+            r.warn("gap_coverage_inconsistent", "空白 %s 声称完整覆盖，同时还列有未解决条件。" % row["gap_id"])
+        if row["valid"] and assessment["coverage"] == "partial" and not assessment.get("revised_claim"):
+            r.error("gap_partial_without_revision", "空白 %s 仅有部分证据，请给出收窄后的正文句。" % row["gap_id"])
+        if row["valid"] and assessment.get("revised_claim") and E.quote_key(assessment["revised_claim"]) not in E.quote_key(gap_text):
+            r.error("gap_revision_not_in_draft", "空白 %s 的收窄结论尚未写入正文。" % row["gap_id"])
     return r
 
 
@@ -739,6 +773,12 @@ def r12_contribution_evidence(ctx):
                 continue
             lt = (item.get("locator_type") or "").lower()
             loc = item.get("locator") or ""
+            source_file = item.get("source_file")
+            if source_file and Q.source_document(ctx, source_file) is None:
+                r.error("evidence_source_wrong_document",
+                        "贡献 %s 的证据来自主稿以外的文件 %s，请对照主稿中的对应实验。" % (cid, source_file),
+                        contribution=cid, source_file=source_file)
+                continue
             if lt not in allowed:
                 r.warn("evidence_locator_type_unknown",
                        "贡献 %s 的证据类型 %r 不在词表内（%s）。" % (cid, lt, "/".join(sorted(allowed))),
@@ -878,6 +918,8 @@ def r13_number_provenance(ctx):
         scoped = _measurement_sources(scoped_pairs) if scoped_pairs else {}
         for measurement in claims:
             value, metric, _, _ = measurement
+            if Q.reviewed_numeric_fact(ctx, sentence, value):
+                continue
             number, _, unit = value.partition("|")
             bare = number
             display = number + (unit if unit in ("%", "‰", "") else " " + unit)
@@ -957,6 +999,12 @@ def r14_structure(ctx):
     d = ctx["draft"]
     req_parts = ctx.get("required_parts") or L.PART_ORDER
     r.checked = len(req_parts)
+    counts, failures = Q.validate_length(d, ctx.get("requirements", {}).get("length", []))
+    for limit in failures:
+        r.error("length_out_of_range", "正文%s数为 %d，任务要求 %s–%s（来源 %s）。" %
+                (limit["unit"], counts[limit["unit"]], limit["min"], limit["max"] or "不限", limit["source"]))
+    for issue in ctx.get("requirements", {}).get("conflicts", []):
+        r.error("task_requirements_conflict", issue)
     if d.get("method") == "none":
         r.note = "未识别到分部标记，整篇按一段处理。"
         r.error("structure_not_detected",

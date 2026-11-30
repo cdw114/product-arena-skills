@@ -366,7 +366,7 @@ CITE_KIND_NUMERIC = "numeric"
 CITE_KIND_KEY = "key"
 CITE_KIND_AUTHOR_YEAR = "author-year"
 
-_CITE_NUM = re.compile(r"[\[［]\s*(\d{1,3}(?:\s*[-–—,，、]\s*\d{1,3})*)\s*[\]］]")
+_CITE_NUM = re.compile(r"[\[［]\s*(\d{1,3}(?:\s*[-–—,，、]\s*\d{1,3})*)\s*[\]］](?:\s*[-–—]\s*[\[［]\s*(\d{1,3})\s*[\]］])?")
 _CITE_LATEX = re.compile(r"\\(?:cite|citep|citet|citealp|citeauthor|citeyear|upcite|supercite)"
                          r"\*?(?:\[[^\]]*\]){0,2}\{([^}]*)\}")
 _CITE_PANDOC = re.compile(r"\[(@[A-Za-z0-9_:.\-]+(?:\s*;\s*@[A-Za-z0-9_:.\-]+)*)\]")
@@ -480,7 +480,8 @@ def parse_citations(text: str) -> list:
     for m in _CITE_WIKI.finditer(text):
         add(m, CITE_KIND_KEY, keys=[m.group(1)])
     for m in _CITE_NUM.finditer(text):
-        add(m, CITE_KIND_NUMERIC, nums=expand_num_spec(m.group(1)))
+        spec = m.group(1) + ("-" + m.group(2) if m.group(2) else "")
+        add(m, CITE_KIND_NUMERIC, nums=expand_num_spec(spec))
     for m in _CITE_AY.finditer(text):
         inner = m.group(1)
         if not free(m.start(), m.end()):
@@ -1482,7 +1483,7 @@ def build_library(materials: list) -> dict:
 
 def library_index(lib: dict) -> dict:
     """Lookup tables for citation resolution."""
-    idx = {"by_key": {}, "by_doi": {}, "by_num": {}, "by_ay": {}, "by_first_ay": {}, "by_any_ay": {}, "by_title": {}}
+    idx = {"by_key": {}, "by_doi": {}, "by_num": {}, "by_ay": {}, "by_first_ay": {}, "by_any_ay": {}, "by_title": {}, "by_source_num": {}, "ambiguous_by_num": set()}
     for i, e in enumerate(lib.get("entries") or []):
         k = norm_ws(str(e.get("key") or "")).lower()
         if k:
@@ -1503,10 +1504,18 @@ def library_index(lib: dict) -> dict:
                 if e not in cands:
                     cands.append(e)
         # positional number, 1-based, for numeric citation styles
-        idx["by_num"][i + 1] = e
+        if e.get("source_file") and e.get("index"):
+            idx["by_source_num"][(os.path.normcase(os.path.abspath(e["source_file"])), int(e["index"]))] = e
+        if e.get("citation_namespace"):
+            continue
+        if not any(row.get("index") for row in lib.get("entries", []) if not row.get("citation_namespace")):
+            idx["by_num"][i + 1] = e
         if e.get("index"):
             try:
-                idx["by_num"][int(e["index"])] = e
+                number = int(e["index"])
+                if number in idx["by_num"] and idx["by_num"][number]["ref_id"] != e["ref_id"]:
+                    idx["ambiguous_by_num"].add(number)
+                idx["by_num"][number] = e
             except (TypeError, ValueError):
                 pass
     return idx
@@ -1527,16 +1536,28 @@ def resolve_citation(c: dict, idx: dict, reflist: list = None) -> dict:
             else:
                 out["unresolved"].append(k)
     elif c["kind"] == CITE_KIND_NUMERIC:
+        if c.get("source_file"):
+            for num in c["nums"]:
+                entry = idx.get("by_source_num", {}).get((os.path.normcase(os.path.abspath(c["source_file"])), num))
+                if entry:
+                    out["ref_ids"].append(entry["ref_id"])
+                else:
+                    out["unresolved"].append("[%d] in %s" % (num, c["source_file"]))
+            out["method"] = "source_number"
+            return out
         n_ref = len(reflist or [])
         by_refnum = {r.get("reflist_number"): r for r in (reflist or [])
                      if isinstance(r, dict) and r.get("reflist_number") is not None}
         for num in c["nums"]:
             e = None
             method = ""
+            if sum(r.get("reflist_number") == num for r in (reflist or [])) > 1 or (not reflist and num in idx.get("ambiguous_by_num", set())):
+                out["ambiguous"].append("[%d]" % num)
+                continue
             if num in by_refnum:
                 e = by_refnum[num]
                 method = "manuscript_reflist"
-            elif reflist and 1 <= num <= n_ref:
+            elif reflist and not by_refnum and 1 <= num <= n_ref:
                 e = reflist[num - 1]
                 method = "manuscript_reflist"
             elif num in idx["by_num"]:
@@ -2075,6 +2096,8 @@ SLOT_END_RE = re.compile(r"<!--\s*/part:\s*([a-z_]+)\s*-->", re.I)
 def parse_draft(text: str, lang: str = "auto") -> dict:
     """Split the draft into typed parts, paragraphs, sentences and citations."""
     text = (text or "").replace("\r\n", "\n")
+    text = "\n".join(line for line in text.split("\n")
+                     if not re.match(r"^\s*\*(?:Draft|Revision)\b", line, re.I))
     lang = detect_lang(text) if lang == "auto" else lang
     parts, method = {p: "" for p in PART_ORDER}, "none"
     part_order_seen = []
@@ -2105,6 +2128,9 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
         curp = None
         for line in text.split("\n"):
             s = line.strip()
+            if re.match(r"^#{1,6}\s+(?:References\b|Bibliography\b|Source map\b|Evidence limits\b|参考文献|出处映射|证据限制)", s, re.I):
+                curp = None
+                continue
             if is_heading_line(s) or (len(s) < 60 and re.match(r"^(?:#+\s*)?[\d一二三四五六七八九十]*[.、)]?\s*\S{2,30}$", s)
                                       and any(re.search(v, s, re.I) for v in PART_ALIASES.values())):
                 hit = None

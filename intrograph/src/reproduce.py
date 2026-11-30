@@ -31,7 +31,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import traceback
 import zipfile
@@ -44,6 +43,9 @@ RUN_LOG = ""
 RUN_CASE = os.path.join(SCRIPTS, "run_case.py")
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scratch  # noqa: E402  (local helper: sandbox-safe scratch directories)
 
 
 # --------------------------------------------------------------------------- #
@@ -403,7 +405,7 @@ def run_clean(tmp, summary):
         "gate_pass": audit["gate"] == "pass",
         "no_errors": audit["summary"]["errors"] == 0,
         "no_warnings": audit["summary"]["warnings"] == 0,
-        "status_success": res["status"]["state"] == "success",
+        "unreviewed_prose_is_partial": res["status"]["state"] == "partial" and not res["review"]["complete"],
         "four_parts_present": all((res["result"]["parts"].get(p) or {}).get("present")
                                   for p in ("background", "related_work", "gap", "contributions")),
         "all_refs_cited": res["result"]["n_distinct_refs"] == 10,
@@ -425,7 +427,7 @@ def run_clean(tmp, summary):
                            "gaps": res["result"]["n_gaps"],
                            "contributions": res["result"]["n_contributions"],
                            "checks": checks, "passed": sum(checks.values()), "total": len(checks)}
-    keep_only(out, {"result.json", "audit_report.json", "introduction_related_work.md",
+    keep_only(out, {"result.json", "audit_report.json", "introduction_related_work.md", "introduction_with_references.md",
                     "related_work_table.md", "refs_cited.txt"})
     log("clean_en: %d/%d checks passed; failed=%s"
         % (sum(checks.values()), len(checks), [k for k, v in checks.items() if not v]))
@@ -504,7 +506,7 @@ def run_zh(tmp, summary):
         "zip_plan_checks": all(early.values()),
         "gate_pass": audit["gate"] == "pass",
         "no_errors": audit["summary"]["errors"] == 0,
-        "status_success": res["status"]["state"] == "success",
+        "unreviewed_prose_is_partial": res["status"]["state"] == "partial" and not res["review"]["complete"],
         "lang_zh_detected": res["task"]["lang"] == "zh",
         "gbt7714_rendered": "[1]" in gbt and "[J]" in gbt,
         "cjk_output": any("\u4e00" <= ch <= "\u9fff" for ch in res["introduction_related_work"]),
@@ -631,7 +633,7 @@ def run_gap_revision(tmp):
         "uncurated pool [10]. Taken together, those settings motivate an evaluation in which the "
         "subset is selected before pretraining, the downstream label budget is fixed, and changes "
         "in predictive performance and pretraining cost are both measured. This paper applies "
-        "that evaluation to a coverage-based subset chosen in a fixed spectral embedding."
+        "that evaluation to a coverage-based subset chosen in a fixed spectral embedding before pretraining."
     )
     revised, replacements = re.subn(r"(?s)(?<=<!-- part:gap -->).*?(?=<!-- /part:gap -->)",
                                     "\n" + replacement + "\n", draft)
@@ -1117,8 +1119,8 @@ def main():
     if a.out_dir:
         base_out = os.path.abspath(a.out_dir)
     else:
-        temp_ctx = tempfile.TemporaryDirectory(prefix="intrograph_selftest_")
-        base_out = temp_ctx.name
+        base_out = scratch.make_scratch("intrograph_selftest_")
+        temp_ctx = base_out
 
     try:
         RESULTS = os.path.join(base_out, "results")
@@ -1170,7 +1172,7 @@ def main():
         return 0 if (passed == total and "fatal" not in summary) else 1
     finally:
         if temp_ctx is not None:
-            temp_ctx.cleanup()
+            scratch.cleanup(temp_ctx)
 
 
 if __name__ == "__main__":
