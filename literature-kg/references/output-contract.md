@@ -1,90 +1,30 @@
-# Output contract — `result.json`
+# Result contract
 
-Path: `/app/output/result.json`. Produced by `scripts/assemble_result.py`, verified by `scripts/validate_result.py`.
+Run `python3 "$SKILL_DIR/scripts/assemble_result.py" --work WORK --out RESULT --status partial|success`. The assembler loads the graph, inputs, queries, and task plan, writes `kg_report.md` alongside `RESULT` (unless `--no-report`), and resolves `output_contract` requirements. Use `--status-reason` to describe unfinished work or why the requested result is unavailable.
 
-If `/input/case.json` declares an `output_contract` (list of keys or object schema), **every key must be present**. `assemble_result.py` copies the keys from `contract.json` and fills any missing one with `null` plus an `uncertainties` entry — so you must still *populate* the ones that matter. Standard keys below are always present.
+## Task plan
 
 ```json
 {
-  "case_id": "copied from case.json; 'unknown' if absent",
-  "status": "success | partial | not_determinable | refused",
-  "status_reason": "what is incomplete / why refused / where a human should take over",
-  "scope": {"focus": ["..."], "out_of_scope": ["..."], "assumptions": ["..."]},
-  "sources": [
-    {
-      "source_id": "10.xxxx/yyy",
-      "doi": "10.xxxx/yyy",
-      "title": "from corpus-manifest.json",
-      "authors": "from corpus-manifest.json",
-      "role": "primary | secondary",
-      "license": "from corpus-manifest.json",
-      "source_hash": "from corpus-manifest.json",
-      "files": ["primary-material.json", "material.json"],
-      "duplicate_formats": [],
-      "paragraph_count": 0,
-      "status": "ok | missing | unreadable"
-    }
-  ],
-  "nodes": [ ...schema.md node... ],
-  "edges": [ ...schema.md edge... ],
-  "cross_paper_alignment": {
-    "pairs": [{"a": "N:..", "b": "N:..", "decision": "merge|keep_separate|uncertain", "merge_basis": [...], "conflict": "...", "reason": "...", "relation": "..."}],
-    "merged": ["N:.."],
-    "kept_separate": ["N:.."],
-    "uncertain": ["N:.."]
-  },
-  "queries": [
-    {
-      "id": "Q1",
-      "question": "natural language question the task asked",
-      "query": {"name": "neighbors", "args": {"node": "N:..", "hops": 1}},
-      "result": {"nodes": [...], "edges": [...], "node_details": [...], "edge_details": [...]},
-      "evidence": [{"source_id": "...", "paragraph_id": "...", "quote": "...", "attribution": "...", "evidence_strength": "...", "attached_to": "N:.."}],
-      "unresolvable": ["what the graph could not answer and why"],
-      "status": "ok | partial | unresolvable"
-    }
-  ],
-  "incremental_update": {
-    "base_source": "primary source_id",
-    "new_source": "secondary source_id",
-    "added_nodes": ["N:.."], "added_edges": ["E:.."],
-    "merged_nodes": [{"a": "N:..", "b": "N:..", "basis": [...]}],
-    "new_conflicts": ["..."],
-    "kept_ids_stable": true,
-    "export": ["/app/output/graph.graphml", "/app/output/graph.mmd"],
-    "handling": "one paragraph: how new / merged / conflicting items were treated"
-  },
-  "merge_conflicts": [
-    {"a": "N:..", "b": "N:..", "kind": "different_sample | different_conditions | different_object | value_conflict | ambiguous_alias | same_generic_term",
-     "description": "...", "evidence_a": {...}, "evidence_b": {...}, "resolution": "kept_separate | merged_with_conditions_recorded | unresolved"}
-  ],
-  "uncertainties": [
-    {"item": "N:.. or E:.. or topic", "reason": "not_reported | linearized_math | missing_file | low_confidence_extraction | third_party_report | indirect_evidence | source_conflict | input_warning",
-     "location": {"source_id": "...", "paragraph_id": "..."},
-     "statement": "..."}
-  ],
-  "unreported": ["things the task asked about that the corpus does not state (figures, supplements, raw data)"],
-  "change_log": [{"step": "...", "what_changed": "...", "timestamp": "ISO-8601"}],
-  "environment": {"python": "...", "scripts": [...], "graph_format": "json", "work_dir": "/app/work"},
-  "stats": {"nodes": 0, "edges": 0, "cross_paper_nodes": 0, "cross_paper_edges": 0, "queries": 0, "merged": 0, "kept_separate": 0, "uncertain_pairs": 0, "nodes_by_type": {}, "edges_by_type": {}},
-  "_meta": {"output_contract_keys": [...], "contract_keys_added_null": [...], "assembled_at": "..."}
+  "focus": ["paper-local measurements and cross-paper comparison"],
+  "out_of_scope": [],
+  "assumptions": [],
+  "questions": [{"id": "Q1", "question": "Which accuracy did each paper report?"}]
 }
 ```
 
-## Minimal vs complete
+Save this as `WORK/scope.json` (auto-created by `inspect_inputs.py` when `case.json` provides `questions`). Add `min_queries` if the task requires a specific count. An alignment-only or status-only deliverable that explicitly does not require evidence-backed nodes can set `requires_graph: false`.
 
-| level | what is present | status |
-|---|---|---|
-| skeleton (saved early, step 3) | all top-level keys, `nodes: []`, `queries: []`, one `uncertainties` entry | `partial` |
-| minimal | ≥1 source, nodes with verified evidence, ≥3 executed queries (may be `unresolvable`), `merge_conflicts` possibly `[]` | `partial` or `success` |
-| complete | task-required types covered, alignment recorded, export files written, `incremental_update` if asked | `success` |
+## Required fields
 
-## Optional side files (write to `/app/output` when relevant)
+Standard output contains `case_id`, `status`, `status_reason`, `scope`, `sources`, `nodes`, `edges`, `cross_paper_alignment`, `queries`, `incremental_update`, `merge_conflicts`, `uncertainties`, `unreported`, `change_log`, `environment`, `stats`, and `_meta`.
 
-- `graph.graphml` / `graph.mmd` / `graph.cypher` — export from `scripts/export_graph.py`
-- `queries/Q1.json` … — raw query outputs (copies of work files)
-- `README.md` — 5 lines: what was built, how to re-run (`python scripts/assemble_result.py ...`), limits
+- `case.json.output_contract` can be an array of field names, a name-to-type/description map, `{"required": [...]}`, or a full JSON Schema object with `properties` and `required`. The validator checks `type`, `nullable`, `enum`, `minLength`, `minItems`, `minProperties`, `items`, and nested `properties`/`required`.
+- Standard Harbor contract aliases (`result`, `graph`, `evidence`, `uncertainty`, `changes`, `answers`) are auto-synthesized by `assemble_result.py` when declared in `output_contract` and not overridden in `WORK/contract_values.json`. Put any task-specific custom fields in `WORK/contract_values.json`. Missing required fields are filled with `null` in checkpoints and downgrade `success` to `partial`.
+- Query records carry `id`, `question`, `answer`, `support` IDs, executed `query` name and arguments, `result`, `evidence`, `unresolvable`, and `status` (`ok`, `partial`, `unresolvable`, `not_reported`). Under `status: "success"`, planned questions accept `ok` (including `verified_empty: true` with a direct answer) or `not_reported` (with `answer` and reason). Questions with `partial` or `unresolvable` keep overall completion at `partial`.
+- Use `WORK/uncertainties.json` for objects with `item`, `reason`, `statement`, and optionally `location`. Use `WORK/unreported.json` for requested information absent from the corpus. Use `WORK/change_log.json` for entries with `step`, `what_changed`, and `timestamp`.
+- For incremental updates, pass `--base-graph PREV_GRAPH --incremental-out WORK/incremental.json` to `apply_alignment.py` to record `added_nodes`, `added_edges`, `merged_nodes`, `kept_separate`, `new_conflicts`, and `preserved_ids`. Use GraphML, JSON, or Cypher via `export_graph.py` for portable evidence records.
 
-## Validation gate
+## Validation
 
-`python scripts/validate_result.py --result /app/output/result.json --paragraphs /app/work/paragraphs --case /input/case.json --manifest /input/corpus-manifest.json` must exit 0. Every warning must be explained in `uncertainties`.
+Run `python3 "$SKILL_DIR/scripts/validate_result.py" --result RESULT --paragraphs WORK/paragraphs --case INPUT/case.json --json-out WORK/validation.json`. Omit `--case` if none was provided and add `--manifest` to check the source registry against a supplied manifest. Error codes: `E01` schema/type/enum, `E02` ungrounded quote or ungrounded `reports_value` number, `E03` missing paragraph, `E04` missing or `cooccurrence_only` evidence, `E05` source/paper-locality violation, `E06` broken endpoint or query replay mismatch, `E07` alignment rule violation or `merged_from` leakage, `E08` duplicate IDs, `E09` unverified `page` number.

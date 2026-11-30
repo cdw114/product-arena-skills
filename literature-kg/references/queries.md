@@ -1,29 +1,35 @@
-# Query catalogue (copy-paste)
+# Query the graph
 
-All commands: `python scripts/query_kg.py --graph /app/work/graph.aligned.json --query <NAME> [...] --out /app/work/queries/<NAME>.json --question "<the task's question>"`.
+Single query:
 
-Every output contains `result.nodes/edges`, a copied `evidence` array, `unresolvable[]` and `status`. Add extra unresolvable notes with `--unresolvable "text;text"`.
-
-| name | args | use when the task asks | example |
-|---|---|---|---|
-| `neighbors` | `--node ID [--edge-type T] [--hops 1\|2]` | "what is X related to" | `--node N:model:roberta --hops 1` |
-| `path` | `--src ID --dst ID` | "how are A and B connected" | |
-| `by_source` | `--source SID` | "what does paper S contribute" | |
-| `cross_paper` | — | "which concepts appear in both papers" | |
-| `compare` | `--a ID --b ID` | "compare A and B across papers" (per-source evidence table) | |
-| `conflicts` | — | "where do the papers disagree" | |
-| `used_by` | `--node METHOD_ID` | "who uses method M" (reverse traversal over uses/evaluated_on/proposed_by) | |
-| `reports` | `--node ID` | "what values are reported for X" (per-source values + conditions) | |
-| `type` | `--type T` | "list all materials / methods / metrics" | |
-
-Pick ≥3 queries that the task text actually asks for. If the task gives no explicit questions, default set: one `cross_paper`, one `compare` on a merged/kept-separate pair, one `used_by` or `reports`.
-
-`unresolvable` must list, in plain words, what the graph cannot answer (e.g. "whether both used the same random seed: not stated in either paper"; "Figure 4 values: not in text").
-
-Query templates for a typical task.md:
-
+```bash
+python3 "$SKILL_DIR/scripts/query_kg.py" --graph WORK/graph.aligned.json --query reports --node MODEL_ID \
+  --id Q1 --question "Which accuracy did each paper report?" \
+  --answer "Paper A reports 90% and paper B reports 88% on a different split." \
+  --support EDGE_A --support EDGE_B --out WORK/queries/Q1.json
 ```
---query cross_paper --question "两篇论文共同出现的概念有哪些？"
---query compare --a N:dataset:sst-2@P --b N:dataset:sst-2@S --question "两篇的 SST-2 是否同一对象？"
---query reports --node N:model:roberta --question "两篇对 RoBERTa 报告的准确率分别是多少？"
+
+Batch mode (probe first, then execute all planned queries in one command):
+
+```bash
+python3 "$SKILL_DIR/scripts/query_kg.py" --graph WORK/graph.aligned.json --batch WORK/queries_spec.json --probe
+python3 "$SKILL_DIR/scripts/query_kg.py" --graph WORK/graph.aligned.json --batch WORK/queries_spec.json --out-dir WORK/queries
 ```
+
+Use the exact ID and wording from `scope.questions`. Run `--probe` (with `--batch` or single `--query`) to preview returned `nodes`/`edges` (ID string arrays), `support_candidates` (the exact set of `evidence[].attached_to` IDs allowed in `--support`), and `per_source_values` before writing `answer` and `support`. Note that `result.nodes` and `result.edges` are ID string arrays, while `result.node_details` and `result.edge_details` hold metadata objects. Use `reports --node METRIC_ID` (or `type --type metric`) to retrieve all methods' `reports_value` edges attached to a metric. Note that `search` matches regex against node `canonical_name`, `aliases`, `definition`, and `evidence[].quote` only, and returns incident edges of those matched nodes. Use `--unresolvable` for incomplete gaps (yields `partial`/`unresolvable`). Use `--verified-empty` when a query genuinely returns 0 items (e.g., `conflicts` on a conflict-free graph), or `--not-reported "reason"` when the corpus omits the requested fact (including when a term appears only in a cited reference title rather than as an experimental result); both require a direct `--answer` and pass under `status: "success"`.
+
+| Query | Arguments | Returns |
+|---|---|---|
+| `neighbors` | `--node ID [--edge-type TYPE] [--hops N]` | Neighborhood |
+| `path` | `--src ID --dst ID [--edge-type TYPE] [--undirected]` | Shortest path with ordered `path_steps` |
+| `paths` | Batch only, `routes: [{"src":"ID","dst":"ID"}]` | Multiple ordered directed paths in one query |
+| `by_source` | `--source ID [--edge-type TYPE]` | Items with evidence from that paper, their endpoints, and that paper's evidence |
+| `cross_paper` | `[--edge-type TYPE]` | Items supported by multiple papers and their endpoints |
+| `compare` | `--a ID --b ID [--edge-type TYPE]` | Side-by-side node evidence, incident edges, `direct_edges`, and `per_source_values` |
+| `conflicts` | | Contradiction edges and recorded alignment/merge conflicts |
+| `used_by` | `--node ID` | Incoming `uses` edges |
+| `reports` | `--node ID` | Paper-local values (`src`, `src_name`, `dst`, `dst_name`, `metric`, `value`, `unit`, `conditions`) |
+| `type` | `--type TYPE` | Nodes of a requested type |
+| `search` | `--pattern REGEX [--type T] [--edge-type T]` | Nodes matching regex in name/aliases/definition/quotes and their incident edges |
+
+The validator replays every query against `result.json`, verifies `per_source_values` and `compare_table`, and confirms that `support` points to returned graph items with matching verbatim citations.

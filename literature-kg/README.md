@@ -1,89 +1,104 @@
-# literature-kg — 文献知识图谱构建 Skill
+# literature-kg
 
-从论文语料（JATS 段落 JSON / Markdown / JATS XML）抽取实体与关系，为每个节点和边绑定
-`source_id + paragraph_id + 原文短引`，做跨论文别名对齐（不强迫合并、不混合条件），
-执行真实图谱查询，输出符合 `case.json.output_contract` 的 `result.json`。
+Build, align, query, export, and validate an evidence-backed cross-paper knowledge graph from research papers in JSON, JSONL, Markdown, plain text, or JATS XML. Every node, edge, alignment decision, and query answer is anchored to exact verbatim quotes with `(source_id, paragraph_id)` provenance.
 
-> 本目录是提交物本体。所有脚本仅依赖 Python 3.9+ 标准库，无需 pip 安装。
-> `selftest/` 不属于提交物，是作者的端到端自测（mock 语料为虚构示例，非正式案例结果）。
+> **Dependencies**: Python 3.9+ standard library only (zero external `pip` packages required).
 
-## 目录
+## Directory Structure
 
+```text
+SKILL.md                       Agent workflow, evidence rules, and extraction checklist
+references/
+  competition.md               Harbor / Reading 15 input conventions, quotas, and budgets
+  schema.md                    Node/edge/evidence schema and relation catalogue
+  evidence-rules.md            Verbatim quote, attribution, and T1–T4 alignment rules
+  queries.md                   10 graph query operations, batch mode, and honest negatives
+  output-contract.md           result.json fields, contract rules, and validation codes
+scripts/
+  kg_common.py                 Shared I/O, normalization, schema enums, quote/number helpers
+  result_contract.py           JSON Schema & Harbor output_contract resolver
+  inspect_inputs.py            Phase A: corpus inventory, paragraph store, sources, scope scaffold
+  find_paragraphs.py           Budget-friendly corpus overview, regex search, full-paragraph read
+  graph_op.py                  Single & batch graph editing with upfront quote/enum verification
+  align_candidates.py          Deterministic cross-paper candidate finder (alias/acronym/token)
+  apply_alignment.py           Merge/keep-separate/uncertain engine + conflict & incremental diff
+  query_kg.py                  10 replayable graph queries + batch execution + honest negatives
+  assemble_result.py           Builds result.json (with contract aliases) and kg_report.md
+  validate_result.py           Strict E01–E09 validator + query replay + validation.json
+  export_graph.py              GraphML / JSON / Cypher / Mermaid / DOT exporter
+examples/
+  minimal.md                   End-to-end two-paper synthetic walkthrough and sample output
+  incremental.md               Incremental graph update walkthrough (--base-graph / --incremental-out)
+references/
+  benchmark.md                 Synthetic baseline vs Skill comparison and reproducibility command
+tests/
+  test_literature_kg.py        Regression test suite
+  fixtures/benchmark/cases.json Synthetic benchmark fixtures (non-official)
+scripts/
+  run_benchmark.py             Reproducible baseline vs Skill benchmark runner
+GITHUB_URL.txt                 Public repository URL
 ```
-SKILL.md                     Skill 入口：触发条件、工作流、硬规则、失败处理
-references/schema.md         节点/边/证据字段定义，关系类型目录
-references/evidence-rules.md 证据规则、跨篇对齐 T1–T4 判定表、示例
-references/output-contract.md result.json 字段说明与完成度分级
-references/queries.md        查询目录与可复制命令
-scripts/kg_common.py         公共库（段落存储、引文校验、图读写）
-scripts/inspect_inputs.py    Phase A：输入清点、段落存储、来源注册、重复格式检测
-scripts/graph_op.py          增删节点/边，写入前强制校验引文
-scripts/align_candidates.py  确定性生成跨篇候选对（exact/containment/jaccard/token）
-scripts/apply_alignment.py   应用合并/保持分离决策，重定向边，记录冲突
-scripts/query_kg.py          9 种查询，结果自带从图复制的证据
-scripts/assemble_result.py   组装 result.json，保证 output_contract 字段齐全
-scripts/validate_result.py   E01–E09 硬错误 / W01–W05 警告
-scripts/export_graph.py      GraphML / JSON / Cypher / Mermaid / DOT 导出
-scripts/find_paragraphs.py   正则定位段落（节省预算）
-GITHUB_URL.txt               作品 GitHub 链接（第一行）
-```
 
-## 调用方式（Agent 视角）
+## Quick Start
 
-环境变量 `KG_WORK`（默认 `/app/work`）为工作目录；`/app/output` 放结果。
+Set `SKILL_DIR` to this directory and `KG_WORK` (default `/app/work`) to your working directory:
 
 ```bash
-python scripts/inspect_inputs.py --input /input --out /app/work/input_inventory.json
-python scripts/graph_op.py init
-python scripts/graph_op.py add-node --type method --name "fine-tuning of RoBERTa" \
-  --source 10.xxxx/primary --paragraph pa-12 --quote "we fine-tune RoBERTa on ..." --alias "RoBERTa fine-tuning"
-python scripts/graph_op.py add-edge --type uses --src N:method:... --dst N:dataset:... \
-  --source 10.xxxx/primary --paragraph pa-12 --quote "..."
-python scripts/graph_op.py check
-python scripts/align_candidates.py --graph /app/work/graph.draft.json --out /app/work/align_candidates.json
-#  → 逐对判定（LLM）写入 /app/work/alignment.json
-python scripts/apply_alignment.py --graph /app/work/graph.draft.json --alignment /app/work/alignment.json --out /app/work/graph.aligned.json
-python scripts/query_kg.py --graph /app/work/graph.aligned.json --query cross_paper --out /app/work/queries/Q1.json --question "..."
-python scripts/assemble_result.py --work /app/work --out /app/output/result.json
-python scripts/validate_result.py --result /app/output/result.json --paragraphs /app/work/paragraphs --case /input/case.json
-python scripts/export_graph.py --graph /app/work/graph.aligned.json --format graphml --out /app/output/graph.graphml
+python3 "$SKILL_DIR/scripts/inspect_inputs.py" --profile competition --input /input --work /app/work
+python3 "$SKILL_DIR/scripts/find_paragraphs.py" --para-dir /app/work/paragraphs --overview
+python3 "$SKILL_DIR/scripts/graph_op.py" batch --graph /app/work/graph.draft.json --para-dir /app/work/paragraphs --spec /app/work/batch.json
+python3 "$SKILL_DIR/scripts/align_candidates.py" --graph /app/work/graph.draft.json --out /app/work/align_candidates.json
+python3 "$SKILL_DIR/scripts/apply_alignment.py" --graph /app/work/graph.draft.json --alignment /app/work/alignment.json --para-dir /app/work/paragraphs --out /app/work/graph.aligned.json
+python3 "$SKILL_DIR/scripts/query_kg.py" --graph /app/work/graph.aligned.json --batch /app/work/queries_spec.json --out-dir /app/work/queries
+python3 "$SKILL_DIR/scripts/assemble_result.py" --work /app/work --out /app/output/result.json --status success
+python3 "$SKILL_DIR/scripts/validate_result.py" --result /app/output/result.json --paragraphs /app/work/paragraphs --case /input/case.json --json-out /app/work/validation.json
 ```
 
-## 输入 / 输出
+## Key Guarantees
 
-**输入**（题目固定包）：`case.json`（含 `output_contract`）、`task.md`、`corpus-manifest.json`、
-`material.json`（两篇段落汇总索引）、`primary-material.json`、`secondary-material.json`、
-可选 `secondary-publisher.xml`（核对线性化公式）。
+- **Strict Evidence Grounding**: `graph_op.py` and `validate_result.py` enforce exact verbatim substrings in the paragraph store, propagate input `page` numbers (`page_source: "input"`), reject `cooccurrence_only`, and verify that `reports_value` numbers appear in their cited quotes.
+- **Source Isolation & Honest Attribution**: Each paper keeps separate source-local nodes until explicitly aligned; `reports_value` edges are never merged across papers; `author` vs `cited` vs `background` attribution is preserved.
+- **Cross-Paper Alignment Audit**: `align_candidates.py` surfaces exact aliases, acronyms (`GNN` ↔ `Graph Neural Network`), containment, Jaccard, CJK bigrams, and cross-type matches with embedded context; `apply_alignment.py` guards against unflagged numeric conflicts and merge-induced self-loops.
+- **Replayable Queries & Honest Negatives**: `validate_result.py` replays every query against the output graph and supports `--verified-empty` and `--not-reported` findings under `status: "success"`.
+- **Harbor Contract Compatibility**: Supports `output_contract` as list, `{required: [...]}`, full JSON Schema, or field map, auto-synthesizing standard aliases (`result`, `evidence`, `uncertainty`, `changes`, `answers`) and emitting `kg_report.md` and `validation.json`.
 
-**输出**：`result.json`（字段见 `references/output-contract.md`），可选 `graph.graphml/.mmd/.cypher`。
+## Scope, Limitations & Failure Handling
 
-## 关键方法
+- **In scope**: Paragraph-level scientific corpora in JSON, JSONL, Markdown, plain text, or JATS XML (1–N papers, English or CJK).
+- **Known limitations**:
+  - Raw scanned/binary PDFs without an external OCR text extraction layer are not supported.
+  - Numeric values visible solely inside raster figure pixels (not in captions/text/tables) cannot be extracted and should be marked `--not-reported`.
+  - Cross-paper entity identity (`merge` vs `keep_separate`) still requires LLM judgment on T1–T4; deterministic scripts supply candidates and enforce audit rules.
+- **Failure handling**: Missing or unreadable files are flagged in `sources.json` and `input_inventory.json`; unquoted edits fail fast with closest-verbatim hints; single-item errors in `query_kg.py --batch` write structured error records without aborting valid queries; unanswerable tasks produce a schema-valid `partial` or `not_determinable` bundle.
 
-- **证据先行**：写入节点/边时即校验 quote 是段落文本的精确子串（容忍空白/弯引号/破折号），不合格直接拒绝。
-- **来源隔离**：每条证据自带 `source_id`；合并节点时证据只做并集，`first_seen`/`sources` 由脚本计算；
-  验证器拦截「证据全来自 B 却标成 A」。
-- **对齐两阶段**：脚本生成候选并打标（`exact_alias` / `containment→possible_different_object` /
-  `generic_term→class_instance_candidate`），LLM 只按 T1–T4 用引文判定；合并必须写 `merge_basis`。
-- **条件不合并**：`reports_value` 边按论文独立，`apply_alignment` 在值冲突且未声明时拒绝合并。
-- **位置诚实**：只记 `paragraph_id`，段落无 `page` 时出现页码即报 E09。
-- **预算友好**：先存骨架 result，再增量；`find_paragraphs.py` 只读命中段落。
+## Common Validation Errors & Fixes (`E01`–`E09`)
 
-## 适用范围与限制
+| Code | Cause | Fix |
+|---|---|---|
+| `E01` | Missing/invalid contract field, blank/undeclared type, or invalid query status | Check `contract.json`, pass valid `NODE_TYPES`/`EDGE_TYPES` (or declare `custom_type: <name>` in `change_log.json`), and supply `answer` + reason for `not_reported`. |
+| `E02` | Quote not an exact substring, or `reports_value.value` not grounded in quote | Re-read full text via `find_paragraphs.py --id <pid>`, copy exact substring (including punctuation/math), and verify exact number/unit in quote. |
+| `E03` | `(source_id, paragraph_id)` missing from paragraph store | Run `find_paragraphs.py --overview` to check canonical `source_id` and paragraph IDs. |
+| `E04` | Missing evidence or forbidden `cooccurrence_only` | Attach ≥1 `direct` or `indirect` quote; never use `cooccurrence_only`. |
+| `E05` | Source mismatch, cross-paper `reports_value`, or `query by_source` leakage | Keep `reports_value` single-source; ensure `first_seen`/`sources` match attached evidence. |
+| `E06` | Broken node endpoint, `support` mismatch, or query replay mismatch | Run `graph_op.py check`, rerun `query_kg.py` on the final `graph.aligned.json`, and ensure `--support` lists returned item IDs. |
+| `E07` | `merge` without `merge_basis`, `keep_separate` without `reason`, or `merged_from` leakage | Fix `alignment.json` and rerun `apply_alignment.py`. |
+| `E08` | Duplicate node/edge/source/query IDs | Deduplicate IDs or omit `--id` to let `graph_op.py` generate stable unique IDs. |
+| `E09` | `page` modified or fabricated when paragraph has no input `page` | Omit `page` unless supplied by the paragraph store (`page_source: "input"`). |
 
-- 适用：有段落级文本的论文语料（JATS/JSON/MD），1–N 篇，任意学科。
-- 不适用：仅有扫描图像的 PDF（需外部 OCR，本 Skill 不含）；补充材料/图表像素中的数值（一律 `unreported`）。
-- 对齐判定由 LLM 完成，脚本只保证记录完整与可验证；`uncertain` 决策是被允许且应保留的。
+## Changelog & Maintenance
 
-## 失败处理
+- **v2.4.0**: Added `find_paragraphs.py --tables [--json]` HTML/Markdown table parser (expanding `rowspan`/`colspan` and emitting exact `verbatim_row` quotes); added `resourceId`, split-block ID disambiguation (`#2`), `document_title`, and table/caption/equation `section_path` fallbacks in `inspect_inputs.py`; configured UTF-8 stdout/stderr in `kg_common.py` for Windows GBK consoles; upgraded numeric grounding for LaTeX `\sim`/`\%`, `−`, `mean ± SD`, ranges (`40-60`), and approximations (`>90`); added optional `uncertainty` on `reports_value` and `--overwrite-fields` on `batch --upsert`; suppressed IUPAC locant number false positives (`poly-4-vinylpyridine`) in `validate_result.py`; escaped `|` in `kg_report.md` Markdown tables; and documented single-paper fast path and `search` matching scope.
+- **v2.3.0**: Added `find_paragraphs.py --dump [--start N] [--limit M] [--out]` for sequential full-paper reading; added `quote_start`/`quote_end` anchor slicing and `--snap-verbatim` ligature/smart-quote/whitespace snapping in `graph_op.py`; added `query_kg.py --probe` and actionable `--support` error hints; added multi-format `export_graph.py --format a,b --out-dir` (`all`); added optional `canonical_name` override on merge and expanded `keep_separate` relations in `apply_alignment.py`; recognized `v1.1`-style version numbers in `value_grounded_in_quotes`; fixed direct low-confidence edge uncertainty labeling and enriched Incremental Update reporting in `assemble_result.py`; auto-set `min_queries: 3` in `scope.json` under `--profile competition`.
+- **v2.2.0**: Fixed hyphenated numbers (`CIFAR-10`) and Unicode scientific notation (`10⁻⁹` ↔ `1e-9`) in numeric grounding, stripped `As reported by <DOI>: ` prefix before checking definition numbers, preserved historical `alignment_summary` across incremental updates and upgraded `cited` → `author` definitions on merge, skipped already-decided pairs and short-acronym substring noise in `align_candidates.py`, prioritized `support` evidence quotes in `kg_report.md`, added `reports_value` labels in Mermaid/DOT, added multi-ID `find_paragraphs.py --id a,b`, and mapped nested `sections` trees onto `blocks` for `pdfparse/v1` JSON inputs.
+- **v2.1.0**: Fixed `value_grounded_in_quotes` whole-token numeric matching, paper-title `section_path` leakage, synthetic JSON ID cross-file deduplication, `sys.dont_write_bytecode = True` across all scripts, fault-tolerant `query_kg.py --batch`, explicit `custom_type: <name>` validation, and added synthetic gain benchmark (`scripts/run_benchmark.py`).
+- **v2.0.0**: Fixed `{"required": [...]}` contract resolution, added `graph_op.py batch`/CRUD, upgraded JATS `<table-wrap>`/`<fig>`/`<alternatives>`, added acronym/cross-type/CJK alignment, `search` & undirected `path` queries, honest `--verified-empty`/`--not-reported`, and `kg_report.md` + `validation.json`.
+- **v1.0.0**: Initial `literature-kg` release.
 
-见 `SKILL.md` §11（文件缺失、XML 不可读、引文校验失败、预算耗尽、查询无结果等）。
-所有异常进入 `status_reason` / `uncertainties`，`status` 取 `partial | not_determinable | refused`。
+Run the full regression suite and synthetic benchmark from this directory:
 
-## 自查
+```bash
+python3 -B -m unittest discover -s tests -v
+python3 -B scripts/run_benchmark.py
+```
 
-`validate_result.py` 退出码 0；≥3 个已执行查询；每个跨篇合并有 `merge_basis`；无自造页码；
-`change_log` 记录每步。
-
-## 维护
-
-版本 1.0.0。修改 schema 需同步 `references/schema.md` 与 `validate_result.py`。
+Keep `SKILL.md`, `references/*.md`, and `validate_result.py` synchronized whenever modifying schema fields or query operations.
