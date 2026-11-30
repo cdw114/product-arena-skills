@@ -31,6 +31,9 @@ Types: `string`, `number`, `bool`, `enum`, `list`, `object`. "Req" = required un
 | `evidence.locator.char_offset` | list or null | yes | `[start, end)` into the whole extracted text | Half-open Unicode code point indices (Python string indices). Null for `not_reported`. |
 | `evidence.locator.prefix` / `suffix` | string | no | Adjacent source snippets used to select an occurrence | Matching collapses whitespace. Page, paragraph and sentence can also serve as hints. |
 | `evidence.locator.table` | object | no | `{id, row, column}` when the claim comes from a table cell | |
+| `evidence.locator.table.headers` | list of strings | no | Visually confirmed headings in their printed column order when the extracted header is merged | Include the original header line as located supporting evidence on the same page. |
+| `evidence.locator.table.row_occurrence` | number | no | One-based occurrence of the row label within that table | Validated when explicit headers are supplied. |
+| `formula_evidence` | object | no | Page-image evidence for a visually transcribed formula | `{page, bbox: [x0, y0, x1, y1], transcription}`; the page matches the text anchor and the box uses top-left PDF coordinates. |
 | `evidence.locator.figure` | string | no | Figure id when the claim comes from a caption | |
 | `evidence.relation` | enum | yes | How the evidence relates to the claim | `direct`, `inferred`, `not_reported` |
 | `evidence.quote_verbatim` | bool | yes | True only when the quote matches the source exactly | |
@@ -77,7 +80,8 @@ Types: `string`, `number`, `bool`, `enum`, `list`, `object`. "Req" = required un
 | `n_direct`, `n_inferred`, `n_not_reported` | counts by `evidence.relation` |
 | `n_unique_quotes` | distinct `evidence.quote` strings |
 | `avg_quote_words` | mean length of quotes |
-| `coverage` | `{paragraphs_total, paragraphs_with_assertion, ratio}` |
+| `coverage` | `{basis, paragraphs_total, paragraphs_with_assertion, ratio}`. The legacy count keys describe non-empty extracted text blocks, including figure labels and table rows. |
+| `question_coverage` | Expected, answered, missing and duplicate question IDs when the case lists them |
 | `checks` | `[{id, passed, detail}]` from `np_validate.py` |
 | `unresolved_summary` | count per `reason` |
 

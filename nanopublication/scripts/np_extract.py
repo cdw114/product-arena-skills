@@ -10,7 +10,8 @@ Output format (what np_build.py / np_validate.py expect):
     === page 2 ===
     ...
 
-Backends, in order: PyMuPDF (fitz), pdftotext (poppler), plain read.
+PDF backends, in order: PyMuPDF (fitz), pdftotext (poppler), pypdf, pdfplumber.
+Text files use a plain read.
 Exit code 0 on success, 2 when no text layer is available (needs OCR), 1 on error.
 """
 import argparse
@@ -33,10 +34,11 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def pages_pdf_fitz(path):
+def pages_pdf_fitz(path, spec=None):
     import fitz  # PyMuPDF
     with fitz.open(path) as doc:
-        return [page.get_text("text") for page in doc]
+        selected = set(select_pages(spec, len(doc)))
+        return [page.get_text("text") if index in selected else "" for index, page in enumerate(doc, 1)]
 
 
 def pages_pdf_pdftotext(path):
@@ -45,6 +47,22 @@ def pages_pdf_pdftotext(path):
     if text.endswith("\f"):
         text = text[:-1]
     return text.split("\f")
+
+
+def pages_pdf_pypdf(path, spec=None):
+    from pypdf import PdfReader
+    pages = PdfReader(path).pages
+    selected = set(select_pages(spec, len(pages)))
+    return [(page.extract_text(extraction_mode="layout") or "") if index in selected else ""
+            for index, page in enumerate(pages, 1)]
+
+
+def pages_pdf_pdfplumber(path, spec=None):
+    import pdfplumber
+    with pdfplumber.open(path) as doc:
+        selected = set(select_pages(spec, len(doc.pages)))
+        return [(page.extract_text(layout=True) or "") if index in selected else ""
+                for index, page in enumerate(doc.pages, 1)]
 
 
 def pages_text(path):
@@ -67,12 +85,62 @@ def select_pages(spec, total):
     return sorted(selected)
 
 
+def diagnose_pages(page_text, path, backend):
+    """Expose text-layer hazards for review without altering the extraction."""
+    diagnostics = []
+    blocks_by_page = {}
+    if backend == "pymupdf":
+        import fitz
+        with fitz.open(path) as doc:
+            for number in page_text:
+                blocks_by_page[number] = [
+                    {"bbox": list(block[:4]), "text": block[4], "block": block[5]}
+                    for block in doc[number - 1].get_text("blocks") if block[6] == 0]
+    elif backend == "pdfplumber":
+        import pdfplumber
+        with pdfplumber.open(path) as doc:
+            for number in page_text:
+                blocks_by_page[number] = [
+                    {"bbox": [word["x0"], word["top"], word["x1"], word["bottom"]],
+                     "text": word["text"]}
+                    for word in doc.pages[number - 1].extract_words()]
+    for number, content in page_text.items():
+        issues = []
+        if backend in ("pypdf", "pdftotext"):
+            issues.append({"kind": "block_coordinates_unavailable", "review_required": True})
+        patterns = {
+            "attached_footnote_candidate": r"\b\d+[A-Z][a-z]{2,}",
+            "private_use": r"[\ue000-\uf8ff]",
+            "ligature": r"[ﬀﬁﬂﬃﬄﬅﬆ]",
+            "soft_hyphen": "\u00ad",
+            "replacement_character": "\ufffd",
+            "wrapped_word": r"(?<=[A-Za-z])-\s*\n\s*(?=[a-z])",
+            "possible_layout_interruption": r"(?m)^(?:Figure \d|For the .+study)",
+        }
+        for kind, pattern in patterns.items():
+            matches = list(re.finditer(pattern, content))
+            if matches:
+                issues.append({"kind": kind, "count": len(matches),
+                               "examples": [{"page_char_offset": [m.start(), m.end()],
+                                             "context": content[max(0,m.start()-25):m.end()+35]}
+                                            for m in matches[:4]]})
+        blocks = blocks_by_page.get(number, [])
+        if blocks and len({round(b["bbox"][0] / 100) for b in blocks}) > 1:
+            issues.append({"kind": "reading_order_requires_review"})
+        diagnostics.append({"page": number, "issues": issues, "blocks": blocks,
+                            "needs_review": bool(issues)})
+    return diagnostics
+
+
 def write_result(a, text, **meta):
     output = Path(a.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w", encoding="utf-8", newline="\n") as file:
         file.write(text)
-    res = {"path": a.input, "out": a.out, "chars": len(text), **meta}
+    res = {"path": a.input, "out": a.out, "chars": len(text),
+           "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+           "offset_basis": "unchanged UTF-8 extraction decoded as Unicode characters, end-exclusive",
+           **meta}
     if a.meta:
         path = Path(a.meta)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,14 +166,22 @@ def main():
     backend, pages, note = None, [], None
     if ext == ".pdf":
         try:
-            pages = pages_pdf_fitz(a.input)
+            pages = pages_pdf_fitz(a.input, a.pages)
             backend = "pymupdf"
         except Exception:
             try:
                 pages = pages_pdf_pdftotext(a.input)
                 backend = "pdftotext"
             except Exception:
-                backend, note = "none", "no PDF text backend available"
+                try:
+                    pages = pages_pdf_pypdf(a.input, a.pages)
+                    backend = "pypdf"
+                except Exception:
+                    try:
+                        pages = pages_pdf_pdfplumber(a.input, a.pages)
+                        backend = "pdfplumber"
+                    except Exception:
+                        backend, note = "none", "no PDF text backend available"
     else:
         pages = pages_text(a.input)
         backend = "text"
@@ -142,6 +218,7 @@ def main():
     outcome = {"status": "partial" if missing else "ok"} if available else {
         "status": "failed", "reason": "no_text_layer"}
     return write_result(a, "\n".join(chunks) + "\n", **outcome, backend=backend,
+                        page_diagnostics=diagnose_pages(page_text, a.input, backend),
                         sha256=sha256, pages=len(pages), pages_requested=selected,
                         pages_with_text=available, pages_with_native_text=native,
                         pages_without_text=missing, ocr_pages=sorted(ocr))

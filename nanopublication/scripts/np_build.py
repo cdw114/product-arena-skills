@@ -22,6 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import np_validate  # noqa: E402
+from np_text import search_view, evidence_text
 from np_validate import page_para_sent  # noqa: E402
 
 MARK_RE = re.compile(r"^=== page (\d+) ===$", re.M)
@@ -180,33 +181,36 @@ def locate(text, quote, hints=None):
     if not isinstance(quote, str) or not quote.strip():
         return [], []
     hints = hints or {}
-    quote = quote.strip()
-    pattern = r"\s+".join(re.escape(word).replace(r"\-", r"-(?:[^\S\n]*\n[^\S\n]*)?")
-                          for word in quote.split())
-    # Keep complete Latin words and identifiers while allowing Chinese substrings.
-    if re.match(r"[A-Za-z0-9_]", quote):
-        pattern = r"(?<![A-Za-z0-9_])" + pattern
-    if re.search(r"[A-Za-z0-9_]$", quote):
-        pattern += r"(?![A-Za-z0-9_])"
     offsets = np_validate.page_offsets(text)
     candidates, matches = [], []
-    for match in re.finditer(rf"(?=({pattern}))", text):
-        start, end = match.span(1)
-        if MARK_RE.search(text, start, end):
-            continue
-        page, paragraph, sentence = page_para_sent(text, start, offsets)
-        candidate = {"page": page, "paragraph": paragraph, "sentence": sentence,
-                     "char_offset": [start, end]}
-        candidates.append(candidate)
-        if any(hints.get(key) not in (None, value) for key, value in candidate.items()):
-            continue
-        prefix = " ".join(str(hints.get("prefix") or "").split())
-        suffix = " ".join(str(hints.get("suffix") or "").split())
-        if prefix and not " ".join(text[:start].split()).endswith(prefix):
-            continue
-        if suffix and not " ".join(text[end:].split()).startswith(suffix):
-            continue
-        matches.append(candidate)
+    seen = set()
+    for joined in (False, True):
+        view, mapping = search_view(text, joined)
+        needle = search_view(quote.strip(), joined)[0]
+        pattern = re.escape(needle)
+        if re.match(r"[A-Za-z0-9_]", needle):
+            pattern = r"(?<![A-Za-z0-9_])" + pattern
+        if re.search(r"[A-Za-z0-9_]$", needle):
+            pattern += r"(?![A-Za-z0-9_])"
+        for match in re.finditer(rf"(?=({pattern}))", view):
+            left, right = match.span(1)
+            start, end = mapping[left][0], mapping[right - 1][1]
+            if (start, end) in seen or MARK_RE.search(text, start, end):
+                continue
+            seen.add((start, end))
+            page, paragraph, sentence = page_para_sent(text, start, offsets)
+            candidate = {"page": page, "paragraph": paragraph, "sentence": sentence,
+                         "char_offset": [start, end]}
+            candidates.append(candidate)
+            if any(hints.get(key) not in (None, value) for key, value in candidate.items()):
+                continue
+            prefix = search_view(str(hints.get("prefix") or ""), joined)[0].strip()
+            suffix = search_view(str(hints.get("suffix") or ""), joined)[0].strip()
+            if prefix and not view[:left].rstrip().endswith(prefix):
+                continue
+            if suffix and not view[right:].lstrip().startswith(suffix):
+                continue
+            matches.append(candidate)
     return candidates, matches
 
 
@@ -222,6 +226,24 @@ def load_case(path):
 
 
 def bind_evidence(evidence, text, label, item, unresolved):
+    if "fragments" in evidence:
+        fragments = evidence["fragments"]
+        valid = (isinstance(fragments, list) and len(fragments) >= 2
+                 and bool(str(evidence.get("continuation_note") or "").strip())
+                 and all(isinstance(f, dict) and "fragments" not in f for f in fragments))
+        if not valid:
+            unresolved.append({"item": item, "reason": "ambiguous", "review_required": True,
+                               "detail": f"{label}: fragments need two or more spans and a continuation note"})
+            return False
+        if not all(bind_evidence(f, text, label, item, unresolved) for f in fragments):
+            return False
+        if any(a["locator"]["char_offset"][1] > b["locator"]["char_offset"][0]
+               for a, b in zip(fragments, fragments[1:])):
+            unresolved.append({"item": item, "reason": "ambiguous", "review_required": True,
+                               "detail": f"{label}: fragments overlap or are out of source order"})
+            return False
+        evidence.update(quote=fragments[0]["quote"], locator=fragments[0]["locator"])
+        return True
     quote = evidence.get("quote")
     hints = evidence.get("locator") or {}
     candidates, matches = locate(text, quote, hints)
@@ -244,6 +266,8 @@ def bind_evidence(evidence, text, label, item, unresolved):
     start, end = locator["char_offset"]
     evidence["quote"] = text[start:end]
     evidence["locator"] = {**hints, **locator}
+    if evidence["quote"] != quote:
+        evidence["normalization_note"] = "search normalized ligatures, soft hyphens, wrapping or whitespace; quote and offsets retain the original source slice"
     return True
 
 
@@ -259,7 +283,13 @@ def fill_assertion(assertion, text, unresolved):
         return False
     ev["quote_verbatim"] = True
     if ev["quote"] != quote:
-        ev["normalization_note"] = "quote stored as the exact source slice after matching PDF wrapping"
+        ev.setdefault("normalization_note", "quote stored as the exact source slice after matching PDF wrapping")
+    for index, arm in enumerate((assertion.get("result_binding") or {}).get("arms", []), 1):
+        if not bind_evidence(arm.setdefault("evidence", {}), text, f"{aid} arm {index}", item, unresolved):
+            return False
+    effect = (assertion.get("result_binding") or {}).get("effect")
+    if effect and not bind_evidence(effect.setdefault("evidence", {}), text, f"{aid} effect", item, unresolved):
+        return False
     supporting = [e for index, e in enumerate(assertion.get("supporting_evidence") or [], 1)
                   if bind_evidence(e, text, f"{aid} supporting evidence {index}", item, unresolved)]
     if supporting:
@@ -293,11 +323,14 @@ def coverage(text, assertions):
         start = boundary.end()
     quoted_paras = set()
     for a in assertions:
-        co = ((a.get("evidence") or {}).get("locator") or {}).get("char_offset")
-        if co:
-            quoted_paras.add(page_para_sent(text, co[0], offsets)[:2])
+        ev = a.get("evidence") or {}
+        for fragment in ev.get("fragments", [ev]):
+            co = (fragment.get("locator") or {}).get("char_offset")
+            if co:
+                quoted_paras.add(page_para_sent(text, co[0], offsets)[:2])
     covered = len(quoted_paras & paras)
-    return {"paragraphs_total": len(paras), "paragraphs_with_assertion": covered,
+    return {"basis": "extracted_text_blocks",
+            "paragraphs_total": len(paras), "paragraphs_with_assertion": covered,
             "ratio": round(covered / len(paras), 3) if paras else None}
 
 
@@ -315,8 +348,11 @@ def to_markdown(np_):
             lines.append(f"- hedge: {a.get('hedge')}")
         if a.get("claimed_by"):
             lines.append(f"- claimed_by: {a.get('claimed_by')}")
-        lines.append(f"- quote: \"{ev.get('quote')}\"")
+        lines.append(f"- quote: \"{evidence_text(ev)}\"")
         lines.append(f"- locator: page {loc.get('page')}, paragraph {loc.get('paragraph')}, sentence {loc.get('sentence')}, chars {loc.get('char_offset')}")
+        if ev.get("fragments"):
+            lines.append("- evidence fragments: " + json.dumps(ev["fragments"], ensure_ascii=False))
+            lines.append("- continuation review: " + str(ev.get("continuation_note")))
         if a.get("controlling_quote"):
             lines.append(f"- controlling quote: \"{a.get('controlling_quote')}\" ({a.get('controlling_quote_scope')})")
         if a.get("inference_chain"):
@@ -347,7 +383,8 @@ def to_report(np_, case, checks, stats, text_meta, status):
     lines.append(f"- document: {doc.get('title')}  ({doc.get('year')})  doi:{doc.get('doi')}")
     lines.append("")
     lines.append("## Coverage")
-    lines.append(f"- text paragraphs containing at least one claim: {np_['quality']['coverage']['paragraphs_with_assertion']} / {np_['quality']['coverage']['paragraphs_total']}")
+    lines.append(f"- extracted text blocks containing a claim: {np_['quality']['coverage']['paragraphs_with_assertion']} / {np_['quality']['coverage']['paragraphs_total']}")
+    lines.append("- Text blocks may include table rows, figure labels and axis ticks.")
     if "question_coverage" in np_["quality"]:
         lines.append(f"- requested question coverage: {json.dumps(np_['quality']['question_coverage'])}")
     lines.append(f"- claims: {stats['n_assertions']} (direct {stats['n_direct']}, inferred {stats['n_inferred']}, not_reported {stats['n_not_reported']})")
@@ -375,10 +412,16 @@ def to_report(np_, case, checks, stats, text_meta, status):
               "Check which subject each value describes, what was measured and under which conditions.",
               "", "| Claim | Text | Evidence |", "|---|---|---|"]
     for assertion in np_["assertions"]:
-        quote = assertion["evidence"].get("quote")
+        quote = evidence_text(assertion["evidence"])
+        if assertion["evidence"].get("fragments"):
+            quote += " [Fragments] " + json.dumps(assertion["evidence"]["fragments"], ensure_ascii=False)
         if quote:
             if assertion.get("controlling_quote"):
                 quote += " [Scope] " + assertion["controlling_quote"]
+            if assertion.get("formula_evidence"):
+                visual = assertion["formula_evidence"]
+                if isinstance(visual, dict):
+                    quote += f" [Page-image transcription, p. {visual.get('page')}, PDF box {visual.get('bbox')}] {visual.get('transcription')}"
             statement, quote = (" ".join(value.split()).replace("|", "\\|")
                                 for value in (str(assertion.get("text") or ""), quote))
             lines.append(f"| {assertion['id']} | {statement} | {quote} |")
@@ -442,15 +485,17 @@ def cmd_finalise(a):
                         "identifier_type": "doi" if doc.get("doi") else None,
                         "identifier_value": doc.get("doi")},
            "assertions": assertions, "relations": relations, "unresolved": unresolved}
-    checks, stats = np_validate.validate({**np_, "ocr_pages": meta.get("ocr_pages", [])}, text)
+    checks, stats = np_validate.validate({**np_, "ocr_pages": meta.get("ocr_pages", []),
+                                          "text_hashes": [meta["text_sha256"]] if meta.get("text_sha256") else []}, text)
     np_["quality"] = {**stats, "coverage": coverage(text, assertions), "checks": checks}
     cited_pages = {page for record in assertions + relations for page in np_validate.evidence_pages(record)}
     reviewed = meta.get("pages_read", [])
     if not isinstance(reviewed, list) or any(type(page) is not int or page < 1 for page in reviewed):
         raise ValueError("pages_read must list reviewed physical page numbers")
-    page_keys = ("pages_requested", "pages_without_text", "pages_with_native_text", "ocr_pages")
+    page_keys = ("pages_requested", "pages_without_text", "pages_with_native_text", "ocr_pages", "page_diagnostics", "text_sha256", "offset_basis")
     sources = [{"path": meta.get("path") or a.text, "kind": meta.get("backend") or "text",
                 "pages_read": sorted(set(reviewed) | cited_pages),
+                "pages_reviewed": sorted(set(reviewed)), "pages_cited": sorted(cited_pages),
                 "pages_with_text": meta.get("pages_with_text") or [], "sha256": meta.get("sha256"), "out": a.text,
                 **{key: meta[key] for key in page_keys if key in meta}}]
     result = dict.fromkeys(np_validate.contract_fields(case))
@@ -488,7 +533,7 @@ def cmd_finalise(a):
         f.write(to_markdown(np_))
     with open(os.path.join(a.out, "report.md"), "w", encoding="utf-8") as f:
         f.write(to_report(np_, case, checks, stats, meta, status))
-    print(json.dumps({"status": status, "checks": [(c["id"], c["passed"]) for c in checks],
+    print(json.dumps({"unresolved_summary": stats["unresolved_summary"], "unresolved_count": len(unresolved), "status": status, "checks": [(c["id"], c["passed"]) for c in checks],
                       "issues": [c["detail"] for c in checks if not c["passed"]], "out": a.out}, indent=2))
     return 0 if passed and status != "failed" else 1
 
@@ -551,6 +596,15 @@ def cmd_trig(a):
         lines.extend(["}", f"{pg} {{ {ag} dc:description {rdf_literal(ev['quote'])} ;",
                       f"  {resource('field/', 'locator')} {rdf_literal(json.dumps(ev['locator']))} ;",
                       f"  {resource('field/', 'evidenceRelation')} {rdf_literal(ev['relation'])} ."])
+        for key in ("fragments", "continuation_note", "normalization_note"):
+            if ev.get(key):
+                lines.append(f"  {ag} {resource('field/', key)} {rdf_literal(json.dumps(ev[key], ensure_ascii=False))} .")
+        for key in ("result_binding", "supporting_evidence", "controlling_quote", "controlling_quote_locator"):
+            if x.get(key):
+                lines.append(f"  {ag} {resource('field/', key)} {rdf_literal(json.dumps(x[key], ensure_ascii=False))} .")
+        if x.get("formula_evidence"):
+            visual = json.dumps(x["formula_evidence"], ensure_ascii=False)
+            lines.append(f"  {ag} {resource('field/', 'formulaEvidence')} {rdf_literal(visual)} .")
         if doc.get("doi"):
             doi = re.sub(r"^https://doi\.org/", "", str(doc["doi"]))
             lines.append(f"  {ag} prov:wasDerivedFrom <https://doi.org/{uri_quote(doi, safe='/')}> .")
@@ -570,9 +624,58 @@ def cmd_trig(a):
     return 0
 
 
+def cmd_preflight(a):
+    schema = json.loads(np_validate.SCHEMA.read_text(encoding="utf-8"))
+    errors, ids = [], []
+    for kind, path in (("assertion", a.assertions), ("relation", a.relations)):
+        if not path:
+            continue
+        records = load_yaml_or_json(path)
+        if isinstance(records, dict):
+            records = records.get(kind + "s", [])
+        if not isinstance(records, list):
+            raise ValueError(f"{kind}s must be a list")
+        for index, record in enumerate(records):
+            if not isinstance(record, dict):
+                errors.append(f"{kind}[{index}]: expected object")
+                continue
+            if kind == "assertion":
+                normalise_assertion(record)
+            ev = record.setdefault("evidence", {})
+            ev.setdefault("quote", "")
+            ev.setdefault("locator", {}).setdefault("char_offset", None)
+            binding = record.get("result_binding") or {}
+            evidence_records = [ev] + list(record.get("supporting_evidence") or [])
+            evidence_records.extend(v.get("evidence") or {} for v in binding.get("arms", []))
+            if binding.get("effect"):
+                evidence_records.append(binding["effect"].get("evidence") or {})
+            for evidence in evidence_records:
+                evidence.setdefault("locator", {}).setdefault("char_offset", None)
+                for fragment in evidence.get("fragments") or []:
+                    fragment.setdefault("locator", {}).setdefault("char_offset", None)
+            spec = schema["definitions"][kind]
+            for error in np_validate.schema_errors(record, spec, root=schema):
+                errors.append(f"{kind}[{index}]" + error[1:])
+            ids.append((kind, record))
+    names = [r.get("id") for _, r in ids]
+    if len(set(names)) != len(names):
+        errors.append("duplicate IDs")
+    claims = {r.get("id") for k, r in ids if k == "assertion"}
+    for kind, record in ids:
+        if kind == "relation" and any(record.get(k) not in claims for k in ("subject", "object")):
+            errors.append(f"{record.get('id')}: unavailable claim reference")
+    print(json.dumps({"status": "failed" if errors else "ok", "errors": errors,
+                      "vocabulary": {k: schema["definitions"]["assertion"]["properties"][k]["enum"]
+                                     for k in ("claim_type", "narrative_role")}}, ensure_ascii=False, indent=2))
+    return 1 if errors else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("preflight")
+    p.add_argument("--assertions", required=True)
+    p.add_argument("--relations")
     p = sub.add_parser("locate")
     p.add_argument("--text", required=True)
     p.add_argument("--quote", required=True)
@@ -601,6 +704,12 @@ def main():
     p.add_argument("--base")
     p.add_argument("--orcid")
     a = ap.parse_args()
+    if a.cmd == "preflight":
+        try:
+            return cmd_preflight(a)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if a.cmd == "locate":
         text = open(a.text, "r", encoding="utf-8").read()
         hints = {key: getattr(a, key) for key in ("page", "paragraph", "sentence", "prefix", "suffix")}

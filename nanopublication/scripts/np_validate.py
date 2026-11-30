@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 
+from np_text import evidence_text
 from np_fidelity import claim_differences, compact, numeric_tokens, table_context
 
 CLAIM_TYPES = {"observation", "definition", "method", "result", "interpretation", "limitation",
@@ -22,7 +23,7 @@ RELATION_TYPES = {"supports", "contradicts", "refines", "qualifies", "depends_on
 EVIDENCE_RELATIONS = {"direct", "inferred", "not_reported"}
 CONFIDENCE = {"high", "medium", "low"}
 UNRESOLVED_REASONS = {"not_reported", "ambiguous", "out_of_scope", "conflicting_evidence",
-                      "source_unavailable", "quote_not_found", "unsupported_inference"}
+                      "source_unavailable", "quote_not_found", "unsupported_inference", "not_extracted", "not_verified", "text_quality"}
 NARRATIVE_ROLES = {"background", "gap", "objective", "method", "result", "conclusion",
                    "limitation", "future_work", "other"}
 MARK_RE = re.compile(r"^=== page (\d+) ===$", re.M)
@@ -44,7 +45,8 @@ def load(path):
         np_ = data["nanopub"]
         return {"assertions": np_.get("assertions", []), "relations": np_.get("relations", []),
                 "unresolved": np_.get("unresolved", []), "quality": np_.get("quality"),
-                "ocr_pages": [p for source in data.get("sources", []) for p in source.get("ocr_pages", [])]}
+                "ocr_pages": [p for source in data.get("sources", []) for p in source.get("ocr_pages", [])],
+                "text_hashes": [s["text_sha256"] for s in data.get("sources", []) if s.get("text_sha256")]}
     return {"assertions": data.get("assertions", []), "relations": data.get("relations", []),
             "unresolved": data.get("unresolved", []), "quality": data.get("quality")}
 
@@ -72,12 +74,22 @@ def page_para_sent(text, pos, offsets=None):
 
 
 def bound_quote(text, evidence, offsets=None):
+    if "fragments" in evidence:
+        fragments = evidence["fragments"]
+        if (not isinstance(fragments, list) or len(fragments) < 2
+                or not str(evidence.get("continuation_note") or "").strip()
+                or any(not isinstance(f, dict) or "fragments" in f or not bound_quote(text, f, offsets) for f in fragments)):
+            return False
+        if evidence.get("quote") != fragments[0]["quote"] or evidence.get("locator") != fragments[0]["locator"]:
+            return False
+        return all(a["locator"]["char_offset"][1] <= b["locator"]["char_offset"][0]
+                   for a, b in zip(fragments, fragments[1:]))
     locator = evidence.get("locator") or {}
     span = locator.get("char_offset")
     if not (isinstance(span, list) and len(span) == 2 and all(type(n) is int for n in span)):
         return False
     start, end = span
-    if not 0 <= start < end <= len(text) or text[start:end] != evidence.get("quote"):
+    if not 0 <= start < end <= len(text) or text[start:end] != evidence.get("quote") or MARK_RE.search(text, start, end):
         return False
     actual = page_para_sent(text, start, offsets)
     return all(locator.get(key) in (None, value)
@@ -115,6 +127,11 @@ def evidence_pages(record):
     locators = [(record.get("evidence") or {}).get("locator") or {},
                 record.get("controlling_quote_locator") or {}]
     locators.extend((item.get("locator") or {}) for item in record.get("supporting_evidence") or [])
+    ev = record.get("evidence") or {}
+    locators.extend(f.get("locator") or {} for f in ev.get("fragments") or [])
+    binding = record.get("result_binding") or {}
+    locators.extend((v.get("evidence") or {}).get("locator") or {}
+                    for v in binding.get("arms", []) + ([binding["effect"]] if binding.get("effect") else []))
     return {loc["page"] for loc in locators if loc.get("page") is not None}
 
 
@@ -146,7 +163,8 @@ def validate(data, text):
     bad = []
     for a in A:
         t = str(a.get("text") or "")
-        if COORD_RE.search(t) or t.count("; ") >= 1:
+        atomic_text = re.sub(r";\s*p\s*[=<>]\s*[0-9.·]+", "", t, flags=re.I)
+        if COORD_RE.search(atomic_text) or atomic_text.count("; ") >= 1:
             bad.append(a.get("id"))
     results.append(check("Q2_atomic", not bad, f"{len(bad)} compound texts" + (f": {bad[:10]}" if bad else "")))
 
@@ -154,7 +172,7 @@ def validate(data, text):
     nf, off_bad, long_q, ell, blob_words = [], [], [], [], []
     for a in A:
         ev = a.get("evidence") or {}
-        q = ev.get("quote")
+        q = evidence_text(ev)
         rel = ev.get("relation")
         if rel == "not_reported":
             continue
@@ -167,11 +185,15 @@ def validate(data, text):
         blob_words.append(wc)
         if wc > 60 and q.count(".") > 1:
             long_q.append(a.get("id"))
-        if q not in text:
+        if any(f.get("quote") not in text for f in ev.get("fragments", [ev])):
             nf.append(a.get("id"))
         elif not bound_quote(text, ev, offsets) or ev.get("quote_verbatim") is not True:
             off_bad.append(a.get("id"))
         extras = list(a.get("supporting_evidence") or [])
+        binding = a.get("result_binding") or {}
+        extras.extend(v.get("evidence") or {} for v in binding.get("arms", []))
+        if binding.get("effect"):
+            extras.append(binding["effect"].get("evidence") or {})
         if a.get("controlling_quote"):
             locator = a.get("controlling_quote_locator") or {"char_offset": a.get("controlling_quote_offset")}
             extras.append({"quote": a["controlling_quote"], "locator": locator})
@@ -182,8 +204,12 @@ def validate(data, text):
     nf_r = []
     for r in R:
         ev = r.get("evidence") or {}
-        q = ev.get("quote")
-        if q and q not in text:
+        q = evidence_text(ev)
+        if any(mark in q for mark in ("...", "[...]", "…")):
+            ell.append(r.get("id"))
+        if word_count(q) > 60 and q.count(".") > 1:
+            long_q.append(r.get("id"))
+        if q and any(f.get("quote") not in text for f in ev.get("fragments", [ev])):
             nf_r.append(r.get("id"))
         elif q and not bound_quote(text, ev, offsets):
             off_bad.append(r.get("id"))
@@ -203,7 +229,9 @@ def validate(data, text):
         if ev.get("relation") != "direct":
             continue
         q = (table_context(ev.get("quote") or "", ev, text, a.get("supporting_evidence"))
-             or compact(ev.get("quote") or "")).lower()
+             or compact(evidence_text(ev))).lower()
+        q += " " + compact(a.get("controlling_quote") or "").lower()
+        q += " " + " ".join(compact(evidence_text(e)).lower() for e in a.get("supporting_evidence") or [])
         spo = [a.get("subject", ""), a.get("object", "")]
         missing = [w for w in spo if w and not _words_in(w, q)]
         if missing:
@@ -269,7 +297,7 @@ def validate(data, text):
     results.append(check("Q15_relation_evidence", not bad_r_ev, f"{len(bad_r_ev)} relations without evidence" + (f": {bad_r_ev[:10]}" if bad_r_ev else "")))
 
     pending = [u for u in U if u.get("review_required")
-               or u.get("reason") in {"quote_not_found", "unsupported_inference", "source_unavailable"}]
+               or u.get("reason") in {"quote_not_found", "unsupported_inference", "source_unavailable", "not_extracted", "not_verified", "text_quality"}]
     results.append(check("Q17_pending_evidence", not pending,
                          " | ".join(str(u.get("detail") or u["item"]) for u in pending)
                          or "no pending evidence issues"))
@@ -281,6 +309,12 @@ def validate(data, text):
         results.append(check("Q20_ocr_confidence", not overconfident,
                              f"OCR evidence requires medium or low confidence: {overconfident}"
                              if overconfident else "confidence capped for OCR evidence"))
+
+    if data.get("text_hashes"):
+        import hashlib
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        results.append(check("Q21_source_snapshot", all(value == digest for value in data["text_hashes"]),
+                             "extracted text snapshot hash verified"))
 
     stats = {
         "n_assertions": len(A),
@@ -493,12 +527,12 @@ def _count_by(items, key):
 
 def _words_in(phrase, text):
     """All content words of phrase appear in text (stem-ish: prefix match)."""
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]+", phrase) if len(w) > 2]
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]+", compact(phrase)) if len(w) > 2]
     if not words:
         return True
-    tl = text.lower()
+    tl = re.sub(r"(?<=[a-z])-(?=[a-z])", "", compact(text).lower())
     for w in words:
-        wl = w.lower()
+        wl = w.lower().replace("-", "")
         stem = wl[: max(4, len(wl) - 3)]
         if wl not in tl and stem not in tl:
             return False
