@@ -4,8 +4,9 @@ Turns scattered research materials into a Methods and Experiments section where 
 number traces to a file, source conflicts are kept instead of silently resolved, and
 gaps are handed back to the author as answerable questions.
 
-**Status:** working. `python3 scripts/selftest.py` runs the whole chain on a bundled toy
-case and asserts the result (positive run, negative run, contract check, resource budget).
+Version **1.1.0**. `python3 scripts/selftest.py` is the bundled pipeline regression entry
+point (positive run, negative run, contract check, resource budget). A successful static
+check is not a behavioral validation or a platform score.
 
 ---
 
@@ -34,7 +35,8 @@ Three properties do the work:
    and checks each number against the ledger row its own paragraph cites. A number with no
    row is an error, not a warning.
 2. **Disagreement survives.** When a config says `0.01` and the log says `0.1`, both rows
-   are kept, both are written, and a question is raised. The skill never picks a winner.
+   are kept. Explicit runtime overrides and source corrections apply to their documented
+   scope; unexplained disagreements remain open.
 3. **Gaps are product, not failure.** A `TO-CONFIRM` block naming the file to open is the
    correct output when the materials are silent, and it is counted as such.
 
@@ -58,22 +60,46 @@ Optional, each detected at run time and each degrading to a recorded note:
 ## Use
 
 ```bash
-python3 "$SKILL_DIR/scripts/scan_case.py"  --input /input --work /app/work
+python3 "$SKILL_DIR/scripts/run_case.py" --stage prepare --input /input --work /app/work --out /app/output
 # read /app/work/scan_report.md; optionally verify and append missed facts:
 # python3 "$SKILL_DIR/scripts/add_evidence.py" --input /input --work /app/work --file ... --line ... --name ... --value ...
 # draft into /app/work/draft.md citing [E####]
-python3 "$SKILL_DIR/scripts/audit_draft.py" --draft /app/work/draft.md --work /app/work --strict
-python3 "$SKILL_DIR/scripts/emit_outputs.py" --input /input --work /app/work --out /app/output
+python3 "$SKILL_DIR/scripts/run_case.py" --stage finalize --input /input --work /app/work --out /app/output
 ```
 
 Minimal invocation on the bundled toy case (`examples/input/` with `materials/train-log.txt`):
 
 ```bash
 python3 scripts/selftest.py --keep ./selftest_out
-ls selftest_out/out          # the deliverables, including result.json
+# Each run is kept in a unique mew-selftest-* directory under selftest_out.
 ```
 
 ### Command reference
+
+`run_case.py` handles the normal case workflow. `--stage prepare` writes the initial
+checkpoint before the scan. `--stage finalize` audits the written draft and emits the
+delivery, including blocking audit details. `--stage validate` checks required values and
+declared files on disk, audit hashes and cited PDF anchors. All stages accept `--input`, `--work` and `--out`. `--docx` and
+`--only-contract` are passed to the emitter. `prepare` also accepts `--extra-text`.
+Runtime failures leave a partial result with the failed stage and exception.
+
+The low-level commands below remain available. An emitter checkpoint with an empty work
+directory reads the original case controls directly. Audit reports contain the draft
+and evidence hashes plus cited PDF hashes, which the emitter checks before accepting an audit.
+
+For papers, use [PDF evidence and source scope](references/pdf_and_scope.md). The shared
+page cache is indexed by `work/extracted/pdf_index.json`; its key includes the relative
+filename and source SHA-256. Inspect it with `pdf_sources.py --input ... --work ...
+--file paper.pdf --page N`. Append PDF facts with `add_evidence.py --page N --quote
+"verbatim source passage" --name ... --value ...`; text/log inputs retain `--line`.
+The script assigns page-local lines and character offsets. Optional `--context` records
+subject, population, metric, statistic, attribution, correction relationships and ratios.
+
+For multiple cases in one model session, follow [the batch workflow](references/batch_workflow.md).
+`run_batch.py --spec batch.json --stage prepare|finalize|validate --out batch-summary`
+runs a mechanical stage sequentially, preserves per-invocation logs and updates JSON/Markdown
+summaries after each case. Drafting remains the model's work. A failed case does not stop
+later cases while budget remains. Script timeouts do not meter model requests or drafting time.
 
 `scan_case.py`
 
@@ -89,6 +115,7 @@ ls selftest_out/out          # the deliverables, including result.json
 | flag | default | meaning |
 |---|---|---|
 | `--draft` | required | the markdown to check |
+| `--input` | scan inventory | original sources used for PDF provenance checks |
 | `--work` | `/app/work` | reads `evidence.json`, writes `audit.json` / `audit.md` |
 | `--strict` | off | exit 1 when a number is unsourced or a table row disagrees |
 | `--language` | detected | `zh` or `en`, for the report wording |
@@ -150,6 +177,9 @@ lets `unsourced_numbers: 0` mean something.
 
 - Rule-based extraction. It finds things that look like parameters; it does not know what
   the experiment means. `confidence: low` rows are prose and are not numbers.
+- PDF anchors and explicit ratio/benchmark rules establish only their stated invariants.
+  They cannot prove arbitrary semantic entailment, comparison fairness or scientific validity.
+  Review `claim_scope.review`, source context and correction scope separately.
 - A config default is not evidence of what ran. Only a log line or the author is.
 - Coverage is keyword-based and can be satisfied superficially. Treat it as a floor.
 - Splits, seeds and preprocessing are the most-missing facts in real materials, so expect

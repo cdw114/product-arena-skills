@@ -19,6 +19,7 @@ number is unsourced, so a caller can gate the emit step on it.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mew_lib as L  # noqa: E402
+from add_evidence import _resolve_source_lines  # noqa: E402
 
 EID_RE = re.compile(r"\[(E\d{4})\]")
 TOKEN_RE = re.compile(
@@ -341,6 +343,125 @@ PARAMETER_CLAIM = re.compile(
     re.I,
 )
 CLAUSE_END = re.compile(r"[。；;!?！？]|\.(?![\w/])|\n\s*\n")
+PERCENT_RE = re.compile(r"(?P<bound>>=|<=|[≥≤<>])?\s*(?P<number>\d+(?:\.\d+)?)\s*%")
+VECTOR_SEPARATOR = r"(?:\s*,\s*|\s+)"
+VECTOR_RE = re.compile(r"\(\s*" + VECTOR_SEPARATOR.join([f"({L.NUM_RE.pattern})"] * 3) + r"\s*\)")
+AXIS_VELOCITY_RE = re.compile(
+    r"(?:沿\s*([xyz])\s*轴(?:方向)?的速度(?:为|是)?\s*|(?:velocity|speed)\s+(?:along|in)\s+"
+    r"(?:the\s+)?([xyz])(?:[- ]axis|[- ]direction)?\s*(?:is|was|=|:)?\s*)$", re.I,
+)
+
+
+def percent_bound(bound):
+    return {">=": "≥", "<=": "≤"}.get(bound, bound or "")
+
+
+def purity_values(rows, input_dir, work):
+    """Keep bounds recorded in reagent evidence or on a legacy row's source line."""
+    values = {}
+    source_cache = {}
+    input_root = os.path.realpath(input_dir) if input_dir else None
+    for row in rows:
+        kind = parameter_id(row["name"])
+        if kind not in ("reagent", "purity") or row["confidence"] == "low":
+            continue
+        raw = str(row["value"])
+        if kind == "purity" and row.get("unit") == "%" and L.norm_number(raw) is not None and "%" not in raw:
+            raw += "%"
+        claims = {(percent_bound(match["bound"]), float(match["number"]))
+                  for match in PERCENT_RE.finditer(raw)}
+        rel = row.get("source_file") or ""
+        locator = re.fullmatch(re.escape(rel) + r":([1-9]\d*)", row.get("source_locator") or "")
+        # Older purity rows stored just the number. Reopen the exact line to
+        # distinguish a certified minimum from an exact purity.
+        if input_root and kind == "purity" and len(claims) == 1 and locator:
+            bound, value = next(iter(claims))
+            target = os.path.realpath(os.path.join(input_root, rel))
+            if not bound and target.startswith(input_root + os.sep):
+                if rel not in source_cache:
+                    _, lines, _ = _resolve_source_lines(input_root, work, rel)
+                    source_cache[rel] = lines or []
+                lines = source_cache[rel]
+                line = int(locator[1])
+                if line <= len(lines):
+                    confirmed = {(percent_bound(m["bound"]), value)
+                                 for m in PERCENT_RE.finditer(lines[line - 1]) if float(m["number"]) == value}
+                    if confirmed:
+                        claims = confirmed if len(confirmed) == 1 else set()
+        values[row["eid"]] = claims
+    return values
+
+
+def exempt_questions(draft):
+    """Blank questions while keeping declarative sentences and character offsets."""
+    question_start = re.compile(
+        r"^\s*(?:is|are|was|were|which|what|how|do|does|did|can|could|has|have|when|where|will)\b",
+        re.I,
+    )
+    chunks = re.split(r"(\n\s*\n)", draft)
+    for i, block in enumerate(chunks):
+        question = L.AUTHOR_QUESTION_RE.fullmatch(block)
+        if not question:
+            continue
+        parts = [block[:question.start(3)]]
+        start = question.start(3)
+        for end in CLAUSE_END.finditer(block, start):
+            sentence = block[start:end.end()]
+            if end.group() in ("?", "？") and (
+                question_start.match(sentence) or re.search(r"是否|有没有|哪[一几]?个|什么|如何|多少|[吗么][?？]$", sentence)
+            ):
+                sentence = re.sub(r"[^\n]", " ", sentence)
+            parts.append(sentence)
+            start = end.end()
+        parts.append(block[start:])
+        chunks[i] = "".join(parts)
+    return "".join(chunks)
+
+
+def composite_rows(draft, masked, token, b_start, b_end, local_rows, purities):
+    """Return supporting citations for a purity claim or a cited numeric vector.
+
+    None leaves the claim to the scalar audit. An empty list means the existing
+    citations do not support this composite claim.
+    """
+    start, end = token.span()
+    prefix = masked[max(b_start, start - 96):start]
+    axis = AXIS_VELOCITY_RE.search(prefix)
+    if not token[0].endswith("%") and not axis and "(" not in prefix:
+        return None
+    tail = draft[end:b_end]
+    nearby = re.split(r"[,，;；。!?！？]|\.(?![\w/])", tail, maxsplit=1)[0]
+    tagged = set(EID_RE.findall(nearby))
+    cited = [r for r in local_rows if r["confidence"] != "low" and (r["eid"] in tagged)]
+    if token[0].endswith("%"):
+        purity = [r for r in cited if r["eid"] in purities]
+        if purity:
+            bound = re.search(r"(>=|<=|[≥≤<>]|\bat least|\bat most|至少|至多|不低于|不高于)\s*$", prefix, re.I)
+            qualifier = bound[1].lower() if bound else ""
+            qualifier = {"at least": "≥", "至少": "≥", "不低于": "≥",
+                         "at most": "≤", "至多": "≤", "不高于": "≤"}.get(qualifier, qualifier)
+            claim = percent_bound(qualifier), L.norm_number(token[0])
+            return [r for r in purity if claim in purities[r["eid"]]]
+
+    if axis and re.match(r"\s*(?:m/s|m\s+s[−-]1)\b", masked[end:b_end]):
+        component = "xyz".index((axis[1] or axis[2]).lower())
+        vectors = [(r, VECTOR_RE.search(str(r["value"]))) for r in cited if r["kind"] == "config_value"]
+        if any(vector for _, vector in vectors):
+            return [r for r, vector in vectors if vector and
+                    L.same_number(L.norm_number(vector[component + 1]), L.norm_number(token[0]))]
+
+    if "(" in masked[max(b_start, start - 80):start]:
+        for vector in VECTOR_RE.finditer(masked, max(b_start, start - 80), min(b_end, end + 80)):
+            if not vector.start() <= start < vector.end():
+                continue
+            tags = set(EID_RE.findall(re.split(r"[,，;；。!?！？]|\.(?![\w/])",
+                                               draft[vector.end():b_end], maxsplit=1)[0]))
+            sources = [(r, VECTOR_RE.search(str(r["value"]))) for r in local_rows
+                       if r["eid"] in tags and r["confidence"] != "low"]
+            if any(value for _, value in sources):
+                claim = tuple(map(L.norm_number, vector.groups()))
+                return [r for r, value in sources if value and tuple(map(L.norm_number, value.groups())) == claim]
+    return None
 
 
 def parameter_id(label):
@@ -453,10 +574,12 @@ def _unit_cell(masked, pos):
     return cell in UNIT_CELLS, bool(numeric_others)
 
 
-def audit_numbers(draft, rows):
+def audit_numbers(draft, rows, purities=None):
     masked = strip_docrefs(draft)
     numeric_text, _vspans = mask_versions_and_dates(masked)
     idx = build_value_index(rows)
+    if purities is None:
+        purities = purity_values(rows, None, "")
     by_eid = {r["eid"]: r for r in rows}
     code_spans = [(m.start(), m.end()) for m in FENCE_RE.finditer(draft)]
     blocks = split_blocks(masked)
@@ -495,8 +618,16 @@ def audit_numbers(draft, rows):
         after = numeric_text[m.end():m.end() + 30]
         is_code = in_code(pos)
 
-        exact = [r for r in local_rows if r["confidence"] != "low"
-                 and _number_matches_row(r["value"], n, raw)]
+        exact = composite_rows(draft, masked, m, b_start, b_end, local_rows, purities)
+        if exact == []:
+            findings.append({"kind": "composite_citation_mismatch", "text": raw, "value": n,
+                             "context": L.snippet(ctx, 160), "candidate_eids": [],
+                             "in_code_block": is_code,
+                             "fix": "check the cited purity bound or the ordered vector components"})
+            continue
+        if exact is None:
+            exact = [r for r in local_rows if r["confidence"] != "low"
+                     and _number_matches_row(r["value"], n, raw)]
         if exact:
             continue
         is_unit, row_has_other = _unit_cell(masked, pos)
@@ -688,7 +819,7 @@ def coverage_body(draft):
 
 def audit_coverage(draft, simulation=False, experimental=False):
     body = strip_docrefs(coverage_body(draft), structural=False)
-    open_elements = {q["element"] for q in L.draft_questions(draft)}
+    open_questions = Counter(q["element"] for q in L.draft_questions(draft))
     out = {}
     for key, spec in ELEMENT_SPECS.items():
         if simulation:
@@ -703,8 +834,6 @@ def audit_coverage(draft, simulation=False, experimental=False):
                 matched.append(piece)
             else:
                 missing.append(piece)
-        if key in open_elements:
-            missing.append("author confirmation")
         if not missing:
             status = "complete"
         elif matched:
@@ -716,6 +845,7 @@ def audit_coverage(draft, simulation=False, experimental=False):
             "status": status,
             "matched": matched,
             "missing": missing,
+            "open_questions": open_questions[key],
         }
         if simulation and key in SIMULATION_NOT_APPLICABLE:
             out[key]["not_applicable"] = SIMULATION_NOT_APPLICABLE[key]
@@ -822,6 +952,15 @@ def render_md(report):
     else:
         o.append(T("数字与参数引证检查未发现问题。", "No issues found in the number and parameter citation checks."))
     o.append("")
+    o.append("## " + T("PDF页级证据与统计口径", "PDF anchors and claim scope"))
+    o.append("")
+    for item in report.get("provenance", []):
+        o.append("- %s `%s`: %s" % (item["eid"], item.get("locator", ""), item["message"]))
+    for kind in ("issues", "review"):
+        for item in report.get("claim_scope", {}).get(kind, []):
+            o.append("- %s %s [%s]: %s" % (kind, item["eid"], item.get("kind", "scope_review"), item["message"]))
+    o.append(T("口径注释由读文者核对原文后提供；自动检查不能代替语义审阅。", "Scope annotations require source review; automated checks do not establish semantic correctness."))
+    o.append("")
     o.append("## " + T("参数表对齐", "Parameter table alignment"))
     o.append("")
     t = report["table"]
@@ -837,6 +976,8 @@ def render_md(report):
     o.append("|---|---|---|")
     for k, v in report["coverage"].items():
         details = ", ".join(v["missing"])
+        if v.get("open_questions"):
+            details = " · ".join(filter(None, [details, T("待确认", "Open questions") + " %d" % v["open_questions"]]))
         if v.get("not_applicable"):
             details = " · ".join(filter(None, [details, T("不适用", "N/A") + " — " + v["not_applicable"]]))
         o.append("| %s | %s | %s |" % (v["label"], v["status"], details or "-"))
@@ -883,6 +1024,7 @@ def render_md(report):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Audit a methods/experiments draft against its evidence ledger.")
     ap.add_argument("--draft", required=True)
+    ap.add_argument("--input", help="source directory (defaults to the scan inventory)")
     ap.add_argument("--work", default="/app/work")
     ap.add_argument("--strict", action="store_true", help="exit 1 on a blocking citation or table issue")
     ap.add_argument("--language", default=None, choices=["zh", "en"])
@@ -903,10 +1045,13 @@ def main(argv=None):
     lang = args.language or contract.get("deliverable_language") or (
         "zh" if len(re.findall(r"[\u4e00-\u9fff]", draft)) > 40 else "en")
 
-    findings, _ = audit_numbers(draft, rows)
-    findings += audit_versions(draft, rows)
-    findings += audit_parameter_claims(draft, rows)
-    table_problems, table_checked = audit_table(draft, rows)
+    claims = exempt_questions(draft)
+    inventory = L.load_json(os.path.join(args.work, "inventory.json")) or {}
+    purities = purity_values(rows, args.input or inventory.get("input"), args.work)
+    findings, _ = audit_numbers(claims, rows, purities)
+    findings += audit_versions(claims, rows)
+    findings += audit_parameter_claims(claims, rows)
+    table_problems, table_checked = audit_table(claims, rows)
     simulation = L.is_simulation(contract)
     experimental = L.is_experimental(contract)
     coverage = audit_coverage(draft, simulation, experimental)
@@ -916,6 +1061,12 @@ def main(argv=None):
     cited_set = set(EID_RE.findall(draft))
     for m in DERIVED_RE.finditer(draft):
         cited_set.update(re.findall(r"\b(E\d{4})\b", m.group(0)))
+    from pdf_sources import audit_pdf, source_hashes
+    from claim_scope import audit_comparisons, required_evidence
+    source_dir = args.input or inventory.get("input")
+    checked_set = required_evidence(rows, cited_set)
+    provenance_issues = audit_pdf(rows, checked_set, source_dir, args.work)
+    scope_issues, scope_review = audit_comparisons(claims, rows, source_dir, args.work)
     if os.path.isfile(ledger_path) and rows:
         for r in rows:
             r["cited_in_draft"] = r["eid"] in cited_set
@@ -928,14 +1079,21 @@ def main(argv=None):
     if unsourced:
         must_fix.append("replace or source %d number/version(s) that appear nowhere in the ledger: %s" % (
             len(unsourced), ", ".join(sorted({f["text"] for f in unsourced})[:12])))
-    misbound = [f for f in findings if f["kind"] == "parameter_citation_mismatch"]
-    must_fix.extend(f["fix"] for f in misbound)
+    misbound = [f for f in findings if f["kind"] in (
+        "parameter_citation_mismatch", "composite_citation_mismatch") and not f.get("in_code_block")]
+    must_fix.extend(dict.fromkeys(f["fix"] for f in misbound))
     local_gaps = [f for f in findings if f["kind"] in (
         "value_without_local_citation", "version_without_local_citation") and not f.get("in_code_block")]
     if local_gaps:
         must_fix.append("attach the supporting citation to %d nearby number/version claim(s)" % len(local_gaps))
     if table_problems:
         must_fix.append("reconcile %d table row(s) that disagree with the ledger" % len(table_problems))
+    if citations["unknown_eids"]:
+        must_fix.append("remove eids that are not in the ledger: " + ", ".join(citations["unknown_eids"][:8]))
+    must_fix.extend("repair source %s: %s" % (i["eid"], i["message"]) for i in provenance_issues)
+    must_fix.extend("repair comparison %s: %s" % (i["eid"], i["message"]) for i in scope_issues)
+    blocking_issues = list(must_fix)
+    must_fix.extend("review scope %s: %s" % (i["eid"], i["message"]) for i in scope_review)
     for key, val in coverage.items():
         if val["status"] != "complete":
             must_fix.append("complete the %s element (missing: %s)" % (val["label"], ", ".join(val["missing"])))
@@ -944,14 +1102,14 @@ def main(argv=None):
         must_fix.append("state reproducibility items: " + ", ".join(missing_repro))
     if not limitations["ok"]:
         must_fix.append(limitations["fix"])
-    if citations["unknown_eids"]:
-        must_fix.append("remove eids that are not in the ledger: " + ", ".join(citations["unknown_eids"][:8]))
-
-    blocking = bool(unsourced or misbound or local_gaps or table_problems or citations["unknown_eids"])
+    blocking = bool(blocking_issues)
     verdict = "blocked" if blocking else ("needs_revision" if must_fix else "ready")
     report = {
         "schema": "mew-draft-audit/v1",
         "draft": os.path.abspath(args.draft),
+        "draft_sha256": L.sha256_file(args.draft),
+        "evidence_sha256": L.sha256_file(ledger_path) if os.path.isfile(ledger_path) else None,
+        "pdf_source_sha256": source_hashes(rows, checked_set, source_dir),
         "language": lang,
         "verdict": verdict,
         "numbers": findings,
@@ -961,6 +1119,9 @@ def main(argv=None):
         "limitations": limitations,
         "citations": citations,
         "must_fix": must_fix,
+        "blocking_issues": blocking_issues,
+        "provenance": provenance_issues,
+        "claim_scope": {"issues": scope_issues, "review": scope_review},
         "counts": {
             "unsourced_numbers": len(unsourced),
             "parameter_citation_mismatches": len(misbound),
@@ -968,6 +1129,9 @@ def main(argv=None):
                 1 for f in findings if f["kind"] in ("value_without_local_citation",
                                                      "version_without_local_citation")),
             "table_mismatches": len(table_problems),
+            "pdf_provenance_issues": len(provenance_issues),
+            "claim_scope_issues": len(scope_issues),
+            "claim_scope_reviews": len(scope_review),
             "elements_complete": sum(1 for v in coverage.values() if v["status"] == "complete"),
             "elements_total": len(coverage),
         },

@@ -1,6 +1,6 @@
 # Failure modes
 
-Twelve ways this goes wrong, drawn from running the pipeline. Each one appears in a
+Common ways this goes wrong, drawn from running the pipeline. Each one appears in a
 real draft; each one is caught by something specific or not caught at all — and the ones
 not caught are labelled as such.
 
@@ -97,6 +97,31 @@ written into `previews.notes` and into `uncertainty`.
 does not exist is not.
 
 ---
+
+### 13. Supplements and corrections overwrite one another
+
+**Symptom.** Similarly named PDFs share extracted text, particularly when filenames differ in Chinese suffixes.
+**Fix.** PDF page caches use relative-path and source-SHA keys. Read `extracted/pdf_index.json`; do not predict an ASCII-sanitized filename. Reading, evidence addition and auditing use this shared cache.
+
+### 14. A citation points to an unrelated or nonexistent PDF page
+
+**Symptom.** The ledger value matches the draft but the page/line was added manually.
+**Caught by.** PDF provenance checks reopen page-local anchors and verify the quoted value and span; a changed source invalidates its hash binding. New facts require `--page` and `--quote`. Legacy facts must still resolve near their cited line.
+
+### 15. The right number with the wrong population or benchmark
+
+**Symptom.** A common comparison subset is presented as the full pool, or a ratio to the best baseline is described as a ratio to the median.
+**Fix.** Record subject/population/metric/statistic and ratio operands in evidence context. Recognised benchmark, incompatible scope and arithmetic mismatches block; unclear scope produces a review item. These rules do not understand every paraphrase. Reopen the passage and preserve denominators, uncertainty and aggregation rules.
+
+### 16. A correction creates a false author question
+
+**Symptom.** The supplied supplement or correction answers a question that is still exported as unresolved, or a figure-label correction is applied to another result.
+**Fix.** Read supplied corrections before drafting questions. Keep original and replacement evidence with their versions and verified scope. Different counting populations may both be valid. Record an explicit `supersedes` relationship only for the statement actually corrected.
+
+### 17. One failed case ends a three-case evaluation
+
+**Symptom.** Only the first cases have deliverables, or an old success remains after the next stage times out.
+**Fix.** Use separate case directories and the sequential batch workflow. The runner persists every case's state, isolates logs and writes partial checkpoints for launch/time failures; it continues while the batch stage has time. The execution host must enforce session-wide model budgets. A script-stage timeout is not model-token accounting.
 
 ## The pattern behind most of these
 

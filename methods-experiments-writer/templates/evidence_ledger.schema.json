@@ -46,7 +46,41 @@
     "source_locator": {
       "type": "string",
       "minLength": 3,
-      "description": "Re-openable pointer. Text or log: `<path>:<line>` (1-based). JSON/YAML/TOML: `<path>#/<json-pointer>`."
+      "description": "Re-openable pointer. Text/log: <path>:<line>. Config: <path>#/<json-pointer>. PDF: <path>#page=N:LN (physical page and extracted line, both 1-based)."
+    },
+    "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "quote": {"type": "string", "minLength": 1, "description": "Verbatim PDF quote, allowing whitespace and soft-hyphen normalization only."},
+    "page": {"type": "integer", "minimum": 1},
+    "line_start": {"type": "integer", "minimum": 1},
+    "line_end": {"type": "integer", "minimum": 1},
+    "quote_start": {"type": "integer", "minimum": 0, "description": "0-based character offset in cached page text, inclusive."},
+    "quote_end": {"type": "integer", "minimum": 1, "description": "0-based character offset in cached page text, exclusive."},
+    "context": {
+      "type": "object",
+      "description": "Reader-verified source context. Different populations or metrics are distinct facts; annotations do not establish truth by themselves.",
+      "properties": {
+        "subject": {"type": "string"},
+        "population": {"type": "string"},
+        "metric": {"type": "string"},
+        "statistic": {"type": "string"},
+        "version": {"type": "string"},
+        "source_role": {"type": "string"},
+        "benchmark": {"enum": ["best", "median"]},
+        "scope_terms": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "forbidden_scope_terms": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "supersedes": {"type": "array", "items": {"type": "string", "pattern": "^E[0-9]{4}$"}},
+        "uncertainty_eid": {"type": "string", "pattern": "^E[0-9]{4}$"},
+        "ratio": {
+          "type": "object", "required": ["numerator", "denominator"], "additionalProperties": false,
+          "properties": {
+            "numerator": {"type": "string", "pattern": "^E[0-9]{4}$"},
+            "denominator": {"type": "string", "pattern": "^E[0-9]{4}$"},
+            "relative_tolerance": {"type": "number", "minimum": 0, "maximum": 0.1},
+            "scale": {"type": "number", "exclusiveMinimum": 0}
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "method": {
       "type": "string",

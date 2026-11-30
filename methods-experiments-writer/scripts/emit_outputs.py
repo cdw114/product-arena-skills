@@ -39,11 +39,100 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mew_lib as L  # noqa: E402
 
-SKILL_VERSION = "1.0.0"
+SKILL_VERSION = "1.1.0"
 
 
 def utcnow():
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def save_result(out, result):
+    """Atomically replace the result, then refresh any existing manifest."""
+    path = os.path.join(out, "result.json")
+    L.write_json(path, result)
+    manifest_path = os.path.join(out, "manifest.json")
+    manifest = L.load_json(manifest_path)
+    if isinstance(manifest, dict):
+        entry = next((entry for entry in manifest.get("files", []) if entry["path"] == "result.json"), None)
+        if entry is not None:
+            entry.update(bytes=os.path.getsize(path), sha256=L.sha256_file(path))
+            manifest["generated_at"] = result["generated_at"]
+            manifest["case_id"] = result.get("case_id")
+            L.write_json(manifest_path, manifest)
+
+
+def initialize_checkpoint(input_dir, work, out):
+    """Read only the case controls before creating the initial partial result."""
+    import scan_case as S
+
+    case_path = S.pick_case_file(input_dir)
+    if case_path and case_path.endswith(".json"):
+        with open(case_path, encoding="utf-8-sig") as source:
+            if not isinstance(json.load(source), dict):
+                raise ValueError("case.json must contain an object")
+    task_path, task_text = S.pick_task_text(input_dir)
+    contract, _ = S.read_case(case_path, task_text)
+    contract["task_path"] = task_path
+    outputs = {key: None for key in contract["output_contract"]}
+    result = {
+        "case_id": contract["case_id"],
+        "skill": {"name": "methods-experiments-writer", "version": SKILL_VERSION},
+        "status": "partial",
+        "status_detail": "case controls read; material scan has not completed",
+        "language": contract.get("deliverable_language"),
+        "generated_at": utcnow(),
+        "output_contract_source": contract["output_contract_source"],
+        "outputs": outputs,
+        "sources": [],
+        "uncertainty": [{"id": "scan_pending", "kind": "gap", "statement": "material scan pending"}],
+        "change_log": {"steps": ["read case controls"], "artifact": None},
+        "fact_source_map": [],
+        "field_manifest": {key: {"deliverable": None, "path": None} for key in outputs},
+        "artifacts": {},
+        "target_artifacts": {},
+        "execution": {"stage": "scan", "state": "pending", "completed_stages": ["initialize"], "issues": []},
+    }
+    result.update({key: value for key, value in outputs.items() if key not in result})
+    for key, spec in contract["output_contract"].items():
+        kind, target = resolve_field(key, spec)
+        if kind == "native" and target in result:
+            result[key] = outputs[key] = result[target]
+    save_result(out, result)
+    L.write_json(os.path.join(work, "contract.json"), contract)
+    return result
+
+
+def validate_delivery(result, contract, out):
+    """Check required values and every declared artifact against real files."""
+    issues = []
+    for key in contract.get("output_contract", {}):
+        value = result.get("outputs", {}).get(key)
+        if key not in result or value is None or (isinstance(value, str) and not value.strip()):
+            issues.append({"stage": "validate", "kind": "missing_contract_field", "field": key,
+                           "message": "required field has no delivered value"})
+        elif result[key] != value:
+            issues.append({"stage": "validate", "kind": "inconsistent_contract_field", "field": key,
+                           "message": "top-level value differs from outputs"})
+    if contract.get("case_id") and result.get("case_id") != contract["case_id"]:
+        issues.append({"stage": "validate", "kind": "case_mismatch", "message": "case_id differs from the input"})
+    for name, path in result.get("artifacts", {}).items():
+        if not os.path.isfile(os.path.join(out, path)):
+            issues.append({"stage": "validate", "kind": "missing_artifact", "file": path,
+                           "message": "declared artifact does not exist"})
+    for name, entry in result.get("target_artifacts", {}).items():
+        path = entry["path"]
+        if not os.path.isfile(path):
+            issues.append({"stage": "validate", "kind": "missing_artifact", "file": path,
+                           "message": "declared artifact does not exist"})
+        elif L.sha256_file(path) != entry["sha256"]:
+            issues.append({"stage": "validate", "kind": "changed_artifact", "file": path,
+                           "message": "artifact content differs from the recorded hash"})
+    for key, entry in result.get("field_manifest", {}).items():
+        path = entry.get("path")
+        if path and not os.path.isfile(path):
+            issues.append({"stage": "validate", "kind": "missing_field_artifact", "field": key,
+                           "file": path, "message": "field references a missing artifact"})
+    return issues
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +165,33 @@ def read_draft(work, plan):
     if not path or not os.path.isfile(path):
         return None, None
     return path, (L.read_text(path) or "")
+
+
+def audit_inputs_changed(audit, draft_path, work, input_dir=None):
+    ledger_path = os.path.join(work, "evidence.json")
+    for file, key in ((draft_path, "draft_sha256"), (ledger_path, "evidence_sha256")):
+        if not file or not os.path.isfile(file) or audit.get(key) != L.sha256_file(file):
+            return True
+    rows = (L.load_json(ledger_path) or {}).get("rows", [])
+    from claim_scope import required_evidence
+    checked = required_evidence(rows, {r["eid"] for r in rows if r.get("cited_in_draft")})
+    cited_pdf_files = {r["source_file"] for r in rows if r["eid"] in checked
+                       and r.get("source_file", "").lower().endswith(".pdf")}
+    if cited_pdf_files - set(audit.get("pdf_source_sha256") or {}):
+        return True
+    if audit.get("pdf_source_sha256"):
+        from pdf_sources import source_path
+        if not input_dir:
+            input_dir = (L.load_json(os.path.join(work, "inventory.json")) or {}).get("input")
+        if not input_dir:
+            return True
+        for rel, expected in audit["pdf_source_sha256"].items():
+            try:
+                if not expected or expected != L.sha256_file(source_path(input_dir, rel)):
+                    return True
+            except (OSError, ValueError):
+                return True
+    return False
 
 
 TABLE_KIND_PRIORITY = {"log_value": 0, "config_value": 1, "code_default": 2, "dataset_fact": 3,
@@ -158,6 +274,10 @@ def build_param_table(rows):
     kept = []
     for r in candidates:
         key = _dedupe_key(r["name"], r["display"])
+        context = r.get("context") or {}
+        if isinstance(context, dict) and context:
+            key = (key, tuple(context.get(k, "") for k in (
+                "subject", "population", "metric", "statistic", "version", "source_role")))
         if key in seen:
             continue
         seen.add(key)
@@ -169,10 +289,16 @@ def build_param_table(rows):
     writer.writerow(["eid", "parameter", "value", "unit", "applies_to", "source_locator", "status"])
     for r in kept:
         target = L.target_of(r["name"], r.get("applies_to") or "")
+        context = r.get("context") or {}
+        if isinstance(context, dict):
+            scope = "; ".join(str(context[k]) for k in (
+                "subject", "population", "metric", "statistic", "version", "source_role") if context.get(k))
+            if scope:
+                target += " (" + scope + ")"
         unit = _unit_for(r)
         lines.append("| %s | `%s` | `%s` | %s | %s | `%s` | %s |" % (
             r["eid"], _cell(r["name"]), _cell(r["display"]), unit,
-            target, r["source_locator"], r["status"]))
+            _cell(target), r["source_locator"], r["status"]))
         writer.writerow([r["eid"], r["name"], r["display"], unit, target, r["source_locator"], r["status"]])
     return "\n".join(lines) + "\n", csv_buf.getvalue(), len(kept)
 
@@ -180,7 +306,8 @@ def build_param_table(rows):
 def build_evidence_map(rows):
     lines = ["# Fact-to-source map", "",
              "Locator conventions: a text or log source is `<path>:<line>` (1-based); a JSON",
-             "configuration is `<path>#/<json-pointer>`. Either one re-opens to the exact place",
+             "configuration is `<path>#/<json-pointer>`; a PDF is `<path>#page=N:LN`",
+             "(physical PDF page and 1-based extracted line). These re-open the place",
              "the value came from.", "",
              "| eid | kind | fact | value | locator | method | confidence |",
              "|---|---|---|---|---|---|---|"]
@@ -196,6 +323,15 @@ def build_evidence_map(rows):
             lines.append("- %s records runtime value `%s` and explicitly overrides configured value "
                          "`%s` at `%s`." % (r["eid"], r["display"],
                                               r["overrides_config_value"], r["source_locator"]))
+        if r.get("context") or r.get("quote"):
+            lines.append("")
+            lines.append("## " + r["eid"] + " source context")
+            if r.get("quote"):
+                lines.append("> " + r["quote"].replace("\n", "\n> "))
+            if r.get("source_sha256"):
+                lines.append("PDF SHA-256: `" + r["source_sha256"] + "`")
+            if r.get("context"):
+                lines.extend(["", "```json", json.dumps(r["context"], ensure_ascii=False, indent=2), "```"])
     return "\n".join(lines) + "\n"
 
 
@@ -209,6 +345,8 @@ def build_coverage(contract, coverage, open_gaps, resolved_gaps, conflicts, audi
     o.append("|---|---|---|")
     for k, v in coverage.items():
         details = ", ".join(v.get("missing") or [])
+        if v.get("open_questions"):
+            details = " · ".join(filter(None, [details, T("待确认", "Open questions") + " %d" % v["open_questions"]]))
         if v.get("not_applicable"):
             details = " · ".join(filter(None, [details, T("不适用", "N/A") + " — " + v["not_applicable"]]))
         o.append("| %s (`%s`) | %s | %s |" % (v["label"], k, v["status"], details or "-"))
@@ -219,7 +357,7 @@ def build_coverage(contract, coverage, open_gaps, resolved_gaps, conflicts, audi
         for g in open_gaps:
             o.append("- `%s` (%s) — %s" % (g.get("id"), g.get("severity", "important"), g.get("what", "")))
     elif not conflicts:
-        o.append(T("无。", "None. Every element the checklist asks for is covered by the draft."))
+        o.append(T("没有单独记录的待确认项。", "No open questions were recorded."))
     else:
         o.append(T("除下方来源冲突外无其他缺口。",
                    "None besides the source conflicts listed below."))
@@ -273,8 +411,7 @@ def build_questions(gaps, conflicts):
         if g.get("resolve_by"):
             o.append("   Resolve by: %s" % g["resolve_by"])
     if not n:
-        o.append("None outstanding: every element the checklist asks for had evidence in the "
-                 "materials, and no two sources disagreed.")
+        o.append("No author questions were recorded.")
     o.append("")
     return "\n".join(o) + "\n"
 
@@ -513,6 +650,11 @@ def main(argv=None):
 
     L.ensure_dir(args.work)
     L.ensure_dir(args.out)
+    if args.checkpoint and not os.path.isfile(os.path.join(args.work, "evidence.json")):
+        result = initialize_checkpoint(args.input, args.work, args.out)
+        print(json.dumps({"status": result["status"], "case_id": result["case_id"],
+                          "result_json": os.path.join(args.out, "result.json")}, ensure_ascii=False))
+        return 0
     w = load_work(args.work)
     contract = w["contract"]
     rows = w["evidence"].get("rows", [])
@@ -530,6 +672,10 @@ def main(argv=None):
             for k, v in w["gaps"]["prefill_coverage"].items()
         }
     draft_path, draft_text = read_draft(args.work, plan)
+    stale_audit = bool(audit and audit_inputs_changed(audit, draft_path, args.work, args.input))
+    if stale_audit:
+        audit = {}
+        audit_cov = {}
     author_questions = L.draft_questions(draft_text)
     author_open_elements = {q["element"] for q in author_questions}
 
@@ -634,6 +780,16 @@ def main(argv=None):
         },
     }
     put("change_log.md", build_changelog(run_meta, audit, rows))
+    if not args.only_contract:
+        for name in ("audit.json", "audit.md"):
+            source = os.path.join(args.work, name)
+            if os.path.isfile(source) and audit:
+                put(name, L.read_text(source))
+        evidence_path = os.path.join(args.out, "evidence.json")
+        questions_path = os.path.join(args.out, "open_questions.json")
+        L.write_json(evidence_path, w["evidence"])
+        L.write_json(questions_path, {"questions": build_questions_machine(gaps, conflicts)})
+        files.update({"evidence.json": evidence_path, "open_questions.json": questions_path})
 
     previews = {"requested": args.docx, "docx": None, "pdf": None, "png": None, "pngs": [], "notes": []}
     if not args.only_contract and args.docx == "auto" and draft_text:
@@ -750,13 +906,12 @@ def main(argv=None):
     uncertainty = list(uncertainty_by_id.values())
 
     audit_verdict = audit.get("verdict") or "not_run"
-    if draft_text is None:
-        if args.checkpoint:
-            status = "partial"
-            status_detail = "early checkpoint before work/draft.md was written"
-        else:
-            status = "failed"
-            status_detail = "no draft was written to work/draft.md, so there is no section to deliver"
+    if args.checkpoint:
+        status = "partial"
+        status_detail = "material scan completed; final delivery is pending"
+    elif not draft_text or not draft_text.strip():
+        status = "failed"
+        status_detail = "no nonempty draft was written to work/draft.md"
     elif unresolved:
         status = "partial"
         status_detail = "%d of %d contract fields were filled; missing: %s" % (
@@ -766,7 +921,8 @@ def main(argv=None):
         status_detail = "the draft has blocking citation or table issues; see audit.json must_fix"
     elif audit_verdict == "not_run":
         status = "partial"
-        status_detail = "audit_draft.py has not been run on the draft yet"
+        status_detail = "audit is stale; rerun it on the current draft and ledger" if stale_audit else (
+            "audit_draft.py has not been run on the draft yet")
     else:
         status = "success"
         status_detail = "every contract field was filled and the draft audit did not block"
@@ -780,7 +936,8 @@ def main(argv=None):
 
     fact_source_map = [
         {"eid": r["eid"], "fact": r["name"], "value": r["display"],
-         "locator": r["source_locator"], "confidence": r["confidence"], "status": r["status"]}
+         "locator": r["source_locator"], "confidence": r["confidence"], "status": r["status"],
+         **{key: r[key] for key in ("source_sha256", "quote", "page", "line_start", "line_end", "quote_start", "quote_end", "context") if key in r}}
         for r in rows
     ]
     version_and_boundaries = {
@@ -790,6 +947,8 @@ def main(argv=None):
         "open_questions": len(gaps) + len(conflicts),
         "audit_verdict": audit_verdict,
         "audit_counts": audit.get("counts", {}),
+        "audit_inputs": {key: audit.get(key) for key in ("draft_sha256", "evidence_sha256", "pdf_source_sha256")} if audit else None,
+        "claim_scope": audit.get("claim_scope", {}),
         "gaps_open": len(open_gaps),
         "gaps_closed_by_draft": [str(g.get("id")) for g in resolved_gaps],
         "conflicts": conflicts,
@@ -850,16 +1009,31 @@ def main(argv=None):
         if key not in result:
             result[key] = val
 
+    issues = validate_delivery(result, contract, args.out)
+    if stale_audit:
+        issues.append({"stage": "audit", "kind": "stale_audit",
+                       "message": "draft, evidence or cited PDF changed after the last audit"})
+    if audit_verdict == "blocked":
+        issues.extend({"stage": "audit", "kind": "audit_blocked", "file": "audit.json", "message": item}
+                      for item in audit.get("blocking_issues", audit.get("must_fix", [])))
+    if issues and status == "success":
+        status = result["status"] = "partial"
+        result["status_detail"] = "delivery validation found missing or inconsistent output"
+    if "status" in native_requests:
+        resolved["status"] = status
+    result["execution"] = {
+        "stage": "checkpoint" if args.checkpoint else (
+            "audit" if stale_audit or audit_verdict == "blocked" else "validate" if issues else "complete"),
+        "state": "completed" if status == "success" else "partial",
+        "completed_stages": ["initialize", "scan"] + (["audit"] if audit else []) + ([] if args.checkpoint else ["emit", "validate"]),
+        "issues": issues,
+    }
+
     result_path = os.path.join(args.out, "result.json")
-    L.write_json(result_path, result)
+    save_result(args.out, result)
 
     extra_written = set()
     if not args.only_contract:
-        oq_path = os.path.join(args.out, "open_questions.json")
-        ev_path = os.path.join(args.out, "evidence.json")
-        L.write_json(oq_path, {"questions": build_questions_machine(gaps, conflicts)})
-        L.write_json(ev_path, w["evidence"])
-        extra_written.update({oq_path, ev_path})
         manifest = {
             "schema": "mew-output-manifest/v1",
             "case_id": case_id,

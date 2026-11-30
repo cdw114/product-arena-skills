@@ -285,7 +285,10 @@ def read_case(path, task_text):
     out["output_contract_source"] = "case.json" if out["output_contract"] else "default"
     if not out["output_contract"]:
         out["output_contract"] = dict(DEFAULT_CONTRACT)
-    if not out["discipline"] and re.search(r"数值(?:模拟|仿真)|\bnumerical simulation\b", fallback_text, re.I):
+    if not out["discipline"] and re.search(
+        r"数值(?:模拟|仿真|求解|方法)|计算流体力学|\b(?:numerical simulation|computational fluid dynamics|OpenFOAM)\b",
+        fallback_text + " " + (out["audience"] or ""), re.I,
+    ):
         out["discipline"] = "numerical simulation"
     elif not out["discipline"]:
         has_exp = re.search(
@@ -777,7 +780,7 @@ MEASUREMENT_SPECS = [
     ("ph", re.compile(r"\bpH\s*[=:：]?\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9_])"), 1, "1"),
     ("significance_level", re.compile(r"(?:\bp[- ]?value\s*[=:：]\s*|(?<![A-Za-z0-9_])p\s*[<≤]\s*)(0\.\d+|\d+(?:\.\d+)?e-\d+)(?![A-Za-z0-9_])", re.I), 1, "1"),
     ("dropout", re.compile(r"\bdropout(?:\s+(?:rate|probability|with\s+p\s*=|of))?\s*[=:：]?\s*(0\.\d+)(?![A-Za-z0-9_])", re.I), 1, "1"),
-    ("purity", re.compile(r"(?:纯度|分析纯|purity)[^0-9\n]{0,12}(\d+(?:\.\d+)?%)", re.I), 1, "%"),
+    ("purity", re.compile(r"(?:纯度|分析纯|purity)[^0-9\n<>≥≤]{0,12}((?:>=|<=|[≥≤<>])?\s*\d+(?:\.\d+)?%)", re.I), 1, "%"),
     ("epochs", re.compile(r"(?<![A-Za-z0-9_.])(\d[\d,]*)\s*(?:epochs?|训练轮)\b", re.I), 1, "epochs"),
     ("steps", re.compile(r"(?<![A-Za-z0-9_.])(\d[\d,]*)\s*(?:steps?|iterations?|iters?)\b", re.I), 1, "steps"),
 ]
@@ -938,7 +941,8 @@ def add_table_rows(ledger, path, text, roots):
 
 
 def _safe_extract_path(work_dir, rel):
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", rel).strip("_") or "extracted"
+    import hashlib
+    safe = hashlib.sha256(rel.replace("\\", "/").encode()).hexdigest()[:24]
     return os.path.join(work_dir, "extracted", safe + ".txt")
 
 
@@ -986,7 +990,16 @@ def _extract_pdf_pages(path):
 def add_pdf_rows(ledger, path, roots, gaps, work_dir=None):
     """Best-effort PDF text with page-preserving locators. No silent success."""
     rel = L.norm_path_for_report(path, roots)
-    pages, tool = _extract_pdf_pages(path)
+    if work_dir:
+        from pdf_sources import pages_for
+        try:
+            root = next(r for r in roots if os.path.normcase(os.path.realpath(os.path.join(r, rel))) == os.path.normcase(os.path.realpath(path)))
+            record = pages_for(root, work_dir, rel)
+            pages, tool = [(p["page"], p["text"]) for p in record["pages"]], record["tool"]
+        except (OSError, ValueError, StopIteration):
+            pages, tool = [], None
+    else:
+        pages, tool = _extract_pdf_pages(path)
     joined = "\n".join(t for _, t in pages)
     if not pages or len(joined.strip()) < 40:
         gaps.append({
@@ -999,6 +1012,7 @@ def add_pdf_rows(ledger, path, roots, gaps, work_dir=None):
     if work_dir:
         out_txt = "\n\n".join("=== Page %d ===\n%s" % (p, t) for p, t in pages)
         L.write_text(_safe_extract_path(work_dir, rel), out_txt)
+    first_row = len(ledger.rows)
     ledger.add(
         kind="paper_statement", name="pdf_text_layer", value="extracted %d chars across %d pages" % (len(joined), len(pages)),
         source_file=rel, source_locator="%s#page=1:L1" % rel, method=tool, confidence="high",
@@ -1023,6 +1037,9 @@ def add_pdf_rows(ledger, path, roots, gaps, work_dir=None):
         emitted += add_raw_line_rows(ledger, path, body_page, roots, kind="paper_statement", method=tool, page_num=page_num)
         emitted += add_measurement_rows(ledger, path, body_page, roots, kind="paper_statement", page_num=page_num)
         emitted += add_prose_rows(ledger, path, body_page, roots, page_num=page_num)
+    digest = L.sha256_file(path)
+    for row in ledger.rows[first_row:]:
+        row["source_sha256"] = digest
     return emitted
 
 
@@ -1188,7 +1205,8 @@ def essential_coverage(ledger, simulation=False, experimental=False):
     cov["repro"] = "partial" if has("run_command") else "missing"
     cov["limitations"] = "missing"
     if simulation:
-        cov["datasets"] = "partial" if has("initial", "boundary", "初始", "边界") else "missing"
+        cov["datasets"] = "partial" if has("initial", "internalfield", "boundary", "movingwall",
+                                           "mesh", "初始", "边界", "网格") else "missing"
         cov["baselines"] = "partial" if has("validation", "reference", "验证", "对照") else "missing"
     elif experimental:
         cov["steps"] = "partial" if any(r["kind"] in ("paper_statement", "table_fact", "log_value", "code_fact")

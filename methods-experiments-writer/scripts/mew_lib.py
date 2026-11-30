@@ -673,15 +673,17 @@ def parse_output_contract(raw):
     return out
 
 
+AUTHOR_QUESTION_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?\*\*TO-CONFIRM \[(steps|setup|params|datasets|baselines|repro|limitations)\]"
+    r"\s+[—-]\s+([^*\n]+)\*\*\s*(.+)$", re.I | re.S,
+)
+
+
 def draft_questions(draft):
     """Recover questions intentionally left open in the draft."""
-    pattern = re.compile(
-        r"^\s*\*\*TO-CONFIRM \[(steps|setup|params|datasets|baselines|repro|limitations)\]"
-        r"\s+[—-]\s+([^*\n]+)\*\*\s*(.+)$", re.I | re.S,
-    )
     items = []
     for block in re.split(r"\n\s*\n", draft or ""):
-        match = pattern.fullmatch(block)
+        match = AUTHOR_QUESTION_RE.fullmatch(block)
         if match:
             items.append({
                 "id": "draft_question_%d" % (len(items) + 1),
@@ -906,6 +908,9 @@ class Ledger:
                 continue
             leaf = _conflict_leaf(r["name"])
             key = (parameter_identity(r["name"]), leaf)
+            context = r.get("context") or {}
+            if isinstance(context, dict) and context:
+                key += (tuple(context.get(k, "") for k in ("subject", "population", "metric", "statistic")),)
             by_name.setdefault(key, []).append(r)
         conflicts, overrides = [], []
         self.same_file_variants = []
@@ -978,6 +983,8 @@ class Ledger:
                 "text_file": "<path>:<line> (1-based)",
                 "json_config": "<path>#/<json-pointer>",
                 "log_file": "<path>:<line> (the exact log line)",
+                "pdf_file": "<path>#page=N:LN (physical page and extracted line, both 1-based)",
+                "pdf_quote": "quote_start:quote_end are 0-based character offsets in the cached page text",
             },
             "rows": self.rows,
         }

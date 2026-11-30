@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """selftest.py - prove the chain works, on the bundled toy case.
 
-There is no point shipping a reproducibility skill whose own pipeline has never
-been run. This runs the exact three commands the SKILL.md tells an agent to run,
-against `examples/input/` (a fixture written for this purpose, not a real
-experiment), and checks three things:
+Exercises the public entry points and low-level commands against `examples/input/`
+and generated regression fixtures, including interrupted scans and partial deliveries.
 
   positive   the reference draft passes citation checks and exposes open author questions
   negative   a fabricated number makes the audit block instead of passing quietly
@@ -168,8 +166,8 @@ def test_pipeline(base):
           json.dumps(audit["must_fix"], ensure_ascii=False))
     check(audit["counts"]["unsourced_numbers"] == 0,
           "reference draft has no unsourced number")
-    check(audit["coverage"]["steps"]["status"] == "partial",
-          "a question about checkpoint selection keeps procedure coverage open")
+    check(audit["coverage"]["steps"]["status"] == "complete" and audit["coverage"]["steps"]["open_questions"] == 1,
+          "a question about checkpoint selection remains visible alongside procedure coverage")
 
     step("emit the deliverables", [os.path.join(HERE, "emit_outputs.py"),
                                    "--input", EXAMPLE_INPUT, "--work", work, "--out", out], SKILL_ROOT)
@@ -681,6 +679,8 @@ def test_pipeline(base):
           ex_ptable)
 
     # ---- resource budget & preflight extension allowlist ----------------
+    test_harbor_delivery(base)
+    test_compound_claims(base)
     allowed_ext = {".md", ".py", ".json", ".yaml", ".yml", ".txt", ".csv", ".tsv", ".sh"}
     limits = {"max_files": 50, "max_file_bytes": 500 * 1024, "max_total_bytes": 2 * 1024 * 1024}
     EXCLUDE_DIRS = {"work_test", "out_test", "selftest_out", ".mew-selftest", ".git", "__pycache__"}
@@ -720,6 +720,154 @@ def test_pipeline(base):
 
     print("\nSELFTEST OK - %d text files, %d bytes total" % (len(text_files), total))
     return 0
+
+
+def test_compound_claims(base):
+    import audit_draft as A
+    import mew_lib as L
+    import scan_case as S
+
+    source = os.path.join(base, "claim_source")
+    L.write_text(os.path.join(source, "reagents.md"), "Reagent A (≥98%)\nReagent B (99.8%)\n")
+    ledger = L.Ledger()
+    for name, value, kind, file, line in (
+        ("purity_A", "98", "paper_statement", "reagents.md", 1),
+        ("reagent", "Reagent B (99.8%)", "paper_statement", "reagents.md", 2),
+        ("movingWall_velocity", "uniform (1 0 0)", "config_value", "0/U", 25),
+    ):
+        ledger.add(kind=kind, name=name, value=value, unit="%" if name == "purity_A" else "",
+                   source_file=file, source_locator="%s:%d" % (file, line))
+    purities = A.purity_values(ledger.rows, source, base)
+    good = "Reagent A (≥98%) [E0001], reagent B (99.8%) [E0002].\n\n"
+    good += "速度固定为 (1, 0, 0) m/s [E0003]。沿 x 轴的速度为 1 m/s [E0003]。"
+    check(not A.audit_numbers(good, ledger.rows, purities)[0],
+          "correct cited purity bounds, vectors and axis components pass")
+    changed = ["Reagent A (98%) [E0001].", "Reagent B (≥99.8%) [E0002].",
+               "Reagent A (≥98%) [E0002], reagent B (99.8%) [E0001].",
+               "速度固定为 (0 0 1) m/s [E0003]。", "沿 z 轴的速度为 1 m/s [E0003]。"]
+    for draft in changed:
+        findings, _ = A.audit_numbers(draft, ledger.rows, purities)
+        check(any(f["kind"] == "composite_citation_mismatch" for f in findings),
+              "an altered purity citation, bound or axis remains blocked", draft)
+    question = "**TO-CONFIRM [repro] — Replicates.** Were 31 runs attempted? The report covered 47 runs."
+    findings, _ = A.audit_numbers(A.exempt_questions(question), [])
+    check([f["text"] for f in findings] == ["47"], "questions stay open while numeric assertions are audited")
+    contract, _ = S.read_case(None, "按 OpenFOAM 顶盖驱动方腔的字典写出数值方法和边界条件。")
+    content = "数值方法采用有限体积求解。给出初始条件和边界条件。"
+    coverage = A.audit_coverage(content, simulation=L.is_simulation(contract))
+    check(coverage["datasets"]["status"] == "complete" and coverage["datasets"]["not_applicable"],
+          "numerical cases report their input conditions without requiring dataset splits")
+
+
+def test_harbor_delivery(base):
+    """Exercise installed entry points and failures that must leave a result."""
+    import contextlib
+    import io
+    from unittest.mock import patch
+    import emit_outputs as E
+    import mew_lib as L
+    import run_case as R
+
+    work = os.path.join(base, "runner_work")
+    out = os.path.join(base, "runner_out")
+    args = ["--input", EXAMPLE_INPUT, "--work", work, "--out", out, "--docx", "none"]
+    result_path = os.path.join(out, "result.json")
+
+    def fail_scan(_args):
+        initial = load(result_path)
+        assert initial["case_id"] == "EXAMPLE-0001"
+        assert set(initial["outputs"]) == set(load(os.path.join(EXAMPLE_INPUT, "case.json"))["output_contract"])
+        assert initial["status"] == "partial" and not initial["sources"]
+        raise RuntimeError("injected material parser failure")
+
+    with patch.object(R.S, "main", side_effect=fail_scan), contextlib.redirect_stderr(io.StringIO()):
+        rc = R.main(["--stage", "prepare", *args])
+    failed = load(result_path)
+    check(rc == 2 and failed["execution"]["stage"] == "scan"
+          and failed["execution"]["completed_stages"] == ["initialize"]
+          and "injected material parser failure" in failed["execution"]["issues"][0]["message"],
+          "a scan failure leaves the actual case checkpoint and failed stage")
+    step("retry preparation through the installed entry point",
+         [os.path.join(HERE, "run_case.py"), "--stage", "prepare", *args], base)
+    shutil.copyfile(EXAMPLE_DRAFT, os.path.join(work, "draft.md"))
+    step("finalize the case from an external cwd",
+         [os.path.join(HERE, "run_case.py"), "--stage", "finalize", *args], base)
+    result = load(result_path)
+    check(result["status"] == "success" and os.path.isfile(os.path.join(out, "audit.json"))
+          and result["execution"]["completed_stages"][-2:] == ["emit", "validate"],
+          "final delivery contains its audit and validated artifacts")
+    manifest = load(os.path.join(out, "manifest.json"))
+    check(all(L.sha256_file(os.path.join(out, f["path"])) == f["sha256"] for f in manifest["files"]),
+          "manifest hashes match the finalized delivery")
+
+    # A formerly valid audit must not approve a changed draft or ledger.
+    L.write_text(os.path.join(work, "draft.md"), L.read_text(EXAMPLE_DRAFT) + FABRICATED)
+    step("validate rejects a draft changed after delivery",
+         [os.path.join(HERE, "run_case.py"), "--stage", "validate", *args], base, expect_code=1)
+    check(any(item["kind"] == "stale_audit" for item in load(result_path)["execution"]["issues"]),
+          "validation detects the stale delivered draft")
+    step("emit after the audited draft changed",
+         [os.path.join(HERE, "emit_outputs.py"), *args], base)
+    stale = load(result_path)
+    check(stale["status"] == "partial"
+          and any(item["kind"] == "stale_audit" for item in stale["execution"]["issues"]),
+          "a changed draft invalidates its previous audit")
+    step("finalize a blocked draft and deliver its diagnostics",
+         [os.path.join(HERE, "run_case.py"), "--stage", "finalize", *args], base, expect_code=1)
+    blocked = load(result_path)
+    check(blocked["status"] == "partial" and os.path.isfile(os.path.join(out, "audit.json"))
+          and any(item["kind"] == "audit_blocked" for item in blocked["execution"]["issues"]),
+          "blocking audit findings still reach result.json and the delivered report")
+    shutil.copyfile(EXAMPLE_DRAFT, os.path.join(work, "draft.md"))
+    step("finalize a corrected draft", [os.path.join(HERE, "run_case.py"),
+         "--stage", "finalize", *args], base)
+    evidence = load(os.path.join(work, "evidence.json"))
+    evidence["rows"][0]["note"] = "new source review after the audit"
+    L.write_json(os.path.join(work, "evidence.json"), evidence)
+    step("validate rejects evidence changed after delivery",
+         [os.path.join(HERE, "run_case.py"), "--stage", "validate", *args], base, expect_code=1)
+    check(any(item["kind"] == "stale_audit" for item in load(result_path)["execution"]["issues"]),
+          "validation detects the stale delivered evidence")
+    step("emit after the ledger changed", [os.path.join(HERE, "emit_outputs.py"), *args], base)
+    check(load(result_path)["status"] == "partial", "a changed ledger also invalidates the audit")
+    step("reaudit the updated ledger", [os.path.join(HERE, "run_case.py"),
+         "--stage", "finalize", *args], base)
+    with open(os.path.join(out, "parameter_table.md"), "a", encoding="utf-8") as file:
+        file.write("\nchanged after delivery\n")
+    step("validate a tampered artifact", [os.path.join(HERE, "run_case.py"),
+         "--stage", "validate", *args], base, expect_code=1)
+    check(any(item["kind"] == "changed_artifact" for item in load(result_path)["execution"]["issues"]),
+          "delivery validation detects content changes")
+    os.remove(os.path.join(out, "parameter_table.md"))
+    step("validate a missing attachment", [os.path.join(HERE, "run_case.py"),
+         "--stage", "validate", *args], base, expect_code=1)
+    check(load(result_path)["status"] == "partial"
+          and any(item["kind"] == "missing_artifact" for item in load(result_path)["execution"]["issues"]),
+          "missing attachments keep the delivery partial")
+    step("restore the delivery after artifact failure", [os.path.join(HERE, "run_case.py"),
+         "--stage", "finalize", *args], base)
+    result = load(result_path)
+    del result["methods_section"]
+    E.save_result(out, result)
+    step("validate a missing top-level contract field", [os.path.join(HERE, "run_case.py"),
+         "--stage", "validate", *args], base, expect_code=1)
+    check(any(item.get("field") == "methods_section" for item in load(result_path)["execution"]["issues"]),
+          "a missing required field is identified by name")
+
+    # Before scanning, the emitter can read JSON-Schema contracts from case controls.
+    schema_input = os.path.join(base, "bootstrap_input")
+    L.write_json(os.path.join(schema_input, "case.json"), {
+        "case_id": "BOOTSTRAP", "output_contract": {"type": "object", "properties": {
+            "methods_section": {"type": "string"}, "status": {"type": "string"}},
+            "required": ["methods_section", "status"]},
+    })
+    step("emit a checkpoint before any scan", [os.path.join(HERE, "emit_outputs.py"),
+         "--input", schema_input, "--work", os.path.join(base, "bootstrap_work"),
+         "--out", os.path.join(base, "bootstrap_out"), "--checkpoint"], base)
+    boot = load(os.path.join(base, "bootstrap_out", "result.json"))
+    check(boot["case_id"] == "BOOTSTRAP" and "methods_section" in boot["outputs"]
+          and boot["outputs"]["status"] == boot["status"] == "partial",
+          "initial checkpoints carry actual contract keys and native status")
 
 
 if __name__ == "__main__":
