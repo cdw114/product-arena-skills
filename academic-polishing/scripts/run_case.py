@@ -7,9 +7,8 @@ the actual rewriting:
   init     Read the case, write the work tree, extract a baseline of protected
            spans from the source text, and print a compact "edit brief" that
            lists every hedge / number / citation the revision must keep.
-  verify   Re-run the audit on source vs revised, merge the edit ledger, write
-           result.json with all output_contract fields, and exit non-zero if a
-           protected span changed without a ledger entry explaining it.
+  verify   Audit the edit, check the ledger and declared deliverables, and write
+           result.json with the current artifacts and any unresolved checks.
 
 The polishing itself is NOT done here. `init` prepares; the model edits; `verify`
 checks. Nothing is invented: if a field is unknown it is reported as unknown.
@@ -19,7 +18,7 @@ Usage:
   python run_case.py verify --case /input/case.json --work /app/work --out /app/output \
                             [--revised FILE] [--ledger FILE] [--status complete|partial]
 
-Exit code (verify): 0 = consistent; 2 = unexplained protected-span change; 1 = error.
+Exit code (verify): 0 = consistent; 2 = review needed; 1 = error.
 """
 from __future__ import annotations
 
@@ -31,7 +30,10 @@ import os
 import re
 import subprocess
 import sys
+from difflib import SequenceMatcher
 from pathlib import Path
+
+from delivery_checks import check_bilingual, check_length
 
 HERE = Path(__file__).resolve().parent
 AUDIT = HERE / "polish_audit.py"
@@ -40,8 +42,14 @@ EDIT_TYPES = ["grammar", "syntax", "punctuation", "long_sentence_split", "word_c
               "register", "hedge_adjust", "connective", "translationese", "redundancy", "citation_format",
               "structure", "format", "other"]
 LEDGER_VERSION = "edit-ledger/v1"
-ZH_NEG_WORDS = {"不", "未", "无", "非", "没有", "无法", "不能", "并非", "不是", "尚未", "并不", "从未"}
-EN_NEG_WORDS = {"not", "no", "never", "neither", "nor", "without", "cannot", "n't", "unable", "fails to"}
+LEGACY_DRAFT_MARKER = "<!-- EDIT BELOW THIS LINE; delete this comment when done -->"
+DIFF_TOKEN_RE = re.compile(r"[\u3400-\u9fff]|[^\W\u3400-\u9fff]+|[^\w\s]")
+_REASON_COUNTS = (
+    ("source_excerpt", re.compile(r"(?:原句|原文(?:摘录)?|原段)\s*(?:有|共|为|含)?\s*(\d+)\s*(?:个\s*)?(?:英文词|单词|词)")),
+    ("revised_excerpt", re.compile(r"(?:改句|改文(?:摘录)?|改写后)\s*(?:有|共|为|含)?\s*(\d+)\s*(?:个\s*)?(?:英文词|单词|词)")),
+    ("source_excerpt", re.compile(r"\b(?:original|source)\s+(?:sentence|excerpt)\s+(?:has|contains|is)\s+(\d+)\s+words\b", re.I)),
+    ("revised_excerpt", re.compile(r"\b(?:revised|edited)\s+(?:sentence|excerpt)\s+(?:has|contains|is)\s+(\d+)\s+words\b", re.I)),
+)
 
 
 # --------------------------------------------------------------------------
@@ -74,7 +82,7 @@ def _read_text_any(path: Path) -> str:
             for p in root.iter("{%s}p" % ns["w"]):
                 paras.append("".join(t.text or "" for t in p.iter("{%s}t" % ns["w"])))
             return "\n".join(paras)
-    return path.read_text(encoding="utf-8", errors="replace")
+    return path.read_text(encoding="utf-8-sig")
 
 
 def _source_format(path: Path) -> str:
@@ -103,20 +111,49 @@ def _find_case_field(case: dict, *names: str, default=None):
     return default
 
 
-def _resolve_material(case: dict, value, base_dir: Path) -> Path | None:
+def _resolve_material(value, base_dir: Path) -> Path | None:
     if value is None:
         return None
     if isinstance(value, dict):
         value = value.get("path") or value.get("file") or value.get("name")
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
         return None
     p = Path(value)
-    if p.is_absolute() and p.exists():
+    if p.is_absolute() and p.is_file():
         return p
     for cand in (base_dir / p, base_dir / "materials" / p, base_dir / "input" / p, base_dir.parent / p):
-        if cand.exists():
+        if cand.is_file():
             return cand
     return None
+
+
+def _source_reference(value):
+    if not isinstance(value, list):
+        return value
+    drafts = [item for item in value if isinstance(item, dict)
+              and str(item.get("role", "")).lower() in {"source", "draft", "manuscript"}]
+    if not drafts:
+        drafts = [item for item in value if isinstance(item, str)
+                  and Path(item).suffix.lower() in {".txt", ".md", ".tex", ".latex", ".docx", ".pdf"}]
+    return drafts[0] if len(drafts) == 1 else None
+
+
+def _json_write(path: Path, value) -> None:
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _init_failure(a, case_id, reason) -> int:
+    if a.out:
+        out = Path(a.out)
+        out.mkdir(parents=True, exist_ok=True)
+        result = out / "result.json"
+        if not result.exists():
+            _json_write(result, {"schema": "polish-result/v1", "case_id": case_id, "status": "partial",
+                                 "generated_at": _now(), "input": {"case_path": str(Path(a.case).resolve())},
+                                 "outputs": {}, "main_result": {}, "fact_and_source_mapping": {},
+                                 "version_and_boundaries": {"limits": [reason], "human_confirmation_needed": [reason]}})
+    print(json.dumps({"status": "error", "reason": reason, "case_id": case_id}, ensure_ascii=False))
+    return 1
 
 
 # --------------------------------------------------------------------------
@@ -125,7 +162,7 @@ def _resolve_material(case: dict, value, base_dir: Path) -> Path | None:
 
 def cmd_init(a: argparse.Namespace) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
-    case = json.loads(Path(a.case).read_text(encoding="utf-8"))
+    case = json.loads(Path(a.case).read_text(encoding="utf-8-sig"))
     work = Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
     base_dir = Path(a.case).resolve().parent
@@ -133,49 +170,100 @@ def cmd_init(a: argparse.Namespace) -> int:
     case_id = _find_case_field(case, "case_id", "id", default=Path(a.case).parent.name)
     task_md = a.task_md or _find_case_field(case, "task_md", "task", "instructions", "instruction")
     task_text = ""
-    if task_md and Path(task_md).exists():
-        task_text = Path(task_md).read_text(encoding="utf-8", errors="replace")
+    task_path = _resolve_material(task_md, base_dir) if isinstance(task_md, str) and len(task_md) < 500 and "\n" not in task_md else None
+    if task_path:
+        task_text = task_path.read_text(encoding="utf-8-sig", errors="replace")
     elif isinstance(task_md, str):
         task_text = task_md
     if not task_text and isinstance(case.get("task"), str):
         task_text = case["task"]
 
     # source material: file path(s) or inline text
-    src_ref = _find_case_field(case, "source", "source_file", "material", "materials", "input_file", "text", "draft")
+    src_ref = a.source or _find_case_field(case, "source", "source_file", "manuscript", "draft", "input_file", "material", "materials")
     inline = _find_case_field(case, "text", "source_text", "content")
-    source_path: Path | None = None
-    if isinstance(src_ref, str) and "\n" not in src_ref and len(src_ref) < 500:
-        source_path = _resolve_material(case, src_ref, base_dir)
-    if source_path is None and isinstance(inline, str) and inline.strip():
-        source_path = work / "source_inline.txt"
-        source_path.write_text(inline, encoding="utf-8")
-    if source_path is None:
-        # last resort: any doc-looking file next to the case file
-        for pat in ("*.md", "*.txt", "*.tex", "*.docx"):
-            hits = sorted(p for p in base_dir.glob(pat) if p.name not in ("task.md", "case.json"))
-            if hits:
-                source_path = hits[0]
-                break
-    if source_path is None:
-        print(json.dumps({"status": "error", "reason": "no source material found next to case.json",
-                          "case_id": case_id}, ensure_ascii=False, indent=2))
-        return 1
+    source_path = _resolve_material(_source_reference(src_ref), base_dir)
+    inline_available = isinstance(inline, str) and bool(inline.strip())
+    if source_path is None and src_ref is None and not inline_available:
+        candidates = [p for p in base_dir.iterdir() if p.is_file() and p.name != "task.md"
+                      and p.suffix.lower() in (".md", ".txt", ".tex", ".docx")]
+        if len(candidates) == 1:
+            source_path = candidates[0]
+    if source_path is None and (not inline_available or a.source):
+        return _init_failure(a, case_id, "No unambiguous source material. Check the source path or supply inline text.")
 
-    src_text = _read_text_any(source_path)
-    src_copy = work / ("source" + source_path.suffix.lower())
-    if src_copy.resolve() != source_path.resolve():
+    try:
+        src_text = _read_text_any(source_path) if source_path else inline.replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, ValueError):
+        return _init_failure(a, case_id, "Source could not be read as editable text. Extract it or specify the correct source.")
+    if not src_text.strip():
+        return _init_failure(a, case_id, "Source material is empty.")
+
+    format_hint = _find_case_field(case, "source_format")
+    fmt = _source_format(source_path) if source_path else "md"
+    if format_hint in ("txt", "md", "tex"):
+        fmt = format_hint
+    task_sha = hashlib.sha256(task_text.encode("utf-8")).hexdigest()
+    case_sha = _sha(Path(a.case))
+    state_path = work / "state.json"
+    brief_path = work / "edit_brief.json"
+    if state_path.is_file():
+        previous = json.loads(state_path.read_text(encoding="utf-8"))
+        saved_source = Path(previous["source_path"])
+        if (previous.get("case_id") == case_id and previous.get("case_sha256", case_sha) == case_sha
+                and previous.get("task_sha256", task_sha) == task_sha and previous.get("source_format") == fmt
+                and saved_source.is_file() and previous.get("source_sha256") == _sha(saved_source)
+                and _read_text_any(saved_source) == src_text and brief_path.is_file()):
+            print(brief_path.read_text(encoding="utf-8"))
+            return 0
+        return _init_failure(a, case_id, "The existing work directory has a different or incomplete baseline. Use a fresh work directory.")
+    src_copy = work / f"source.{fmt}"
+    if not source_path or src_copy.resolve() != source_path.resolve():
         src_copy.write_text(src_text, encoding="utf-8")
-    fmt = _source_format(source_path)
 
     # baseline audit
-    ex = _audit(["extract", "--text", str(source_path), "--source-format", fmt])
+    ex = _audit(["extract", "--text", str(src_copy), "--source-format", fmt])
+    from numeric_notation import scientific_occurrences
+    _json_write(work / 'normalization_map.json', {
+        'source_sha256': _sha(src_copy), 'original_source_path': str(source_path.resolve()) if source_path else None,
+        'source_locations': case.get('source_locations'),
+        'notation_spans': list(scientific_occurrences(src_text)),
+        'note': 'The baseline retains the original text. Canonical values are used only for comparison.'})
+    contract = case.get('output_contract', {})
+    field_specs = contract.get('fields', []) if isinstance(contract, dict) else contract or []
+    if isinstance(field_specs, dict):
+        field_names = list(field_specs)
+    else:
+        field_names = [item.get('name') if isinstance(item, dict) else item for item in field_specs]
+    if isinstance(contract, dict):
+        field_names += list(contract.get('properties', {})) + contract.get('required', [])
+    generated = {'schema', 'case_id', 'status', 'generated_at', 'input', 'outputs', 'main_result',
+                 'fact_and_source_mapping', 'version_and_boundaries', 'delivery_checks', 'output_contract_check'}
+    _json_write(work / 'fields.json', {name: None for name in field_names if isinstance(name, str) and name not in generated})
+    _json_write(work / 'delivery_checklist.json', {'fields': field_names,
+        'artifacts': contract.get('artifacts', []) if isinstance(contract, dict) else [],
+        'fields_file': str((work / 'fields.json').resolve()),
+        'note': 'Fill required fields with evidence and place auxiliary deliverables in the output directory before verify.'})
 
     # glossary skeleton (editor fills 'preferred' / 'variants')
     glossary = {
         "version": "glossary/v1", "lang": ex["lang"],
-        "terms": [{"preferred": {"zh": t["term"], "en": ""}, "variants": [], "count": t["count"], "status": "candidate"}
-                  for t in ex["candidate_terms"][:25]],
+        "terms": [
+            {"preferred": {lang: t["term"] if lang == ex["lang"] else "" for lang in ("zh", "en")},
+             "variants": [], "count": t["count"], "status": "candidate"}
+            for t in ex["candidate_terms"][:25]
+        ],
     }
+    glossary_ref = _find_case_field(case, "glossary", "glossary_path", "glossary_file")
+    glossary_path = _resolve_material(glossary_ref, base_dir)
+    glossary_warning = None
+    if glossary_path and glossary_path.suffix.lower() == ".json":
+        try:
+            glossary_ref = json.loads(glossary_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            glossary_warning = "Read the supplied glossary and enter its terms manually."
+    terms = glossary_ref.get("terms") if isinstance(glossary_ref, dict) else None
+    if isinstance(terms, list) and all(isinstance(entry, dict) for entry in terms):
+        glossary["terms"] = [{"status": "provided", **entry} for entry in terms]
     (work / "glossary.json").write_text(json.dumps(glossary, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # constraints from the task text (best effort; editor confirms)
@@ -191,37 +279,43 @@ def cmd_init(a: argparse.Namespace) -> int:
     state = {
         "schema": "polish-case-state/v1", "case_id": case_id, "created_at": _now(),
         "case_path": str(Path(a.case).resolve()), "source_path": str(src_copy.resolve()),
+        "case_sha256": case_sha, "task_sha256": task_sha,
+        "original_source_path": str(source_path.resolve()) if source_path else None,
         "source_format": fmt, "lang": ex["lang"], "source_sha256": _sha(src_copy),
         "constraints": constraints,
         "baseline": {"hedges": len(ex["hedges"]), "numbers": len(ex["numbers"]), "citations": sum(len(v) for v in ex["citations"].values()),
                      "author_year": len(ex["author_year"]), "bracket_numbers": len(ex["bracket_numbers"]),
                      "sentences": ex["counts"]["sentences"], "chars": ex["counts"]["chars"]},
     }
-    (work / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     (work / "baseline_extract.json").write_text(json.dumps(ex, ensure_ascii=False, indent=2), encoding="utf-8")
-    (work / "revised.md").write_text(src_text + "\n\n<!-- EDIT BELOW THIS LINE; delete this comment when done -->\n", encoding="utf-8")
+    (work / "revised.md").write_text(src_text, encoding="utf-8")
     (work / "ledger.json").write_text(json.dumps({"version": LEDGER_VERSION, "case_id": case_id, "edits": []}, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Edit brief: the one screen the editor needs before touching the text
     brief = {
         "status": "ready", "case_id": case_id, "lang": ex["lang"], "work_dir": str(work),
         "edit_target": str(work / "revised.md"), "ledger": str(work / "ledger.json"), "glossary": str(work / "glossary.json"),
+        "glossary_source": str(glossary_path.resolve()) if glossary_path else None,
+        "glossary_warning": glossary_warning,
         "task_excerpt": task_text[:1500] if task_text else "(task.md not found — read /input/task.md yourself)",
         "constraints": constraints,
+        "output_contract": case.get("output_contract"),
         "protected_spans_baseline": state["baseline"],
         "hedges_to_preserve": ex["hedges"],
         "numbers_to_preserve": ex["numbers"],
         "citations_to_preserve": ex["citations"],
         "author_year_to_preserve": ex["author_year"],
         "bracket_refs_to_preserve": ex["bracket_numbers"],
+        "protected_occurrences": ex["protected_occurrences"],
         "candidate_terms": [t["term"] for t in ex["candidate_terms"][:25]],
         "style_hints_in_source": ex["style_hints"][:40],
         "edit_types_allowed": EDIT_TYPES,
         "next": "1) read task_excerpt + full /input/task.md; 2) fill glossary.json preferred/variants; "
-                "3) edit revised.md sentence-by-sentence; 4) append one ledger entry per changed sentence; "
+                "3) edit revised.md; 4) record each changed passage in ledger.json; "
                 "5) run: python run_case.py verify --case CASE --work WORK --out OUT",
     }
-    (work / "edit_brief.json").write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
+    _json_write(brief_path, brief)
+    _json_write(state_path, state)
     print(json.dumps(brief, ensure_ascii=False, indent=2))
     return 0
 
@@ -230,83 +324,300 @@ def cmd_init(a: argparse.Namespace) -> int:
 # verify
 # --------------------------------------------------------------------------
 
-def _load_ledger(path: Path) -> dict:
-    if not path.exists():
-        return {"version": LEDGER_VERSION, "edits": []}
-    led = json.loads(path.read_text(encoding="utf-8"))
-    led.setdefault("edits", [])
-    return led
+def _load_ledger(path: Path, case_id) -> tuple[dict, list[str]]:
+    empty = {"version": LEDGER_VERSION, "case_id": case_id, "edits": []}
+    try:
+        led = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return empty, ["ledger.json is missing or has invalid JSON"]
+    if not isinstance(led, dict) or not isinstance(led.get("edits"), list):
+        return empty, ["ledger.json must be an object with an edits array"]
+    if led.get("case_id", case_id) != case_id:
+        return empty, ["ledger.json belongs to a different case"]
+    invalid = [f"edits[{idx}] must be an object" for idx, row in enumerate(led["edits"]) if not isinstance(row, dict)]
+    return {**led, "edits": [row for row in led["edits"] if isinstance(row, dict)]}, invalid
 
 
-def _validate_ledger(led: dict) -> list[str]:
+def _locate_excerpt(text: str, excerpt: str, start: int | None) -> tuple[int, int] | None:
+    if start is None:
+        start = text.find(excerpt)
+        if start < 0 or text.find(excerpt, start + 1) >= 0:
+            return None
+    if type(start) is int and start >= 0 and text.startswith(excerpt, start):
+        return start, start + len(excerpt)
+    return None
+
+
+def _overlaps(excerpt: tuple[int, int], span: tuple[int, int]) -> bool:
+    if span[0] == span[1]:
+        return excerpt[0] <= span[0] <= excerpt[1]
+    return max(excerpt[0], span[0]) < min(excerpt[1], span[1])
+
+
+def _changed_ranges(source: str, revised: str, *, include_layout: bool = False) -> list:
+    pattern = re.compile(DIFF_TOKEN_RE.pattern + r"|\s+") if include_layout else DIFF_TOKEN_RE
+    old = list(pattern.finditer(source))
+    new = list(pattern.finditer(revised))
+
+    def offsets(tokens, first, last, n):
+        start = tokens[first].start() if first < len(tokens) else n
+        return start, tokens[last - 1].end() if first < last else start
+
+    diff = SequenceMatcher(None, [m.group() for m in old], [m.group() for m in new], autojunk=False)
+    return [(offsets(old, a, b, len(source)), offsets(new, c, d, len(revised)))
+            for op, a, b, c, d in diff.get_opcodes() if op != "equal"]
+
+
+def _reason_errors(edit: dict, label: str) -> list[str]:
+    errors = []
+    claims = edit.get("reason_word_counts", {})
+    if not isinstance(claims, dict):
+        return [f"{label}.reason_word_counts must be an object"]
+    counts = {side: len(edit[side].split()) for side in ("source_excerpt", "revised_excerpt")
+              if isinstance(edit.get(side), str)}
+    for side, claimed in claims.items():
+        if side not in counts or type(claimed) is not int or claimed < 0:
+            errors.append(f"{label}.reason_word_counts.{side}: expected an excerpt word count")
+        elif claimed != counts[side]:
+            errors.append(f"{label}.reason: {side} has {counts[side]} words, not {claimed}")
+    for side, pattern in _REASON_COUNTS:
+        for match in pattern.finditer(edit["reason"]):
+            if side in counts and int(match[1]) != counts[side] and claims.get(side) != int(match[1]):
+                errors.append(f"{label}.reason: {side} has {counts[side]} words, not {match[1]}")
+    return errors
+
+
+def _validate_ledger(led: dict, source: str, revised: str, suggestions_only: bool) -> tuple[list, list]:
     errs = []
+    located = []
+    seen = set()
+    ranges = _changed_ranges(source.rstrip(), revised.rstrip()) if not suggestions_only and source != revised else []
+    layout_ranges = None
     for i, e in enumerate(led.get("edits", [])):
-        for f in ("edit_id", "edit_type", "source_excerpt", "revised_excerpt", "reason"):
-            if not e.get(f):
-                errs.append(f"edits[{i}].{f} missing")
-        if e.get("edit_type") and e["edit_type"] not in EDIT_TYPES:
-            errs.append(f"edits[{i}].edit_type '{e['edit_type']}' not in {EDIT_TYPES}")
-        if e.get("source_excerpt") and e.get("revised_excerpt") and e["source_excerpt"] == e["revised_excerpt"]:
-            errs.append(f"edits[{i}] source_excerpt == revised_excerpt (no change recorded)")
-    return errs
+        label = f"edits[{i}]"
+        fields = ("edit_id", "edit_type", "source_excerpt", "reason")
+        if not suggestions_only:
+            fields += ("revised_excerpt",)
+        invalid = [field for field in fields if not isinstance(e.get(field), str) or not e[field].strip()]
+        if invalid:
+            errs.append(f"{label}: missing or invalid fields: {', '.join(invalid)}")
+            continue
+        if e["edit_id"] in seen or e["edit_type"] not in EDIT_TYPES:
+            errs.append(f"{label}: duplicate edit_id or invalid edit_type")
+            continue
+        seen.add(e["edit_id"])
+        before = _locate_excerpt(source, e["source_excerpt"], e.get("source_start"))
+        if before is None:
+            errs.append(f"{label}.source_excerpt: missing, ambiguous, or incorrect source_start")
+            continue
+        errs.extend(_reason_errors(e, label))
+        if suggestions_only:
+            continue
+        after = _locate_excerpt(revised, e["revised_excerpt"], e.get("revised_start"))
+        if after is None:
+            errs.append(f"{label}.revised_excerpt: missing, ambiguous, or incorrect revised_start")
+            continue
+        matches_edit = any(_overlaps(before, old) and _overlaps(after, new) for old, new in ranges)
+        if not matches_edit and e["edit_type"] == "format":
+            if layout_ranges is None:
+                layout_ranges = _changed_ranges(source, revised, include_layout=True)
+            matches_edit = any(_overlaps(before, old) and _overlaps(after, new) for old, new in layout_ranges)
+        if e["source_excerpt"] == e["revised_excerpt"] or not matches_edit:
+            errs.append(f"{label}: excerpts do not cover the same edit")
+            continue
+        located.append((e, before, after))
+    for old, new in ranges:
+        if not any(before[0] <= old[0] <= old[1] <= before[1] and
+                   after[0] <= new[0] <= new[1] <= after[1] for _, before, after in located):
+            errs.append(f"unrecorded change: source[{old[0]}:{old[1]}] -> revised[{new[0]}:{new[1]}]")
+    return errs, located
 
 
-def _classify_blocking(report: dict, ledger: dict) -> tuple[list[dict], list[dict]]:
-    """Split blocking findings into explained / unexplained using ledger hedge_adjust entries."""
+def _covers_finding(excerpt: tuple[int, int], finding: dict, side: str) -> bool:
+    spans = finding[f"{side}_spans"]
+    if not spans:
+        return _overlaps(excerpt, finding[f"{side}_range"])
+    return all(excerpt[0] <= h["start"] and h["end"] <= excerpt[1] for h in spans)
+
+
+def _classify_blocking(report: dict, located: list, allow_hedge_adjust: bool) -> tuple[list[dict], list[dict]]:
     explained, unexplained = [], []
-    hedge_notes = " ".join(e.get("reason", "") + " " + e.get("source_excerpt", "") + " " + e.get("revised_excerpt", "")
-                          for e in ledger["edits"] if e.get("edit_type") in ("hedge_adjust", "terminology", "other"))
-    for b in report["blocking"]:
-        dropped = b.get("dropped", [])
-        # a dropped hedge/number/citation is "explained" only if a ledger entry mentions it verbatim
-        if dropped and all(str(d) in hedge_notes for d in dropped):
-            explained.append(b)
-        else:
-            unexplained.append(b)
+    for finding in report["blocking"]:
+        if allow_hedge_adjust and finding["check"] == "hedge_words":
+            entry = next((e for e, before, after in located if e["edit_type"] == "hedge_adjust"
+                          and _covers_finding(before, finding, "source")
+                          and _covers_finding(after, finding, "revised")), None)
+            if entry:
+                explained.append({**finding, "edit_id": entry["edit_id"]})
+                continue
+        unexplained.append(finding)
     return explained, unexplained
+
+
+_FIELD_TYPES = {"object": dict, "array": list, "string": str, "integer": int,
+                "number": (int, float), "boolean": bool, "null": type(None)}
+_FILE_TYPES = {"file", "file-path", "path", "artifact"}
+
+
+def _present_artifact(value, root: Path) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        target = (root / value).resolve()
+        return target.is_relative_to(root) and (target.is_file() or target == root / "result.json")
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _field_errors(value, spec: dict, path: str, root: Path) -> list[str]:
+    types = spec.get("type")
+    type_names = [types] if isinstance(types, str) else types if isinstance(types, list) else []
+    known = [t for t in type_names if isinstance(t, str) and (t in _FIELD_TYPES or t in _FILE_TYPES)]
+    if known and not any(
+        isinstance(value, str) if name in _FILE_TYPES else
+        isinstance(value, _FIELD_TYPES[name]) and (name not in {"integer", "number"} or type(value) is not bool)
+        for name in known
+    ):
+        return [f"{path}: expected {' or '.join(known)}"]
+    file_format = isinstance(spec.get("format"), str) and spec["format"] in _FILE_TYPES
+    if value is not None and (file_format or any(name in _FILE_TYPES for name in known)) and not _present_artifact(value, root):
+        return [f"{path}: expected an existing file under output"]
+
+    errors = []
+    if isinstance(value, dict):
+        required = spec.get("required")
+        if isinstance(required, list):
+            prefix = f"{path}." if path else ""
+            errors.extend(f"required result field missing: {prefix}{key}" for key in required
+                          if isinstance(key, str) and key not in value)
+        properties = spec.get("properties")
+        if isinstance(properties, dict):
+            for key, rule in properties.items():
+                if key in value and isinstance(rule, dict):
+                    errors.extend(_field_errors(value[key], rule, f"{path}.{key}" if path else key, root))
+    elif isinstance(value, list) and isinstance(spec.get("items"), dict):
+        for i, item in enumerate(value):
+            errors.extend(_field_errors(item, spec["items"], f"{path}[{i}]", root))
+    return errors
+
+
+def _include_result_fields(result: dict, additions: str | None) -> list[str]:
+    errors = []
+    if additions:
+        try:
+            fields = json.loads(Path(additions).read_text(encoding="utf-8-sig"))
+            if not isinstance(fields, dict):
+                raise ValueError("Expected an object")
+        except (OSError, ValueError):
+            errors.append("result fields file must be a readable JSON object")
+        else:
+            for key, value in fields.items():
+                if key in result or key in {"output_contract_check", "delivery_checks"}:
+                    errors.append(f"result fields cannot replace {key}")
+                else:
+                    result[key] = value
+    return errors
+
+
+def _check_contract(contract, result: dict, out: Path) -> list[str]:
+    errors = []
+    entries = list(contract) if isinstance(contract, list) else []
+    properties = {}
+    if isinstance(contract, dict):
+        if isinstance(contract.get("properties"), dict):
+            properties.update(contract["properties"])
+        fields = contract.get("fields")
+        if isinstance(fields, list):
+            entries.extend(fields)
+        elif isinstance(fields, dict):
+            properties.update(fields)
+            entries.extend(name for name, rule in fields.items()
+                           if not isinstance(rule, dict) or rule.get("required", True))
+        if isinstance(contract.get("required"), list):
+            entries.extend(contract["required"])
+        metadata = {"fields", "required", "artifacts", "type", "description", "title",
+                    "properties", "additionalProperties", "$schema", "$id", "$defs", "definitions"}
+        entries.extend(key for key in contract if key not in metadata)
+        properties.update((key, rule) for key, rule in contract.items() if key not in metadata and isinstance(rule, dict))
+    properties.update((entry["name"], entry) for entry in entries
+                      if isinstance(entry, dict) and isinstance(entry.get("name"), str))
+    required = [entry if isinstance(entry, str) else entry.get("name")
+                for entry in entries if isinstance(entry, str) or
+                (isinstance(entry, dict) and entry.get("required", True))]
+    for key in dict.fromkeys(key for key in required if isinstance(key, str)):
+        rule = properties.get(key, {})
+        kind = rule.get("type") if isinstance(rule, dict) else None
+        nullable = kind == "null" or isinstance(kind, list) and "null" in kind
+        if key not in result or result[key] is None and not nullable:
+            errors.append(f"required result field missing: {key}")
+
+    root = out.resolve()
+    errors.extend(_field_errors(result, {"properties": properties}, "", root))
+    artifacts = contract.get("artifacts") if isinstance(contract, dict) else None
+    if isinstance(artifacts, list):
+        for declaration in artifacts:
+            name = declaration.get("path") if isinstance(declaration, dict) and declaration.get("required", True) else declaration
+            if isinstance(name, str) and not _present_artifact(name, root):
+                errors.append(f"required artifact missing from output: {name}")
+    return errors
 
 
 def cmd_verify(a: argparse.Namespace) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
-    case = json.loads(Path(a.case).read_text(encoding="utf-8"))
+    case = json.loads(Path(a.case).read_text(encoding="utf-8-sig"))
     work = Path(a.work)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     state = json.loads((work / "state.json").read_text(encoding="utf-8")) if (work / "state.json").exists() else {}
-    case_id = state.get("case_id") or _find_case_field(case, "case_id", "id", default="unknown")
+    case_id = _find_case_field(case, "case_id", "id", default=Path(a.case).parent.name)
+    if state and state.get("case_id") != case_id:
+        print(json.dumps({"status": "error", "case_id": case_id, "reason": "work directory belongs to a different case"}))
+        return 1
+    if state.get("case_sha256") and _sha(Path(a.case)) != state["case_sha256"]:
+        print(json.dumps({"status": "error", "case_id": case_id, "reason": "case metadata changed after init"}))
+        return 1
 
     src = Path(state.get("source_path", "")) if state else None
-    if not src or not src.exists():
-        src = _resolve_material(case, _find_case_field(case, "source", "source_file", "material", "text"), Path(a.case).resolve().parent)
-    revised = Path(a.revised) if a.revised else work / "revised.md"
+    if not state:
+        reference = _find_case_field(case, "source", "source_file", "manuscript", "draft", "input_file", "material", "materials")
+        src = _resolve_material(_source_reference(reference), Path(a.case).resolve().parent)
+    revised = src if a.suggestions_only else (Path(a.revised) if a.revised else work / "revised.md")
     ledger_path = Path(a.ledger) if a.ledger else work / "ledger.json"
-    missing = [n for n, p in (("source", src), ("revised", revised), ("ledger", ledger_path)) if not p or not Path(p).exists()]
+    missing = [n for n, p in (("source", src), ("revised", revised)) if not p or not p.is_file()]
     if missing:
         print(json.dumps({"status": "error", "reason": f"missing: {missing}"}, ensure_ascii=False))
+        return 1
+    if state.get("source_sha256") and _sha(src) != state["source_sha256"]:
+        print(json.dumps({"status": "error", "case_id": case_id, "reason": "baseline source changed after init"}))
         return 1
 
     fmt = state.get("source_format") or _source_format(src)
     gl = work / "glossary.json"
     args = ["compare", "--source", str(src), "--revised", str(revised), "--lang", state.get("lang", "auto"), "--source-format", fmt]
-    if gl.exists():
+    if gl.is_file():
         args += ["--glossary", str(gl)]
     report = _audit(args)
 
-    led = _load_ledger(ledger_path)
-    ledger_errors = _validate_ledger(led)
-    explained, unexplained = _classify_blocking(report, led)
+    led, load_errors = _load_ledger(ledger_path, case_id)
+    source_text = _read_text_any(src)
+    revised_text = _read_text_any(revised)
+    ledger_errors, located = _validate_ledger(led, source_text, revised_text, a.suggestions_only)
+    ledger_errors = load_errors + ledger_errors
+    explained, unexplained = _classify_blocking(report, located, a.allow_hedge_adjust)
+    terminology_review = bool(report["glossary_violations_revised"]) and not a.suggestions_only
+    glossary_errors = report["glossary_errors"]
 
-    revised_text = revised.read_text(encoding="utf-8", errors="replace")
-    revised_text_clean = re.sub(r"<!--.*?-->", "", revised_text, flags=re.S).rstrip() + "\n"
-    (out / "revised.md").write_text(revised_text_clean, encoding="utf-8")
+    revised_text_clean = revised_text if a.suggestions_only else revised_text.replace(LEGACY_DRAFT_MARKER, "").rstrip() + "\n"
+    draft_output = out / ("revised.tex" if fmt == "tex" else "revised.md")
+    draft_output.write_text(revised_text_clean, encoding="utf-8")
     (out / "edit_ledger.json").write_text(json.dumps(led, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / "edit_ledger.md").write_text(_ledger_md(led, case_id), encoding="utf-8")
     (out / "audit_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    if gl.exists():
+    if gl.is_file() and not glossary_errors:
         (out / "glossary.json").write_text(gl.read_text(encoding="utf-8"), encoding="utf-8")
 
     status = a.status
-    if unexplained and status == "complete":
+    if unexplained or ledger_errors or terminology_review or glossary_errors:
         status = "partial"
     if report["lang"] == "unknown":
         status = "partial"
@@ -319,12 +630,13 @@ def cmd_verify(a: argparse.Namespace) -> int:
         "input": {
             "case_path": str(Path(a.case).resolve()),
             "source_path": str(src.resolve()), "source_sha256": _sha(src), "source_format": fmt,
+            "original_source_path": state.get("original_source_path") if state else str(src.resolve()),
             "lang": state.get("lang", report["lang"]),
         },
         "outputs": {
-            "revised_text": str((out / "revised.md").resolve()), "revised_sha256": _sha(out / "revised.md"),
+            "revised_text": str(draft_output.resolve()), "revised_sha256": _sha(draft_output),
             "edit_ledger": str((out / "edit_ledger.json").resolve()), "edit_ledger_md": str((out / "edit_ledger.md").resolve()),
-            "glossary": str((out / "glossary.json").resolve()) if gl.exists() else None,
+            "glossary": str((out / "glossary.json").resolve()) if gl.is_file() and not glossary_errors else None,
             "audit_report": str((out / "audit_report.json").resolve()),
         },
         "main_result": {
@@ -343,15 +655,18 @@ def cmd_verify(a: argparse.Namespace) -> int:
             "bracket_refs_changed": {"dropped": report["bracket_numbers"]["dropped"], "added": report["bracket_numbers"]["added"]},
             "hedge_words_dropped": report["hedge_strength"]["hedge_words_dropped"],
             "hedge_words_added": report["hedge_strength"]["hedge_words_added"],
+            "local_changes": report["blocking"],
             "glossary_violations_in_revised": report["glossary_violations_revised"],
-            "explanation": "Each change above must map to an edit_ledger entry (edit_type, reason). Unexplained items are listed in version_and_boundaries.unexplained_changes.",
+            "explanation": "Local findings can occur even when document-wide totals are unchanged. See version_and_boundaries for findings still requiring review and ledger entries covering authorized changes.",
         },
         "version_and_boundaries": {
+            "delivery_mode": "suggestions" if a.suggestions_only else "revision",
             "ledger_errors": ledger_errors,
+            "glossary_errors": glossary_errors,
             "unexplained_changes": unexplained,
             "explained_changes": explained,
             "style_hints_remaining_in_revised": report["style_hints_revised"][:60],
-            "human_confirmation_needed": _human_flags(case, report, led),
+            "human_confirmation_needed": _human_flags(report, unexplained, terminology_review),
             "limits": [
                 "Audit is lexical (regex + rule tables); it cannot judge whether a rewritten clause still carries the author's intended meaning.",
                 "Protected-span lists are the spans the audit could detect; a hedge phrased unusually may be missed.",
@@ -359,23 +674,68 @@ def cmd_verify(a: argparse.Namespace) -> int:
             ],
         },
     }
-    (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    fields_path = a.result_fields or (str(work / 'fields.json') if (work / 'fields.json').is_file() else None)
+    additions_errors = _include_result_fields(result, fields_path)
+    delivery = {}
+    if not a.suggestions_only:
+        from evidence_checks import check_claims, check_evidence
+        delivery['claims'] = check_claims(source_text, revised_text_clean, led.get('claim_checks', []))
+        delivery['evidence'] = check_evidence(led.get('evidence_records', []), Path(a.case).resolve().parent,
+                                               revised_text_clean, case.get('allow_fact_additions') is True)
+        limit = a.length_limit or _find_case_field(case, "length_limit")
+        default_unit = None
+        if limit is None:
+            limit = _find_case_field(case, "word_limit", "max_words")
+            default_unit = "words"
+        delivery["length"] = check_length(revised_text_clean, fmt, limit, default_unit=default_unit)
+        bilingual = result.get("bilingual")
+        if isinstance(bilingual, str) and _present_artifact(bilingual, out.resolve()):
+            delivery["bilingual"] = check_bilingual(revised_text_clean, (out / bilingual).resolve(),
+                                                     translation_choices=led.get("translation_choices"))
+        elif led.get("translation_choices"):
+            delivery["bilingual"] = {"status": "review", "checks": [], "errors": [
+                {"check": "translation_choices", "detail": "No bilingual artifact is available to verify the choices."},
+            ]}
+    result["delivery_checks"] = delivery
+    contract_errors = additions_errors + _check_contract(case.get("output_contract"), result, out)
+    result["output_contract_check"] = {"errors": contract_errors}
+    if contract_errors:
+        result["status"] = "partial"
+        result["version_and_boundaries"]["limits"].extend(contract_errors)
+    delivery_review = any(check["status"] == "review" for check in delivery.values())
+    if delivery_review:
+        result["status"] = "partial"
+    for name, check in delivery.items():
+        if check["status"] in {"review", "manual"}:
+            result["version_and_boundaries"]["human_confirmation_needed"].append(
+                f"Review the {name} findings in delivery_checks.")
+    _json_write(out / "result.json", result)
     print(json.dumps({"status": result["status"], "case_id": case_id, "edits": len(led["edits"]),
-                      "unexplained": len(unexplained), "ledger_errors": len(ledger_errors),
+                      "unexplained": len(unexplained), "ledger_errors": len(ledger_errors), "contract_errors": len(contract_errors),
+                      "delivery_review": delivery_review,
                       "hedges": result["main_result"]["hedges"], "result": str((out / "result.json").resolve())},
                      ensure_ascii=False, indent=2))
-    return 2 if unexplained else 0
+    return 2 if unexplained or ledger_errors or terminology_review or glossary_errors or contract_errors or delivery_review else 0
 
 
-def _human_flags(case: dict, report: dict, led: dict) -> list[str]:
+def _human_flags(report: dict, unexplained: list[dict], terminology_review: bool) -> list[str]:
     flags = []
-    if report["numbers"]["dropped"] or report["numbers"]["added"]:
-        flags.append("Numbers or units differ between source and revision; confirm every change against the source data.")
-    if report["citations"]["dropped"] or report["author_year"]["dropped"] or report["bracket_numbers"]["dropped"]:
-        flags.append("At least one citation is missing from the revision.")
-    dropped_hedges = report["hedge_strength"]["hedge_words_dropped"]
-    if any(w in ZH_NEG_WORDS or w.lower() in EN_NEG_WORDS for w in dropped_hedges):
-        flags.append("At least one negation word was dropped; confirm the polarity of each affected clause.")
+    checks = {finding["check"] for finding in unexplained}
+    if "numbers" in checks:
+        flags.append("Review the numbers and units in their original context.")
+    if checks & {"citations", "author_year", "bracket_numbers"}:
+        flags.append("Confirm that each citation still supports the same claim.")
+    if "formulas" in checks:
+        flags.append("Review each reported formula change against the original.")
+    if "claim_cues" in checks:
+        flags.append("Review changes in trend direction or in the stated relationship between variables.")
+    if "cross_refs" in checks:
+        flags.append("Check the figure or table identity, numbering, and panel letters.")
+    if terminology_review:
+        flags.append("Review unresolved variants from the confirmed glossary.")
+    if any(h.get("strength") == "negation" for finding in unexplained
+           for h in finding["source_spans"] + finding["revised_spans"]):
+        flags.append("A negation changed in context; confirm the polarity of each affected clause.")
     if report["hedge_strength"]["by_class"]["absolute"]["source"] != report["hedge_strength"]["by_class"]["absolute"]["revised"]:
         flags.append("Absolute quantifier count changed; confirm claim strength is intended.")
     if report["lang"] == "unknown":
@@ -384,17 +744,56 @@ def _human_flags(case: dict, report: dict, led: dict) -> list[str]:
 
 
 def _ledger_md(led: dict, case_id: str) -> str:
+    def cell(value):
+        return value.replace("|", "\\|").replace("\n", " ") if isinstance(value, str) else ""
+
     lines = [f"# Edit ledger — {case_id}", "", f"Version: `{led.get('version', LEDGER_VERSION)}` · {len(led.get('edits', []))} edits", "",
              "| # | type | source | revised | reason |", "|---|---|---|---|---|"]
     for i, e in enumerate(led.get("edits", []), 1):
-        s = (e.get("source_excerpt") or "").replace("|", "\\|").replace("\n", " ")
-        r = (e.get("revised_excerpt") or "").replace("|", "\\|").replace("\n", " ")
-        why = (e.get("reason") or "").replace("|", "\\|").replace("\n", " ")
+        s = cell(e.get("source_excerpt"))
+        r = cell(e.get("revised_excerpt"))
+        why = cell(e.get("reason"))
         lines.append(f"| {i} | {e.get('edit_type', '')} | {s} | {r} | {why} |")
+    choices = led.get("translation_choices")
+    if isinstance(choices, list) and choices:
+        lines.extend(["", "## Translation choices", "", "| Pair | Primary excerpt | Translated excerpt | Reason |",
+                      "|---|---|---|---|"])
+        for row in choices:
+            if isinstance(row, dict):
+                values = [cell(row.get(key)) for key in ("pair_id", "source_excerpt", "translated_excerpt", "reason")]
+                lines.append("| " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------
+
+def cmd_preflight(a: argparse.Namespace) -> int:
+    """Check declared fields and auxiliary artifacts before the final audit."""
+    case = json.loads(Path(a.case).read_text(encoding='utf-8-sig'))
+    work, out = Path(a.work), Path(a.out)
+    fields = a.result_fields or str(work / 'fields.json')
+    generated = {'schema': 'polish-result/v1', 'case_id': case.get('case_id', 'case'),
+                 'status': 'complete', 'generated_at': _now(), 'input': {}, 'outputs': {},
+                 'main_result': {}, 'fact_and_source_mapping': {}, 'version_and_boundaries': {}}
+    errors = _include_result_fields(generated, fields)
+    contract = case.get('output_contract')
+    produced = {'result.json', 'revised.md', 'revised.tex', 'edit_ledger.json',
+                'edit_ledger.md', 'audit_report.json', 'glossary.json'}
+    # verify generates these files. Preflight only checks editor-supplied artifacts.
+    if isinstance(contract, dict):
+        contract = dict(contract)
+        contract['artifacts'] = [item for item in contract.get('artifacts', [])
+                                 if (item.get('path') if isinstance(item, dict) else item) not in produced]
+    for error in _check_contract(contract, generated, out):
+        key = error.partition(':')[0]
+        value = generated.get(key)
+        if error.endswith(': expected an existing file under output') and isinstance(value, str) and value in produced:
+            continue
+        errors.append(error)
+    print(json.dumps({'status': 'review' if errors else 'ready', 'errors': errors,
+                      'scope': 'Declared fields and auxiliary files only. Final manuscript audit runs in verify.'}, ensure_ascii=False))
+    return 2 if errors else 0
+
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -402,14 +801,28 @@ def main(argv=None) -> int:
     i = sub.add_parser("init")
     i.add_argument("--case", required=True)
     i.add_argument("--task-md")
+    i.add_argument("--source", help="confirmed source file or editable text extracted from the supplied manuscript")
+    i.add_argument("--out", help="write a partial result here if the source cannot be initialized")
     i.add_argument("--work", default=os.environ.get("WORK_DIR", "/app/work"))
     i.set_defaults(fn=cmd_init)
+    preflight = sub.add_parser('preflight')
+    preflight.add_argument('--case', required=True)
+    preflight.add_argument('--work', required=True)
+    preflight.add_argument('--out', required=True)
+    preflight.add_argument('--result-fields')
+    preflight.set_defaults(fn=cmd_preflight)
     v = sub.add_parser("verify")
     v.add_argument("--case", required=True)
     v.add_argument("--work", default=os.environ.get("WORK_DIR", "/app/work"))
     v.add_argument("--out", default=os.environ.get("OUT_DIR", "/app/output"))
     v.add_argument("--revised")
     v.add_argument("--ledger")
+    v.add_argument("--result-fields", help="JSON object containing additional, case-specific output fields")
+    v.add_argument("--length-limit", help="explicit task limit, e.g. '115 characters excluding whitespace'")
+    v.add_argument("--allow-hedge-adjust", action="store_true",
+                   help="the task explicitly permits the documented changes to claim strength")
+    v.add_argument("--suggestions-only", action="store_true",
+                   help="validate suggestions against the source and preserve the original text")
     v.add_argument("--status", default="complete", choices=["complete", "partial"])
     v.set_defaults(fn=cmd_verify)
     a = p.parse_args(argv)

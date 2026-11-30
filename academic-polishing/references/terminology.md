@@ -4,7 +4,7 @@
 
 ## 1. 先建表，再编辑
 
-`run_case.py init` 会把词频候选写进 `work/glossary.json`。编辑前把它补完整：
+`run_case.py init` 优先读案例的 `glossary` 字段或 `glossary_path`、`glossary_file` 指定的 JSON 文件。其他格式的术语表由编辑人员读入，录成下列结构。材料没有术语表时，脚本会给出词频候选，编辑前按语境确认。
 
 ```json
 {
@@ -22,13 +22,12 @@
 - 一个概念**只有一条** `preferred`；其他写法全放 `variants`。
 - 候选术语只是起点，来自词频，不保证是术语。缩写、方法名、材料名、性能指标优先确认。
 - 任务给了术语表/期刊词汇表 → 直接采用，`status: provided`。
-- 原文内部两种写法都在用且无法判断哪个是作者本意 → 保留出现次数多的，标记 `status: conflict`，记录需人工确认。
+- 无法判断两个用法是否指向同一概念时，保留原文用词，标记 `status: conflict`，交作者确认。
 
 ## 2. 中英对齐
 
-- 中文稿：`preferred.zh` 必填；`preferred.en` 填通用英文名（摘要常要双语）。
-- 英文稿：`preferred.en` 必填；`preferred.zh` 可空。
-- 中文稿夹用英文缩写是常态（PLQY、XRD、DFT），保持原样，首次出现给中文全称 + 英文全称 + 缩写。
+- 填写原文语言中的首选术语。任务涉及双语且已有可靠对应词时，再填写另一语言的名称。
+- 缩写按原文定义或用户提供的术语表展开。学科语境不足时保留缩写，请作者确认。
 - 不要把英文缩写"翻译"成中文（DFT → 密度泛函理论 可以，但之后全篇用 DFT 还是中文要统一）。
 
 ## 3. 缩写首次出现
@@ -39,9 +38,9 @@
 
 ## 4. 一致性回扫（编辑后、verify 前）
 
-1. `glossary.json` 填好后运行 `verify`，看 `audit_report.json` 的 `glossary_violations_revised`：每个条目是一次 variant 残留。
-2. 对每条残留：改回 preferred，台账 `edit_type=terminology`，`reason` 写"统一为术语表 preferred"。
-3. 再跑一次 `verify`，直到 `glossary_violations_revised` 为空。
+1. 填好 `glossary.json` 后运行 `verify`，在 `glossary_violations_revised` 中查看残留变体及位置。正式改稿中残留的已确认术语会触发 `partial`。词频候选和歧义项留待编辑判断。
+2. 查看上下文，确认变体确实指同一概念，再统一为首选术语。需要台账时记录 `edit_type=terminology`。
+3. 对有意保留或存在歧义的用法，按位置说明依据。
 
 预算提示：如果 `verify` 已经跑过两次且预算紧张，残留的 variant 在 `limits` 里列出，`status=partial`。
 

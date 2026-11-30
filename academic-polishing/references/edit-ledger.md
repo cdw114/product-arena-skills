@@ -1,72 +1,40 @@
-# 修改台账（Edit Ledger）
+# 修改台账
 
-台账让第三方能判断"这处该不该改"。它不是修改日志的堆砌，每条要能独立读懂。
+Harbor 从 `work/ledger.json` 生成 `edit_ledger.json` 和 `edit_ledger.md`。正文和修改说明可以按用户要求直接在对话中交付。
 
-## 文件
+## 条目
 
-- `work/ledger.json`（编辑时追加）→ `verify` 复制为 `/app/output/edit_ledger.json` + `edit_ledger.md`（表格）。
-- 结构：`{"version":"edit-ledger/v1","case_id":"…","edits":[…]}`。
+结构为 `{"version":"edit-ledger/v1","case_id":"…","edits":[…]}`。每条记录使用唯一的 `edit_id`、`edit_type`、`source_excerpt`、`revised_excerpt`、`reason`。位置重复时用更长的摘录确定位置，也可提供 `source_start` 或 `revised_start`。偏移以 UTF-8 文本解码、换行统一为 LF 后的 Python 字符位置计，从 0 开始。
 
-## 条目字段
+原文和改文各截取足以覆盖同一处差异的片段。拆句、并句时可引用相邻句子。脚本检查摘录是否实际存在并覆盖同一处文字差异，一次调整可对应多个分句。只提建议时，`source_excerpt` 定位原文，`reason` 给出可执行的建议，`revised_excerpt` 可填建议用语。
 
+先编辑一段，再登记该段中改过的句子。正文、数字和标点的差异需要有记录。单纯调整空行或缩进可直接通过台账覆盖检查。验收报告中的 `unrecorded change` 给出两侧偏移，便于补写原句、改句和理由。
+
+| 类型 | 使用场景 |
+|---|---|
+| `grammar`、`syntax`、`punctuation` | 语法、句法和标点 |
+| `long_sentence_split`、`structure` | 拆句、并句和重排 |
+| `word_choice`、`translationese`、`redundancy`、`register`、`connective` | 用词、翻译腔、冗余、语域、连接关系 |
+| `terminology`、`citation_format`、`format` | 术语或格式统一 |
+| `hedge_adjust` | 任务明确授权的主张强度调整，说明原词、新表达及任务依据 |
+| `other` | 其他可追溯的实际修改 |
+
+下面这条记录覆盖了拆句前后的两个组别。
+
+```json
+{"edit_id":"E01","edit_type":"long_sentence_split","source_excerpt":"A 组为 12 mg，而 B 组为 18 mg。","revised_excerpt":"A 组为 12 mg。B 组为 18 mg。","reason":"拆开长句，保留两组名称与对应的计量结果。"}
 ```
-edit_id          E01, E02, …（按文中出现顺序）
-edit_type        见下表
-source_excerpt   原文片段，≤ 60 字，必须能在原文中精确找到（含被改部分）
-revised_excerpt  改文片段，必须能在改文中精确找到
-reason           一句话说清：错在哪 / 为什么这样改 / 保留了什么
+
+## 审计与授权
+
+理由写实际改动及其依据。脚本会核对“原句 37 词”“改文 35 词”等可识别的明确说法。也可用 `"reason_word_counts":{"source_excerpt":37,"revised_excerpt":35}` 记录。计数范围是该条摘录，英文以空白分词。解释证据归属时，回看完整句和相邻段落。区分实验条件、公式变量及研究者的观察，行内数学排版本身无法说明数值的角色。
+
+`verify` 按受保护词在原文和改文中的实际位置核对。启用 `--allow-hedge-adjust` 后，只有能覆盖同一处变动的有效 `hedge_adjust` 条目可以将该发现归入 `explained_changes`，报告会标出 `edit_id`。在理由里提到别处的同一个词无法核销对应句子的审计项。数值、公式和引用变动继续列入待核对项。处理错误告警时，单独解释上下文和判断依据。
+
+## 双语翻译取舍
+
+可在同一份台账的 `translation_choices` 数组中记录术语、组别、单位和引用形式等取舍。`pair_id` 对应双语 Markdown 段号，摘录分别来自成品中的主稿与译文。脚本核对实际出现的位置，导出时在 Markdown 台账中附上对照表。
+
+```json
+{"translation_choices":[{"pair_id":"S2","source_excerpt":"处理组","translated_excerpt":"treated group","reason":"沿用文中的试验分组称谓。"}]}
 ```
-
-**硬约束**（verify 会检查）：五字段非空；`source_excerpt ≠ revised_excerpt`；`edit_type` 在允许列表内。
-
-## 修改类型
-
-| edit_type | 用于 | reason 应写明 |
-|---|---|---|
-| grammar | 主谓不一致、时态、搭配错误、成分残缺 | 错误类型 |
-| syntax | 语序、句式重组、被动→主动、"的"字冗余 | 句式问题 |
-| punctuation | 半角→全角、逗号误用、缺失顿号 | 规则 |
-| long_sentence_split | 拆分长句 | 原句字数/词数；拆分后主语如何处理 |
-| word_choice | 用词替换（非术语） | 原词问题 + 新词理由 |
-| terminology | variant → preferred | "统一为术语表 preferred" |
-| register | 文体调整（去自我评价、去空泛评价、人称统一） | 目标文体惯例 |
-| hedge_adjust | 有意改限定词（仅当任务要求） | **引用原限定词** + 任务依据 |
-| connective | 连接词增删换 | 逻辑关系是否改变 |
-| translationese | 翻译腔改写 | 直译来源 |
-| redundancy | 删冗余（名词化、套话、重复） | 删了什么、信息是否损失 |
-| citation_format | 引用格式调整 | 期刊格式依据；编号不变 |
-| structure | 段落内顺序、合并/拆分段 | 为什么原顺序有问题 |
-| format | 字体标记、标题层级、列表格式 | 格式依据 |
-| other | 审计误报说明、无法归类 | 说明 |
-
-## reason 的写法
-
-好的：
-- "删冗余'的'，'增加到'改'增至'使句式紧凑；数字、单位与两个'约'均保留。"
-- "中文少用被动'被观察到'，改主动句；作者-年份引用与方向'相反'均保留。"
-- "删套路化连接'综上所述'；'重要的理论依据'语气过强，改'理论参考'更符合摘要的克制语气。"
-- "审计将'近年来'的'近'标为限定词，属误报，未改。"
-
-不好的：
-- "优化表达" / "使语言更流畅" / "润色"（没有信息，第三方无法判断该不该改）
-- 只写改文不写原因
-
-## 粒度
-
-- **一句一条**：同一句改了两处且理由不同，拆两条；理由相同可合并，`source_excerpt` 覆盖两处。
-- 没改的句子不记。
-- 一段整体重排 → 一条 `structure`，`source_excerpt` 取段首 40 字。
-
-## 与审计的配合
-
-- `verify` 把 `audit_report.blocking` 中的每一项与台账 `reason + source_excerpt + revised_excerpt` 做字面匹配：
-  - 匹配到 → `explained_changes`
-  - 没匹配到 → `unexplained_changes`，exit 2，status 降为 partial
-- 所以：删了一个限定词（任务允许），台账 `reason` 里必须**原样引用那个词**，否则审计认为未说明。
-- 数值/引用变化一般不应出现；若任务要求换算单位或重排引用编号，`reason` 里同时写出旧值与新值。
-
-## 不要做的事
-
-- 不要为了"看起来改得多"而给没改的地方记台账。
-- 不要把整段粘贴成 `source_excerpt`。
-- 不要事后补台账来"解释"一个并不存在的理由——审计只是核对工具，台账是给人看的。

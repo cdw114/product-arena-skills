@@ -1,62 +1,45 @@
-# 评测运行约定（Harbor）
+# Harbor 评测运行约定
 
-本 Skill 在 Harbor 评测容器内由 DeepSeek Harness 调用。以下是路径、预算与产物约定。**以实际 `/input/task.md` 为准**；本文件是摘要，冲突时以任务说明为准。
-
-## 路径
+以实际任务为准。阅读 `/input/task.md` 和 `/input/case.json`，打开原始材料。任务说明与数据字段发生冲突时，按任务说明执行并记下冲突。
 
 | 位置 | 内容 |
 |---|---|
-| `/skills/weekly-skill/` | 本 Skill 安装位置（`SKILL.md`、`scripts/`、`references/`） |
-| `/input/case.json` | 案例：`case_id`、`task`、`source`（文件路径或内联 `text`）、`target_genre`、`target_lang`、`length_limit` 等 |
-| `/input/task.md` | 任务说明；与 case.json 冲突时以此为准 |
-| `/input/`（其他） | 材料文件：原文（txt/md/tex/docx/pdf）、术语表、style guide、参考样本 |
-| `/app/work/` | 工作目录：`run_case.py init` 生成 `edit_brief.json`、`revised.md`、`ledger.json`、`glossary.json`、`state.json` |
-| `/app/output/` | 最终产物：`revised.md`、`edit_ledger.json/.md`、`glossary.json`、`audit_report.json`、`result.json` |
-| `/logs/agent/` | Harness 原生会话日志（trace，平台自动记录，不要伪造） |
+| `/input/` | 原文、术语表、风格指南等输入 |
+| `/app/work/` | `init` 生成的原文副本、`state.json`、`edit_brief.json`、`revised.md`、`glossary.json`、`ledger.json` |
+| `/app/output/` | `revised.md` 或 `revised.tex`、`edit_ledger.json`、`edit_ledger.md`、`glossary.json`、`audit_report.json`、`result.json` |
+| `/logs/agent/` | 平台记录的会话日志 |
 
-## 预算
+## 工作流
 
-- 模型请求：64 次
-- 墙钟：900 秒
-- 单次回复：≤ 16384 token（含推理）
+1. 从技能目录运行 `python scripts/run_case.py init --case /input/case.json --task-md /input/task.md --work /app/work --out /app/output`。先确认正文、附属材料和 `output_contract`。材料列表有多个文本时，可用 `--source` 指定确认过的原文或从 PDF 提取的文本。重跑同一输入的 `init` 会保留工作稿和台账，输入有变化时使用新的工作目录。
+2. 按任务编辑 `revised.md`，校对术语表，并记录[修改台账](edit-ledger.md)。遇到拆句或并句时，一条记录可覆盖对应的多个句子。任务只要建议时，在台账记录建议，保留原稿。
 
-本 Skill 的流程设计为**两次脚本调用 + 一次编辑**：
-1. `init`（0 次模型请求，< 2 秒）
-2. 读 brief + task.md → 编辑 + 写台账（主要消耗；按章节分块，每块一次回复）
-3. `verify`（0 次模型请求）；若 exit 2，最多再一轮修正
+`init` 同时生成 `delivery_checklist.json` 和 `fields.json`。按清单填写任务特有字段，把辅助成品放到输出目录。`verify` 自动读取工作目录的 `fields.json`，显式 `--result-fields` 优先。可先用 `python scripts/run_case.py preflight --case /input/case.json --work /app/work --out /app/output` 核对字段及辅助文件。预检就绪后仍需正文审计。英文词数由程序计数，修改理由描述实质修改。纯空行分段无需作为文字改动登记。
 
-预算分配建议：读题与建表 ≤ 6 次请求；编辑按每 1500 字一块；校验与修正 ≤ 6 次；留 ≥ 10 次余量。
+3. 运行 `python scripts/run_case.py verify --case /input/case.json --work /app/work --out /app/output`。只提建议加 `--suggestions-only`，仍按契约输出 `revised.md` 原文副本。任务明确允许调整主张强度且台账记有具体依据时，加 `--allow-hedge-adjust`。
+4. `verify` 返回 2 时，检查 `unexplained_changes`、`ledger_errors`、`glossary_errors`、`glossary_violations_in_revised`、`output_contract_check.errors` 和 `delivery_checks`。对照上下文修正后再运行。数值、引文归属、公式等未解决的变化应恢复，或按任务提供依据并报告待核对项。未处理完的章节与已知限制写入 `version_and_boundaries.limits`。
 
-## 时间纪律
+## 产物契约
 
-- 开始工作后**先写一份 partial 产物**：把原文复制到 `/app/output/revised.md`，写一个最小 `result.json`（`status: partial`，`limits: ["work in progress"]`）。之后每次 `verify` 覆盖它。
-- 剩余 < 120 秒时停止编辑，跑最后一次 `verify`，以 `--status partial` 提交。
-- 不要把时间花在反复重写同一段；一遍改好，审计兜底。
+`result.json` 保留 `case_id`、`status`、`generated_at`、`input`、`outputs`、`main_result`、`fact_and_source_mapping`、`version_and_boundaries`。核对路径指向实际文件。结果按任务交付范围评定 `complete` 或 `partial`。`version_and_boundaries.delivery_mode` 记录交付修订或建议。
 
-## 诚实性要求
+- 脚本核对 `output_contract` 的必填字段、类型、嵌套对象必填项、数组元素类型和 `artifacts` 文件。把任务特有字段按证据写入 JSON 对象，通过 `verify --result-fields /app/work/fields.json` 合并。按题面核对公式、语言和其余内容要求，并查看 `output_contract_check.errors`。
+- 找不到原文时，带 `--out` 的 `init` 会留下 `partial` 结果并说明问题。案例明确声明了原文时，先查该路径或核对内联原文。每个案例使用单独工作目录，保留 `init` 建立的原文副本。
+- 内联正文默认按 Markdown 读取，可用案例的 `source_format` 指定 `txt`、`md` 或 `tex`。LaTeX 原文默认产出 `revised.tex`，工作稿路径仍为 `work/revised.md`。
+- 用可用的 PDF 文字提取或 OCR 工具处理 PDF，保留页码。低置信度内容标为待确认。将提取结果保存为可读文本供 `init` 使用。
+- 任务要求 Word 等可编辑格式时，按指定格式交付，同时生成实际渲染的 PDF 或 PNG 供检查，并在 `result.json.outputs` 中给出文件路径。
+- 如评测采用 64 次模型请求、900 秒、单次 16384 token 的预算，长稿按章节处理，给最终复核及写出产物留出时间。优先级由任务指定。
+- 任务明确给出长度上限时，查 `delivery_checks.length` 的计数单位、实测和上限。脚本识别 `115 characters excluding whitespace`、`最多 115 个非空白字符`、`200 words` 等明确单位。若上限只在任务说明里，可传 `--length-limit`。模糊目标留给编辑判断。
+- 双语 Markdown 可以使用 `## S1`、`## S2` 等编号。每个编号下放最终主稿段和对应译文段，以空行隔开。在补充字段 `bilingual` 中登记成品相对于输出目录的路径。验收逐段比较数值、单位、数字引文、引文键、图表、常见关系及显著性。对其他格式、译文用语和作用域继续做人工核对。
 
-- `result.json.status`：所有受保护跨度核对通过且台账完整 → `complete`；否则 `partial`。
-- `limits` 写清楚：哪些章节未处理、哪些判断不确定、审计的边界。
-- `human_confirmation_needed` 列出需人工确认的事项（数据疑问、文体不明、术语冲突）。
-- 不伪造材料、不编造术语表来源、不虚构 style guide。
-- trace 由平台记录；不要创建或修改 `/logs/` 下的文件。
+## 最小调用示例
 
-## 输入是 PDF 时
+以下材料仅用于演示，和评测案例无关。把这行保存为 `example.json`。
 
-- 用 `pdf-text-tool` 提取；保留页码。
-- 扫描件用 `ocr-tool`；OCR 置信度低的段落在台账 `other` 里标 `uncertain`。
-- 从 PDF 提取的文本常有断行、连字符、页眉页脚；编辑前先清理，但**不改实质内容**。
+```json
+{"case_id":"example-split","text":"A 组为 12 mg，而 B 组为 18 mg。","task":"拆句，保留组别、数值和单位，并记录修改。"}
+```
 
-## 输出是 Office/可编辑格式时
+从技能目录运行 `python scripts/run_case.py init --case example.json --work example-work`。把 `example-work/revised.md` 改为“A 组为 12 mg。B 组为 18 mg。”，在 `example-work/ledger.json` 中添加[示例台账条目](edit-ledger.md)。运行 `python scripts/run_case.py verify --case example.json --work example-work --out example-out`。
 
-任务若要求 `.docx` 输出：用 `office-docx` 相关工具生成，并附 `revised.md` 作为纯文本版本与 PNG/PDF 预览（`office-renderer`）。`result.json.outputs` 里写出实际路径。
-
-## 异常速查
-
-| 现象 | 动作 |
-|---|---|
-| `/input/case.json` 缺 `source` | 在 `/input/` 找 doc 类文件；找不到 → partial，limits 注明 |
-| `init` 报 "no source material" | 同上 |
-| `verify` exit 2 | 看 `unexplained_changes`：恢复原词或补台账；预算紧则 partial |
-| `polish_audit` 异常 | 看 stderr；通常是非 UTF-8 输入 → `iconv` 或重新提取 |
-| 原文 > 10k 字 | 分块处理，优先摘要/引言/结论；partial |
+示意结果为 `status: complete`、`edits: 1`、`unexplained: 0`。`example-out/revised.md` 保存可继续编辑的文本，`result.json` 记录对应文件和审计状态。运行脚本使用 Python 3.9 或更新版本的标准库。

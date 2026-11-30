@@ -9,7 +9,7 @@ Usage:
   python polish_audit.py extract  --text FILE [--lang zh|en|auto] [--json OUT]
   python polish_audit.py compare  --source FILE --revised FILE [--lang auto]
                                     [--glossary glossary.json] [--json OUT]
-                                    [--source-format md|tex|docx|txt]
+                                    [--source-format md|tex|txt]
 
 Exit code (compare): 0 = no blocking findings, 2 = at least one finding.
 The JSON is the contract consumed by the edit ledger and by result.json.
@@ -29,8 +29,12 @@ import json
 import re
 import sys
 import unicodedata
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from pathlib import Path
+
+from claim_alignment import aligned_occurrences
 
 # --------------------------------------------------------------------------
 # Language detection (coarse, good enough to choose rule tables)
@@ -53,13 +57,26 @@ def detect_lang(text: str) -> str:
 # Strip markup so LaTeX / Markdown syntax is not mistaken for content
 # --------------------------------------------------------------------------
 
-TEX_CMD_ARG_RE = re.compile(r"\\(?:cite\w*|ref|eqref|label|pageref)(?:\[[^\]]*\])?\{([^}]*)\}")
+TEX_CMD_ARG_RE = re.compile(
+    r"(?P<command>\\(?:[Cc]ite\w*|(?:text|paren|auto|foot|smart|super|full|no)cite\w*|ref|eqref|label|pageref)\*?)"
+    r"(?P<notes>(?:\s*\[[^\]]*\])*)\s*\{(?P<keys>[^}]*)\}"
+)
 TEX_CMD_RE = re.compile(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?")
-TEX_MATH_RE = re.compile(r"\$\$.*?\$\$|\$[^$\n]*\$", re.S)
+TEX_DISPLAY_MATH = (
+    r"\\begin\{(?P<math_env>(?:equation|align|alignat|gather|multline|flalign)\*?)\}"
+    r".*?\\end\{(?P=math_env)\}|\$\$.*?\$\$|\\\(.*?\\\)|\\\[.*?\\\]"
+)
+TEX_MATH_RE = re.compile(TEX_DISPLAY_MATH + r"|(?<!\\)\$(?:\\.|[^\\$\n])*\$", re.S)
+MD_MATH_RE = re.compile(
+    TEX_DISPLAY_MATH + r"|(?<![\\$])\$(?![\s$])(?:\\.|[^\\$\n])*?(?<!\s)\$(?![\d$])",
+    re.S,
+)
 MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 MD_EMPH_RE = re.compile(r"(\*\*|__|\*|_)(.*?)\1")
 MD_HEADING_RE = re.compile(r"^#{1,6}\s+", re.M)
-HTML_TAG_RE = re.compile(r"<[^>]+>")
+HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*?)?\s*/?>")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+MD_CITE_RE = re.compile(r"\[\s*@([^\]]+)\]")
 
 
 def strip_markup(text: str, fmt: str) -> tuple[str, list[dict]]:
@@ -68,8 +85,8 @@ def strip_markup(text: str, fmt: str) -> tuple[str, list[dict]]:
     plain = text.replace("\r\n", "\n").replace("\r", "\n")
     if fmt == "tex":
         for m in TEX_CMD_ARG_RE.finditer(plain):
-            kind = "citation" if m.group(0).startswith("\\cite") else "ref"
-            for key in m.group(1).split(","):
+            kind = "citation" if "cite" in m["command"].lower() else "ref"
+            for key in m["keys"].split(","):
                 key = key.strip()
                 if key:
                     citations.append({"kind": kind, "key": key, "raw": m.group(0)})
@@ -84,12 +101,12 @@ def strip_markup(text: str, fmt: str) -> tuple[str, list[dict]]:
         plain = MD_HEADING_RE.sub("", plain)
         plain = MD_EMPH_RE.sub(r"\2", plain)
         # Markdown academic citations: [@key], [@key1; @key2], (Author 2020)
-        for m in re.finditer(r"\[@([^\]]+)\]", plain):
+        for m in MD_CITE_RE.finditer(plain):
             for key in re.split(r"[;,]", m.group(1)):
                 key = key.strip().lstrip("@")
                 if key:
                     citations.append({"kind": "citation", "key": key, "raw": m.group(0)})
-        plain = re.sub(r"\[@[^\]]+\]", " ", plain)
+        plain = MD_CITE_RE.sub(" ", plain)
     plain = HTML_TAG_RE.sub(" ", plain)
     plain = unicodedata.normalize("NFC", plain)
     return plain, citations
@@ -137,7 +154,7 @@ EN_HEDGES = [
     "preliminary", "preliminarily", "tentatively", "tentative", "we hypothesize", "we speculate",
     "it is possible", "it is likely", "remains unclear", "remains to be", "further studies",
     "further investigation", "warrants further", "merits further", "not fully understood",
-    "not well understood", "poorly understood", "remains controversial", "remains debated",
+    "not well understood", "poorly understood", "remains controversial", "remains debated", "significant", "significantly",
 ]
 EN_ABSOLUTES = [
     "always", "never", "all", "every", "each", "none", "no", "impossible", "certainly", "definitely",
@@ -166,33 +183,52 @@ EN_FILLERS = [
 
 # Numbers with optional unit / percent / range. Units are deliberately loose;
 # the point is to catch 3.2 mg -> 3.2 g and 15% -> 15.
-_NUM = r"[+-]?\d+(?:[.,]\d+)*(?:\s*[×xX]\s*10\^?[-+]?\d+|\s*[eE][-+]?\d+)?"
+_SUPERSCRIPT_POWER = r"[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+"
+_NUM = rf"[+−-]?\d+(?:[.,]\d+)*(?:\s*[×xX]\s*10(?:\^?[−+-]?\d+|{_SUPERSCRIPT_POWER})|\s*[eE][−+-]?\d+)?"
 _UNIT_ALTS = [
     # mass / volume / concentration
-    r"mg", r"kg", r"μg|µg|ug", r"ng", r"pg", r"mL|ml", r"μL|µl|ul", r"mM", r"nmol|pmol",
+    r"mg", r"kg", r"μg|µg|ug", r"ng", r"pg", r"mL|ml", r"μL|µl|ul", r"mM", r"[μµu]mol|mmol|nmol|pmol|fmol",
     # length / time / frequency / energy / power / electric / temperature / pressure
     r"nm", r"mm", r"cm", r"km", r"μm|µm|um", r"pm", r"ns", r"ms", r"μs|µs|us", r"min", r"hrs?",
     r"kHz", r"MHz", r"GHz", r"Hz", r"kJ", r"kcal", r"keV", r"MeV", r"eV", r"cal", r"J",
     r"mW", r"kW", r"kWh", r"W", r"mV", r"kV", r"V", r"mA", r"kPa", r"MPa", r"GPa", r"Pa", r"atm", r"bar",
     # statistics / experiment
-    r"molecules", r"participants", r"replicates", r"patients", r"subjects", r"samples", r"trials", r"atoms", r"ions", r"cells",
+    r"molecules", r"participants", r"replicates", r"patients", r"subjects", r"samples", r"trials", r"runs?", r"epochs?", r"atoms", r"ions", r"cells",
     r"[xX]-?fold", r"fold", r"r\.?p\.?m|rpm", r"fps", r"dpi", r"ppm", r"ppb",
     r"wt\.?%|vol\.?%|at\.?%|mol\.?%",
     r"million", r"billion", r"thousand",
     # CJK counters
-    r"倍|年|月|日|天|小时|分钟|秒|次|个|例|只|株|粒|份|项|组|种|类|张|台|元|万元|亿|万|千|百万",
+    r"毫克|千克|微克|纳克|毫升|微升|克|升|倍|年|月|日|天|小时|分钟|秒|次|个|例|只|株|粒|份|项|组|种|类|张|台|万元|元|百万|亿|万|千",
     # single letters last so they don't shadow longer ones
     r"g", r"L|l", r"m", r"s", r"h", r"A", r"K", r"J", r"V", r"W", r"mol", r"bp", r"kb", r"Mb", r"Gb", r"aa", r"kDa", r"Da", r"°C|℃",
 ]
-UNIT_RE = r"(?:%|‰|°|" + "|".join(_UNIT_ALTS) + r")"
+UNIT_RE = r"(?:%|‰|" + "|".join(_UNIT_ALTS) + r"|°)"
+_RESISTANCE_UNIT = r"[kMGμµm]?Ω(?:[^\S\n]*/[^\S\n]*(?:□|sq(?:uare)?\.?))?"
+_NUM_RANGE = rf"{_NUM}(?:[^\S\n]*(?:±|[–—~～至到-])[^\S\n]*{_NUM})?"
+_COMPOUND_UNIT = rf"(?:{_RESISTANCE_UNIT}|{UNIT_RE}(?:[^\S\n]*/[^\S\n]*{UNIT_RE})?)"
 NUM_UNIT_RE = re.compile(
-    r"(?<![\w.])(" + _NUM + r")(\s*" + UNIT_RE + r"(?![A-Za-z]))?",
+    rf"(?<![A-Za-z0-9_.]){_NUM_RANGE}(?:[^\S\n]*{_COMPOUND_UNIT}(?![A-Za-z]))?",
     re.I,
 )
-PERCENT_RE = re.compile(r"\d+(?:[.,]\d+)?\s*[%‰]")
-RANGE_RE = re.compile(r"\d+(?:[.,]\d+)?\s*(?:[-–—~～至到])\s*\d+(?:[.,]\d+)?")
-P_VALUE_RE = re.compile(r"[pP]\s*[<>=≤≥]\s*(?:\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|\d+\s*[×x]\s*10\^?[-+]?\d+)", re.I)
-STAT_RE = re.compile(r"\b(?:r|rr|r²|R²|r2|OR|HR|RR|CI|SD|SE|SEM|AUC|n|N)\s*[=<>]?\s*[+-]?\d+(?:\.\d+)?", re.I)
+_COMPARISON = r"(?:[<>]=?|[=≤≥≠])"
+P_VALUE_RE = re.compile(rf"(?<![A-Za-z])[pP]\s*{_COMPARISON}\s*{_NUM}")
+STAT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:r|r²|r2|OR|HR|RR|CI|SD|SE|SEM|AUC|n)"
+    rf"\s*(?:{_COMPARISON}\s*)?{_NUM_RANGE}(?:[^\S\n]*{_COMPOUND_UNIT}(?![A-Za-z]))?",
+    re.I,
+)
+_SMALL_COUNTS = (
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+    "sixteen seventeen eighteen nineteen"
+).split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+_COUNT_VALUES = {word: value for value, word in enumerate(_SMALL_COUNTS)}
+_COUNT_VALUES.update({word: value * 10 for value, word in enumerate(_TENS, 2)})
+_ONES_PATTERN = "|".join(_SMALL_COUNTS[1:10])
+_SHORT_COUNT = rf"(?:(?:{'|'.join(_TENS)})(?:[-\s]+(?:{_ONES_PATTERN}))?|(?:{'|'.join(_SMALL_COUNTS)}))"
+_COUNT_PATTERN = rf"(?:(?:{_ONES_PATTERN})\s+hundred(?:\s+(?:and\s+)?{_SHORT_COUNT})?|{_SHORT_COUNT})"
+_COUNT_NOUNS = r"(?:runs?|replicates?|samples?|participants?|patients?|trials?|epochs?)"
+WORD_COUNT_RE = re.compile(rf"(?<![\w-])({_COUNT_PATTERN})\s+({_COUNT_NOUNS})\b", re.I)
 
 # Citation-ish patterns for plain text (author-year), so they survive markup stripping
 AUTHOR_YEAR_RE = re.compile(
@@ -203,7 +239,7 @@ ZH_AUTHOR_YEAR_RE = re.compile(r"([\u4e00-\u9fff]{2,4}(?:等|等人|和[\u4e00-\
 ZH_LATIN_AUTHOR_YEAR_RE = re.compile(
     r"([A-Z][A-Za-z\-]+(?:\s*(?:等|等人|和|与)\s*[A-Z]?[A-Za-z\-\u4e00-\u9fff]*)?,?\s*\(?(?:19|20)\d{2}[a-z]?\)?)"
 )
-BRACKET_NUM_RE = re.compile(r"\[\d+(?:[,，\-–]\s*\d+)*\]")
+BRACKET_NUM_RE = re.compile(r"\[\s*\d+(?:\s*[,，\-–−]\s*\d+)*\s*\]")
 
 # Function words that carry scope / polarity; dropping them changes meaning
 ZH_NEGATION = ["不", "未", "无", "非", "没有", "无法", "不能", "并非", "不是", "尚未", "并不", "从未"]
@@ -255,8 +291,12 @@ SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?])\s*|(?<=\.)\s+(?=[A-Z\u4e00-\u9ff
 def _word_hits(text: str, words: list[str], lang: str) -> list[dict]:
     hits = []
     for w in words:
-        if lang == "en":
+        if w == "n't":
+            pat = re.compile(r"n['’]t(?![A-Za-z])", re.I)
+        elif lang == "en":
             pat = re.compile(r"(?<![A-Za-z])" + re.escape(w) + r"(?![A-Za-z])", re.I)
+        elif w == "不":
+            pat = re.compile(r"不(?!仅|但|断)")
         else:
             pat = re.compile(re.escape(w))
         for m in pat.finditer(text):
@@ -271,27 +311,25 @@ def _word_hits(text: str, words: list[str], lang: str) -> list[dict]:
     return kept
 
 
-def extract_spans(text: str, lang: str) -> dict:
-    """Extract all protected spans from plain (markup-stripped) text."""
-    hedging_words = ZH_HEDGES if lang == "zh" else EN_HEDGES
-    absolute_words = ZH_ABSOLUTES if lang == "zh" else EN_ABSOLUTES
-    neg_words = ZH_NEGATION if lang == "zh" else EN_NEGATION
-
+def _hedge_hits(text: str) -> list[dict]:
     hedges = []
-    for h in _word_hits(text, hedging_words, lang):
-        h["strength"] = "hedge"
-        hedges.append(h)
-    for h in _word_hits(text, absolute_words, lang):
-        h["strength"] = "absolute"
-        hedges.append(h)
-    for h in _word_hits(text, neg_words, lang):
-        h["strength"] = "negation"
-        hedges.append(h)
+    for language, present, tables in (
+        ("en", re.search("[A-Za-z]", text), (EN_HEDGES, EN_ABSOLUTES, EN_NEGATION)),
+        ("zh", CJK_RE.search(text), (ZH_HEDGES, ZH_ABSOLUTES, ZH_NEGATION)),
+    ):
+        if present:
+            for strength, words in zip(("hedge", "absolute", "negation"), tables):
+                for h in _word_hits(text, words, language):
+                    h["strength"] = strength
+                    hedges.append(h)
     hedges.sort(key=lambda h: h["start"])
+    return hedges
 
+
+def _number_hits(text: str) -> list[dict]:
     numbers = []
     seen = set()
-    for m in list(P_VALUE_RE.finditer(text)) + list(STAT_RE.finditer(text)) + list(NUM_UNIT_RE.finditer(text)):
+    for m in [*P_VALUE_RE.finditer(text), *STAT_RE.finditer(text), *NUM_UNIT_RE.finditer(text), *WORD_COUNT_RE.finditer(text)]:
         s = m.group(0).strip()
         key = (m.start(), s)
         if key in seen:
@@ -305,13 +343,16 @@ def extract_spans(text: str, lang: str) -> dict:
         if kept and n["start"] < kept[-1]["end"]:
             continue
         kept.append(n)
-    numbers = kept
+    return kept
 
+
+def extract_spans(text: str, lang: str) -> dict:
+    """Extract protected terms and counts from plain (markup-stripped) text."""
     sentences = [s.strip() for s in SENT_SPLIT_RE.split(text) if s and s.strip()]
     return {
         "lang": lang,
-        "hedges": [{"text": h["text"], "strength": h["strength"]} for h in hedges],
-        "numbers": [n["text"] for n in numbers],
+        "hedges": [{"text": h["text"], "strength": h["strength"]} for h in _hedge_hits(text)],
+        "numbers": [n["text"] for n in _number_hits(text)],
         "sentences": sentences,
     }
 
@@ -334,16 +375,15 @@ def extract_terms(text: str, lang: str, top: int = 60) -> list[dict]:
             keep[g] = c
         terms = [{"term": g, "count": c} for g, c in sorted(keep.items(), key=lambda kv: -kv[1])[:top]]
         return terms
-    words = re.findall(r"[A-Z][a-z]+(?:[-\s][A-Z]?[a-z]+)*", text)
+    words = re.findall(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*\b", text)
     stop = {"The", "This", "These", "We", "Our", "In", "On", "However", "Therefore", "Figure", "Table", "Section",
             "Here", "To", "For", "And", "But", "Moreover", "Furthermore", "While", "Although", "Since", "After",
             "Before", "Then", "Thus", "Hence", "Results", "Methods", "Discussion", "Introduction", "Conclusion",
             "Abstract", "References", "Acknowledgements"}
-    cnt = Counter(w for w in words if w not in stop and len(w) > 2)
-    # merge acronyms (all caps) too
-    acr = Counter(re.findall(r"\b[A-Z]{2,6}\b", text))
-    terms = [{"term": t, "count": c, "type": "acronym"} for t, c in acr.most_common(top)]
-    terms += [{"term": t, "count": c, "type": "name"} for t, c in cnt.most_common(top)]
+    technical = Counter(word for word in words if sum(letter.isupper() for letter in word) >= 2)
+    names = Counter(word for word in words if word not in stop and word.istitle() and len(word) > 2)
+    terms = [{"term": t, "count": c, "type": "acronym"} for t, c in technical.most_common(top)]
+    terms += [{"term": t, "count": c, "type": "name"} for t, c in names.most_common(top) if c > 1]
     return terms[:top]
 
 
@@ -365,7 +405,7 @@ def author_year_set(text: str, lang: str) -> set[str]:
 
 
 def bracket_num_set(text: str) -> set[str]:
-    return {re.sub(r"\s+", "", m.group(0)) for m in BRACKET_NUM_RE.finditer(text)}
+    return {_reference_value(m.group()) for m in BRACKET_NUM_RE.finditer(text)}
 
 
 # --------------------------------------------------------------------------
@@ -376,13 +416,196 @@ def _norm(s: str) -> str:
     return unicodedata.normalize("NFKC", s).strip().lower()
 
 
-def compare_sets(src: list[str] | set[str], rev: list[str] | set[str], label: str) -> dict:
-    s = {_norm(x) for x in src}
-    r = {_norm(x) for x in rev}
-    dropped = sorted(s - r)
-    added = sorted(r - s)
-    return {"label": label, "source_count": len(s), "revised_count": len(r),
-            "dropped": dropped, "added": added}
+def occurrence_diff(src: list[dict], rev: list[dict], label: str) -> dict:
+    s = Counter(hit["value"] for hit in src)
+    r = Counter(hit["value"] for hit in rev)
+    return {"label": label, "source_count": len(src), "revised_count": len(rev),
+            "dropped": sorted((s - r).elements()), "added": sorted((r - s).elements())}
+
+
+def _reference_value(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).replace("–", "-").replace("−", "-")
+
+
+def _number_value(text: str) -> str:
+    # Normalize common typographic variants while retaining case-sensitive units.
+    written = WORD_COUNT_RE.fullmatch(text)
+    if written:
+        total = 0
+        for word in re.split(r"[-\s]+", written[1].lower()):
+            total = total * 100 if word == "hundred" else total + _COUNT_VALUES.get(word, 0)
+        return f"{total}{written[2].lower()}"
+    text = re.sub(rf"10({_SUPERSCRIPT_POWER})(?!\d)",
+                  lambda m: "10^" + unicodedata.normalize("NFKC", m[1]), text)
+    return re.sub(r"\s+", "", text).replace("−", "-").replace("µ", "μ").replace("Ω", "Ω")
+
+
+PROSE_TOKEN_RE = re.compile(r"[\u3400-\u9fff]|[^\W\d\u3400-\u9fff_]+")
+PROTECTED_CHECKS = ("numbers", "citations", "author_year", "bracket_numbers", "formulas", "hedge_words",
+                    "claim_cues", "cross_refs")
+CUE_PATTERNS = {
+    "positive_association": r"正(?:向)?(?:相关|关联)|\b(?:positive (?:association|correlation)|positively (?:associated|correlated)(?: with)?)\b",
+    "negative_association": r"负(?:向)?(?:相关|关联)|\b(?:negative (?:association|correlation)|negatively (?:associated|correlated)(?: with)?)\b",
+    "increase": r"上升|升高|增加|增长|提高|\b(?:increas(?:e[ds]?|ing)|rose|ris(?:e[sn]?|ing))\b",
+    "decrease": r"下降|降低|减少|减小|\b(?:decreas(?:e[ds]?|ing)|fell|fall(?:s|en|ing)?)\b",
+    "association": r"相关|关联|\b(?:associated with|association|correlat(?:ed|ion|es?))\b",
+    "cause": r"导致|引起|造成|源自|\b(?:due to|caus(?:e[ds]?|ing)|leads? to|led to|results? in|resulted in)\b",
+}
+CUE_RE = re.compile("|".join(f"(?P<{kind}>{pattern})" for kind, pattern in CUE_PATTERNS.items()), re.I)
+_PANEL_RANGE = r"[a-z](?:\s*[-–−]\s*[a-z])?"
+_PANEL_GROUP = rf"{_PANEL_RANGE}(?:\s*[,，]\s*{_PANEL_RANGE})*"
+CROSS_REF_RE = re.compile(
+    r"(?P<kind>图|表|(?<![A-Za-z])(?:fig(?:ure)?|tab(?:le)?)\.?)\s*"
+    rf"(?P<id>S?\d+(?:[.-]\d+)*(?:\s*\(\s*{_PANEL_GROUP}\s*\)|{_PANEL_GROUP})?)(?![a-z0-9])", re.I)
+
+
+def _mask(text: str, spans: list[tuple[int, int]]) -> str:
+    """Blank syntax/spans without shifting the offsets reported to the editor."""
+    chars = list(text)
+    for start, end in spans:
+        chars[start:end] = ["\n" if c == "\n" else " " for c in text[start:end]]
+    return "".join(chars)
+
+
+def _protected_occurrences(raw: str, fmt: str, lang: str) -> tuple[dict, list]:
+    hits = {check: [] for check in PROTECTED_CHECKS}
+
+    def add(check: str, start: int, end: int, value: str, **extra) -> None:
+        hits[check].append({"text": raw[start:end], "start": start, "end": end, "value": value, **extra})
+
+    base = _mask(raw, [m.span() for m in HTML_COMMENT_RE.finditer(raw)])
+    from numeric_notation import scientific_occurrences
+    for item in scientific_occurrences(base):
+        unit = re.match(rf"[^\S\n]*{_COMPOUND_UNIT}(?![A-Za-z])", base[item['end']:])
+        end = item['end'] + unit.end() if unit else item['end']
+        value = item['value'] + (_number_value(unit.group()) if unit else '')
+        add("numbers", item["start"], end, value, normalization_rule=item["rule"])
+    base = _mask(base, [(h["start"], h["end"]) for h in hits["numbers"]])
+    if fmt in ("tex", "md"):
+        math_pattern = TEX_MATH_RE if fmt == "tex" else MD_MATH_RE
+        for m in math_pattern.finditer(base):
+            add("formulas", *m.span(), m.group())
+        base = _mask(base, [(h["start"], h["end"]) for h in hits["formulas"]])
+    if fmt == "tex":
+        for m in TEX_CMD_ARG_RE.finditer(base):
+            notes = "".join("[" + " ".join(note.replace("~", " ").split()) + "]"
+                            for note in re.findall(r"\[([^\]]*)\]", m["notes"]))
+            for key in m["keys"].split(","):
+                add("citations", *m.span(), f'{m["command"]}:{key.strip()}{notes}')
+    elif fmt == "md":
+        for m in MD_CITE_RE.finditer(base):
+            for key in re.split(r"[,;]", m.group(1)):
+                add("citations", *m.span(), key.strip().lstrip("@"))
+
+    prose = _mask(base, [(h["start"], h["end"]) for h in hits["citations"]])
+    syntax = [m.span() for m in HTML_TAG_RE.finditer(prose)]
+    if fmt == "tex":
+        syntax.extend(m.span() for m in TEX_CMD_RE.finditer(prose))
+        syntax.extend(m.span() for m in re.finditer(r"\\(?=[%‰])", prose))
+    elif fmt == "md":
+        syntax.extend((m.end(1), m.end()) for m in MD_LINK_RE.finditer(prose))
+    prose = _mask(prose, syntax)
+
+    author_patterns = (AUTHOR_YEAR_RE,) if lang == "en" else (
+        ZH_LATIN_AUTHOR_YEAR_RE, AUTHOR_YEAR_RE, ZH_AUTHOR_YEAR_RE,
+    )
+    for pattern in author_patterns:
+        matches = list(pattern.finditer(prose))
+        for m in matches:
+            add("author_year", *m.span(), re.sub(r"\s+", "", m.group()))
+        prose = _mask(prose, [m.span() for m in matches])
+    bracket_matches = list(BRACKET_NUM_RE.finditer(prose))
+    for m in bracket_matches:
+        add("bracket_numbers", *m.span(), _reference_value(m.group()))
+    prose = _mask(prose, [m.span() for m in bracket_matches])
+
+    presentation_verbs = []
+    for m in CROSS_REF_RE.finditer(prose):
+        kind = "figure" if m["kind"] == "图" or m["kind"].lower().startswith("fig") else "table"
+        identifier = _reference_value(m["id"]).replace("(", "").replace(")", "").lower()
+        add("cross_refs", *m.span(), f"{kind}:{identifier}")
+        start = max(0, m.start() - 32)
+        verb = re.search(r"\b(appears?)\s+in\s+(?:the\s+)?$", prose[start:m.start()], re.I)
+        if verb:
+            presentation_verbs.append((start + verb.start(1), start + verb.end(1)))
+    prose = _mask(prose, [(h["start"], h["end"]) for h in hits["cross_refs"]])
+    for m in CUE_RE.finditer(prose):
+        following = raw[m.end():m.end() + 85]
+        if m.lastgroup == "decrease" and re.fullmatch(r"fall(?:s|en|ing)?", m.group(), re.I):
+            if re.match(r"\s+(?:into\s+(?:\w+\s+){0,3}categor(?:y|ies)|in\s+(?:the\s+)?(?:year\s+)?\d{4}\b)", following, re.I):
+                continue
+        if m.lastgroup == "cause" and m.group().lower() == "results in":
+            if re.match(r"\s+(?:the\s+)?(?:Extended Data\s+|Supplementary\s+)?(?:Fig(?:ure)?\.?|Table)\s*\d", following, re.I):
+                continue
+        add("claim_cues", *m.span(), m.lastgroup)
+    for h in _number_hits(prose):
+        add("numbers", h["start"], h["end"], _number_value(h["text"]))
+    for h in _hedge_hits(_mask(prose, presentation_verbs)):
+        if h["text"] == "All" and raw[h["end"]:h["end"] + 5] == "-Atom" and re.search(r"\b[A-Z][A-Za-z0-9]+\s+$", raw[:h["start"]]):
+            continue
+        add("hedge_words", h["start"], h["end"], _norm(h["text"]).replace("’", "'"), strength=h["strength"])
+
+    for match in re.finditer(r"\btrue\s+blind\b", prose, re.I):
+        add("claim_cues", *match.span(), "input_condition:true_blind")
+    for check in hits:
+        hits[check].sort(key=lambda item: item["start"])
+
+    anchors = list(PROSE_TOKEN_RE.finditer(_mask(prose, [
+        (h["start"], h["end"]) for check in ("numbers", "hedge_words", "claim_cues") for h in hits[check]
+    ])))
+    return hits, anchors
+
+
+def _anchor_gaps(anchors: list, shared_indices: list[int], text_length: int) -> tuple[list[int], list]:
+    shared = [anchors[i] for i in shared_indices]
+    starts = [m.end() for m in shared]
+    ends = [m.start() for m in shared]
+    return starts, list(zip([0, *starts], [*ends, text_length]))
+
+
+def _local_changes(source: str, revised: str, source_fmt: str, revised_fmt: str, lang: str) -> tuple[list, dict, dict]:
+    """Pair occurrences between shared prose anchors. Sentence punctuation can change."""
+    src, source_anchors = _protected_occurrences(source, source_fmt, lang)
+    if source == revised and source_fmt == revised_fmt:
+        return [], src, src
+    rev, revised_anchors = _protected_occurrences(revised, revised_fmt, lang)
+    aligned = aligned_occurrences(source, revised, src, rev)
+    matching = SequenceMatcher(None, [_norm(m.group()) for m in source_anchors],
+                               [_norm(m.group()) for m in revised_anchors], autojunk=False)
+    blocks = matching.get_matching_blocks()
+    source_ends, source_gaps = _anchor_gaps(
+        source_anchors, [i for a, _, size in blocks for i in range(a, a + size)], len(source),
+    )
+    revised_ends, revised_gaps = _anchor_gaps(
+        revised_anchors, [i for _, b, size in blocks for i in range(b, b + size)], len(revised),
+    )
+
+    findings = []
+    for check in PROTECTED_CHECKS:
+        before, after = defaultdict(list), defaultdict(list)
+        same_source, same_revised = aligned.get(check, (set(), set()))
+        for span in src[check]:
+            if span["start"] not in same_source:
+                before[bisect_right(source_ends, span["start"])].append(span)
+        for span in rev[check]:
+            if span["start"] not in same_revised:
+                after[bisect_right(revised_ends, span["start"])].append(span)
+        for gap in sorted(before.keys() | after.keys()):
+            left, right = before[gap], after[gap]
+            local = SequenceMatcher(None, [h["value"] for h in left], [h["value"] for h in right], autojunk=False)
+            for op, a, b, c, d in local.get_opcodes():
+                if op == "equal":
+                    continue
+                dropped, added = left[a:b], right[c:d]
+                source_range, revised_range = source_gaps[gap], revised_gaps[gap]
+                findings.append({
+                    "check": check, "dropped": [h["value"] for h in dropped], "added": [h["value"] for h in added],
+                    "source_spans": dropped, "revised_spans": added,
+                    "source_range": source_range, "revised_range": revised_range,
+                    "source_context": source[max(0, source_range[0] - 36):source_range[1] + 36],
+                    "revised_context": revised[max(0, revised_range[0] - 36):revised_range[1] + 36],
+                })
+    return findings, src, rev
 
 
 def compare_strength(src: list[dict], rev: list[dict]) -> dict:
@@ -409,76 +632,124 @@ def compare_counts(src: dict, rev: dict) -> dict:
     }
 
 
-def style_hints(text: str, lang: str) -> list[dict]:
+def _typography_prose(raw: str, fmt: str, plain: str) -> str:
+    if fmt != "tex":
+        return plain
+    # Placeholders preserve the distinction between a raw space and a stripped command.
+    text = HTML_COMMENT_RE.sub("\ufffc", raw)
+    for pattern in (TEX_MATH_RE, TEX_CMD_ARG_RE, TEX_CMD_RE):
+        text = pattern.sub("\ufffc", text)
+    return re.sub(r"(?m)^[ \t]+", "", text)
+
+
+def style_hints(text: str, lang: str, *, typography: str | None = None) -> list[dict]:
     hints = []
+    typography = text if typography is None else typography
     if lang == "zh":
         for pat, msg in ZH_TRANSLATIONESE:
             for m in re.finditer(pat, text):
                 hints.append({"type": "translationese", "match": m.group(0), "hint": msg})
-        for m in ZH_ASCII_PUNCT.finditer(text):
+        for m in ZH_ASCII_PUNCT.finditer(typography):
             hints.append({"type": "punct", "match": m.group(0), "hint": "中文句内使用了半角标点"})
-        for m in ZH_MIXED_PUNCT.finditer(text):
+        for m in ZH_MIXED_PUNCT.finditer(typography):
             hints.append({"type": "punct", "match": m.group(0), "hint": "中文句末使用了半角句点"})
     else:
         for pat, msg in EN_TRANSLATIONESE_ZHSRC:
             for m in re.finditer(pat, text, re.I):
                 hints.append({"type": "translationese", "match": m.group(0), "hint": msg})
-        for m in EN_SPACE_BEFORE_PUNCT.finditer(text):
+        for m in EN_SPACE_BEFORE_PUNCT.finditer(typography):
             hints.append({"type": "punct", "match": m.group(0), "hint": "标点前多余空格"})
-        for m in EN_DOUBLE_SPACE.finditer(text):
+        for m in EN_DOUBLE_SPACE.finditer(typography):
             hints.append({"type": "punct", "match": m.group(0), "hint": "连续空格"})
     # long sentence
     for s in SENT_SPLIT_RE.split(text):
         s = s.strip()
         if not s:
             continue
-        if lang == "zh" and len(s) > 60:
-            hints.append({"type": "long_sentence", "match": s[:40] + "…", "hint": f"长句 {len(s)} 字，考虑拆分"})
-        if lang == "en" and len(re.findall(r"\b\w+\b", s)) > 45:
-            hints.append({"type": "long_sentence", "match": s[:60] + "…", "hint": f"长句 {len(s.split())} 词，考虑拆分"})
+        size = len(CJK_RE.findall(s)) if lang == "zh" else len(s.split())
+        if lang == "zh" and size > 60:
+            hints.append({"type": "long_sentence", "match": s[:40] + "…", "hint": f"长句 {size} 汉字，考虑拆分"})
+        if lang == "en" and size > 45:
+            hints.append({"type": "long_sentence", "match": s[:60] + "…", "hint": f"长句 {size} 词，考虑拆分"})
     return hints
 
 
 def glossary_check(text: str, glossary: dict, lang: str) -> list[dict]:
     """glossary: {"preferred": {"zh": "...", "en": "..."}, "variants": ["...", ...]} list."""
+    def matches(term: str):
+        pattern = re.escape(term)
+        if not CJK_RE.search(term):
+            pattern = rf"(?<![A-Za-z0-9_]){pattern}(?![A-Za-z0-9_])"
+        return list(re.finditer(pattern, text, re.I))
+
     out = []
-    plain = text
     for entry in glossary.get("terms", []):
+        if entry.get("status") in {"candidate", "conflict"}:
+            continue
         pref = entry.get("preferred", {})
         pstr = pref.get(lang) or pref.get("zh") or pref.get("en")
         if not pstr:
             continue
+        accepted = [m.span() for term in pref.values() if term for m in matches(term)]
         variants = entry.get("variants", []) or []
         for v in variants:
-            if _norm(v) == _norm(pstr):
+            if not v or any(_norm(v) == _norm(term) for term in pref.values() if term):
                 continue
-            pat = (re.escape(v) if lang == "zh" else r"(?<![A-Za-z])" + re.escape(v) + r"(?![A-Za-z])")
-            n = len(re.findall(pat, plain, 0 if lang == "zh" else re.I))
-            if n:
-                out.append({"preferred": pstr, "variant_found": v, "count": n})
+            remaining = [m for m in matches(v) if not any(start <= m.start() and m.end() <= end
+                                                        for start, end in accepted)]
+            if remaining:
+                out.append({"preferred": pstr, "variant_found": v, "count": len(remaining),
+                            "positions": [m.start() for m in remaining]})
     return out
 
 
-def load_text(path: str, fmt: str) -> tuple[str, str, list[dict]]:
-    raw = Path(path).read_text(encoding="utf-8", errors="replace")
+def _load_glossary(path: str | None) -> tuple[dict, list[str]]:
+    if path is None:
+        return {}, []
+    try:
+        glossary = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}, ["Glossary file could not be read as JSON."]
+    terms = glossary.get("terms", []) if isinstance(glossary, dict) else None
+    if not isinstance(terms, list):
+        return {}, ["Glossary must be an object with a terms array."]
+    valid = []
+    errors = []
+    for index, term in enumerate(terms):
+        preferred = term.get("preferred") if isinstance(term, dict) else None
+        variants = term.get("variants", []) if isinstance(term, dict) else None
+        if (isinstance(preferred, dict) and all(isinstance(value, str) for value in preferred.values())
+                and isinstance(variants, list) and all(isinstance(value, str) for value in variants)
+                and isinstance(term.get("status", ""), str)):
+            valid.append(term)
+        else:
+            errors.append(f"Glossary terms[{index}] needs a preferred mapping and a variants array of strings.")
+    return {**glossary, "terms": valid}, errors
+
+
+def load_text(path: str, fmt: str) -> tuple[str, str, list[dict], str]:
+    raw = Path(path).read_text(encoding="utf-8-sig")
     if fmt == "auto":
         fmt = "tex" if Path(path).suffix.lower() in (".tex", ".latex") else ("md" if Path(path).suffix.lower() in (".md", ".markdown") else "txt")
-    plain, cites = strip_markup(raw, fmt)
-    return raw, plain, cites
+    plain, cites = strip_markup(HTML_COMMENT_RE.sub(" ", raw), fmt)
+    return raw, plain, cites, fmt
 
 
 def cmd_extract(a: argparse.Namespace) -> int:
-    _, plain, cites = load_text(a.text, a.source_format)
+    raw, plain, cites, fmt = load_text(a.text, a.source_format)
     lang = a.lang if a.lang != "auto" else detect_lang(plain)
     spans = extract_spans(plain, lang)
+    hits, _ = _protected_occurrences(raw, fmt, lang)
     result = {
         "tool": "polish_audit/extract", "lang": lang,
-        "hedges": spans["hedges"], "numbers": spans["numbers"],
+        "hedges": [{"text": h["text"], "strength": h["strength"]} for h in hits["hedge_words"]],
+        "numbers": [h["text"] for h in hits["numbers"]],
+        "protected_occurrences": hits,
         "citations": citation_set(cites),
         "author_year": sorted(author_year_set(plain, lang)),
         "bracket_numbers": sorted(bracket_num_set(plain)),
         "candidate_terms": extract_terms(plain, lang),
-        "style_hints": style_hints(plain, lang),
+        "style_hints": style_hints(plain, lang, typography=_typography_prose(raw, fmt, plain)),
         "counts": {"sentences": len(spans["sentences"]), "chars": len(plain)},
     }
     _emit(result, a.json)
@@ -486,46 +757,32 @@ def cmd_extract(a: argparse.Namespace) -> int:
 
 
 def cmd_compare(a: argparse.Namespace) -> int:
-    _, sp, sc = load_text(a.source, a.source_format)
-    _, rp, rc = load_text(a.revised, a.source_format)
+    source, sp, _, sf = load_text(a.source, a.source_format)
+    revised, rp, _, rf = load_text(a.revised, a.revised_format or a.source_format)
     lang = a.lang if a.lang != "auto" else detect_lang(sp)
     src, rev = extract_spans(sp, lang), extract_spans(rp, lang)
-    glossary = {}
-    if a.glossary and Path(a.glossary).exists():
-        glossary = json.loads(Path(a.glossary).read_text(encoding="utf-8"))
+    blocking, source_hits, revised_hits = _local_changes(source, revised, sf, rf, lang)
+    glossary, glossary_errors = _load_glossary(a.glossary)
 
     report = {
         "tool": "polish_audit/compare", "lang": lang,
-        "hedge_strength": compare_strength(src["hedges"], rev["hedges"]),
-        "numbers": compare_sets(src["numbers"], rev["numbers"], "numbers"),
-        "citations": compare_sets([f"{c['kind']}:{c['key']}" for c in sc], [f"{c['kind']}:{c['key']}" for c in rc], "citation_keys"),
-        "author_year": compare_sets(author_year_set(sp, lang), author_year_set(rp, lang), "author_year"),
-        "bracket_numbers": compare_sets(bracket_num_set(sp), bracket_num_set(rp), "bracket_numbers"),
+        "hedge_strength": compare_strength(source_hits["hedge_words"], revised_hits["hedge_words"]),
+        **{key: occurrence_diff(source_hits[key], revised_hits[key], key)
+           for key in PROTECTED_CHECKS if key != "hedge_words"},
         "counts": compare_counts(src, rev),
         "glossary_violations_revised": glossary_check(rp, glossary, lang),
         "glossary_violations_source": glossary_check(sp, glossary, lang),
-        "style_hints_source": style_hints(sp, lang),
-        "style_hints_revised": style_hints(rp, lang),
+        "glossary_errors": glossary_errors,
+        "style_hints_source": style_hints(sp, lang, typography=_typography_prose(source, sf, sp)),
+        "style_hints_revised": style_hints(rp, lang, typography=_typography_prose(revised, rf, rp)),
     }
-    # Blocking: anything that changes a number, citation, or a *dropped* hedge/negation/absolute.
-    # Added negations/hedges are reported but not blocking: Chinese 不 also occurs in 不断/不仅,
-    # and an added hedge merely weakens a claim (still listed for the editor to confirm).
-    blocking = []
-    for k in ("numbers", "citations", "author_year", "bracket_numbers"):
-        if report[k]["dropped"] or report[k]["added"]:
-            blocking.append({"check": k, "dropped": report[k]["dropped"], "added": report[k]["added"]})
-    dropped_words = report["hedge_strength"]["hedge_words_dropped"]
-    if dropped_words:
-        blocking.append({"check": "hedge_words", "dropped": dropped_words, "added": []})
-    if report["hedge_strength"]["hedge_words_added"]:
-        report["notes"] = {"hedge_words_added": "added hedges are informational; confirm each was intended"}
     report["blocking"] = blocking
-    report["verdict"] = "clean" if not blocking else "review"
+    report["verdict"] = "review" if blocking or glossary_errors else "clean"
     _emit(report, a.json)
     print(f"[polish_audit] lang={lang} verdict={report['verdict']} blocking={len(blocking)} "
           f"hedges {len(src['hedges'])}->{len(rev['hedges'])} numbers {len(src['numbers'])}->{len(rev['numbers'])}",
           file=sys.stderr)
-    return 0 if not blocking else 2
+    return 2 if blocking or glossary_errors else 0
 
 
 def _emit(obj: dict, path: str | None) -> None:
@@ -561,6 +818,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--revised", required=True)
     c.add_argument("--lang", default="auto", choices=["auto", "zh", "en"])
     c.add_argument("--source-format", default="auto", choices=["auto", "txt", "md", "tex"])
+    c.add_argument("--revised-format", choices=["auto", "txt", "md", "tex"])
     c.add_argument("--glossary")
     c.add_argument("--json")
     c.set_defaults(fn=cmd_compare)
