@@ -911,7 +911,7 @@ def _scan_tokens(proj, rel_list):
             if t in ("\\section",):
                 out[t] += len(re.findall(r"\\section\b", txt))
             elif t in ("\\begin{equation", "\\begin{align"):
-                out[t] += len(re.findall(re.escape(t), txt))
+                out[t] += len(re.findall(re.escape(t) + r"\*?\}", txt))
             else:
                 out[t] += len(re.findall(re.escape(t) + r"\b", txt))
     return out
@@ -919,15 +919,27 @@ def _scan_tokens(proj, rel_list):
 
 def anti_cheat(proj_before, proj_after, rel_list=None):
     """Compare the repaired tree against the input snapshot: no content may silently vanish."""
-    rels = rel_list or [f for f in proj_after.tex_files() if proj_before.exists(f)]
+    rels = rel_list or sorted(set(proj_before.tex_files()) | set(proj_after.tex_files()))
     before = _scan_tokens(proj_before, rels)
     after = _scan_tokens(proj_after, rels)
+    before_keys = T.scan_citations_and_refs(proj_before, rels)
+    after_keys = T.scan_citations_and_refs(proj_after, rels)
     findings = []
+    for category in ("citations", "references", "labels"):
+        removed = {e["key"] for e in before_keys[category]} - {e["key"] for e in after_keys[category]}
+        if removed:
+            findings.append({"kind": "integrity", "rule": "A-KEY-REMOVED", "severity": "error",
+                             "explanation": "%s keys disappeared: %s" % (category, ", ".join(sorted(removed))),
+                             "auto_fixable": False})
     for token in CONTENT_TOKENS:
         b, a = before[token], after[token]
         if a < b:
+            math_tokens = ("\\begin{equation", "\\begin{align")
+            exchanged_math = (token in math_tokens and
+                              sum(after[t] for t in math_tokens) >= sum(before[t] for t in math_tokens))
+            severity = "warning" if exchanged_math else "error"
             findings.append({
-                "kind": "integrity", "rule": "A-CONTENT-REMOVED", "severity": "error",
+                "kind": "integrity", "rule": "A-CONTENT-REMOVED", "severity": severity,
                 "token": token, "before": b, "after": a,
                 "explanation": "%d occurrence(s) of %s disappeared during the repair. A build "
                                "that succeeds because the content was deleted is not a fix."

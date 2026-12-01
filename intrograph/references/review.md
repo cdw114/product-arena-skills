@@ -1,6 +1,6 @@
 # 成稿语义复核
 
-PDF 入库后先查看 manuscript_index.json 的 extraction、reflist_n 和缺失编号。`pdf-pNNN-cN-bNNN` 定位块带文件、页码和栏位，优先用于原文回查。参考文献抽取为零或存在缺号时，核对相应页面并保留原条目。
+PDF 入库后先查看 manuscript_index.json 的 extraction、reflist_n 和缺失编号。`pdf-pNNN-cN-bNNN` 定位块带文件、页码和栏位。跨行证据可用图表标签或 `pdf-pNNN-cN-col`，以原文摘录限定具体位置。参考文献抽取为零或存在缺号时，核对相应页面并保留原条目。
 
 补充材料和作者更正独立定位。source_file 写实际来源文件，correction 的 source 另填 applies_to，说明覆盖的图、结论或版本范围。相同数字引用在各文档中分别编号。补充材料文献使用 library.json 中独立的 citekey，或显式 source_file 加原编号解析，交付时以 citation_map 核对身份。
 
@@ -8,9 +8,9 @@ PDF 入库后先查看 manuscript_index.json 的 extraction、reflist_n 和缺�
 
 PDF 恢复的文献记录带 raw 原条目及 unverified_metadata 标志。原条目使用 et al. 时保留 authors_truncated，不补造作者名单。主文编号、补充材料编号和内部 citekey 分别记录。重复原编号会报告歧义，缺失编号保持未解析。
 
-finalize 生成绑定最终正文哈希的 output/source-map.json，外部修改正文后需重新审计与交付。work/audits 保存按正文哈希分开的审计和稿件快照。映射中无法对应最终正文的论断会保持 partial。
+finalize 用当前正文解析引用并生成唯一的文献表。稿件附带的文献表和编号映射留在工作稿，交付使用结构化文献库生成的条目。output/source-map.json 同时绑定最终正文和复核稿哈希。正文或段落一旦变更，重新核对实际稿件并更新对应复核。旧复核会标记 stale，匹配失败的论断会保持 partial。work/audits 保存各版审计和稿件快照。
 
-首稿、修订稿和最终报告共用 `scripts/check_length.py DRAFT --min MIN --max MAX`，其计数函数与 audit 相同。只统计正文，排除标题、交付说明、出处映射、文献表和引文标记。同一括号引用只删除一次，行内公式按一个词计。正文使用分部标记或可识别的章节标题。超限时修订后重新计数，报告引用实际结果。
+首稿、修订稿和最终报告使用同一个篇幅口径。`scripts/check_length.py DRAFT --min MIN --max MAX --unit words` 验收词数，`--unit characters` 验收去空白后的字符数。计数排除标题、交付说明、出处映射、文献表和引文标记。同一括号引用只删除一次，行内公式按一个词计。正文使用分部标记或可识别的章节标题。定稿计数见 `result.json` 的 `result.prose_counts`。
 
 对题目要求或正文概述涉及的关键机制，在 `review.json.coverage_checks` 中记录 `requirement`、`source`、`draft_excerpts`、`coverage` 和 `missing`。source 使用下文的定位格式，draft_excerpts 为正文原句列表。coverage 为 covered、partial 或 missing。判断缺失前搜索正文中的同义表述，只有仍缺失的机制才列入 missing。已出现机制但输入来源不清时，将问题限定到输入来源。脚本检查依据及对应原句，语义覆盖由复核者读原文判断。
 
@@ -28,9 +28,9 @@ finalize 生成绑定最终正文哈希的 output/source-map.json，外部修改
 - dimension：architecture、method_step、metric、baseline 或 condition。
 - source：locator_type、locator、excerpt，指回真正写着这句话的原文。
 
-脚本会把 claim 里的实词逐个拿到 source 指向的原文里找。找不到专有组件名（如编码器—解码器注意力），或找不到一半以上的实词，就判定这条断言与原文对不上。缺 facts 的一律不算核对完成；漏写某一类事实也要补上。一段里没有上述五类断言时不需要 facts。
+检查定位、稿件原句、证据强度和术语。PDF 软连字符、正式术语的缩写和同义转述可能产生词面差异。确认意思一致后，在该条事实填 paraphrase_rationale，具体解释术语或转述怎样对应到摘录。该字段只用于解释词面差异。
 
-实词匹配属于辅助筛查。词项一致仍可能存在否定、因果归属、程度限定或遗漏组件的问题。复核者应阅读完整原句及上下文，才能把 verdict 填为 supported。跨语言转述或同义表达触发未匹配时，记录待确认原因并对照原文修订。
+必然性、排他性和能力否定需要定位到正文的具体断言并逐句核对。例如原文的 often 只支撑频率限定，稿件出现 must 时应核对原文有无同等强度的依据。原文只描述若干实验所做的事时，将范围限定到这些实验。百分数与百分点评估按同一尺度核对，均值和误差必须成对出现。科学含义仍由复核者对照上下文判断。
 
 概述模块的整体结构时，对照原文逐项检查关键组件，并区分不同机制的输入来源和作用。即使没有“仅”“只有”等词，枚举组件或声称某些机制构成完整设计的句子也要做这项检查。发现影响方法描述的遗漏时，补写后重新复核。核对比较基线时，在原文找到对应实验的读数。
 

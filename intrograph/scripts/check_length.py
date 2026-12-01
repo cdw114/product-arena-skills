@@ -12,13 +12,15 @@ def main():
     parser.add_argument("draft", type=Path)
     parser.add_argument("--min", type=int, required=True)
     parser.add_argument("--max", type=int, required=True)
+    parser.add_argument("--unit", choices=("words", "characters"), default="words")
     args = parser.parse_args()
     draft = L.parse_draft(args.draft.read_text(encoding="utf-8-sig"), "en")
     if not draft["paragraphs"]:
         parser.error("No prose sections recognized. Use part markers or section headings.")
-    counts, failures = Q.validate_length(draft, [{"unit": "words", "min": args.min, "max": args.max}])
-    print(json.dumps({"words": counts["words"], "min": args.min, "max": args.max,
-                      "difference": max(args.min - counts["words"], counts["words"] - args.max, 0),
+    counts, failures = Q.validate_length(draft, [{"unit": args.unit, "min": args.min, "max": args.max}])
+    count = counts[args.unit]
+    print(json.dumps({args.unit: count, "min": args.min, "max": args.max,
+                      "difference": max(args.min - count, count - args.max, 0),
                       "pass": not failures}, ensure_ascii=False))
     return int(bool(failures))
 

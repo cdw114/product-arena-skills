@@ -4,7 +4,7 @@
 
 This is NOT an official case and produces no benchmark score. It runs the Skill
 through exactly the entry point the evaluator uses (`scripts/run_case.py`), on
-fixtures that ship with the bundle, and writes the evidence under `execution/`:
+fixtures that ship with the bundle:
 
     run 1  clean case (English)        -> gate must be pass, 0 errors, 0 warnings
     run 2  planted-defect case         -> gate must fail, every declared defect caught
@@ -15,8 +15,8 @@ fixtures that ship with the bundle, and writes the evidence under `execution/`:
 
 The Chinese case also checks that plan alone writes a partial result.
 
-Run:  python3 src/reproduce.py            # writes execution/results/ and appends execution/run.log
-      python3 src/reproduce.py --quick    # skip runs 4 and 5
+Run:  python3 -B src/reproduce.py --out-dir ./selftest  # keeps results/ and run.log
+      python3 -B src/reproduce.py --quick              # skips run 4 and cleans up scratch
 
 Every number in characterization.json comes from this script.
 """
@@ -984,7 +984,7 @@ def run_real_paper_regressions(tmp):
         and not any("mask" in t or "behind" in t for t in sec_titles)
         and "1706.03762" not in ms_pdf.get("abstract", "")
         and "1706.03762|" not in num_keys
-        and "3.5|days" in num_keys
+        and "3.5|day" in num_keys
         and ms_pdf.get("reflist_n") == 1
     )
 
@@ -1111,7 +1111,7 @@ def main():
     global RESULTS, RUN_LOG
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="skip run 4")
-    ap.add_argument("--out-dir", default="", help="optional directory to save test artifacts (defaults to tempdir)")
+    ap.add_argument("--out-dir", default="", help="directory in which to keep test artifacts (default: remove temporary artifacts)")
     a = ap.parse_args()
     t0 = time.time()
 
@@ -1135,7 +1135,8 @@ def main():
         summary = {"ran_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                    "python": sys.version.split()[0],
                    "note": ("LOCAL SELF-TEST on fixtures that ship with the bundle. Not an official "
-                            "case, not a benchmark score. Regenerate with `python3 -B src/reproduce.py`."),
+                            "case, not a benchmark score. Regenerate with "
+                            "`python3 -B src/reproduce.py --out-dir ./selftest`."),
                    "runs": {}}
         try:
             summary["runs"]["clean_en"] = run_clean(tmp, summary)

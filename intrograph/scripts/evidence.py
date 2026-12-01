@@ -1,5 +1,6 @@
 """Locate manuscript excerpts and compare explicit measurements conservatively."""
 
+from decimal import Decimal
 import re
 import unicodedata
 
@@ -39,9 +40,35 @@ def manuscript_blocks(manuscript):
     return body
 
 
+def locator_metadata(manuscript, kind, locator):
+    """Return the precisely indexed block for an unambiguous PDF locator."""
+    indexed = [section for section in manuscript.get("sections", []) if section.get("page")]
+    key = quote_key(locator)
+    direct = [section for section in indexed if quote_key(section["number"]) == key]
+    if direct:
+        return direct[0]
+    if kind in ("figure", "table", "result"):
+        def caption_key(label):
+            return quote_key(label).replace("figure", "fig").replace(".", "")
+        label = caption_key(locator)
+        captions = [section for section in indexed if section.get("caption")]
+        hits = [section for section in captions if caption_key(section["caption"]) == label]
+        if not hits and re.search(r"\d[a-z]$", label):
+            hits = [section for section in captions if caption_key(section["caption"]) == label[:-1]]
+        if len(hits) == 1:
+            return hits[0]
+    return {}
+
+
 def locator_sources(manuscript, blocks, kind, locator):
     """Return excerpts under a chapter, or explicitly associated with a figure/table."""
     key = quote_key(locator)
+    anchored = locator_metadata(manuscript, kind, locator)
+    if anchored:
+        return [anchored["text"]]
+    if key.startswith("pdf-p"):
+        # Older saved indexes may contain synthetic column blocks without page metadata.
+        return [s["text"] for s in manuscript.get("sections", []) if quote_key(s.get("number", "")) == key]
     if key in ("abstract", "摘要"):
         return [manuscript["abstract"]] if manuscript.get("abstract") else []
     if kind == "result":
@@ -107,12 +134,53 @@ LABEL_BUDGET = re.compile(r"(\d+)\s*(?:labels\b|labelled (?:molecules|examples)\
 CLAUSE_BOUNDARY = re.compile(r"\b(?:and|while|whereas|but)\b|[;；，]", re.I)
 
 
-def measurements(text):
+_DECIMAL = r"[+\-−]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_UNCERTAINTY = re.compile(
+    rf"(?<![\w.])(?P<open>\()?(?P<mean>{_DECIMAL})\s*(?P<mean_unit>%?)\s*"
+    rf"±\s*(?P<error>{_DECIMAL})\s*(?P<error_unit>%?)"
+    r"(?(open)\s*\))"
+    r"(?:\s*[×x]\s*10\s*\^\{?(?P<exponent>[+\-−]?[0-9]+)\}?)?"
+    r"(?![\w%]|\.[0-9])", re.I,
+)
+
+
+def _math_notation(text):
+    text = re.sub(r"10([⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
+                  lambda m: "10^" + m[1].translate(str.maketrans("⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹", "-+0123456789")), text)
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace(r"\pm", "±").replace(r"\times", "×").replace(r"\%", "%")
+    text = re.sub(r"(?<=\d)[-–](?=(?:hours?|days?|minutes?|seconds?)\b)", " ", text, flags=re.I)
+    return re.sub(r"\s+(?:percent(?:age\s+points?)?|per\s+cent)\b", "%", text, flags=re.I)
+
+
+def _pair_matches(text):
+    for m in _UNCERTAINTY.finditer(text):
+        # Plain unitless pairs, e.g. 63 ± 17 μs, stay in the normal unit parser.
+        if not (m["mean_unit"] or m["error_unit"] or m["exponent"] is not None):
+            continue
+        if m["exponent"] is not None and (not m["open"] or m["mean_unit"] or m["error_unit"]):
+            continue
+        scale = int(m["exponent"].replace("−", "-")) if m["exponent"] is not None else -2
+        if abs(scale) > 100:
+            continue
+        values = tuple(Decimal(m[k].replace("−", "-")).scaleb(scale).normalize() for k in ("mean", "error"))
+        yield m, "±".join(map(str, values)) + "|ratio_pair"
+
+
+def uncertainty_pairs(text):
+    return {key for _, key in _pair_matches(_math_notation(text))}
+
+
+def measurements(text, include_pair_components=False):
     """Yield numeric tokens plus any unambiguous, nearby metric and direction."""
-    for sentence in L.split_sentences(L.norm_ws(text)):
+    for sentence in L.split_sentences(L.norm_ws(_math_notation(text))):
         budgets = set(LABEL_BUDGET.findall(sentence))
         budget = next(iter(budgets)) if len(budgets) == 1 else None
-        for clause in CLAUSE_BOUNDARY.split(sentence):
+        boundaries = list(CLAUSE_BOUNDARY.finditer(sentence))
+        starts = [0, *(boundary.end() for boundary in boundaries)]
+        ends = [*(boundary.start() for boundary in boundaries), len(sentence)]
+        for start, end in zip(starts, ends):
+            clause = sentence[start:end]
             metrics = [metric for metric, pattern in METRICS.items() if re.search(pattern, clause, re.I)]
             metric = metrics[0] if len(metrics) == 1 else None
             up, down = UP.search(clause), DOWN.search(clause)
@@ -120,7 +188,15 @@ def measurements(text):
             if up and re.match(r"improv", up.group(), re.I) and metric != "accuracy":
                 up = None
             direction = "up" if up and not down else "down" if down and not up else None
-            for number in L.extract_numbers(clause):
+            pairs = list(_pair_matches(clause))
+            for _, value in pairs:
+                yield (value, metric, direction, budget)
+            single_values = clause
+            if not include_pair_components:
+                for match, _ in reversed(pairs):
+                    single_values = single_values[:match.start()] + " " + single_values[match.end():]
+            context = sentence[max(0, start - 48):start]
+            for number in L.extract_numbers(single_values, leading_context=context):
                 yield (L.number_key(number["value"], number["unit"]), metric, direction, budget)
 
 

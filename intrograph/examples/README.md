@@ -37,8 +37,11 @@ python3 scripts/run_case.py --input examples/input --out /tmp/out --work /tmp/wo
 ```jsonc
 {
   "case_id": "gcp-example-001",
-  "status": {"state": "success", "gate": "pass",
-             "reason": "18 项确定性核对已运行（0 error，0 warning）。", "limits": []},
+  "status": {"state": "partial", "gate": "pass",
+             "reason": "已交付可编辑稿件，仍有任务要求或证据复核待完成。",
+             "limits": ["缺少成稿语义复核 work/review.json。",
+                        "空白 PG1 的证据覆盖复核尚未完成。",
+                        "空白 PG2 的证据覆盖复核尚未完成。"]},
   "task": {"lang": "en", "citation_style": "numeric", "intent": {"mode": "draft"}},
   "result": {"parts": {"background": {"present": true, "paragraphs": 2},
                        "related_work": {"present": true, "paragraphs": 3},
@@ -76,9 +79,9 @@ python3 scripts/run_case.py --input examples/input --out /tmp/out --work /tmp/wo
 [2] J. Gilmer, S. S. Schoenholz, P. F. Riley, et al., "Neural message passing for quantum chemistry," in Proc. International Conference on Machine Learning, pp. 1263-1272, 2017. doi: 10.48550/arXiv.1704.01212.
 ```
 
-自测运行的关键产物在 `execution/results/clean_en/`（由 `python3 src/reproduce.py` 生成）：`result.json`、`audit_report.json`、`introduction_related_work.md`、`related_work_table.md`、`refs_cited.txt`。自己按上面三条命令跑一遍，会得到完整的一套（含 `citation_map.json`、`contribution_table.md`、`refs_cited.bib`、四本账副本）。
+如需保留自测产物，运行 `python3 -B src/reproduce.py --out-dir /tmp/intrograph-selftest`，在 `/tmp/intrograph-selftest/results/clean_en/` 查看 `result.json`、`audit_report.json`、`introduction_related_work.md`、`related_work_table.md` 和 `refs_cited.txt`。
 
-> 注意：`status.state` 为 `success` 要求四个部分都有成文段落（每部分至少 200 字符），而非只有账本表格。只交表格或只写占位句的交付会停在 `partial`，并在 `status.limits` 里写明「正文尚无可交付的文字」及具体缺哪部分。
+> 本示例的确定性审计通过。要完成交付复核，按[复核指南](../references/review.md)填写 `work/review.json`，复核研究空白的证据覆盖。正文须包含任务要求的部分，篇幅按题面限制核对。缺少的内容或复核记录见 `status.limits`。
 
 ## 4. 缺陷稿对照（题集的用法）
 

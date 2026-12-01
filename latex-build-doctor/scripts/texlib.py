@@ -1796,16 +1796,37 @@ def apply_patch_to_tree(tree_dir, patch):
 
 
 def unified_diff(old, new, fromfile, tofile, context=3):
-    """Minimal dependency-free unified diff (LCS via difflib)."""
+    """Return an applicable UTF-8 patch, including missing-final-newline markers."""
+    patch = unified_diff_bytes(old.encode("utf-8"), new.encode("utf-8"), fromfile, tofile, context)
+    return patch.decode("utf-8") if patch else None
+
+
+def unified_diff_bytes(old, new, fromfile, tofile, context=3):
+    """Preserve source encodings and line endings in a Git-compatible text patch."""
     import difflib
-    old_lines = old.split("\n")
-    new_lines = new.split("\n")
-    diff = difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile,
-                                n=context, lineterm="")
-    out = list(diff)
-    if not out:
+    if old == new and fromfile != "/dev/null" and tofile != "/dev/null":
         return None
-    return "\n".join(out) + "\n"
+    def quote(name):
+        return json.dumps(name, ensure_ascii=False) if re.search(r'[\s"\\]', name) else name
+
+    target = tofile[2:] if fromfile == "/dev/null" else fromfile[2:]
+    header = "diff --git %s %s\n" % (quote("a/" + target), quote("b/" + target))
+    if fromfile == "/dev/null":
+        header += "new file mode 100644\n"
+    if tofile == "/dev/null":
+        header += "deleted file mode 100644\n"
+    if not old and not new:
+        empty_sha = hashlib.sha1(b"blob 0\0").hexdigest()
+        header += "index %s..%s\n" % (("0" * 40, empty_sha) if fromfile == "/dev/null"
+                                     else (empty_sha, "0" * 40))
+        return header.encode("utf-8")
+    diff = difflib.diff_bytes(difflib.unified_diff, old.splitlines(keepends=True),
+                             new.splitlines(keepends=True), fromfile=quote(fromfile).encode("utf-8"),
+                             tofile=quote(tofile).encode("utf-8"), n=context, lineterm=b"\n")
+    chunks = [header.encode("utf-8")]
+    for line in diff:
+        chunks.append(line if line.endswith(b"\n") else line + b"\n\\ No newline at end of file\n")
+    return b"".join(chunks)
 
 
 def copy_tree(src, dst, skip_dirs=None, exclude_paths=()):

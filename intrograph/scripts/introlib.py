@@ -277,8 +277,8 @@ _NUM_RE = re.compile(
     r"(?<![A-Za-z0-9_.])"
     r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\d|\.\d)"
     r"(?:\s*"
-    r"(‰|\\?%|个百分点|倍|GPU[- ]hours?|ms|µs|us|ns|min|hours|hour|hrs|days|day|h|s|"
-    r"K|°C|℃|nm|µm|um|mm|cm|km|m|kg|mg|µg|ug|ng|mL|ml|L|µL|mM|µM|uM|nM|pM|M|"
+    r"(‰|\\?%|个百分点|倍|GPU[- ]hours?|ms|µs|us|ns|minutes?|min|hours?|hrs|days?|seconds?|h|s|"
+    r"K|°C|℃|°|degrees?|nm|µm|um|mm|cm|km|m|kg|mg|µg|ug|ng|mL|ml|L|µL|mM|µM|uM|nM|pM|M|"
     r"eV|keV|MeV|GeV|kHz|MHz|GHz|Hz|kV|V|mA|W|kW|dB|"
     r"GB|TB|MB|KB|kB|FPS|fps|QPS|qps|"
     r"F1|BLEU|ROUGE|mAP|IoU|PSNR|SSIM|AUC|RMSE|MAE|R2|R²|"
@@ -306,7 +306,7 @@ def _to_float(s: str):
         return None
 
 
-def extract_numbers(text: str) -> list:
+def extract_numbers(text: str, *, leading_context: str = "") -> list:
     """Numeric tokens that carry a unit, scientific notation, or a decimal point.
 
     Integers without a unit are deliberately not returned: "3 groups" or a list
@@ -319,10 +319,14 @@ def extract_numbers(text: str) -> list:
         raw, unit = m.group(1), (m.group(2) or "")
         if unit == r"\%":
             unit = "%"
+        if unit == "s" and re.fullmatch(r"(?:18|19|20)\d0s", m.group(0)):
+            continue  # A decade such as 1950s is not a duration.
         is_sci = bool(re.search(r"[eE][+-]?\d+$", raw))
         if not unit and "." not in raw and not is_sci:
             continue
         prefix = text[max(0, m.start() - 48):m.start()]
+        if len(prefix) < 48 and leading_context:
+            prefix = (leading_context + prefix)[-48:]
         if not unit and (_DECIMAL_LOCATOR_RE.search(prefix) or
                          text[m.end():].lstrip().startswith(("节", "章"))):
             continue
@@ -351,7 +355,10 @@ def number_key(value, unit: str = "") -> str:
         v = round(float(value), 6)
     except (TypeError, ValueError):
         return ""
-    return ("%g" % v) + ("|" + unit.lower() if unit else "")
+    unit = unit.lower()
+    aliases = {"hours": "h", "hour": "h", "hrs": "h", "days": "day", "minutes": "min", "minute": "min",
+               "seconds": "s", "second": "s", "degrees": "°", "degree": "°"}
+    return ("%g" % v) + ("|" + aliases.get(unit, unit) if unit else "")
 
 
 def number_keys_of(text: str) -> set:
@@ -446,6 +453,22 @@ def expand_num_spec(spec: str) -> list:
         if re.match(r"^\d{1,3}$", part):
             nums.append(int(part))
     return nums
+
+
+def format_numeric_citation(nums, style):
+    numbers = sorted(set(nums))
+    if style != "gbt7714" or not numbers:
+        return "[" + ", ".join(map(str, numbers)) + "]"
+    ranges = []
+    first = last = numbers[0]
+    for number in numbers[1:]:
+        if number == last + 1 and number - first <= 60:
+            last = number
+        else:
+            ranges.append(str(first) if last == first else f"{first}-{last}")
+            first = last = number
+    ranges.append(str(first) if last == first else f"{first}-{last}")
+    return "[" + ", ".join(ranges) + "]"
 
 
 def parse_citations(text: str) -> list:
@@ -1483,8 +1506,11 @@ def build_library(materials: list) -> dict:
 
 def library_index(lib: dict) -> dict:
     """Lookup tables for citation resolution."""
-    idx = {"by_key": {}, "by_doi": {}, "by_num": {}, "by_ay": {}, "by_first_ay": {}, "by_any_ay": {}, "by_title": {}, "by_source_num": {}, "ambiguous_by_num": set()}
-    for i, e in enumerate(lib.get("entries") or []):
+    idx = {"by_key": {}, "by_doi": {}, "by_num": {}, "by_ay": {}, "by_first_ay": {}, "by_any_ay": {},
+           "by_title": {}, "by_source_num": {}, "ambiguous_by_num": set(), "ambiguous_source_nums": set()}
+    entries = lib.get("entries") or []
+    has_explicit_nums = any(row.get("index") for row in entries if not row.get("citation_namespace"))
+    for i, e in enumerate(entries):
         k = norm_ws(str(e.get("key") or "")).lower()
         if k:
             idx["by_key"].setdefault(k, e)
@@ -1504,11 +1530,15 @@ def library_index(lib: dict) -> dict:
                 if e not in cands:
                     cands.append(e)
         # positional number, 1-based, for numeric citation styles
-        if e.get("source_file") and e.get("index"):
-            idx["by_source_num"][(os.path.normcase(os.path.abspath(e["source_file"])), int(e["index"]))] = e
+        if e.get("source_file") and str(e.get("index") or "").isdigit():
+            key = (os.path.normcase(os.path.abspath(e["source_file"])), int(e["index"]))
+            previous = idx["by_source_num"].get(key)
+            if previous and previous["ref_id"] != e["ref_id"]:
+                idx["ambiguous_source_nums"].add(key)
+            idx["by_source_num"][key] = e
         if e.get("citation_namespace"):
             continue
-        if not any(row.get("index") for row in lib.get("entries", []) if not row.get("citation_namespace")):
+        if not has_explicit_nums:
             idx["by_num"][i + 1] = e
         if e.get("index"):
             try:
@@ -1538,8 +1568,11 @@ def resolve_citation(c: dict, idx: dict, reflist: list = None) -> dict:
     elif c["kind"] == CITE_KIND_NUMERIC:
         if c.get("source_file"):
             for num in c["nums"]:
-                entry = idx.get("by_source_num", {}).get((os.path.normcase(os.path.abspath(c["source_file"])), num))
-                if entry:
+                key = (os.path.normcase(os.path.abspath(c["source_file"])), num)
+                entry = idx.get("by_source_num", {}).get(key)
+                if key in idx.get("ambiguous_source_nums", set()):
+                    out["ambiguous"].append("[%d] in %s" % (num, c["source_file"]))
+                elif entry:
                     out["ref_ids"].append(entry["ref_id"])
                 else:
                     out["unresolved"].append("[%d] in %s" % (num, c["source_file"]))
@@ -1560,7 +1593,7 @@ def resolve_citation(c: dict, idx: dict, reflist: list = None) -> dict:
             elif reflist and not by_refnum and 1 <= num <= n_ref:
                 e = reflist[num - 1]
                 method = "manuscript_reflist"
-            elif num in idx["by_num"]:
+            elif not by_refnum and num in idx["by_num"]:
                 e = idx["by_num"][num]
                 method = "library_order"
             rid = (e or {}).get("ref_id")
@@ -1842,7 +1875,7 @@ def parse_reflist(lines: list) -> list:
     """
     if not lines:
         return []
-    start_re = re.compile(r"^\s*(?:[\[［]\d{1,3}[\]］][.、)]?|\d{1,3}[.、)])\s+[A-Z\u00c0-\u024f\u4e00-\u9fff\"“]")
+    start_re = re.compile(r"^\s*(?:[\[［]\d{1,3}[\]］][.、)]?|\d{1,3}[.、)])\s+(?:[^\W\d_]|[\"“])")
     apa_start_re = re.compile(
         r"^\s*(?:"
         r"[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+,\s+(?:[A-Z\u00c0-\u024f]\.|et al|&)|"
@@ -1922,6 +1955,8 @@ def link_reflist(manuscript: dict, library: dict) -> dict:
             by_ay.setdefault(ay, []).append(e)
 
     linked = created = 0
+    occupied_ids = {entry["ref_id"] for entry in entries}
+    next_id = 1
     for r in manuscript.get("reflist") or []:
         hit, how = None, ""
         if r.get("doi") and r["doi"].lower() in by_doi:
@@ -1930,7 +1965,9 @@ def link_reflist(manuscript: dict, library: dict) -> dict:
             nr = norm_cmp(r["raw"])
             if nr in by_raw:
                 hit, how = by_raw[nr], "exact_raw"
-        if hit is None and r.get("title"):
+        # A line recovered from PDF carries an original identity. Exact raw
+        # matching or DOI can confirm it. A similar title alone cannot.
+        if hit is None and r.get("title") and not r.get("page"):
             nt = norm_cmp(r["title"])
             if len(nt) >= 8:
                 best, score = None, 0.0
@@ -1949,7 +1986,7 @@ def link_reflist(manuscript: dict, library: dict) -> dict:
                 author_ok = (not r_sur or not e_sur or r_sur == e_sur)
                 if best is not None and (score >= 0.72 or (score >= 0.55 and author_ok)):
                     hit, how = best, "title_overlap(%.2f)" % score
-        if hit is None:
+        if hit is None and not r.get("page"):
             ay = "%s|%s" % (surname_of((r.get("authors") or [""])[0]).lower(), r.get("year"))
             cand = by_ay.get(ay) or []
             nt = norm_cmp(r.get("title"))
@@ -1968,7 +2005,10 @@ def link_reflist(manuscript: dict, library: dict) -> dict:
             linked += 1
         else:
             new = dict(r)
-            new["ref_id"] = "X%04d" % (created + 1)
+            while "X%04d" % next_id in occupied_ids:
+                next_id += 1
+            new["ref_id"] = "X%04d" % next_id
+            occupied_ids.add(new["ref_id"])
             new["merged_from"] = []
             new["source"] = "manuscript_reflist"
             new["unverified_metadata"] = True
@@ -2091,6 +2131,12 @@ PART_ALIASES = {
 }
 SLOT_RE = re.compile(r"<!--\s*part:\s*([a-z_]+)\s*-->", re.I)
 SLOT_END_RE = re.compile(r"<!--\s*/part:\s*([a-z_]+)\s*-->", re.I)
+DRAFT_APPENDIX_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:references|bibliography|参考文献|"
+    r"source map|出处映射|evidence limits|证据限制|(?:citation )?numbering map|"
+    r"original to output citation numbers)(?:\s*[:：]|\s*[（(][^)]*[）)])?(?:\*\*)?\s*$",
+    re.I | re.M,
+)
 
 
 def parse_draft(text: str, lang: str = "auto") -> dict:
@@ -2098,13 +2144,15 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
     text = (text or "").replace("\r\n", "\n")
     text = "\n".join(line for line in text.split("\n")
                      if not re.match(r"^\s*\*(?:Draft|Revision)\b", line, re.I))
+    appendix = DRAFT_APPENDIX_RE.search(text)
+    body_text = text[:appendix.start()].rstrip() if appendix else text
     lang = detect_lang(text) if lang == "auto" else lang
     parts, method = {p: "" for p in PART_ORDER}, "none"
     part_order_seen = []
 
     cur = None
     buf = {p: [] for p in PART_ORDER}
-    for line in text.split("\n"):
+    for line in body_text.split("\n"):
         ms = SLOT_RE.search(line)
         if ms and ms.group(1) in buf:
             cur = ms.group(1)
@@ -2126,7 +2174,7 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
         # heading-based fallback
         blocks = []
         curp = None
-        for line in text.split("\n"):
+        for line in body_text.split("\n"):
             s = line.strip()
             if re.match(r"^#{1,6}\s+(?:References\b|Bibliography\b|Source map\b|Evidence limits\b|参考文献|出处映射|证据限制)", s, re.I):
                 curp = None
@@ -2156,7 +2204,7 @@ def parse_draft(text: str, lang: str = "auto") -> dict:
 
     out = {"lang": lang, "method": method, "part_order_seen": part_order_seen,
            "parts": {}, "paragraphs": [],
-           "sentences": [], "citations": parse_citations(text), "text": text}
+           "sentences": [], "citations": parse_citations(body_text), "text": text, "body_text": body_text}
     all_paras = []
     for p in PART_ORDER:
         body = parts.get(p, "")

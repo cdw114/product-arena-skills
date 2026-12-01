@@ -1,9 +1,11 @@
 """Prepare a clean TeX working copy and rebuild an exported source package."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shutil
+import re
 import subprocess
 import tempfile
 
@@ -59,6 +61,7 @@ def has_pdf(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="destination PDF (default: rebuilt.pdf in the package)")
+    parser.add_argument("--check-report", type=Path, help="write measured rebuild facts as JSON")
     args = parser.parse_args()
     repro = Path(__file__).resolve().parent
     record = json.loads((repro / "versions.txt").read_text(encoding="utf-8"))
@@ -87,8 +90,14 @@ def main():
                 parser.exit(1, f"Rebuild failed at {command!r}: {exc}\n")
         if not log.is_file() or not has_pdf(generated_pdf):
             parser.exit(1, "Rebuild finished without a fresh TeX log and PDF.\n")
+        page_match = re.search(r"Output written on .+? \((\d+) pages?", log.read_text(encoding="utf-8", errors="replace"))
+        facts = {"pages": int(page_match.group(1)) if page_match else None,
+                 "pdf_sha256": hashlib.sha256(generated_pdf.read_bytes()).hexdigest()}
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(generated_pdf, output)
+    if args.check_report:
+        args.check_report.parent.mkdir(parents=True, exist_ok=True)
+        args.check_report.write_text(json.dumps(facts, indent=2) + "\n", encoding="utf-8")
     print(output)
 
 

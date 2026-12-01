@@ -3,7 +3,7 @@
 > 先建四本可核对的账（引用 / 分组 / 空白 / 贡献-证据），再据此成文，最后用 **18 项确定性核对**逐条拦截：
 > 编造引用、无来源论断、逐篇摘要拼接、无出处空白、无证据贡献、为写作补数字。
 
-Playground「写作08｜引言与相关工作写作」Skill（v1.4.0）。对应题面四个问题：
+Playground「写作08｜引言与相关工作写作」Skill（v1.4.1）。对应题面四个问题：
 
 | 题面问题 | 本 Skill 的回答 | 落点 |
 |---|---|---|
@@ -32,7 +32,7 @@ v1.4.0 的重点是把三个「看起来完成了」的漏点堵上：
 ```bash
 python3 --version          # 3.8+
 SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
-python3 "$SKILL_DIR/scripts/run_case.py" --version    # 1.4.0
+python3 "$SKILL_DIR/scripts/run_case.py" --version    # 1.4.1
 ```
 
 ### 三个阶段

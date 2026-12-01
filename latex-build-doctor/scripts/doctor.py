@@ -33,9 +33,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import texlib as T
 import checks as C
 from build_workspace import has_pdf, stage_sources
+import delivery
 
 SKILL_NAME = "latex-build-doctor"
-SKILL_VERSION = "1.1.0"
+SKILL_VERSION = "1.3.1"
 DEFAULT_BUDGET_S = 420.0
 
 
@@ -650,6 +651,19 @@ class Builder:
                 report["stats"] = T.parse_log_stats(transcript)
                 report["packages"] = T.parse_listfiles(transcript)
                 diags = T.annotate(T.parse_log(transcript or console, str(directory)))
+                needs_rerun = bool(re.search(
+                    r"Rerun to get cross-references right|Label\(s\) may have changed|"
+                    r"Table widths have changed|Please rerun LaTeX", transcript, re.IGNORECASE))
+                if needs_rerun:
+                    rerun = T.Diag("warning", "TeX requests another pass to settle references or table widths",
+                                   None, None, [line for line in transcript.splitlines()
+                                                if re.search(r"rerun|changed", line, re.IGNORECASE)][:4])
+                    rerun.rule = "W-RERUN"
+                    diags.append(rerun)
+                if (needs_rerun and tool != "latexmk" and idx == len(plan["steps"])
+                        and res["returncode"] == 0
+                        and sum(s["tool"] not in ("bibtex", "biber") for s in plan["steps"]) < 6):
+                    plan["steps"].append(dict(step))
                 report["checked"] = bool(transcript and
                     (res["returncode"] == 0 or blockers(diags)))
             if res.get("timed_out") or res.get("missing") or res.get("error"):
@@ -683,33 +697,100 @@ def _parse_biber_log(text):
 # preview rendering
 # --------------------------------------------------------------------------------------
 
-PREVIEW_TOOLS = [
-    ("pdftoppm", lambda src, dst: ["pdftoppm", "-png", "-r", "110", "-f", "1", "-l", "3",
-                                   src, dst]),
-    ("mutool", lambda src, dst: ["mutool", "draw", "-o", dst + "-%d.png", "-r", "110", src]),
-    ("magick", lambda src, dst: ["magick", "-density", "110", src + "[0-2]", dst + "-%d.png"]),
-    ("gs", lambda src, dst: ["gs", "-dNOPAUSE", "-dBATCH", "-sDEVICE=png16m", "-r110",
-                             "-sOutputFile=" + dst + "-%d.png", src]),
-]
+PREVIEW_TOOLS = ("pdftoppm", "mutool", "magick", "gs")
 
 
-def render_previews(pdf_path, out_dir):
-    """Render page images so a reviewer can look at the PDF without opening it."""
+def preview_command(tool, pdf, stem, page=None):
+    filename = stem + ("-%d.png" % page if page else "-%d.png")
+    if tool == "pdftoppm":
+        flags = ["-f", str(page), "-l", str(page), "-singlefile"] if page else []
+        return [tool, "-png", "-r", "110", *flags, pdf, stem + ("-%d" % page if page else "")]
+    if tool == "mutool":
+        return [tool, "draw", "-o", filename, "-r", "110", pdf, *([str(page)] if page else [])]
+    if tool == "magick":
+        return [tool, "-density", "110", pdf + ("[%d]" % (page - 1) if page else ""),
+                "-scene", "1", filename]
+    flags = ["-dFirstPage=%d" % page, "-dLastPage=%d" % page] if page else []
+    return [tool, "-dNOPAUSE", "-dBATCH", "-sDEVICE=png16m", "-r110", *flags,
+            "-sOutputFile=" + filename, pdf]
+
+
+def parse_preview_pages(value):
+    if value == "all":
+        return None
+    pages = set()
+    for span in value.split(","):
+        match = re.fullmatch(r"([1-9]\d*)(?:-([1-9]\d*))?", span.strip())
+        if not match:
+            raise argparse.ArgumentTypeError("use all, or positive page numbers such as 2,4-6")
+        first = int(match[1])
+        last = int(match[2] or match[1])
+        if last < first or last > 10000:
+            raise argparse.ArgumentTypeError("page ranges must increase and end at or below 10000")
+        pages.update(range(first, last + 1))
+    return sorted(pages)
+
+
+def render_previews(pdf_path, out_dir, pages=None, page_count=None):
+    """Render every requested page, recording coverage and renderer failures."""
     if not os.path.isfile(pdf_path):
-        return {"rendered": False, "reason": "no PDF produced"}
+        return {"rendered": False, "reason": "no PDF produced", "pages": []}
+    requested = pages if pages is not None else list(range(1, page_count + 1)) if page_count else None
+    if requested and page_count and requested[-1] > page_count:
+        return {"rendered": False, "pages": [], "reason": "requested page exceeds PDF page count"}
     os.makedirs(out_dir, exist_ok=True)
-    stem = os.path.join(out_dir, "page")
-    for tool, make in PREVIEW_TOOLS:
+    failures = []
+    for tool in PREVIEW_TOOLS:
         if not T._which(tool):
             continue
-        res = T.run_command(make(pdf_path, stem), os.path.dirname(pdf_path) or ".", timeout=120)
-        if res.get("returncode") == 0:
-            files = sorted(f for f in os.listdir(out_dir) if f.lower().endswith(".png"))
-            if files:
-                return {"rendered": True, "tool": tool,
-                        "files": [os.path.join(out_dir, f) for f in files]}
-    return {"rendered": False,
-            "reason": "no PDF rasteriser found (pdftoppm/mutool/magick/gs all absent)"}
+        with tempfile.TemporaryDirectory(prefix="preview-", dir=out_dir) as temporary:
+            stem = os.path.join(temporary, "page")
+            for page in pages if pages is not None else [None]:
+                res = T.run_command(preview_command(tool, pdf_path, stem, page),
+                                    os.path.dirname(pdf_path), timeout=120)
+                if res.get("returncode") != 0:
+                    failures.append("%s returned %s" % (tool, res.get("returncode")))
+                    break
+            else:
+                images = {}
+                for path in Path(temporary).glob("page-*.png"):
+                    match = re.fullmatch(r"page-(\d+)\.png", path.name)
+                    if match:
+                        images[int(match[1])] = path
+                if images and (requested is None or set(requested).issubset(images)):
+                    ordered = requested or sorted(images)
+                    exported = []
+                    for page in ordered:
+                        target = Path(out_dir) / ("page-%d.png" % page)
+                        shutil.copyfile(images[page], target)
+                        exported.append(str(target))
+                    return {"rendered": True, "tool": tool, "files": exported,
+                            "pages": ordered, "requested_pages": requested, "total_pages": page_count}
+                failures.append("%s did not render every requested page" % tool)
+    try:
+        import pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf
+        except ImportError:
+            pymupdf = None
+    if pymupdf is not None:
+        try:
+            with pymupdf.open(pdf_path) as document:
+                requested = pages if pages is not None else list(range(1, document.page_count + 1))
+                if any(page > document.page_count for page in requested):
+                    raise ValueError("requested page exceeds PDF page count")
+                exported = []
+                for page in requested:
+                    target = Path(out_dir) / ("page-%d.png" % page)
+                    document[page - 1].get_pixmap(dpi=110).save(target)
+                    exported.append(str(target))
+                return {"rendered": True, "tool": "pymupdf", "files": exported,
+                        "pages": requested, "requested_pages": requested, "total_pages": document.page_count}
+        except Exception as exc:
+            failures.append("pymupdf: %s" % exc)
+    return {"rendered": False, "pages": [], "requested_pages": requested,
+            "reason": "; ".join(failures) or "no supported PDF rasteriser available"}
 
 
 # --------------------------------------------------------------------------------------
@@ -886,7 +967,9 @@ def extract_contract_specs(contract, case=None):
 def _resolve_virtual_target(target, result, spec, report_text, diff_text):
     delivs = result.get("deliverables")
     has_delivs = isinstance(delivs, dict)
-    is_file = str((spec or {}).get("type", "")).lower() in FILE_SPEC_TYPES
+    declared = (spec or {}).get("type", "")
+    types = declared if isinstance(declared, list) else [declared]
+    is_file = any(kind in FILE_SPEC_TYPES for kind in types)
     if target == "__report__":
         if is_file and has_delivs and "report" in delivs:
             return True, delivs["report"]
@@ -937,25 +1020,34 @@ def _apply_output_plan(result, output_plan):
     """Apply explicit field overrides from --output-plan JSON before contract checks."""
     if not isinstance(output_plan, dict):
         return []
-    reserved = {"notes", "uncertainties", "human_review"}
+    reserved = {"notes", "uncertainties", "human_review", "requirements", "page_reviews"}
     fields_map = output_plan.get("fields") if isinstance(output_plan.get("fields"), dict) else output_plan
     applied_keys = []
     for k, v in fields_map.items():
         if fields_map is output_plan and k in reserved:
             continue
         if isinstance(k, str) and k.strip():
+            if k.strip() in {"status", "status_reason", "build", "project", "environment",
+                              "integrity", "diagnostics", "static_checks", "fixes", "sources",
+                              "deliverables", "reproducibility", "contract", "acceptance", "skill"}:
+                raise ValueError("output-plan cannot override measured result field %r" % k)
             result[k.strip()] = v
             applied_keys.append(k.strip())
     return applied_keys
 
 
-def satisfy_contract(result, contract, case=None, report_text=None, diff_text=None):
+def satisfy_contract(result, contract, case=None, report_text=None, diff_text=None, out_dir=None):
     """Make sure every declared output_contract field exists in result.json."""
     fields, specs = extract_contract_specs(contract, case=case)
     if not fields:
         return {"declared": [], "satisfied": {}, "missing": [], "note": "no output_contract declared"}
     satisfied, missing = {}, []
     for key in fields:
+        target = CONTRACT_SYNONYMS.get(key.lower())
+        artifact_type = {"__pdf__": "file", "__main_tex__": "file",
+                         "__fixed_sources__": "directory", "__build_logs__": "directory"}.get(target)
+        if artifact_type and not specs.get(key, {}).get("type"):
+            specs[key] = {**specs.get(key, {}), "type": artifact_type}
         if key in result:
             satisfied[key] = "native"
             continue
@@ -971,7 +1063,6 @@ def satisfy_contract(result, contract, case=None, report_text=None, diff_text=No
             if ok:
                 satisfied[key] = "native_path"
                 continue
-        target = CONTRACT_SYNONYMS.get(key.lower())
         if target and target.startswith("__"):
             ok, val = _resolve_virtual_target(target, result, specs.get(key), report_text, diff_text)
             if ok:
@@ -990,7 +1081,9 @@ def satisfy_contract(result, contract, case=None, report_text=None, diff_text=No
                                 "'diagnostics', 'build' and 'fixes'" % key}
         satisfied[key] = "stub_declared"
         missing.append(key)
-    return {"declared": fields, "satisfied": satisfied, "missing": missing}
+    errors = delivery.contract_errors(result, fields, specs, out_dir)
+    return {"declared": fields, "satisfied": satisfied, "missing": missing,
+            "errors": errors, "specs": specs}
 
 
 def findings_to_diags(findings, structural):
@@ -1096,6 +1189,10 @@ def main(argv=None):
     ap.add_argument("--budget", type=float, default=DEFAULT_BUDGET_S,
                     help="wall-clock budget for all compiler passes, seconds")
     ap.add_argument("--no-build", action="store_true", help="static analysis only")
+    ap.add_argument("--verify-rebuild", action="store_true",
+                    help="verify the exported fixed/ sources using repro/build.py before final delivery")
+    ap.add_argument("--preview-pages", type=parse_preview_pages, default=None,
+                    help="all pages (default), or affected pages such as 2,4-6")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
     if args.max_iter < 0 or not math.isfinite(args.budget):
@@ -1380,7 +1477,7 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
 
     preview_stage = os.path.join(temporary, "preview")
     os.makedirs(preview_stage)
-    previews = render_previews(pdf_path, preview_stage) if pdf_rel else {"rendered": False}
+    previews = render_previews(pdf_path, preview_stage, args.preview_pages, final_stats.get("pages")) if pdf_rel else {"rendered": False, "pages": []}
     preview_dir = os.path.join(args.out, "preview")
     if previews.get("files") or os.path.isdir(preview_dir):
         T.copy_tree(preview_stage, preview_dir)
@@ -1398,24 +1495,26 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
             added.append(rel)
         elif T.sha256_file(a) != T.sha256_file(b):
             modified.append(rel)
-    for rel in sorted(set(proj.files)):
+    for rel in sorted(set(proj_orig.files)):
         if not os.path.isfile(os.path.join(tree, rel.replace("/", os.sep))):
             removed.append(rel)
 
     diff_chunks = []
-    for rel in modified:
-        try:
-            old = T.read_text(os.path.join(snap, rel.replace("/", os.sep)))[0].replace("\r\n", "\n").replace("\r", "\n")
-            new = T.read_text(os.path.join(tree, rel.replace("/", os.sep)))[0].replace("\r\n", "\n").replace("\r", "\n")
-        except OSError:
-            continue
-        d = T.unified_diff(old, new, "a/" + rel, "b/" + rel)
-        if d:
-            diff_chunks.append(d)
-    diff_text = "\n".join(diff_chunks) if diff_chunks else "# no source change was required\n"
+    for rel in sorted(set(added + modified + removed)):
+        before_path = Path(snap) / rel
+        after_path = Path(tree) / rel
+        before = before_path.read_bytes() if before_path.is_file() else b""
+        after = after_path.read_bytes() if after_path.is_file() else b""
+        patch = T.unified_diff_bytes(
+            before, after, "/dev/null" if rel in added else "a/" + rel,
+            "/dev/null" if rel in removed else "b/" + rel)
+        if patch:
+            diff_chunks.append(patch)
+    diff_bytes = b"\n".join(diff_chunks) if diff_chunks else b"# no source change was required\n"
+    diff_text = diff_bytes.decode("utf-8", errors="replace")
     fix_dir = os.path.join(args.out, "fixes")
     os.makedirs(fix_dir, exist_ok=True)
-    T.write_text(os.path.join(fix_dir, "changes.diff"), diff_text)
+    (Path(fix_dir) / "changes.diff").write_bytes(diff_bytes)
     T.write_json(os.path.join(fix_dir, "patches.json"), {
         "applied": applied, "rejected": rejected, "unresolved": unresolved,
         "files_added": added, "files_modified": modified, "files_removed": removed,
@@ -1592,6 +1691,7 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
                                  for k in ("cmd", "returncode", "reason", "skipped")}
                                 if final_report.get("bib") else None,
         },
+        "previews": {key: value for key, value in previews.items() if key != "files"},
         "diagnostics": {
             "summary": T.summarize(final_diags),
             "items": [d.to_dict() for d in final_diags],
@@ -1685,17 +1785,119 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
         {"step": "output", "what": "写出 fixed/、fixes/、build/、repro/、diagnostics.json、"
                                    "static-checks.json、result.json"},
     ]
-    _apply_output_plan(result, output_plan)
-    report_text = format_report(result)
-    result["contract"] = satisfy_contract(
-        result, contract, case=case, report_text=report_text, diff_text=diff_text
-    )
-    T.write_json(os.path.join(args.out, "result.json"), result)
-    T.write_text(os.path.join(args.out, "report.md"), report_text)
+    finish_delivery(result, args.out, contract, case=case, diff_text=diff_text,
+                    output_plan=output_plan, verify_rebuild=args.verify_rebuild)
 
     say("status=%s  pages=%s  applied=%d rejected=%d"
-        % (status, final_stats.get("pages"), len(applied), len(rejected)))
+        % (result["status"], final_stats.get("pages"), len(applied), len(rejected)))
     return 0
+
+
+def finish_delivery(result, out, contract, case=None, diff_text=None, output_plan=None,
+                    verify_rebuild=False):
+    """Recheck a delivery without changing the compiled PDF reviewed by the Agent."""
+    previous = result.get("acceptance", {}).get("execution")
+    if previous:
+        result.update(previous)
+    execution = {key: result[key] for key in ("status", "status_reason", "uncertainties")}
+    execution["uncertainties"] = list(execution["uncertainties"])
+    # Drop generated aliases so every validation uses the current measured facts.
+    for field, mapping in result.get("contract", {}).get("satisfied", {}).items():
+        if mapping.startswith("mapped_to:"):
+            result.pop(field, None)
+    compiled = result["build"]["success"]
+    pdf_hash = result["build"]["pdf_sha256"]
+    fixed_dir = os.path.join(out, "fixed")
+    build_dir = os.path.join(out, "build")
+    source_hashes = result["reproducibility"]["source_hashes"]
+    _apply_output_plan(result, output_plan)
+    report_text = format_report(result)
+    T.write_text(os.path.join(out, "report.md"), report_text)
+    task = delivery.task_checks(output_plan or {}, out, pdf_hash, result["build"]["pages"])
+    manuscript = None
+    if "manuscript" in (output_plan or {}):
+        import manuscript as manuscript_checks
+        manuscript = manuscript_checks.check_plan(out, output_plan["manuscript"])
+        for message in manuscript["errors"] + manuscript["unverified"]:
+            task["errors"].append({"field": "manuscript", "message": message})
+        if not task["items"] or not task["page_reviews"]:
+            task["errors"].append({"field": "manuscript", "message": "manuscript delivery requires task evidence and current PDF page reviews"})
+    runtime_errors = []
+    for diagnostic in result["diagnostics"]["items"]:
+        context = diagnostic.get("context") or {}
+        if (diagnostic.get("rule") in {"W-UNDEF-REF", "W-UNDEF-CITE", "W-MISSING-CHAR", "W-RERUN"}
+                or (diagnostic.get("rule") == "W-OVERFULL" and context.get("type") == "Overfull"
+                    and (context.get("amount_pt") or 0) > 10)):
+            runtime_errors.append({"field": "build." + diagnostic["rule"],
+                                   "message": diagnostic["message"]})
+    rebuild = {"attempted": False, "reason": "use --verify-rebuild for exported source verification"}
+    if verify_rebuild and compiled:
+        check_path = Path(out) / "repro" / "rebuild-check.json"
+        check_path.unlink(missing_ok=True)
+        replay = T.run_command([sys.executable, "-B", os.path.join(out, "repro", "build.py"),
+                                "--check-report", str(check_path)], out, timeout=90)
+        T.write_text(os.path.join(build_dir, "rebuild-check.log"), replay.get("output") or "")
+        rebuild = {"attempted": True, "success": False, "returncode": replay["returncode"],
+                   "timed_out": bool(replay.get("timed_out")), "log": "build/rebuild-check.log"}
+        if replay["returncode"] == 0 and check_path.is_file():
+            check = json.loads(T.read_text(check_path)[0])
+            rebuild.update(check)
+            rebuild["success"] = bool(type(check.get("pages")) is int and check["pages"] > 0
+                                      and check["pages"] == result["build"]["pages"]
+                                      and T.tree_hashes(fixed_dir) == source_hashes)
+            if rebuild["success"]:
+                result["deliverables"]["rebuilt_pdf"] = "rebuilt.pdf"
+        if not rebuild["success"]:
+            task["errors"].append({"field": "rebuild", "message": "exported source rebuild did not verify"})
+    elif verify_rebuild:
+        rebuild["reason"] = "no verified PDF to compare"
+        task["errors"].append({"field": "rebuild", "message": rebuild["reason"]})
+    if manuscript is not None and not rebuild.get("success"):
+        task["errors"].append({"field": "rebuild", "message": "manuscript delivery requires verified exported-source rebuild"})
+    if task["errors"]:
+        task["state"] = "incomplete"
+    result["acceptance"] = {"contract_errors": [], "runtime_errors": runtime_errors,
+                            "task": task, "rebuild": rebuild,
+                            "execution": execution}
+    if manuscript is not None:
+        result["acceptance"]["manuscript"] = manuscript
+    result["deliverables"]["acceptance"] = "acceptance.json"
+    # Resolve aliases after acceptance files exist, then refresh status and report aliases.
+    T.write_json(os.path.join(out, "acceptance.json"), result["acceptance"])
+    result["contract"] = satisfy_contract(result, contract, case=case,
+        report_text=report_text, diff_text=diff_text, out_dir=out)
+    result["acceptance"]["contract_errors"] = result["contract"].get("errors", [])
+    missing = result["contract"]["missing"]
+    errors = result["contract"].get("errors", []) + task["errors"] + runtime_errors
+    if missing or errors:
+        result["status"] = "partial"
+        messages = ["%s — %s" % (e["field"], e["message"]) for e in errors]
+        result["status_reason"] += " 交付验收仍有待完成项。"
+        result["uncertainties"].extend(messages)
+    report_text = format_report(result)
+    for field, mapping in result["contract"]["satisfied"].items():
+        if mapping == "mapped_to:report" and isinstance(result.get(field), str) and result[field] != "report.md":
+            result[field] = report_text
+        if mapping == "mapped_to:main_result":
+            result[field]["status"] = result["status"]
+            result[field]["status_reason"] = result["status_reason"]
+    T.write_json(os.path.join(out, "acceptance.json"), result["acceptance"])
+    result["deliverables"]["brief"] = "brief.json"
+    T.write_json(os.path.join(out, "result.json"), result)
+    T.write_text(os.path.join(out, "report.md"), report_text)
+    T.write_json(os.path.join(out, "brief.json"), {
+        "status": result["status"], "reason": result["status_reason"],
+        "main_tex": result["deliverables"]["main_tex"], "pdf": result["deliverables"]["pdf"],
+        "pages": result["build"]["pages"], "preview_pages": result.get("previews", {}).get("pages", []),
+        "preview_files": result["deliverables"]["preview_png"],
+        "preview_issue": result.get("previews", {}).get("reason"),
+        "errors": [d for d in result["diagnostics"]["items"]
+                   if d["severity"] in BLOCKING_SEVERITIES][:6],
+        "contract_missing": result["contract"]["missing"],
+        "acceptance_errors": errors,
+        "rebuild": rebuild,
+    })
+
 
 
 def format_report(result):
@@ -1723,6 +1925,18 @@ def format_report(result):
     L.append("## 状态说明")
     L.append("")
     L.append(result["status_reason"])
+    acceptance = result.get("acceptance")
+    if acceptance:
+        L.extend(["", "## 任务与交付验收", ""])
+        task = acceptance["task"]
+        L.append("任务证据状态为 %s，已核对 %d 项，记录页面检查 %d 项。" %
+                 (task["state"], sum(bool(item.get("evidence_checked")) for item in task["items"]),
+                  len(task["page_reviews"])))
+        for item in task["items"]:
+            L.append("- %s — %s" % (item.get("id", "待补证据"), item.get("request")))
+        for error in acceptance["contract_errors"] + task["errors"] + acceptance["runtime_errors"]:
+            L.append("- %s — %s" % (error["field"], error["message"]))
+        L.append("交付源码复编核验结果为 %s。" % acceptance["rebuild"].get("success", "未执行"))
     L.append("")
     L.append("## 诊断：修前 vs 修后")
     L.append("")

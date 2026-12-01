@@ -42,7 +42,7 @@ import audit_rules as A       # noqa: E402
 import render as R            # noqa: E402
 import quality as Q           # noqa: E402
 
-SKILL_VERSION = "1.4.0"
+SKILL_VERSION = "1.4.1"
 NOW_YEAR = datetime.date.today().year
 
 LOG = []
@@ -273,7 +273,9 @@ def _load_declared_material(input_dir, item, kind_hint=""):
         return {"path": p, "name": name, "ext": ext, "kind": "binary",
                 "size": os.path.getsize(p), "text": "", "note": note or "empty declared material"}
     kh = kind_hint.lower()
-    if any(x in kh for x in ("manuscript", "draft", "paper", "source", "article")):
+    if kh in ("supplement", "supplementary", "correction", "reference_paper"):
+        kind = kh
+    elif any(x in kh for x in ("manuscript", "draft", "paper", "source", "article")):
         kind = "manuscript"
     elif any(x in kh for x in ("library", "bib", "reference", "refs")):
         kind = "library"
@@ -301,8 +303,9 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
             return
         ap = os.path.abspath(rec["path"])
         if ap in seen_paths:
-            if hint and rec["kind"] in ("manuscript", "library", "notes"):
-                seen_paths[ap]["kind"] = rec["kind"]
+            explicit_role = hint or (isinstance(item, dict) and any(item.get(k) for k in ("kind", "role", "type")))
+            if explicit_role:
+                seen_paths[ap].update(kind=rec["kind"])
         else:
             materials.append(rec)
             seen_paths[ap] = rec
@@ -368,6 +371,8 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
         for material in materials:
             if material["kind"] not in ("notes", "supplement", "correction", "supplementary"):
                 continue
+            if material["kind"] == "notes" and material["ext"] != ".pdf":
+                continue
             document = L.parse_manuscript(material["text"], material["path"])
             if material["ext"] == ".pdf":
                 try:
@@ -375,7 +380,10 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
                     document = index_pdf(material["path"])
                 except (ImportError, OSError, ValueError):
                     pass
-            document["material_role"] = "correction" if re.search(r"更正|correction|amendment", material["name"], re.I) else "supplement"
+            document["material_role"] = (
+                "correction" if material["kind"] == "correction"
+                or re.search(r"更正|correction|amendment", material["name"], re.I) else "supplement"
+            )
             manuscript["other_documents"].append(document)
             manuscript["all_materials"].append(material["path"])
         manuscript["selection_note"] = ("case.json 指定主稿" if primary else
@@ -411,9 +419,12 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
     for document in manuscript.get("other_documents", []):
         if document.get("material_role") != "supplement":
             continue
-        for reference in document.get("reflist", []):
+        ambiguous = set((document.get("extraction") or {}).get("ambiguous_reference_numbers", []))
+        for offset, reference in enumerate(document.get("reflist", []), 1):
             number = reference["reflist_number"]
             key = "D" + L.sha256_text(document["path"])[:8] + "R%d" % number
+            if number in ambiguous:
+                key += "E%d" % offset
             library["entries"].append(dict(reference, ref_id=key, key=key,
                                             index=number, source_file=document["path"],
                                             citation_namespace=document["path"]))
@@ -718,6 +729,9 @@ def _load_draft(ctx):
         text = L.read_text(p)
     else:
         text = ""
+    ctx.pop("render_text", None)
+    ctx.pop("renumbering", None)
+    ctx.pop("output_numbers_by_ref", None)
     ctx["draft"] = L.parse_draft(text, ctx["lang"])
     ctx["draft"]["path"] = p
     return ctx["draft"]
@@ -906,9 +920,14 @@ def _assemble(case, ctx, work, out, audit=None):
     lang = ctx["lang"]
 
     draft_path = os.path.join(work, "draft.md")
-    rendered = ctx.get("render_text") or d["text"]
+    rendered = ctx.get("render_text") or d["body_text"]
     clean, rnotes = R.strip_slots(rendered) if rendered else ("", [])
     rendered_parts = L.parse_draft(rendered, lang)
+    delivered_parts = L.parse_draft(clean, lang)
+    if len(delivered_parts["paragraphs"]) != len(rendered_parts["paragraphs"]):
+        # Custom headings can require the part markers that are removed for delivery.
+        delivered_parts = rendered_parts
+    counts, delivery_length_failures = Q.validate_length(delivered_parts, ctx["requirements"]["length"])
 
     parts = {}
     for p in L.PART_ORDER:
@@ -961,6 +980,7 @@ def _assemble(case, ctx, work, out, audit=None):
         "parts": parts,
         "part_order": L.PART_ORDER,
         "chars": d.get("char_count", 0),
+        "prose_counts": counts,
         "n_citations": sum(1 for _p, _s in A.all_sentences(ctx) if _s.get("ref_ids")),
         "n_distinct_refs": len(cited_ids),
         "n_groups": len(groups),
@@ -1091,6 +1111,14 @@ def _assemble(case, ctx, work, out, audit=None):
         limits.append("one or more ledgers missing or malformed")
     st["limits"] = limits
     st["gate"] = gate
+    if delivery_length_failures:
+        limits.extend("交付正文 %s 为 %d，超出题面范围。" % (limit["unit"], counts[limit["unit"]])
+                      for limit in delivery_length_failures)
+    if st["state"] == "success" and (delivery_length_failures or any(
+            finding["code"] in evidence_reviews for check in (audit or {}).get("checks", [])
+            for finding in check["findings"])):
+        st["state"] = "partial"
+        st["reason"] = "已生成可编辑稿件，仍有证据定位或交付篇幅待处理。"
 
     res["sources"] = []
     for m in (ctx["manuscript"].get("all_materials") or [ctx["manuscript"].get("path")]) + \
@@ -1133,6 +1161,7 @@ def stage_audit(case, ctx, work, out):
     report = A.run_audit(ctx)
     report["semantic_review"] = Q.semantic_review(ctx)
     report["gap_assessments"] = Q.gap_assessments(ctx)
+    report["prose_counts"], _ = Q.validate_length(d, [])
     write_json(os.path.join(work, "review.template.json"), Q.review_template(ctx))
     report["draft_chars"] = len(d["text"])
     report["draft_sha256"] = L.sha256_text(d["text"])
@@ -1151,7 +1180,7 @@ def stage_audit(case, ctx, work, out):
     return report
 
 
-PROSE_MIN_CHARS = 200
+PROSE_STUB = re.compile(r"(?:only a stub|(?:draft |text )?placeholder|lorem ipsum.*|TBD|TODO\b.*|待补充|待撰写|占位)[.!。…\s]*", re.I)
 
 
 def _prose_gaps(ctx, res):
@@ -1169,8 +1198,13 @@ def _prose_gaps(ctx, res):
         text = (info.get("text") or "").strip()
         if not info.get("present") or not text:
             gaps.append("缺少 %s 部分（%s）。" % (name, L.PART_LABEL.get(ctx["lang"], {}).get(name, name)))
-        elif len(text) < PROSE_MIN_CHARS:
-            gaps.append("%s 部分只有 %d 字符，不足一段成文文字。" % (name, len(text)))
+        else:
+            paragraphs = L.split_paragraphs(text)
+            if not any(paragraph.strip() and not L.is_heading_line(paragraph) and
+                       not paragraph.lstrip().startswith("|") and
+                       not PROSE_STUB.fullmatch(L.strip_md(paragraph).strip())
+                       for paragraph in paragraphs):
+                gaps.append("%s 部分不足一段成文文字。" % name)
     clean = (res.get("introduction_related_work") or "").strip()
     if not clean:
         gaps.append("introduction_related_work.md 没有正文。")
@@ -1181,12 +1215,20 @@ def stage_finalize(case, ctx, work, out, audit):
     _load_draft(ctx)
     if audit.get("draft_sha256") != L.sha256_text(ctx["draft"]["text"]):
         audit = stage_audit(case, ctx, work, out)
+    else:
+        # Resolved IDs belong to the freshly parsed sentences. A cached audit
+        # can attest to this draft's hash without hydrating its in-memory citations.
+        A.resolve_draft(ctx)
     # Check the draft that is actually being delivered, even for direct callers.
     audit["semantic_review"] = Q.semantic_review(ctx)
+    audit["gap_assessments"] = Q.gap_assessments(ctx)
     Q.renumber(ctx)
     res, clean, cited_ids, entries = _assemble(case, ctx, work, out, audit)
     _fill_contract(case, res, work=work)
     pending = list((audit.get("semantic_review") or {}).get("issues") or [])
+    unresolved = res["uncertainty"]
+    if unresolved["unresolved_citations"] or unresolved["ambiguous_citations"]:
+        pending.append("部分引用仍未唯一定位到文献身份。")
     pending.extend("必填结果尚未完成：%s" % field for field in res.get("inputs", {}).get("contract_filling", {}).get("unfilled", []))
     pending.extend("空白 %s 的证据覆盖复核尚未完成。" % row["gap_id"]
                    for row in audit.get("gap_assessments", []) if not row["valid"])
@@ -1247,18 +1289,25 @@ def stage_finalize(case, ctx, work, out, audit):
         combined = clean.rstrip() + "\n\n## References\n\n" + reference_text + "\n"
         write_text(os.path.join(out, "introduction_with_references.md"), combined)
         res["artifacts"]["manuscript_with_references"] = "introduction_with_references.md"
-        if ctx.get("renumbering"):
+        if ctx.get("output_numbers_by_ref"):
             # A new numbering namespace is usable with its bibliography attached.
             res["artifacts"]["primary_delivery"] = "introduction_with_references.md"
             res["result"]["citation_delivery"] = {
                 "body": "introduction_related_work.md", "references": "refs_cited.txt",
                 "combined": "introduction_with_references.md",
-                "original_to_output_numbers": ctx["renumbering"],
+                "original_to_output_numbers": ctx.get("renumbering", {}),
             }
+        markers = L.parse_citations(clean)
+        if ctx["target_citation_style"] == "numeric" and all(m["kind"] == L.CITE_KIND_NUMERIC for m in markers):
             rendered_numbers = {int(number) for number in re.findall(r"(?m)^\[(\d+)\]", reference_text)}
-            if rendered_numbers != set(numbered.values()):
+            body_numbers = {num for marker in markers for num in marker["nums"]}
+            if rendered_numbers != body_numbers or rendered_numbers != set(numbered.values()):
                 res["status"]["state"] = "partial"
-                res["status"]["limits"].append("重排后的正文与文献表编号尚未完全对应。")
+                res["status"]["limits"].append("交付正文与文献表编号尚未完全对应。")
+    else:
+        previous = os.path.join(out, "introduction_with_references.md")
+        if os.path.isfile(previous):
+            os.unlink(previous)
     for kind, spec in L.LEDGER_SPEC.items():
         p = os.path.join(work, "ledgers", spec["file"])
         if os.path.isfile(p):

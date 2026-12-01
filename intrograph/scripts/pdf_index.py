@@ -1,82 +1,297 @@
 """Page-addressable PDF ingestion and numbered bibliography recovery."""
 import hashlib
 import re
+from collections import defaultdict
+from contextlib import nullcontext
 
 import introlib as L
 
 
+# Match names with lowercase particles and Unicode letters, and corporate authors.
+REF_ROW = re.compile(r"(?m)^[ \t]*(\d{1,3})\.[ \t]+(?=[^\W\d_])")
+INITIAL = r"[A-Z]\s*\.\s*(?:[-–]\s*[A-Z]\s*\.\s*)?"
+NAME_WORD = r"[^\W\d_][\w’'ʼ-]*"
+SURNAME = rf"{NAME_WORD}(?:[ \t]+{NAME_WORD})*?"
+PERSON = rf"{SURNAME},[ \t]*(?:{INITIAL})+"
+UNPUNCTUATED_PERSON = rf"({SURNAME})[ \t]+((?:{INITIAL})+)"
+YEAR_END = re.compile(r"(?:\(|,\s*)((?:19|20)\d{2})[a-z]?\)\.?")
+DATED_CONFERENCE = re.compile(
+    r"\b(?:\d{1,2} to )?\d{1,2}\s+(?:January|February|March|April|May|June|July|August|"
+    r"September|October|November|December)\s+((?:19|20)\d{2})\."
+)
+CAPTION = re.compile(
+    r"(?im)^[ \t]*((?:(?:Extended Data|Supplementary)\s+)?(?:Fig(?:ure)?\.?|Table)\s+"
+    r"[A-Z]?\d+[a-z]?)\s*([|:：]|\.(?=\s))"
+)
+REF_HEADING = re.compile(r"(?im)^[ \t]*(References(?: and Notes)?|Bibliography|参考文献)[ \t]*[:：]?[ \t]*$")
+END_REFS = re.compile(
+    r"(?im)^[ \t]*(?:Acknowledg(?:e)?ments|Additional information|Author contributions|"
+    r"Competing interests|Supplementary materials|Open Access)(?:[ \t]*[:：]|[ \t]*$)"
+)
+PRINTED_REF_ROW = re.compile(r"(?m)^[ \t]*(\d{1,3})(?:[ \t]*\.[ \t]*|[ \t]+)(?:\n[ \t]*)?(?=[^\W\d_])|"
+                             r"^[ \t]*(\d{1,3})[ \t]*\n[ \t]*(?=[^\W\d_])")
+INITIALS_FIRST = (
+    rf"(?:{INITIAL})+{SURNAME}"
+    r"(?=\s*(?:,|&|and\b|et\s+al\b))"
+)
+ABBREVIATED_AUTHORS = re.compile(r"\s*et\s+al\s*\.", re.I)
+JOURNAL_SUFFIX = re.compile(
+    r"^(?P<lead>.+?)\s*(?<!\d)(?P<volume>\d{1,4})\s*,\s*"
+    r"(?P<pages>[a-z]*\d[\w.\s–—-]*)\s*\(\s*(?:19|20)\d{2}[a-z]?\s*\)\.?$",
+    re.I,
+)
+PUBLISHER_AND_YEAR = re.compile(r"\s*\(([^()]+?),\s*(?:19|20)\d{2}[a-z]?\)\.?$")
+ARXIV_ENTRY = re.compile(r"\barxiv\s*:\s*(\d{4}\.\d{4,5}(?:v\d+)?)", re.I)
+ARXIV_ID = re.compile(r"\barxiv(?:\s*:\s*|\.org/abs/|\.)(\d{4}\.\d{4,5}(?:v\d+)?)", re.I)
+LINKED_CONTAINER = re.compile(r"^(.+?)\.\s+(.+?)\s+https?://\S+$")
+WRAPPED_WORD = re.compile(r"([A-Za-z]{2,})-[ \t]*\n[ \t]*([a-z][A-Za-z-]*)")
+COMPOUND_PREFIX = {"low", "high", "self", "multi", "non", "cationic"}
+COMPOUND_SUFFIX = re.compile(r"^(?:modified|functionalized|incorporated)\b")
+LIGATURES = str.maketrans({"ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", "ﬄ": "ffl"})
+
+
+def _printed_authors(text):
+    """Read either surname-first or initials-first names and their elision marker."""
+    pattern = next((p for p in (PERSON, INITIALS_FIRST) if re.match(p, text)), None)
+    if pattern is None:
+        collective = re.match(r"([A-Z][\w &-]*(?:AI|Collaboration|Consortium|Team|Institute|Agency))\.\s+", text)
+        return ([collective[1]], collective.end(), False, False) if collective else ([], 0, False, False)
+    authors, offset = [], 0
+    author = re.match(pattern, text)
+    while author:
+        name = f"{author[1]}, {author[2]}" if author.re.pattern == UNPUNCTUATED_PERSON else author[0]
+        authors.append(re.sub(r"\s+\.", ".", name.strip()))
+        offset += author.end()
+        suffix = ABBREVIATED_AUTHORS.match(text, offset)
+        if suffix:
+            return authors, suffix.end(), True, pattern == INITIALS_FIRST
+        separator = re.match(r"\s*(?:,\s*(?:&|and\b)?|&|and\b)\s*", text[offset:])
+        if not separator:
+            break
+        remaining = text[offset + separator.end():]
+        author = re.match(pattern, remaining)
+        if not author and pattern == PERSON:
+            author = re.match(UNPUNCTUATED_PERSON, remaining)
+        if not author:
+            break
+        offset += separator.end()
+    return authors, offset, False, pattern == INITIALS_FIRST
+
+
+def _printed_reference(number, raw, location):
+    authors, offset, truncated, initials_first = _printed_authors(raw)
+    year = YEAR_END.search(raw) or DATED_CONFERENCE.search(raw)
+    if not authors or not year:
+        return None
+    tail = raw[offset:year.end()].lstrip(" ,&")
+    record = L.parse_ref_string(raw)
+    record.update(location, index=number, reflist_number=number, raw=raw, authors=authors,
+                  authors_truncated=truncated, unverified_metadata=True, year=int(year[1]),
+                  corporate_author=bool(not re.match(PERSON, raw) and not initials_first))
+    record.update(title="", venue="", volume="", pages="")
+    quoted = re.match(r'[“"]([^”"]+)[”"]\s*,?\s*', tail)
+    if quoted:
+        record["title"] = quoted[1].rstrip(",.")
+        tail = tail[quoted.end():]
+    journal = JOURNAL_SUFFIX.fullmatch(tail)
+    if journal:
+        venue = journal["lead"].strip()
+        if not initials_first and not quoted:
+            title, separator, publication = venue.partition(". ")
+            if separator and publication:
+                record["title"], venue = title, publication
+        record.update(type="journal", venue=venue, volume=journal["volume"],
+                      pages=re.sub(r"\s+", "", journal["pages"]))
+    elif preprint := re.search(r"\bPreprint\s+at\s+https?://", tail, re.I):
+        record.update(type="preprint", venue="arXiv" if ARXIV_ID.search(tail) else "",
+                      title=tail[:preprint.start()].rstrip(" .,"))
+    elif arxiv := ARXIV_ENTRY.search(tail):
+        record.update(type="preprint", venue="arXiv", title=tail[:arxiv.start()].rstrip(" .,"))
+    else:
+        publisher = PUBLISHER_AND_YEAR.search(tail)
+        details = tail[:publisher.start()] if publisher else tail[:-len(year[0])]
+        details = details.strip(" ,;")
+        if details.startswith("in "):
+            venue = details[3:].strip()
+            pages = re.search(r"\s+(\d+[–—-]\d+)\s*$", venue)
+            if pages:
+                record["pages"] = pages[1]
+                venue = venue[:pages.start()]
+            record.update(type="conference" if re.match(r"(?:Proc\.|Papers presented)", venue) else "chapter",
+                          venue=venue, publisher=publisher[1] if publisher else "")
+        elif quoted:
+            record.update(venue=details, publisher=publisher[1] if publisher else "")
+        elif linked := LINKED_CONTAINER.fullmatch(details):
+            record.update(title=linked[1], venue=linked[2])
+        else:
+            record["title"] = details.rstrip(".")
+    if arxiv_id := ARXIV_ID.search(raw):
+        record["arxiv"] = arxiv_id[1]
+    if not record["title"]:
+        record["metadata_absent_in_source"] = ["title"]
+    return record
+
+
+def _reference_text(segment):
+    # Join words split only by print lines. Keep recognisable compound hyphens.
+    def join_wrap(match):
+        left, right = match.groups()
+        if left.isupper() or left.lower() in COMPOUND_PREFIX or COMPOUND_SUFFIX.match(right):
+            return f"{left}-{right}"
+        joined = L.dehyphenate_pdf_text(f"{left.lower()}-\n{right}")
+        return left[0] + joined[1:]
+
+    segment = re.sub(r"(https?://\S*/)\s*\n[ \t]*(?=\S)", r"\1", segment)
+    segment = WRAPPED_WORD.sub(join_wrap, segment.translate(LIGATURES))
+    return L.norm_ws(segment)
+
+
+def _headed_bibliography(text, location):
+    """Recover a headed list from reading-order text, keeping printed numbering."""
+    heading = REF_HEADING.search(text)
+    if not heading:
+        return [], []
+    bibliography = END_REFS.split(text[heading.end():], maxsplit=1)[0]
+    starts = list(PRINTED_REF_ROW.finditer(bibliography))
+    entries, notes = [], []
+    for index, start in enumerate(starts):
+        stop = starts[index + 1].start() if index + 1 < len(starts) else len(bibliography)
+        number = int(start[1] or start[2])
+        raw = _reference_text(bibliography[start.end():stop])
+        year = YEAR_END.search(raw) or DATED_CONFERENCE.search(raw)
+        if year:
+            # Footers can follow the last entry. Keep the year and immediately following DOI or URL.
+            url = re.match(r"\s*;?\s*(https?://\S+)", raw[year.end():])
+            raw = raw[:year.end()] + ("; " + url[1] if url else "")
+        if entry := _printed_reference(number, raw, location):
+            entries.append(entry)
+        elif heading[1].lower().endswith(" and notes") and re.match(r"(?:Because|See|For|We|The)\b", raw):
+            notes.append(number)
+    return entries, notes
+
+
+def _reading_order_document(path):
+    try:
+        import pymupdf
+        return pymupdf.open(path)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return nullcontext(None)
+
+
+def _reference_rows(column, location):
+    mask = []
+    refs = []
+    starts = list(REF_ROW.finditer(column))
+    for index, start in enumerate(starts):
+        stop = starts[index + 1].start() if index + 1 < len(starts) else len(column)
+        segment = column[start.end():stop]
+        prefix = L.norm_ws(segment[:250])
+        named = re.match(PERSON, prefix)
+        collective = re.match(r"([A-Z][\w &-]*(?:AI|Collaboration|Consortium|Team|Institute|Agency))\.\s+", prefix)
+        if not named and not collective:
+            continue
+        year = YEAR_END.search(segment, 0, min(len(segment), 2200))
+        if not year:
+            continue
+        raw = _reference_text(segment[:year.end()])
+        if entry := _printed_reference(int(start[1]), raw, location):
+            refs.append(entry)
+        mask.append((start.start(), start.end() + year.end()))
+    for start, stop in reversed(mask):
+        column = column[:start] + "\n\n" + column[stop:]
+    return refs, column
+
+
+def _blocks(text):
+    """Join print lines, keeping caption labels as separate evidence anchors."""
+    starts = [m for m in CAPTION.finditer(text) if m[2] != "." or m[1][-1].isdigit()]
+    ends = [m.start() for m in starts] + [len(text)]
+    for block in re.split(r"\n\s*\n", text[:ends[0]]):
+        if block.strip():
+            yield None, block.strip()
+    for index, caption in enumerate(starts):
+        span = text[caption.start():ends[index + 1]]
+        blocks = re.split(r"\n\s*\n", span.strip())
+        label = L.norm_ws(caption[1])
+        yield label, blocks[0]
+        for block in blocks[1:]:
+            if block.strip():
+                yield None, block.strip()
+
+
 def index_pdf(path):
     from pypdf import PdfReader
-    pages = []
-    sections = []
-    for page_number, page in enumerate(PdfReader(path).pages, 1):
-        columns = [[], []]
-        midpoint = float(page.mediabox.width) / 2
+    reader = PdfReader(path)
+    pages, sections = [], []
+    refs_by_number = defaultdict(list)
+    numbered_notes = set()
+    with _reading_order_document(path) as reading_order:
+        for page_number, page in enumerate(reader.pages, 1):
+            columns = [[], []]
+            midpoint = float(page.mediabox.width) / 2
 
-        def collect(text, cm, tm, font, size):
-            if text.strip():
-                columns[int(float(tm[4]) >= midpoint)].append(text)
+            def collect(text, cm, tm, font, size):
+                if text.strip():
+                    columns[int(float(tm[4]) >= midpoint)].append(text.rstrip("\r\n"))
 
-        page.extract_text(visitor_text=collect)
-        for column, fragments in enumerate(columns, 1):
-            text = "\n".join(fragments).strip()
-            if not text:
-                continue
-            pages.append(text)
-            for index, block in enumerate(re.split(r"\n\s*\n", text), 1):
-                locator = f"pdf-p{page_number:03d}-c{column}-b{index:03d}"
-                sections.append({"level": 3, "number": locator, "title": locator,
-                                 "text": block, "page": page_number, "column": column,
-                                 "source_file": path})
+            plain = page.extract_text(visitor_text=collect)
+            found_on_page = []
+            location = {"page": page_number, "source_file": path}
+            for column, fragments in enumerate(columns, 1):
+                column_location = dict(location, column=column)
+                found, text = _reference_rows("\n".join(fragments).strip(), column_location)
+                found_on_page.extend(found)
+                text = text.strip()
+                if not text:
+                    continue
+                pages.append(text)
+                prefix = f"pdf-p{page_number:03d}-c{column}"
+                sections.append(dict(column_location, level=3, number=f"{prefix}-col", title=f"{prefix}-col", text=text))
+                for index, (caption, block) in enumerate(_blocks(text), 1):
+                    locator = f"{prefix}-b{index:03d}"
+                    sections.append(dict(column_location, level=3, number=locator, title=locator, text=block, caption=caption))
+
+            # Evidence blocks keep their column layout, while a reference list may
+            # extend across the midpoint or print numbers apart from their entries.
+            if REF_HEADING.search(plain):
+                whole_page = reading_order[page_number - 1].get_text() if reading_order else plain
+                restored, notes = _headed_bibliography(whole_page, location)
+                if not restored and reading_order:
+                    restored, notes = _headed_bibliography(plain, location)
+                restored_numbers = {ref["reflist_number"] for ref in restored}
+                found_on_page = [ref for ref in found_on_page if ref["reflist_number"] not in restored_numbers]
+                found_on_page.extend(restored)
+                numbered_notes.update(notes)
+            for ref in found_on_page:
+                refs_by_number[ref["reflist_number"]].append(ref)
+
     text = "\n\n".join(pages)
     doc = L.parse_manuscript(text, path)
-    # Always retain addressable blocks independently of inferred headings.
+    if not text.strip():
+        raise ValueError("PDF has no readable text layer")
     doc["sections"].extend(sections)
-    start = re.compile(r"(?m)^\s*(\d{1,3})\.\s+([A-ZÀ-ÿ][^\n]+)")
-    hits = list(start.finditer(text))
-    recovered = {}
-    for i, hit in enumerate(hits):
-        body = text[hit.start():hits[i + 1].start() if i + 1 < len(hits) else len(text)]
-        # The reference ends at its publication year or a following DOI/URL.
-        end = re.search(r"(?:19|20)\d{2}[a-z]?\)\.?", body)
-        if not end or end.end() > 2500:
-            continue
-        body = body[:end.end()]
-        entries = L.parse_reflist(body.splitlines())
-        if entries:
-            entry = entries[0]
-            content = L.norm_ws(re.sub(r"^\s*\d+\.\s*", "", body))
-            authors = list(re.finditer(r"[A-ZÀ-ÿ][A-Za-zÀ-ÿ’'\-]+,\s*(?:[A-Z]\.\s*)+", content))
-            etal = re.search(r"et\s*al\.\s*", content)
-            if etal:
-                tail = content[etal.end():]
-            elif authors:
-                tail = content[authors[-1].end():].lstrip(" ,&")
-            else:
-                tail = ""
-            if authors:
-                entry["authors"] = [a.group(0).strip().rstrip(",") for a in authors]
-            if tail:
-                title, _, publication = tail.partition(". ")
-                entry["title"] = title
-                entry["note"] = publication
-                journal = re.match(r"(.+?)\s+(\d+),\s*(.+?)\s*\((?:19|20)\d{2}\)", publication)
-                if journal:
-                    entry.update(venue=journal[1], volume=journal[2], pages=journal[3])
-            entry["raw"] = content
-            entry["authors_truncated"] = bool(etal)
-            entry["unverified_metadata"] = True
-            entry["index"] = int(hit[1])
-            entry["source_file"] = path
-            recovered[int(hit[1])] = entry
-    if len(recovered) > len(doc["reflist"]):
-        doc["reflist"] = [recovered[n] for n in sorted(recovered)]
-        doc["reflist_n"] = len(recovered)
+    duplicates = []
+    recovered = []
+    for number, entries in sorted(refs_by_number.items()):
+        identities = {L.norm_cmp(entry["raw"]): entry for entry in entries}
+        if len(identities) > 1:
+            duplicates.append(number)
+        recovered.extend(identities.values())
+    if recovered:
+        doc["reflist"] = recovered
+        doc["reflist_n"] = len(refs_by_number)
+    missing = sorted(set(range(1, max(refs_by_number, default=0) + 1)) - refs_by_number.keys() - numbered_notes)
+    warnings = []
+    if not doc["reflist_n"]:
+        warnings.append("No bibliography recovered; verify PDF references")
+    if missing:
+        warnings.append("Reference numbering has gaps; verify missing entries")
+    if duplicates:
+        warnings.append("Reference numbers with conflicting entries cannot resolve until reviewed")
     doc["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    missing = sorted(set(range(1, max(recovered, default=0) + 1)) - set(recovered))
-    doc["extraction"] = {"engine": "pypdf column visitor", "page_count": len(PdfReader(path).pages),
+    doc["extraction"] = {"engine": "pypdf column visitor", "page_count": len(reader.pages),
                          "blocks": len(sections), "references": doc["reflist_n"],
-                         "missing_reference_numbers": missing,
-                         "warnings": (["No numbered bibliography recovered; verify PDF references"] if not doc["reflist_n"]
-                                      else ["Reference numbering has gaps; verify missing entries"] if missing else [])}
+                         "numbered_notes": sorted(numbered_notes),
+                         "missing_reference_numbers": missing, "ambiguous_reference_numbers": duplicates,
+                         "warnings": warnings}
     return doc

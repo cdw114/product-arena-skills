@@ -85,12 +85,13 @@ def _split_etal(authors: list) -> tuple:
     return clean, has_etal
 
 
-def _clean_venue(ven: str) -> str:
-    v = re.sub(r",\s*(?:19|20)\d{2}[a-z]?\.?$", "", L.norm_ws(ven or "")).strip(" ,.")
+def _clean_venue(ven: str, preserve_period=False) -> str:
+    v = re.sub(r",\s*(?:19|20)\d{2}[a-z]?\.?$", "", L.norm_ws(ven or ""))
+    v = v.strip(" ," if preserve_period else " ,.")
     return v
 
 
-def _authors_gbt(authors: list) -> str:
+def _authors_gbt(authors: list, truncated=False) -> str:
     clean, has_etal = _split_etal(authors)
     if not clean:
         return "佚名"
@@ -108,7 +109,7 @@ def _authors_gbt(authors: list) -> str:
             initials = "".join(x[0] for x in re.findall(r"[A-Za-z]+", given.upper()))
             out.append("%s %s" % (sur.upper().strip(), initials))
     s = ", ".join(x.strip() for x in out)
-    if len(clean) > 3 or has_etal:
+    if len(clean) > 3 or has_etal or truncated:
         s += ", 等" if L.CJK_RE.search(" ".join(clean[:1])) else ", et al"
     return s
 
@@ -144,11 +145,11 @@ TYPE_TAG = {"journal": "J", "conference": "C", "book": "M", "thesis": "D",
 def render_gbt7714(e: dict, number: int = None) -> str:
     tag = TYPE_TAG.get((e.get("type") or "").lower(), "Z")
     parts = []
-    au = _authors_gbt(e.get("authors") or [])
+    au = _authors_gbt(e.get("authors") or [], e.get("authors_truncated", False))
     parts.append(au + ".")
     if e.get("title"):
         parts.append("%s[%s]." % (e["title"], tag))
-    ven = _clean_venue(e.get("venue") or "")
+    ven = _clean_venue(e.get("venue") or "", preserve_period=True)
     if ven:
         parts.append("%s," % ven)
     ym = str(e.get("year") or "n.d.")
@@ -202,7 +203,12 @@ def render_bibtex(e: dict) -> str:
             "preprint": "misc", "web": "misc"}.get(t, "misc")
     key = e.get("key") or (L.surname_of((e.get("authors") or ["anon"])[0]).lower().replace(" ", "")
                            + str(e.get("year") or ""))
-    fields = [("title", e.get("title")), ("author", " and ".join(e.get("authors") or [])),
+    authors = e.get("authors") or []
+    if e.get("corporate_author"):
+        authors = ["{" + author + "}" for author in authors]
+    if e.get("authors_truncated") and not _split_etal(authors)[1]:
+        authors = [*authors, "others"]
+    fields = [("title", e.get("title")), ("author", " and ".join(authors)),
               ("year", e.get("year")),
               ("journal" if kind == "article" else "booktitle", e.get("venue")),
               ("volume", e.get("volume")), ("number", e.get("issue")),
@@ -227,8 +233,8 @@ def render_ieee(e: dict, number: int = None) -> str:
         return ("%s %s" % (ini, sur)).strip() if ini else sur.strip()
 
     clean_authors, has_etal = _split_etal(e.get("authors") or [])
-    names = [au(a) for a in clean_authors]
-    if len(names) > 3 or (names and has_etal):
+    names = clean_authors if e.get("corporate_author") else [au(a) for a in clean_authors]
+    if len(names) > 3 or (names and (has_etal or e.get("authors_truncated"))):
         who = ", ".join(names[:3]) + ", et al."
     elif len(names) == 3:
         who = "%s, %s, and %s" % tuple(names)
@@ -389,6 +395,18 @@ def render_audit_md(report: dict, lang: str = "zh") -> str:
     out.append("# %s\n" % ("引言与相关工作 核对报告" if zh else "Introduction & Related Work audit report"))
     out.append("**case_id**: `%s`  |  **gate**: **%s**  |  **errors**: %d  |  **warnings**: %d\n"
                % (report.get("case_id"), report.get("gate"), s.get("errors", 0), s.get("warnings", 0)))
+    if "prose_counts" in report:
+        count = report["prose_counts"]
+        template = "正文（剔除标题、引文和参考文献）共 %d 词、%d 字符。" if zh else "Prose excluding headings, citations, and references: %d words, %d characters."
+        out.append(template % (count["words"], count["characters"]))
+    if "semantic_review" in report:
+        semantic = report["semantic_review"]
+        out.append("\n## %s\n" % ("语义复核" if zh else "Source review"))
+        if semantic.get("complete"):
+            out.append("已完成。" if zh else "Complete.")
+        else:
+            for issue in semantic.get("issues", []):
+                out.append("- %s" % issue)
     if report.get("must_fix"):
         out.append("\n## %s\n" % ("必须先修的问题" if zh else "Must fix"))
         for m in report["must_fix"]:
@@ -406,12 +424,13 @@ def render_audit_md(report: dict, lang: str = "zh") -> str:
                    % (c["id"], c["title"], c["status"], c["checked"], c["n_error"], c["n_warn"]))
     out.append("")
     for c in report.get("checks") or []:
-        fs = [f for f in c.get("findings") or [] if f["severity"] in ("error", "warn")]
+        fs = [f for f in c.get("findings") or [] if f["severity"] in ("error", "warn")
+              or f["code"] == "metadata_absent_in_source"]
         if not fs:
             continue
         out.append("### %s %s (%s)" % (c["id"], c["title"], c["question"]))
         for f in fs[:12]:
-            mark = "ERROR" if f["severity"] == "error" else "warn"
+            mark = "ERROR" if f["severity"] == "error" else f["severity"]
             out.append("- `%s` **%s** — %s" % (mark, f["code"], f["message"]))
         if len(fs) > 12:
             out.append("- … %d more" % (len(fs) - 12))

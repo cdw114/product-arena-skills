@@ -22,9 +22,7 @@
 | 字段名在别名表里，且对应内部键或交付物存在 | `mapped_to:<键>` | 例如 `errors` → `diagnostics`、`report`/`summary` → `report.md`、`pdf_path` → `deliverables.pdf`、`fixed_tex` → `deliverables.main_tex`、`diff` → `changes.diff` |
 | 两者都不成立 | `stub_declared` | 写入 `{"_contract_field","_status":"not_produced_by_this_skill","_note"}`，并进 `contract.missing` |
 
-**为什么用 stub 而不是硬编内容**：题目明确要求 `result.json` 含 `output_contract` 全部字段。
-硬编一段看起来像答案的内容会让字段「有值」，但那个值不是这次运行产生的——那比缺字段更坏。
-stub 让字段存在、让缺口可见、让 `contract.missing` 可被自动检查。当任务要求额外叙事字段或特定交付路径时，可通过 `--output-plan /app/work/output_plan.json` 注入已核验字段；手工编辑副本时通过 `--baseline <原工程目录>` 让 `changes.diff` 与 `integrity` 反映相对原稿的全部修改。
+必需字段仍为占位时，`contract.missing` 和 `contract.errors` 会记录缺口，交付状态降为 `partial`。Agent 应按本次实际修改补写内容或生成所需文件，再验收。当任务要求额外叙事字段或特定交付路径时，可通过 `--output-plan /app/work/output_plan.json` 注入已核验字段；手工编辑副本时通过 `--baseline <原工程目录>` 让 `changes.diff` 与 `integrity` 反映相对原稿的全部修改。
 
 别名表（`doctor.CONTRACT_SYNONYMS`）当前覆盖：`case_id`/`status`/`status_reason`/`diagnostics`/
 `errors`/`root_causes`/`issues`/`warnings`/`compile`/`build`/`compilation`/`project`/`sources`/
@@ -116,7 +114,7 @@ stub 让字段存在、让缺口可见、让 `contract.missing` 可被自动检�
 
 | status | 触发条件 |
 |---|---|
-| `success` | 编译通过（`pages > 0`）**且** 静态检查无 error **且** 完整性干净 |
+| `success` | 本轮生成有效 PDF，静态检查和完整性检查通过，声明的契约与提供的任务证据通过 |
 | `partial` | 有引擎但未收敛到 PDF；或仍有 error 级诊断；或完整性有阻断；或静检仍有 error；或**无引擎** |
 | `failed` | 输入不可恢复：找不到 `.tex`、找不到主文件、`case.json`/`task.md` 都不可读且无法推断 |
 
@@ -154,3 +152,18 @@ stub 让字段存在、让缺口可见、让 `contract.missing` 可被自动检�
 `examples/output/` 是**示例输出**（`examples/README.md` 已声明），用来说明接口形状。
 它的 `case_id` 是 `example-01`，**不是**平台固定案例；它的分数、页数、耗时都不存在，
 不要引用。正式案例的产物只能由本次运行在 `/app/output` 下生成。
+
+
+## 六、内容与文件验收
+
+`contract.errors` 逐项记录字段路径和错误原因。当前支持的 schema 检查包括对象、数组、字符串、数字、整数、布尔值和 null 类型，嵌套 required/properties/items、enum、const、minItems、minLength 与 pattern。数值类型排除布尔值，number 要求有限数值。这里覆盖上述 schema 子集。
+
+路径类型包括 `file`、`path`、`artifact` 和 `directory` 等常用别名。路径必须位于交付目录内，文件需存在且非空，PDF 需要有效文件头。`pdf_path`、`fixed_tex` 等路径别名在未声明类型时按交付路径核对。缺输出与占位均在状态中体现。
+
+`--output-plan` 的 `fields` 用于本次任务特有的内容。编译状态、诊断、来源、源码完整性等测量字段由脚本产生。计划还可包含 `requirements` 和 `page_reviews`，格式见 [写作与验收](writing-workflow.md)。
+
+`acceptance.json` 记录契约错误、最终日志中的引用或缺字符等问题、逐项证据和导出源码的复编结果。任务范围和页面判断由 Agent 按用户要求填写，脚本核对引用文件、原文片段、文件哈希与 PDF 版本。未提供任务清单时显示 `not_recorded`，表示缺少逐项记录。
+
+对当前 PDF 完成页面审阅后，用 `delivery.py --out <交付目录> --plan <计划> --verify-rebuild` 完成最终核验。该命令先验证源码与 PDF 仍对应上次编译，随后核对字段和任务证据，再通过导出的 `repro/build.py` 干净复编。`repro/rebuild-check.json` 与 `build/rebuild-check.log` 保存真实页数、哈希和转录。页数用于检查复编一致性，实际版面还需查看。
+
+资料写作计划还包含 `manuscript`，格式见 [资料写作与证据核对](manuscript-workflow.md)。验收记录增加 `acceptance.manuscript`，正文证据缺项、配额不足、失效或缺失的事实审阅记录都影响最终状态。正文实际引用位置与字数由脚本计算。事实审阅需绑定当前源码和证据哈希，独立复编及当前 PDF 页面审阅完成后才具备资料写作的完整交付条件。

@@ -17,7 +17,7 @@ python3 -B "$SKILL_DIR/scripts/run_case.py" --input /input --work /app/work --ou
 
 在 `work/intake.json` 确认任务与主稿。明确指定主稿时设置 `case.json.manuscript`。局部任务可用 `--parts related_work`、`--parts gap` 或其他题面所需的组合。
 
-PDF 使用可用的 pypdf 建立带页码和栏位的定位块，并恢复编号文献表。检查 `work/manuscript_index.json` 的 extraction 和 reflist_n，文献为空或缺号时核对原页。补充材料在 case.json.materials 标为 supplement 或 notes，更正标为 correction。跨文件引文使用文献库中各自的 citekey，并保持文件身份。
+PDF 使用 pypdf 建立带页码和栏位的定位块，并恢复编号文献表。检查 `work/manuscript_index.json` 的 `extraction` 和 `reflist_n`，书目为空、缺号或字段异常时回到原页确认。补充材料在 `case.json.materials` 标为 `supplement` 或 `notes`，更正标为 `correction`。跨文件引文使用文献库中各自的 citekey，并保留实际来源。
 
 ## 起草
 
@@ -25,7 +25,7 @@ PDF 使用可用的 pypdf 建立带页码和栏位的定位块，并恢复编号
 
 ## 成稿后核对
 
-首稿与修订稿均用 `scripts/check_length.py DRAFT --min MIN --max MAX` 核对正文篇幅，报告引用同一结果。按下方复核指南记录关键机制的原文要求及正文对应句，题目要求最近方法时记录正文中的直接对照及角色。
+用 `scripts/check_length.py DRAFT --min MIN --max MAX --unit words` 核对英文词数，按字符限长时传 `--unit characters`。复查定稿 `result.json` 的 `result.prose_counts`。按复核指南记录关键机制的原文依据及正文对应句。题目要求最近方法时登记直接对照及角色。
 
 ```bash
 python3 -B "$SKILL_DIR/scripts/run_case.py" --input /input --work /app/work --out /app/output --stage audit
@@ -37,7 +37,7 @@ python3 -B "$SKILL_DIR/scripts/run_case.py" --input /input --work /app/work --ou
 - [研究空白](references/gap-derivation.md) 和 [贡献证据](references/contribution-map.md) 用于对照主稿证据及适用范围。
 - [引用格式](references/citation-formats.md) 和 [错误处置](references/failure-modes.md) 用于解决具体核对问题。
 
-正文修改后更新受影响的复核记录。脚本提示证据和交付缺口，复核者需读原文判断事实措辞。模型无法确认的证据应收窄主张，并在 `status.limits` 记录未完成项。
+正文变更后更新受影响的复核记录。数字证据摘录须覆盖对应数值、单位和条件。原页支持的范围有限时收窄正文主张，并记录还需核对的材料。定稿状态同时参考确定性审计、语义复核、证据定位和交付检查。
 
 ## 交付
 

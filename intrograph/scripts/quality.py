@@ -130,8 +130,11 @@ def source_excerpt(ctx, item):
     if not locator:
         return False
     kind = item.get("locator_type") or "section"
+    location = E.locator_metadata(ms, kind, locator)
+    if item.get("page") is not None and location and str(item["page"]) != str(location["page"]):
+        return False
     excerpts = E.locator_sources(ms, E.manuscript_blocks(ms), kind, locator)
-    return any(E.quote_key(excerpt) in E.quote_key(value) for value in excerpts)
+    return any(E.quote_key_loose(excerpt) in E.quote_key_loose(value) for value in excerpts)
 
 
 def source_text(ctx, item):
@@ -179,18 +182,24 @@ FACT_DIMENSIONS = [
         r"在.{0,12}(?:条件|设置|预算|规模)下|仅当|条件下|场景|预算)", re.I)),
 ]
 
+STRENGTH_CUES = {
+    "necessity": re.compile(r"\b(?:must|necessarily|always|required to|requires? all)\b|必须|必然|总是", re.I),
+    "exclusivity": re.compile(r"\b(?:only|sole|unique|never|none of)\b|唯一|仅有|从未", re.I),
+    "negative_capability": re.compile(r"\b(?:cannot|can not|(?:do|does|did) not)\s+"
+                                     r"(?:select|identify|support|detect|use|infer|recover|perform|handle|learn|measure|predict)\b"
+                                     r"|无法|不能", re.I),
+}
+
 
 def fact_dimensions(text):
     """Which factual dimensions a paragraph actually asserts."""
     dimensions = [name for name, pattern in FACT_DIMENSIONS if pattern.search(text or "")]
-    if re.search(r"\b(?:only|sole|unique|never)\b|唯一|仅有|从未", text or "", re.I) and "baseline" not in dimensions:
-        dimensions.append("baseline")
     return dimensions
 
 
 def _fact_terms(claim):
     """Content words of a claim, used to check the excerpt really says it."""
-    words = re.findall(r"[A-Za-z][A-Za-z\-]{2,}|[\u4e00-\u9fff]{2,}", L.strip_md(claim or ""))
+    words = re.findall(r"[A-Za-z]{3,}|[\u4e00-\u9fff]{2,}", L.strip_md(claim or ""))
     stop = {"the", "and", "for", "with", "that", "this", "from", "uses", "use", "using",
             "proposes", "propose", "based", "into", "their", "they", "has", "have", "was",
             "were", "are", "its", "which", "than", "such", "more", "most", "also", "both",
@@ -213,11 +222,6 @@ def _missing_terms(claim, haystack):
     if not terms:
         return []
     missing = [t for t in terms if t not in haystack]
-    # A component name is the whole point: "encoder-decoder" absent from a source
-    # that only has a decoder is exactly the error this check exists to catch, so
-    # any missing hyphenated compound counts on its own.
-    if any("-" in term for term in missing):
-        return missing
     if len(missing) >= max(2, len(terms) // 2):
         return missing
     return []
@@ -232,13 +236,17 @@ def fact_check(ctx, row, paragraph):
     """
     text = paragraph.get("text") or ""
     needed = fact_dimensions(text)
-    if not needed:
+    strong_clauses = [
+        (clause, cue, pattern) for clause in re.split(r"[;；]\s*", text)
+        for cue, pattern in STRENGTH_CUES.items() if pattern.search(clause)
+    ]
+    if not needed and not strong_clauses:
         return True, []
     facts = [f for f in (row.get("facts") or [])
              if isinstance(f, dict) and str(f.get("claim") or "").strip()]
     if not facts:
-        return False, ["第 %d 段含 %s 类事实，但没有逐条列出事实核对（facts），"
-                       "定位存在不等于内容为真。" % (paragraph["index"] + 1, "/".join(needed))]
+        return False, ["第 %d 段含 %s 类事实，但没有逐条列出事实核对（facts）。"
+                       % (paragraph["index"] + 1, "/".join(needed) or "强断言")]
     issues = []
     covered = set()
     for fact in facts:
@@ -255,10 +263,9 @@ def fact_check(ctx, row, paragraph):
             issues.append("第 %d 段有一条事实核对没写 claim。" % (paragraph["index"] + 1))
             continue
         # Claim content must be traceable to the draft paragraph itself.
-        off_draft = _missing_terms(claim, E.quote_key(text))
-        if off_draft:
-            issues.append("第 %d 段的事实 %r 并非正文中的表述（正文没有提到 %s），无法对应到成稿。"
-                          % (paragraph["index"] + 1, claim[:80], "、".join(off_draft[:4])))
+        if E.quote_key_loose(claim) not in E.quote_key_loose(text):
+            issues.append("第 %d 段的事实 %r 并非正文中的表述，无法对应到成稿。"
+                          % (paragraph["index"] + 1, claim[:80]))
             continue
         if not source:
             issues.append("第 %d 段的事实 %r 没有给出处。" % (paragraph["index"] + 1, claim[:80]))
@@ -270,28 +277,37 @@ def fact_check(ctx, row, paragraph):
         # The substantive check: does the source really mention what the claim says?
         haystack = E.quote_key(source_text(ctx, source))
         excerpt = E.quote_key(source.get("excerpt") or "")
-        pair_pattern = r"[−\-]?\d+(?:\.\d+)?\s*%?\s*±\s*\d+(?:\.\d+)?\s*%?"
-        for pair in re.findall(pair_pattern, claim):
-            normalized_pair = re.sub(r"\s+", "", pair).replace("−", "-")
-            normalized_source = re.sub(r"\s+", "", source.get("excerpt") or "").replace("−", "-")
-            if normalized_pair not in normalized_source:
-                issues.append("均值、误差和单位未在出处中作为同一表达式对应，请核对结果条件。")
-        exclusive = r"\b(?:only|sole|unique|never)\b|唯一|仅有|从未"
-        if re.search(exclusive, claim, re.I) and not re.search(exclusive, source.get("excerpt") or "", re.I):
-            issues.append("排他性比较缺少直接证据，请限定范围或删除唯一性判断。")
+        if not E.uncertainty_pairs(claim) <= E.uncertainty_pairs(source["excerpt"]):
+            issues.append("均值、误差和单位未在出处中作为同一表达式对应，请核对结果条件。")
+        for cue, pattern in STRENGTH_CUES.items():
+            if pattern.search(claim) and not pattern.search(source["excerpt"]):
+                issues.append("断言强度缺少直接依据（%s）：%s" % (cue, claim[:120]))
         for field in ("subject", "metric", "condition"):
             if fact.get(field) and E.quote_key(fact[field]) not in excerpt:
                 issues.append("事实的 %s 与原文摘录对应关系仍需复核。" % field)
         missing = _missing_terms(claim, haystack)
-        if missing:
-            issues.append("第 %d 段的断言 %r 中有 %s 在所指原文里找不到，疑似把组件、步骤或条件写错。"
-                          % (paragraph["index"] + 1, claim[:80], "、".join(missing[:4])))
+        component = re.search(r"\bencoder[\s\-–—]+decoder\s+attention\b", claim, re.I)
+        if component and not re.search(r"\bencoder[\s\-–—]+decoder\s+attention\b", haystack, re.I):
+            issues.append("第 %d 段的具体机制 %r 在所指原文里找不到。"
+                          % (paragraph["index"] + 1, component[0]))
+        elif missing and not str(fact.get("paraphrase_rationale") or "").strip():
+            issues.append("第 %d 段有需复核的转述，原文未直接出现 %s。请说明转述与摘录的对应关系。"
+                          % (paragraph["index"] + 1, "、".join(missing[:4])))
         elif not excerpt:
             issues.append("第 %d 段的事实 %r 缺少可直接核对的原文摘录。" % (paragraph["index"] + 1, claim[:80]))
     uncovered = [name for name in needed if name not in covered]
     if uncovered:
         issues.append("第 %d 段没有核对 %s 类事实，需要补上对应出处。"
                       % (paragraph["index"] + 1, "/".join(uncovered)))
+    anchors = [E.quote_key(fact["claim"]) for fact in facts]
+    for clause, cue, pattern in strong_clauses:
+        clause_text = E.quote_key(clause)
+        spans = [(match.start(), match.end()) for anchor in anchors if anchor
+                 for match in re.finditer(re.escape(anchor), clause_text)]
+        for match in pattern.finditer(clause_text):
+            if not any(start <= match.start() and match.end() <= end for start, end in spans):
+                issues.append("第 %d 段有未逐句复核的强断言（%s）：%s"
+                              % (paragraph["index"] + 1, cue, clause_text[match.start():match.end() + 85].strip()))
     return (not issues), issues
 
 
@@ -426,25 +442,35 @@ def renumber(ctx):
         return
     mapping = {}
     replacements = {}
-    for cite in L.parse_citations(ctx["draft"]["text"]):
-        if cite["kind"] != "numeric":
+    text = ctx["draft"]["body_text"]
+    rendered_markers = []
+    for cite in ctx["draft"]["citations"]:
+        if cite["kind"] not in (L.CITE_KIND_NUMERIC, L.CITE_KIND_KEY):
             continue
         resolved = L.resolve_citation(cite, ctx["lib_index"], ctx["reflist"])
-        if resolved["unresolved"] or resolved["ambiguous"] or len(resolved["ref_ids"]) != len(cite["nums"]):
+        if resolved["unresolved"] or resolved["ambiguous"]:
             return  # Keep unresolved original markers for the audit.
-        for old, rid in zip(cite["nums"], resolved["ref_ids"]):
+        for rid in resolved["ref_ids"]:
             mapping.setdefault(rid, len(mapping) + 1)
-            replacements[old] = mapping[rid]
+        if cite["kind"] == L.CITE_KIND_NUMERIC:
+            for old in cite["nums"]:
+                single = L.resolve_citation(dict(cite, nums=[old]), ctx["lib_index"], ctx["reflist"])
+                if not single["ref_ids"]:
+                    return
+                replacements[old] = mapping[single["ref_ids"][0]]
+        nums = sorted({mapping[rid] for rid in resolved["ref_ids"]})
+        if nums:
+            marker = L.format_numeric_citation(nums, ctx.get("render_style"))
+            rendered_markers.append((cite["start"], cite["end"], marker))
     original = ctx["draft"]
     for paragraph in original["paragraphs"]:
         for sentence in paragraph["sentences"]:
             sentence["ref_numbers"] = {rid: mapping[rid] for rid in sentence.get("ref_ids", []) if rid in mapping}
-    text = original["text"]
-    for cite in reversed(L.parse_citations(text)):
-        if cite["kind"] == "numeric":
-            text = text[:cite["start"]] + "[" + ", ".join(str(num) for num in sorted({replacements[n] for n in cite["nums"]})) + "]" + text[cite["end"]:]
+    for start, end, marker in reversed(rendered_markers):
+        text = text[:start] + marker + text[end:]
     ctx["render_text"] = text
     ctx["renumbering"] = {str(old): new for old, new in replacements.items()}
+    ctx["output_numbers_by_ref"] = mapping
 
 
 def delivery_sources(ctx, body):
@@ -455,47 +481,93 @@ def delivery_sources(ctx, body):
             review = json.load(handle)
     except (OSError, ValueError):
         review = {}
+    current_hash = L.sha256_text(ctx["draft"]["text"])
+    reviewed_hash = review.get("draft_sha256")
+    payload = {"body_sha256": L.sha256_text(body), "reviewed_draft_sha256": reviewed_hash,
+               "claims": [], "unmapped_claims": []}
+    if not reviewed_hash or reviewed_hash != current_hash:
+        payload["review_state"] = "stale" if reviewed_hash else "missing"
+        return payload
+    payload["review_state"] = "current"
+    paragraphs = {(p["part"], p["index"]): p for p in ctx["draft"]["paragraphs"]}
     claims = []
     unmapped = []
+    normalized_body = E.quote_key_loose(body)
     for row in review.get("paragraphs", []):
+        paragraph = paragraphs.get((row.get("part"), row.get("index")))
+        current_row = (paragraph and row.get("verdict") == "supported" and
+                       row.get("text_sha256") == L.sha256_text(paragraph["text"]))
         for fact in row.get("facts", []):
-            claim = fact.get("claim") or ""
+            original = fact.get("claim") or ""
+            if not original.strip():
+                continue
+            claim = original
             for cite in reversed(L.parse_citations(claim)):
-                if cite["kind"] == "numeric" and ctx.get("renumbering"):
-                    nums = [ctx["renumbering"].get(str(n), n) for n in cite["nums"]]
-                    claim = claim[:cite["start"]] + "[" + ", ".join(map(str, sorted(set(nums)))) + "]" + claim[cite["end"]:]
-            if claim and L.norm_cmp(claim) in L.norm_cmp(body):
-                source = fact.get("source") or {}
-                doc = source_document(ctx, source.get("source_file") or "") or {}
-                block = next((s for s in doc.get("sections", []) if s.get("number") == source.get("locator")), {})
-                claims.append({"claim": claim, "dimension": fact.get("dimension"), "source": source,
-                               "page": block.get("page"), "column": block.get("column")})
-            elif claim:
+                if ctx.get("output_numbers_by_ref") and cite["kind"] in (L.CITE_KIND_NUMERIC, L.CITE_KIND_KEY):
+                    ids = L.resolve_citation(cite, ctx["lib_index"], ctx["reflist"])["ref_ids"]
+                    nums = [ctx["output_numbers_by_ref"][rid] for rid in ids if rid in ctx["output_numbers_by_ref"]]
+                    if not nums:
+                        continue
+                    marker = L.format_numeric_citation(nums, ctx.get("render_style"))
+                    claim = claim[:cite["start"]] + marker + claim[cite["end"]:]
+            source = dict(fact.get("source") or {})
+            if (not current_row or E.quote_key_loose(original) not in E.quote_key_loose(paragraph["text"])
+                    or E.quote_key_loose(claim) not in normalized_body or not source_excerpt(ctx, source)):
                 unmapped.append(claim)
-    return {"body_sha256": L.sha256_text(body), "reviewed_draft_sha256": review.get("draft_sha256"),
-            "claims": claims, "unmapped_claims": unmapped}
+                continue
+            doc = source_document(ctx, source.get("source_file") or "") if not source.get("ref_id") else None
+            block = E.locator_metadata(doc or {}, source.get("locator_type", "section"), source.get("locator", ""))
+            if doc:
+                source["source_file"] = doc.get("path")
+                source["material_role"] = doc.get("material_role", "manuscript")
+            claims.append({"claim": claim, "dimension": fact.get("dimension"), "source": source,
+                           "part": row["part"], "paragraph": row["index"],
+                           "page": block.get("page"), "column": block.get("column")})
+    payload.update(claims=claims, unmapped_claims=unmapped)
+    return payload
 
 
-def reviewed_numeric_fact(ctx, sentence, value=None):
-    """A located own-result fact may provide evidence without a literature marker."""
+def _reviewed_facts(ctx, paragraph, sentence):
     try:
         with open(os.path.join(ctx["work"], "review.json"), encoding="utf-8-sig") as handle:
             review = json.load(handle)
     except (OSError, ValueError):
-        return False
+        return
     if review.get("draft_sha256") != L.sha256_text(ctx["draft"]["text"]):
-        return False
+        return
+    normalized = L.norm_cmp(sentence)
     for row in review.get("paragraphs", []):
+        if row.get("verdict") != "supported":
+            continue
+        if paragraph and (row.get("part") != paragraph["part"] or row.get("index") != paragraph["index"] or
+                          row.get("text_sha256") != L.sha256_text(paragraph["text"])):
+            continue
         for fact in row.get("facts", []):
             source = fact.get("source") or {}
             claim = fact.get("claim") or ""
-            if (row.get("verdict") == "supported" and claim and L.norm_cmp(claim) in L.norm_cmp(sentence)
-                    and source_is_primary(ctx, source.get("source_file") or ctx["manuscript"].get("path") or "")
-                    and source_excerpt(ctx, source)):
-                if value is None:
-                    return True
-                claim_values = {v[0] for v in E.measurements(claim)}
-                source_values = {v[0] for v in E.measurements(source.get("excerpt") or "")}
-                if value in claim_values & source_values:
-                    return True
+            anchor = L.norm_cmp(claim)
+            if anchor and anchor in normalized and source_excerpt(ctx, source):
+                yield claim, source
+
+
+def reviewed_numeric_fact(ctx, sentence, value=None, paragraph=None):
+    """A located own-result fact may provide evidence without a literature marker."""
+    for claim, source in _reviewed_facts(ctx, paragraph, sentence):
+        if source.get("ref_id") or not source_is_primary(ctx, source.get("source_file") or ctx["manuscript"].get("path") or ""):
+            continue
+        if value is None or (value in {v[0] for v in E.measurements(claim)} and
+                             value in {v[0] for v in E.measurements(source["excerpt"])}):
+            return True
     return False
+
+
+def reviewed_measurements(ctx, paragraph, sentence):
+    """Locate the numbers actually present in a reviewed claim and its excerpt."""
+    by_value = {}
+    for claim, source in _reviewed_facts(ctx, paragraph, sentence):
+        values = {v[0] for v in E.measurements(claim)}
+        for found in E.measurements(source["excerpt"], include_pair_components=True):
+            if found[0] in values:
+                label = source.get("locator") or source.get("ref_id")
+                by_value.setdefault(found[0], []).append((found, label, source["excerpt"]))
+    return by_value

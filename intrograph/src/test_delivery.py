@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src"))
 import audit_rules as A
+import evidence as E
 import introlib as L
+import pdf_index as P
 import quality as Q
 import run_case as C
 import scratch
@@ -50,6 +52,52 @@ class BaseCase(unittest.TestCase):
 
 
 class DeliveryTests(BaseCase):
+    def test_fresh_finalize_rebuilds_citations_and_replaces_manual_appendix(self):
+        self.plan()
+        draft_path = self.work / "draft.md"
+        text = draft_path.read_text(encoding="utf-8")
+        draft_path.write_text(text + "\n## References\n\n[999] Unused manual entry.\n", encoding="utf-8")
+        audit = C.stage_audit(self.case, self.ctx, str(self.work), str(self.out))
+        fresh = C._rebuild_ctx(self.case, str(self.input), str(self.work))
+        result = C.stage_finalize(self.case, fresh, str(self.work), str(self.out), audit)
+        self.assertGreater(len(result["references_used"]), 0)
+        self.assertTrue(all(item["ref_ids"] for item in result["citation_map"]))
+        primary = (self.out / result["artifacts"]["primary_delivery"]).read_text(encoding="utf-8")
+        self.assertEqual(primary.count("## References"), 1)
+        self.assertNotIn("Unused manual entry", primary)
+
+    def test_stale_review_cannot_export_any_former_claims(self):
+        ctx = self.plan()
+        C.write_json(str(self.work / "review.json"), {
+            "draft_sha256": "first-draft",
+            "paragraphs": [{"facts": [{"claim": "Prior wording", "source": {"excerpt": "Old evidence"}}]}],
+        })
+        mapping = Q.delivery_sources(ctx, "Prior wording was retained in this revision.")
+        self.assertEqual(mapping["claims"], [])
+        self.assertEqual(mapping["review_state"], "stale")
+
+    def test_correction_source_keeps_its_own_caption_and_page(self):
+        ctx = self.plan()
+        correction = str(self.input / "correction.pdf")
+        excerpt = "The horizontal axis denotes repetitions."
+        ctx["manuscript"]["other_documents"] = [{
+            "path": correction, "material_role": "correction", "text": excerpt,
+            "sections": [{"number": "pdf-p001-c1-b001", "level": 3, "title": "Fig. 3",
+                          "page": 1, "column": 1, "caption": "Fig. 3", "text": excerpt}],
+        }]
+        ctx["draft"] = L.parse_draft("## Background\n\n" + excerpt, "en")
+        review = Q.review_template(ctx)
+        source = {"source_file": correction, "locator_type": "figure", "locator": "Fig. 3a",
+                  "excerpt": excerpt, "applies_to": "Figure 3a x-axis", "page": 1}
+        review["paragraphs"][0].update(verdict="supported",
+                                      facts=[{"claim": excerpt, "source": source}])
+        C.write_json(str(self.work / "review.json"), review)
+        record = Q.delivery_sources(ctx, excerpt)["claims"][0]
+        self.assertEqual(record["source"]["source_file"], correction)
+        self.assertEqual(record["page"], 1)
+        self.assertFalse(Q.source_excerpt(ctx, dict(source, page=2)))
+        self.assertFalse(Q.source_excerpt(ctx, dict(source, applies_to="")))
+
     def test_prose_count_excludes_metadata_references_and_formula_tokens(self):
         text = ("# Introduction and Related Work\n\n*Revision v1 — delivery metadata.*\n\n"
                 "## Background\n\nWe use $O(n^2 \\cdot d)$ attention [1].\n\n"
@@ -103,6 +151,34 @@ class DeliveryTests(BaseCase):
         counts, failures = Q.validate_length(draft, [{"unit": "words", "min": 9, "max": 9}])
         self.assertEqual(counts["words"], 9)
         self.assertEqual(failures, [])
+
+    def test_reviewed_metric_needs_current_source_and_matching_value(self):
+        ctx = self.plan()
+        claim = "The method improves accuracy by 11.3% [1]."
+        ctx["draft"] = L.parse_draft("## Related Work\n\n" + claim, "en")
+        A.resolve_draft(ctx)
+        review = Q.review_template(ctx)
+        source = {"locator_type": "result", "locator": "abstract",
+                  "excerpt": "GCP improves accuracy by 11.3% over the strongest self-supervised baseline"}
+        review["paragraphs"][0].update(verdict="supported", facts=[{
+            "claim": "improves accuracy by 11.3%", "source": source,
+        }])
+        C.write_json(str(self.work / "review.json"), review)
+        self.assertFalse(A.r13_number_provenance(ctx).findings)
+        source["excerpt"] = "improves accuracy by 13.1%"
+        C.write_json(str(self.work / "review.json"), review)
+        self.assertIn("metric_source_needs_review", [f["code"] for f in A.r13_number_provenance(ctx).findings])
+
+    def test_related_work_scope_skips_contribution_requirement(self):
+        ctx = self.plan()
+        ctx["required_parts"] = ["related_work"]
+        ctx["ledgers"]["contributions"]["contributions"] = []
+        self.assertFalse(A.r12_contribution_evidence(ctx).findings)
+        self.assertFalse(A.r18_abstract_metrics(ctx).findings)
+
+    def test_section_range_is_not_a_measurement_after_clause_split(self):
+        text = "The system is described in Sections 1.1 and 1.2, and took 1.2 hours to train."
+        self.assertEqual([item[0] for item in E.measurements(text)], ["1.2|h"])
 
     def test_null_required_field_is_partial(self):
         self.plan()
@@ -283,6 +359,14 @@ class ContractCompletenessTests(BaseCase):
         gaps = C._prose_gaps(ctx, res)
         self.assertTrue(any("related_work" in gap for gap in gaps))
 
+    def test_prose_does_not_require_200_characters_in_each_part(self):
+        ctx = self.plan()
+        paragraph = "采用不同材料分别调控润湿性和电子输运，可以检验这两项约束能否同时满足。"
+        ctx["required_parts"] = ["gap"]
+        res = {"result": {"parts": {"gap": {"present": True, "text": "## 研究空白\n\n" + paragraph}}},
+               "introduction_related_work": paragraph}
+        self.assertEqual(C._prose_gaps(ctx, res), [])
+
 
 class CitationDeliveryTests(BaseCase):
     def finalize(self):
@@ -307,6 +391,24 @@ class CitationDeliveryTests(BaseCase):
         result = self.finalize()
         self.assertEqual(result["artifacts"]["primary_delivery"], "introduction_related_work.md")
         self.assertEqual(result["result"]["original_to_output_numbers"], {})
+
+    def test_gbt_ranges_keep_bibliography_and_prose_count_in_sync(self):
+        ctx = self.plan()
+        ctx["render_style"] = "gbt7714"
+        for entry in ctx["library"]["entries"]:
+            entry["venue"] = "Nat. Commun."
+        draft_path = self.work / "draft.md"
+        draft = draft_path.read_text(encoding="utf-8")
+        draft_path.write_text(draft.replace("<!-- /part:background -->", "\nPrior work [1, 2, 3].\n\n<!-- /part:background -->"), encoding="utf-8")
+        result = self.finalize()
+        markers = L.parse_citations(result["introduction_related_work"])
+        self.assertTrue(any("-" in m["raw"] for m in markers))
+        citations = {n for m in markers for n in m["nums"]}
+        self.assertEqual(citations, {r["number"] for r in result["references_used"]})
+        bibliography = (self.out / "refs_cited.txt").read_text(encoding="utf-8")
+        self.assertIn("Nat. Commun.,", bibliography)
+        audit = json.loads((self.out / "audit_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(audit["prose_counts"], result["result"]["prose_counts"])
 
     def test_blind_review_gets_citation_identity_without_version(self):
         self.plan()
@@ -351,6 +453,38 @@ class FactMeaningTests(BaseCase):
         ok, issues = Q.fact_check(ctx, self._row(claim, "method_step"),
                                   {"index": 0, "part": "background", "text": claim})
         self.assertTrue(ok, issues)
+
+    def test_strength_flags_survive_explained_paraphrase(self):
+        ctx = self.plan()
+        excerpt = "Powders often require milling. The campaigns optimise yield."
+        ctx["manuscript"]["sections"].append({"number": "test", "level": 3, "title": "test", "text": excerpt})
+        source = {"locator_type": "section", "locator": "test", "excerpt": excerpt}
+        claim = "The powders must be milled."
+        paragraph = {"text": claim + " These platforms do not select which compound to make.", "index": 0}
+        row = {"facts": [{"claim": claim, "source": source, "dimension": "method_step",
+                          "paraphrase_rationale": "Milling is named in the passage."}]}
+        ok, issues = Q.fact_check(ctx, row, paragraph)
+        self.assertFalse(ok)
+        self.assertTrue(any("断言强度" in issue for issue in issues))
+        self.assertTrue(any("未逐句复核" in issue for issue in issues))
+
+    def test_percent_uncertainty_equivalents_use_one_measurement(self):
+        expected = list(E.measurements("0.143% ± 0.003%"))
+        self.assertEqual(len(expected), 1)
+        self.assertEqual(expected, list(E.measurements("0.143% ± 0.003 per cent")))
+        self.assertEqual(expected, list(E.measurements(r"$(1.43 \pm 0.03)\times10^{-3}$")))
+        self.assertNotEqual(expected, list(E.measurements("0.143% ± 0.03%")))
+
+    def test_pdf_reference_rows_support_particles_and_wrapped_initials(self):
+        text = ("8. Židek, A\n. Technical note (2022).\n"
+                "28. van Dijk, M. & Bonvin, A. Pushing the limits (2010).\n"
+                "44. del Alamo, D. Sampling conformations (2022).\n"
+                "Fig. 1 |\nA caption split\nacross print lines.")
+        entries, body = P._reference_rows(text, {"page": 5, "column": 2})
+        self.assertEqual([(e["index"], e["authors"][0]) for e in entries],
+                         [(8, "Židek, A."), (28, "van Dijk, M."), (44, "del Alamo, D.")])
+        self.assertNotIn("van Dijk", body)
+        self.assertEqual(list(P._blocks(body)), [("Fig. 1", "Fig. 1 |\nA caption split\nacross print lines.")])
 
     def test_facts_must_name_a_dimension_for_detected_claims(self):
         ctx = self.plan()

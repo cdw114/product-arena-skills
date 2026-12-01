@@ -304,7 +304,7 @@ def r02_uncited_claim(ctx):
         kinds = _is_claim(s["text"])
         if not kinds:
             continue
-        if kinds == ["numeric"] and Q.reviewed_numeric_fact(ctx, s["text"]):
+        if kinds == ["numeric"] and Q.reviewed_numeric_fact(ctx, s["text"], paragraph=p):
             continue
         r.warn("uncited_claim",
                "该句含 %s 类论断但没有任何引用，也没有标注为作者判断。" % "/".join(kinds),
@@ -359,9 +359,17 @@ def r04_metadata(ctx):
         missing = [f for f in ("title", "authors", "year") if not e.get(f)]
         if not e.get("venue") and e.get("type") in ("journal", "conference", "chapter", ""):
             missing.append("venue")
+        printed_omissions = e.get("metadata_absent_in_source") or []
+        if e.get("page") and e.get("raw"):
+            absent = [field for field in missing if field in printed_omissions]
+            if absent:
+                r.info("metadata_absent_in_source", "%s 的原始书目未刊字段 %s，按可核验字段排录。"
+                       % (rid, ",".join(absent)), ref_id=rid, fields=absent,
+                       page=e["page"], source_file=e.get("source_file"))
+                missing = [field for field in missing if field not in absent]
         if missing:
             r.warn("metadata_incomplete",
-                   "%s 缺少字段 %s，无法按任何引用格式完整排录。" % (rid, ",".join(missing)),
+                   "%s 缺少字段 %s，请核对原始书目。" % (rid, ",".join(missing)),
                    ref_id=rid, fields=missing, title=e.get("title", "")[:120])
         y = e.get("year")
         if y and (not isinstance(y, int) or y < MIN_YEAR or y > now_year + 1):
@@ -372,9 +380,10 @@ def r04_metadata(ctx):
         if e.get("pages"):
             pg = re.sub(r"[–—~−]", "-", str(e["pages"]))
             pg = re.sub(r"-{2,}", "-", pg).strip().strip(".,")
-            ok = (re.match(r"^\d{1,6}(-\d{1,6})?$", pg)
-                  or re.match(r"^[A-Za-z]{0,8}\d{1,8}$", pg)          # article number, e.g. bbae051
-                  or re.match(r"^[A-Za-z]{1,8}\d{1,8}(-[A-Za-z]{0,8}\d{1,8})?$", pg))
+            page = r"\d{1,8}(?:\.\d{1,6})?"
+            article = r"[A-Za-z]{1,8}\d[A-Za-z0-9]{0,19}"
+            ok = (re.fullmatch(rf"{page}(?:-{page})?", pg)
+                  or re.fullmatch(rf"{article}(?:-(?:{article}|{page}))?", pg))
             if not ok:
                 r.warn("metadata_bad_pages", "%s 的页码形式可疑：%s" % (rid, e["pages"]),
                        ref_id=rid, pages=e["pages"])
@@ -741,16 +750,11 @@ def _locator_numbers(loc_type, locator):
 def r12_contribution_evidence(ctx):
     r = Rule("R12")
     contribs = ctx["ledgers"]["contributions"].get("contributions") or []
-    ms = ctx["manuscript"]
-    figs = {f["number"] for f in ms.get("figures") or []}
-    tabs = {t["number"] for t in ms.get("tables") or []}
-    eqs = {e.get("label") for e in ms.get("equations") or []}
-    sec_nums = {s.get("number") for s in ms.get("sections") or [] if s.get("number")}
-    sec_titles = [L.norm_cmp(s.get("title")) for s in ms.get("sections") or []]
-    blocks = E.manuscript_blocks(ms)
-    body = [E.quote_key(block) for block in blocks]
-    body_loose = [E.quote_key_loose(block) for block in blocks]
+    body_by_doc = {}
     if not contribs:
+        if "contributions" not in (ctx.get("required_parts") or L.PART_ORDER):
+            r.note = "题目未要求贡献部分。"
+            return r
         r.note = "未提供 ledger_contributions.json；贡献与证据的对应无法核对。"
         r.warn("no_contribution_ledger",
                "没有贡献账本，无法核对每条贡献是否与本文字方法、图表、实验结果一一对应。")
@@ -774,11 +778,27 @@ def r12_contribution_evidence(ctx):
             lt = (item.get("locator_type") or "").lower()
             loc = item.get("locator") or ""
             source_file = item.get("source_file")
-            if source_file and Q.source_document(ctx, source_file) is None:
+            ms = Q.source_document(ctx, source_file or "")
+            if ms is None:
                 r.error("evidence_source_wrong_document",
                         "贡献 %s 的证据来自主稿以外的文件 %s，请对照主稿中的对应实验。" % (cid, source_file),
                         contribution=cid, source_file=source_file)
                 continue
+            if ms.get("material_role") == "correction" and not item.get("applies_to"):
+                r.error("evidence_correction_scope_missing",
+                        "贡献 %s 引用作者更正时需说明更正适用的图、结果或版本。" % cid,
+                        contribution=cid, source_file=source_file)
+                continue
+            if ms.get("path") not in body_by_doc:
+                blocks = E.manuscript_blocks(ms)
+                body_by_doc[ms.get("path")] = (blocks, [E.quote_key(block) for block in blocks],
+                                               [E.quote_key_loose(block) for block in blocks])
+            blocks, body, body_loose = body_by_doc[ms.get("path")]
+            figs = {f["number"] for f in ms.get("figures") or []}
+            tabs = {t["number"] for t in ms.get("tables") or []}
+            eqs = {e.get("label") for e in ms.get("equations") or []}
+            sec_nums = {s.get("number") for s in ms.get("sections") or [] if s.get("number")}
+            sec_titles = [L.norm_cmp(s.get("title")) for s in ms.get("sections") or []]
             if lt not in allowed:
                 r.warn("evidence_locator_type_unknown",
                        "贡献 %s 的证据类型 %r 不在词表内（%s）。" % (cid, lt, "/".join(sorted(allowed))),
@@ -790,7 +810,7 @@ def r12_contribution_evidence(ctx):
                 if not nums:
                     r.error("evidence_locator_unparsable",
                             "贡献 %s 的图证据 %r 里没有图号。" % (cid, loc), contribution=cid)
-                elif not (set(nums) & figs):
+                elif not (set(nums) & figs) and not E.locator_metadata(ms, lt, loc):
                     r.error("evidence_figure_missing",
                             "贡献 %s 指向 %s，但正文索引里没有该图（已识别图：%s）。"
                             % (cid, loc, sorted(figs, key=lambda x: (0, x, "") if isinstance(x, int) else (1, 0, str(x))) or "无"),
@@ -802,7 +822,7 @@ def r12_contribution_evidence(ctx):
                 if not nums:
                     r.error("evidence_locator_unparsable",
                             "贡献 %s 的表证据 %r 里没有表号。" % (cid, loc), contribution=cid)
-                elif not (set(nums) & tabs):
+                elif not (set(nums) & tabs) and not E.locator_metadata(ms, lt, loc):
                     r.error("evidence_table_missing",
                             "贡献 %s 指向 %s，但正文索引里没有该表（已识别表：%s）。"
                             % (cid, loc, sorted(tabs, key=lambda x: (0, x, "") if isinstance(x, int) else (1, 0, str(x))) or "无"),
@@ -916,13 +936,16 @@ def r13_number_provenance(ctx):
             (loc, excerpt) for kind, loc in locators for excerpt in E.locator_sources(ms, blocks, kind, loc)
         ] if locators else []
         scoped = _measurement_sources(scoped_pairs) if scoped_pairs else {}
+        reviewed = Q.reviewed_measurements(ctx, p, sentence)
         for measurement in claims:
             value, metric, _, _ = measurement
-            if Q.reviewed_numeric_fact(ctx, sentence, value):
-                continue
             number, _, unit = value.partition("|")
             bare = number
-            display = number + (unit if unit in ("%", "‰", "") else " " + unit)
+            display = number
+            if unit in ("%", "‰"):
+                display += unit
+            elif unit and unit != "ratio_pair":
+                display += " " + unit
             details = {"value": number, "unit": unit, "sentence": sentence, "part": p["part"], "ref_ids": ref_ids,
                        "locators": [loc for _, loc in locators]}
             bare_ms_hits = _score_unit_candidates(bare, unit, metric, manuscript_pairs) if value not in allowed else []
@@ -930,7 +953,8 @@ def r13_number_provenance(ctx):
                 [h for pairs in library_pairs.values() for h in _score_unit_candidates(bare, unit, metric, pairs)]
                 if value not in allowed and not bare_ms_hits else []
             )
-            if value not in allowed and not bare_ms_hits and not bare_lib_hits:
+            verified = [hit for hit in reviewed.get(value, []) if not E.conflict(measurement, hit[0])]
+            if value not in allowed and not bare_ms_hits and not bare_lib_hits and not verified:
                 r.error("invented_metric", "成稿的数值 %s 在稿件和文献库中找不到：%s"
                         % (display, sentence[:180]), **details)
                 continue
@@ -955,6 +979,8 @@ def r13_number_provenance(ctx):
                     if not ms_hits and unit_low in SCORE_UNITS:
                         ms_hits = list(bare_ms_hits or _score_unit_candidates(bare, unit, metric, manuscript_pairs))
                     candidates.extend(ms_hits)
+            if not candidates and verified:
+                candidates.extend(verified)
             if (ref_ids or own_result or locators) and not candidates:
                 example = manuscript_values.get(value) or bare_ms_hits or bare_lib_hits or next(
                     (values[value] for values in library_values.values() if value in values), [])
@@ -973,7 +999,7 @@ def r13_number_provenance(ctx):
                         "数值 %s 的%s与所指材料冲突。成稿：%s；出处（%s）：%s"
                         % (display, conflicts[0], sentence[:180], source, excerpt[:180]),
                         source=source, excerpt=excerpt, conflict=conflicts[0], **details)
-            elif not any(found[1] == metric for found, _, _ in candidates):
+            elif not verified and not any(found[1] == metric for found, _, _ in candidates):
                 _, source, excerpt = candidates[0]
                 r.warn("metric_source_needs_review",
                        "请确认 %s 对应的指标。成稿：%s；出处（%s）：%s"
@@ -989,7 +1015,7 @@ def _measurement_sources(sources):
         lines = text.splitlines() if any(line.lstrip().startswith("|") for line in text.splitlines()) else [text]
         for line in lines:
             for sentence in L.split_sentences(L.norm_ws(line)):
-                for measurement in E.measurements(sentence):
+                for measurement in E.measurements(sentence, include_pair_components=True):
                     values.setdefault(measurement[0], []).append((measurement, locator, sentence))
     return values
 
@@ -1125,6 +1151,9 @@ def r17_style_consistency(ctx):
 
 def r18_abstract_metrics(ctx):
     r = Rule("R18")
+    if "contributions" not in (ctx.get("required_parts") or L.PART_ORDER):
+        r.note = "题目未要求贡献部分。"
+        return r
     abs_ = ctx["manuscript"].get("abstract") or ""
     contribs = ctx["ledgers"]["contributions"].get("contributions") or []
     if not abs_:

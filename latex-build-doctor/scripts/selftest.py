@@ -1289,7 +1289,386 @@ def test_live_repro_regressions():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_delivery_acceptance():
+    import delivery
+    tmp = Path(tmpdir())
+    try:
+        out = tmp / "out"
+        (out / "fixed").mkdir(parents=True)
+        text = "\\documentclass{article}\n\\begin{document}\nValue 12.34\\label{tab:data}\n\\end{document}\n"
+        T.write_text(out / "fixed/main.tex", text)
+        (out / "main.pdf").write_bytes(b"%PDF-1.4\n")
+        T.write_text(out / "repro.txt", "example")
+        base = {"status": "success", "build": {}, "deliverables": {
+            "pdf": "main.pdf", "main_tex": "fixed/main.tex", "fixed_sources": "fixed"}}
+        schema = {"type": "object", "required": ["status", "pdf_path", "review"],
+                  "properties": {"status": {"type": "string", "enum": ["success", "partial"]},
+                                 "pdf_path": {"type": "file"},
+                                 "review": {"type": "object", "required": ["items"],
+                                            "properties": {"items": {"type": "array", "minItems": 1,
+                                                                     "items": {"type": "integer"}}}}}}
+        result = {**base, "review": {"items": [True]}}
+        contract = D.satisfy_contract(result, schema, out_dir=out)
+        check("delivery rejects bool where integer required",
+              any(e["field"] == "review.items[0]" for e in contract["errors"]), contract)
+        result["review"] = {"items": [1]}
+        contract = D.satisfy_contract(result, schema, out_dir=out)
+        eq("delivery verifies nested schema and existing PDF", contract["errors"], [])
+        result["pdf_path"] = "missing.pdf"
+        check("delivery rejects a dangling declared file",
+              bool(D.satisfy_contract(result, schema, out_dir=out)["errors"]))
+        result["pdf_path"] = "../repro.txt"
+        check("delivery rejects a file outside the output directory",
+              bool(D.satisfy_contract(result, schema, out_dir=out)["errors"]))
+        result["pdf_path"] = "fake.pdf"
+        (out / "fake.pdf").write_text("not a PDF", encoding="utf-8")
+        check("delivery checks PDF header",
+              bool(D.satisfy_contract(result, schema, out_dir=out)["errors"]))
+        result["review"] = {}
+        check("delivery rejects a missing nested required field",
+              any(e["field"] == "review.items" for e in D.satisfy_contract(result, schema, out_dir=out)["errors"]))
+        missing = {**base}
+        contract = D.satisfy_contract(missing, ["narrative"], out_dir=out)
+        check("delivery placeholder is flagged as incomplete", contract["errors"])
+        try:
+            D._apply_output_plan(result, {"fields": {"build": {"success": True}}})
+            check("delivery measured facts cannot be overwritten", False)
+        except ValueError:
+            check("delivery measured facts cannot be overwritten", True)
+
+        sha = T.sha256_file(out / "main.pdf")
+        plan = {"requirements": [{"id": "table", "request": "Preserve the measurement",
+                                  "status": "done", "pages": [1],
+                                  "evidence": [{"file": "fixed/main.tex", "line": 3,
+                                                "contains": ["12.34", r"\label{tab:data}"]}]}],
+                "page_reviews": [{"page": 1, "pdf_sha256": sha, "outcome": "pass",
+                                  "checks": ["Table values and caption fit the column"]}]}
+        verified = delivery.task_checks(plan, out, sha, 1)
+        eq("delivery checks source excerpt and current page identity", verified["state"], "evidence_checked")
+        plan["page_reviews"][0]["pdf_sha256"] = "stale"
+        check("delivery stale page review leaves requirement incomplete",
+              delivery.task_checks(plan, out, sha, 1)["errors"])
+        plan["page_reviews"][0]["pdf_sha256"] = sha
+        (out / "fixed/main.tex").write_text(text.replace("12.34", "12.35"), encoding="utf-8")
+        check("delivery catches a changed measurement in the cited source",
+              delivery.task_checks(plan, out, sha, 1)["errors"])
+        plan["requirements"][0]["status"] = "blocked"
+        plan["requirements"][0]["reason"] = "Missing author affiliation"
+        check("delivery reports blocked task even if a PDF exists",
+              delivery.task_checks(plan, out, sha, 1)["errors"])
+        source = tmp / "build-source"
+        source.mkdir()
+        T.write_text(source / "main.tex", r"\documentclass{article}\begin{document}Test\end{document}")
+        tools = {"pdflatex": {"available": True}}
+        calls = []
+
+        def unsettled_then_stable(cmd, cwd, timeout):
+            calls.append(cmd)
+            message = "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n" if len(calls) < 3 else ""
+            T.write_text(Path(cwd) / "main.log", "This is pdfTeX\n" + message + "Output written on main.pdf (1 page, 100 bytes).\n")
+            (Path(cwd) / "main.pdf").write_bytes(b"%PDF-1.4\n")
+            return {"returncode": 0, "cmd": " ".join(cmd), "output": ""}
+
+        builder = D.Builder(source, "none", tools, tmp / "logs", 10)
+        plan_steps = T.build_plan(T.discover(source), "pdflatex", "none")
+        with patch.object(T, "run_command", unsettled_then_stable):
+            report, diags = builder.build(plan_steps, "settle")
+        eq("build reruns until reference state is settled", len(calls), 3)
+        check("build exports the extra pass for independent replay", len(plan_steps["steps"]) == 3 and report["success"])
+        check("build clears the prior rerun warning", not any(d.rule == "W-RERUN" for d in diags))
+
+        original, migrated = tmp / "original", tmp / "migrated"
+        original.mkdir()
+        migrated.mkdir()
+        T.write_text(original / "intro.tex", r"\cite{smith}\label{sec:one}\ref{sec:one}")
+        T.write_text(migrated / "main.tex", r"\cite{smith}\label{sec:one}\ref{sec:one}")
+        findings = C.anti_cheat(T.discover(original), T.discover(migrated))
+        eq("integrity permits moving material between files", [f for f in findings if f["severity"] == "error"], [])
+        T.write_text(migrated / "main.tex", r"\cite{jones}\label{sec:one}\ref{sec:one}")
+        check("integrity catches replacement of citation key without count change",
+              any(f["rule"] == "A-KEY-REMOVED" for f in C.anti_cheat(T.discover(original), T.discover(migrated))))
+        (migrated / "main.tex").unlink()
+        T.write_text(migrated / "main.tex", r"\documentclass{article}")
+        check("integrity catches removed file content",
+              any(f["severity"] == "error" for f in C.anti_cheat(T.discover(original), T.discover(migrated))))
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_real_template_delivery():
+    """A synthetic supplied template with migrated text, equations and a multipage table."""
+    tmp = Path(os.environ["LB_TEMPLATE_TEST_DIR"]).resolve() if os.environ.get("LB_TEMPLATE_TEST_DIR") else Path(tmpdir())
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        original = tmp / "original"
+        edited = tmp / "edited"
+        inp = tmp / "input"
+        out = tmp / "out"
+        inp.mkdir()
+        original.mkdir()
+        edited.mkdir()
+        T.write_text(edited / "journal.cls", r"""
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesClass{journal}[2026/11/29 Test template]
+\LoadClass{article}
+\RequirePackage{amsmath,longtable,booktabs}
+""")
+        rows = "\n".join("%d & %.2f \\\\" % (i, i / 10) for i in range(1, 91))
+        body = r"""
+\title{Measured response}
+\author{Ann Able}
+\date{}
+\begin{document}
+\maketitle
+See Eq.~\ref{eq:response} and Table~\ref{tab:response}.
+\begin{equation}
+y = a x + b \label{eq:response}
+\end{equation}
+\begin{longtable}{lr}
+\caption{Response values}\label{tab:response}\\
+\toprule
+Index & Response\\
+\midrule
+\endfirsthead
+\toprule
+Index & Response\\
+\midrule
+\endhead
+""" + rows + r"""
+\\\bottomrule
+\end{longtable}
+\end{document}
+"""
+        T.write_text(original / "main.tex", "\\documentclass{article}\n" + body)
+        T.write_text(edited / "main.tex", "\\documentclass{journal}\n" + body)
+        case = {"case_id": "synthetic-template", "output_contract": [
+            {"name": "fixed_tex", "type": "file"}, {"name": "pdf_path", "type": "file"},
+            {"name": "migration_summary", "type": "string", "minLength": 10}]}
+        T.write_json(inp / "case.json", case)
+        T.write_text(inp / "task.md", "Use the supplied journal class, retain all 90 table values, equation and author, repeat table headers.")
+        D.main(["--input", str(inp), "--project", str(edited), "--baseline", str(original),
+                "--out", str(out), "--work", str(tmp / "work"), "--max-iter", "0", "--quiet"])
+        result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+        check("real template builds a multipage PDF", result["build"]["success"] and result["build"]["pages"] >= 2)
+        eq("real template missing narrative prevents success", result["status"], "partial")
+        plan = {"fields": {"migration_summary": "Moved the manuscript into the supplied journal class and kept all measurements."},
+                "requirements": [
+                    {"id": "class", "request": "Use supplied journal class", "status": "done",
+                     "evidence": [{"file": "fixed/main.tex", "contains": [r"\documentclass{journal}", r"\author{Ann Able}"]},
+                                  {"file": "fixed/journal.cls", "contains": [r"\ProvidesClass{journal}"]}]},
+                    {"id": "values", "request": "Preserve data and repeated headers", "status": "done",
+                     "evidence": [{"file": "fixed/main.tex", "contains": [r"\endfirsthead", r"\endhead", "90 & 9.00", r"\label{eq:response}"]}]}]}
+        plan_file = tmp / "plan.json"
+        T.write_json(plan_file, plan)
+        command = [sys.executable, "-X", "utf8", "-B", os.path.join(HERE, "delivery.py"),
+                   "--out", str(out), "--plan", str(plan_file), "--verify-rebuild"]
+        proc = subprocess.run(command, capture_output=True, timeout=120)
+        eq("real template acceptance entry point succeeds", proc.returncode, 0)
+        if proc.returncode:
+            print(proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace"))
+        accepted = json.loads((out / "result.json").read_text(encoding="utf-8"))
+        eq("real template contract validated and status refreshed", accepted["status"], "success")
+        check("real template exported sources independently rebuilt", accepted["acceptance"]["rebuild"]["success"])
+        eq("real template acceptance preserves reviewed PDF hash", accepted["build"]["pdf_sha256"], result["build"]["pdf_sha256"])
+        eq("real template report reflects successful acceptance", "状态 | **success**" in (out / "report.md").read_text(encoding="utf-8"), True)
+        T.write_text(out / "fixed/main.tex", (out / "fixed/main.tex").read_text(encoding="utf-8") + "\n% edited after build\n")
+        stale = subprocess.run(command, capture_output=True, timeout=15)
+        check("real template refuses to certify sources edited after compilation", stale.returncode != 0)
+    finally:
+        if not os.environ.get("LB_TEMPLATE_TEST_DIR"):
+            shutil.rmtree(tmp)
+
+
+def test_applicable_patches():
+    import shutil
+    git = shutil.which("git")
+    if not git:
+        raise RuntimeError("--git-diff requires Git")
+    tmp = Path(tmpdir())
+    try:
+        cases = [
+            (b"old\n", b"new\n", "modified.tex", "modified.tex"),
+            (None, b"new file\n", None, "added.tex"),
+            (b"removed\n", None, "removed.tex", None),
+            (b"renamed\n", None, "old name.tex", None),
+            (None, b"renamed\n", None, "new name.tex"),
+            (b"old\r\nlast\r\n", b"new\r\nlast\r\n", "crlf.tex", "crlf.tex"),
+            (b"old without LF", b"new without LF", "no-eol.tex", "no-eol.tex"),
+            (None, b"", None, "empty.tex"),
+            (b"", None, "empty-removed.tex", None),
+            ("旧编码\n".encode("gb18030"), "新编码\n".encode("gb18030"), "legacy.tex", "legacy.tex"),
+        ]
+        expected, chunks = {}, []
+        for old, new, before, after in cases:
+            if before:
+                (tmp / before).write_bytes(old)
+            if after:
+                expected[after] = new
+            chunks.append(T.unified_diff_bytes(old or b"", new or b"",
+                                               "a/" + before if before else "/dev/null",
+                                               "b/" + after if after else "/dev/null"))
+        patch = tmp / "changes.diff"
+        patch.write_bytes(b"\n".join(chunks))
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        checked = subprocess.run([git, "apply", "--check", str(patch)], cwd=tmp, env=env, capture_output=True)
+        eq("patches pass real git apply --check", checked.returncode, 0)
+        if checked.returncode:
+            raise AssertionError(checked.stderr.decode(errors="replace"))
+        applied = subprocess.run([git, "apply", str(patch)], cwd=tmp, env=env, capture_output=True)
+        eq("patches apply to the actual original files", applied.returncode, 0)
+        for _, _, before, after in cases:
+            if before and not after:
+                check("patch deletes " + before, not (tmp / before).exists())
+        for filename, data in expected.items():
+            eq("patch restores exact bytes for " + filename, (tmp / filename).read_bytes(), data)
+        # Exercise the normal doctor entry point and its --baseline file lists.
+        base, edit = tmp / "base", tmp / "edit"
+        base.mkdir()
+        edit.mkdir()
+        T.write_text(base / "original.tex", r"\documentclass{article}\begin{document}Hello\end{document}")
+        T.write_text(edit / "main.tex", r"\documentclass{journal}\begin{document}Hello\end{document}")
+        T.write_text(edit / "journal.cls", r"\LoadClass{article}")
+        D.main(["--input", str(base), "--project", str(edit), "--baseline", str(base),
+                "--out", str(tmp / "out"), "--work", str(tmp / "work"), "--no-build", "--quiet"])
+        result = json.loads((tmp / "out/result.json").read_text(encoding="utf-8"))
+        eq("baseline records deletion of original entry", result["fixes"]["files_removed"], ["original.tex"])
+        replay = tmp / "replay"
+        shutil.copytree(base, replay)
+        proc = subprocess.run([git, "apply", str(tmp / "out/fixes/changes.diff")],
+                              cwd=replay, env=env, capture_output=True)
+        eq("doctor-generated complete patch replays", proc.returncode, 0)
+        eq("doctor replay matches all delivered source hashes",
+           T.tree_hashes(replay), result["reproducibility"]["source_hashes"])
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_preview_coverage():
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf
+    tmp = Path(tmpdir())
+    try:
+        pdf = tmp / "four-pages.pdf"
+        with pymupdf.open() as doc:
+            for i in range(4):
+                doc.new_page().insert_text((60, 60), "Page %d" % (i + 1))
+            doc.save(pdf)
+        with patch.object(D, "PREVIEW_TOOLS", ()):
+            all_pages = D.render_previews(str(pdf), str(tmp / "all"), page_count=4)
+            selected = D.render_previews(str(pdf), str(tmp / "selected"), [2, 4], 4)
+            invalid = D.render_previews(str(pdf), str(tmp / "invalid"), [5], 4)
+        eq("fallback renders every page including the fourth", all_pages["pages"], [1, 2, 3, 4])
+        check("fourth page PNG is real", (tmp / "all/page-4.png").read_bytes().startswith(b"\x89PNG"))
+        eq("affected-page rendering only renders the requested pages", selected["pages"], [2, 4])
+        eq("affected-page directory contains only those PNGs",
+           sorted(p.name for p in (tmp / "selected").glob("*.png")), ["page-2.png", "page-4.png"])
+        eq("invalid page does not silently disappear", invalid["rendered"], False)
+        eq("page range parsing deduplicates pages", D.parse_preview_pages("2,4-6,4"), [2, 4, 5, 6])
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_manuscript_coverage():
+    import manuscript as M
+    tmp = Path(tmpdir()).resolve()
+    try:
+        source = tmp / "main.tex"
+        evidence = tmp / "evidence.json"
+        T.write_text(source, r"\documentclass{article}" + "\n" +
+                     r"\begin{document}\begin{abstract}摘要\evidence{S-2}\end{abstract}" + "\n" +
+                     r"正文\evidence{S-1} % \evidence{S-2}" + "\n" + r"\end{document}")
+        entries = [{"id": i, "claim": "主张", "file": "supplement.pdf",
+                    "source_kind": "supplement", "pdf_pages": [1, 2],
+                    "quote": "quoted text"} for i in ("S-1", "S-2")]
+        T.write_json(evidence, {"entries": entries})
+        spec = {"source": "main.tex", "evidence": "evidence.json",
+                "minimum_supplementary": 2, "minimum_evidence": 2,
+                "fact_review": "review.json"}
+        # Missing review is a validation failure, with coverage still measurable
+        # when no review file was declared.
+        pending = {k: v for k, v in spec.items() if k != "fact_review"}
+        report = M.inspect_project(tmp, pending)
+        eq("manuscript excludes abstract/comment evidence", report["supplementary_used"], 1)
+        eq("manuscript detects unused id", report["unused"], ["S-2"])
+        eq("body count excludes abstract and markers", report["body_han"], 2)
+        check("unreviewed facts remain incomplete", bool(report["unverified"]))
+        T.write_text(source, source.read_text(encoding="utf-8") .replace(r"正文\evidence{S-1}", r"正文\evidence{S-1,S-2}"))
+        review = {
+            "source_sha256": M.digest(source), "evidence_sha256": M.digest(evidence),
+            "checks": [{"id": i, "outcome": "pass", "source_location": "supplement.pdf p1-2",
+                        "explanation": "Reviewed object, denominator and conditions."} for i in ("S-1", "S-2")],
+            "difference_checks": [{"id": "S-1", "minuend": "90", "subtrahend": "84", "result": "6", "unit": "h"}]}
+        T.write_json(tmp / "review.json", review)
+        report = M.inspect_project(tmp, spec)
+        eq("current complete review passes", report["status"], "checked")
+        eq("computed usage has actual source line", report["actual_locations"]["S-2"], [3])
+        eq("difference uses converted inputs", report["difference_checks"][0]["actual"], "6")
+        review["difference_checks"][0]["result"] = "12"
+        T.write_json(tmp / "review.json", review)
+        eq("wrong difference blocks an otherwise current fact review", M.inspect_project(tmp, spec)["status"], "partial")
+        review["difference_checks"][0]["result"] = "6"
+        T.write_json(tmp / "review.json", review)
+        generated = M.appendix_source(tmp, {"projects": [spec]}, {"projects": [report]})
+        eq("one automatic appendix table", generated.count(r"\begin{longtable}"), 1)
+        check("appendix is landscape", "landscape" in generated)
+        check("appendix includes both ids", all(i in generated for i in ("S-1", "S-2")))
+        appendix = tmp / "appendix.tex"
+        strict_plan = {"projects": [spec], "appendix": "appendix.tex", "verify_generated_appendix": True}
+        T.write_text(appendix, generated)
+        eq("fresh generated appendix rows pass", M.check_plan(tmp, strict_plan)["status"], "checked")
+        T.write_text(appendix, generated.replace(r" & 3 \\", r" & 99 \\", 1))
+        check("stale appendix source line fails despite correct identifiers", any("appendix rows" in e for e in
+              M.check_plan(tmp, strict_plan)["errors"]))
+        check("cross-project duplicate IDs fail", any("across projects" in e for e in
+              M.check_plan(tmp, {"projects": [spec, spec]})["errors"]))
+        T.write_text(source, source.read_text(encoding="utf-8") + "\n% changed")
+        check("editing invalidates fact review", bool(M.inspect_project(tmp, spec)["unverified"]))
+        T.write_text(source, source.read_text(encoding="utf-8") + "\n\ufffd")
+        check("replacement character is reported with source location", any("U+FFFD" in e for e in
+              M.check_plan(tmp, {"projects": [spec]})["errors"]))
+        source.write_bytes(b"\xff")
+        check("invalid UTF-8 bytes are reported", any("invalid UTF-8" in e for e in
+              M.check_plan(tmp, {"projects": [spec]})["errors"]))
+        T.write_text(source, r"\begin{document}\evidence{S-1,S-2,missing}\end{document}")
+        eq("unknown explicit id is detected", M.inspect_project(tmp, pending)["undefined"], ["missing"])
+        entries.append(entries[0])
+        T.write_json(evidence, {"entries": entries})
+        check("duplicate registry id fails", "duplicate evidence ids" in M.inspect_project(tmp, pending)["errors"])
+        failed = M.check_plan(tmp, {"projects": [{"source": "../outside", "evidence": "evidence.json"}]})
+        eq("invalid project cannot pass", failed["status"], "partial")
+        eq("empty batch cannot pass", M.check_plan(tmp, {})["status"], "partial")
+        eq("unicode exponent is font-safe", M.tex_escape("10⁻³"), r"10\textsuperscript{-3}")
+        eq("unicode subscript is font-safe", M.tex_escape("H₂O"), r"H\textsubscript{2}O")
+        eq("unicode math symbols are explicit", M.tex_escape("ε≤μ"),
+           r"\ensuremath{\varepsilon}\ensuremath{\leq}\ensuremath{\mu}")
+        eq("geometry and uncertainty symbols are font-safe", M.tex_escape("⇒ ± …"),
+           r"\ensuremath{\Rightarrow} \ensuremath{\pm} \dots{}")
+        eq("geometry and membership glyphs keep their distinctions", M.tex_escape("∠ ∡ ⊥ ∈"),
+           r"\ensuremath{\angle} \ensuremath{\measuredangle} \ensuremath{\perp} \ensuremath{\in}")
+        # Exercise the production doctor entry point with a manuscript plan.
+        inp = tmp / "input"
+        inp.mkdir()
+        T.write_text(inp / "main.tex", r"\documentclass{article}\begin{document}Text\end{document}")
+        out = tmp / "delivery"
+        D.main(["--input", str(inp), "--out", str(out), "--work", str(tmp / "work"),
+                "--no-build", "--quiet"])
+        result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+        D.finish_delivery(result, str(out), [], output_plan={"manuscript": {"projects": [
+            {"source": "fixed/main.tex", "evidence": "missing.json"}]}})
+        eq("manuscript errors downgrade delivery", result["status"], "partial")
+        eq("manuscript errors downgrade task state", result["acceptance"]["task"]["state"], "incomplete")
+        check("manuscript gate reaches brief", any(e["field"] == "manuscript" for e in
+              json.loads((out / "brief.json").read_text(encoding="utf-8"))["acceptance_errors"]))
+        check("manuscript delivery requires rebuild", any(e["field"] == "rebuild" for e in
+              result["acceptance"]["task"]["errors"]))
+    finally:
+        shutil.rmtree(tmp)
+
+
 TESTS = [
+    ("manuscript coverage and stale reviews", test_manuscript_coverage),
     ("text utilities", test_text_utils),
     ("project discovery", test_project_discovery),
     ("structural audit", test_structure_audit),
@@ -1315,12 +1694,17 @@ TESTS = [
     ("repair and log fixes", test_repair_and_log_fixes),
     ("contract schema and baseline diff", test_contract_and_baseline),
     ("live reproduction regressions", test_live_repro_regressions),
+    ("delivery task evidence and schema", test_delivery_acceptance),
 ]
 
 
 def main():
     failures = 0
-    tests = TESTS + ([("real TeX and portable rebuild", test_real_tex)] if "--real-tex" in sys.argv else [])
+    tests = TESTS + ([("real TeX and portable rebuild", test_real_tex), ("real supplied template and delivery", test_real_template_delivery)] if "--real-tex" in sys.argv else [])
+    if "--git-diff" in sys.argv:
+        tests.append(("actual patch replay", test_applicable_patches))
+    if "--preview-test" in sys.argv:
+        tests.append(("PDF page coverage", test_preview_coverage))
     for name, fn in tests:
         try:
             fn()
