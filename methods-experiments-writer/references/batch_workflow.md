@@ -33,9 +33,13 @@ python "$SKILL_DIR/scripts/run_batch.py" --spec /app/batch.json --stage validate
 
 The runner executes an existing pipeline stage; it does not generate drafts, call a model, spawn another agent or reconstruct missing material. `--stage finalize` is useful only after all listed cases already have drafts. It defaults to `--docx none` internally. Use per-case `run_case.py` if the task needs Word output.
 
+Use `--spec` for the batch configuration and `--out` for the summary directory in both commands. `add_evidence.py --batch` accepts a facts file for one case. Check `--help` on the installed script when adapting a command to another shell.
+
 ## Persistence and budget boundaries
 
 `batch_summary.json` and `batch_summary.md` enumerate every case before execution and update after each case. They record result status, execution stage, script wall time and individual result paths. Each invocation keeps uniquely named logs and a final summary snapshot under `logs/<run-id>/`; a later stage does not overwrite earlier logs.
+
+When reporting multiple stages, read each stage's snapshot for its return codes and wall time. Before marking a case complete, check the case contract, attachment paths and any task-specific requirements alongside the recorded audit and the source review. After a draft or ledger edit, finalize again and validate the delivered copy.
 
 `--timeout` limits one subprocess and `--total-timeout` limits the current batch stage; both default to 900 seconds. These limits do not include time spent reading, drafting or making model requests outside the runner. The host must enforce the actual evaluation's request/time/token ceilings across their stated scope. Record request counts and token use only from host measurements; unavailable values remain `null`. A 16,384-token response limit is not the same as a session's total token use.
 

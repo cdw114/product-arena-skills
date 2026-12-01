@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mew_lib as L  # noqa: E402
 
-SKILL_VERSION = "1.1.0"
+SKILL_VERSION = "1.1.1"
 
 
 def utcnow():

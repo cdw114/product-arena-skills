@@ -4,7 +4,7 @@ Turns scattered research materials into a Methods and Experiments section where 
 number traces to a file, source conflicts are kept instead of silently resolved, and
 gaps are handed back to the author as answerable questions.
 
-Version **1.1.0**. `python3 scripts/selftest.py` is the bundled pipeline regression entry
+Version **1.1.1**. `python3 scripts/selftest.py` is the bundled pipeline regression entry
 point (positive run, negative run, contract check, resource budget). A successful static
 check is not a behavioral validation or a platform score.
 

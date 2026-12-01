@@ -23,6 +23,8 @@ Preserve the meaning of qualified values and coordinate settings. Cite a reagent
 
 For paper-derived comparisons, preserve the subject, population, metric, statistic, denominator, uncertainty and version. A full pool and a common comparison subset are different scopes; counts alone do not establish a contradiction. Read supplied corrections and supplements before raising an author question. Apply each correction only to the statement or figure label it replaces, retaining the original and corrected evidence. A model-version citation cannot establish equal budgets, preprocessing or evaluation inputs. Keep detection probabilities distinct from physical error rates and other nearby metrics. Record verified scope with `--context` rather than relying on matching numbers.
 
+Verify table cells, formula notation and plot labels on the original page when extraction drops layout. Keep an explicit page and panel reference for visually reviewed values and apply the [figure evidence workflow](references/pdf_and_scope.md#review-original-figure-and-table-layout). Check that the nearby evidence supports the conditions and comparison as well as the number.
+
 Use a separate draft note for each material question. For export to the author question list, use this format on its own paragraph:
 
 ```markdown

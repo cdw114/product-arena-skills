@@ -19,6 +19,14 @@ Batch facts may be supplied with `--batch facts.json`, as a list or `{"facts": [
 
 If no PDF backend works or the PDF has no text layer, retain the extraction gap. Preserve any external conversion command, its output and page mapping. Text added with `--extra-text` supports claims about that secondary text, but it does not acquire an independently verified original-PDF page anchor.
 
+## Review original figure and table layout
+
+Open or render the relevant page at a readable scale. Check the row and column headers, axis direction, panel label, legend and units before transcribing a value. Classify each figure value as a printed label or an estimate read from the plotted coordinates. For an estimate, document the reading method and the precision supported by the axis. Preserve the source file, its SHA-256, the physical page, the panel or table and the exact row, column or plotted series in a source review note. Include the rendering command or a page crop when it helps reproduce the reading.
+
+Register only text present in the page text layer as a PDF quote. A caption can establish a series, denominator or condition within its wording. Record a label or formula visible only in the page image in the source review, and point to the visual record from the affected claim or table. Describe the visual check separately from the script's text-anchor checks. For a formula with ambiguous extracted signs, subscripts or column order, verify the printed notation and cite the adjoining variable definitions for their stated meanings.
+
+Compare prose, captions and plotted samples at their stated scope. If a timing boundary differs, record the unit, cadence and whether the endpoint is included in each source. Use the displayed sampling grid to explain which time points appear. A proposed link between two differently stated limits needs evidence from the evaluation protocol or the underlying records. When joining results across tables, use the identifiers actually shared. Matching time windows alone establish a time alignment. Claim-level attribution to one trial needs a trial identifier or equivalent documentation. Preserve each voltage sign and reference convention as reported, and check the circuit and sign convention before comparing magnitudes.
+
 ## Record what the number measures
 
 Before drafting an important numerical comparison, establish:
