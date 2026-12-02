@@ -58,14 +58,6 @@ python3 -m papertrans.cli assemble out --case case.json --publish /app/output
 4. **确定性核验**：占位符完整性、数字多重集、交叉引用与引用一致、单位、否定/限制词数量、长度比、译者不确定标记。
 5. **可追溯输出**：每段带页码、bbox、源块 ID；每个占位符带 原文→译文 对照。
 
-## 自检
-
-```bash
-bash tests/run_tests.sh /path/to/paper.pdf
-```
-
-脚本先运行回归测试，再用模拟译文检查 PDF 解析、装配和报告输出。`tests/sim_translate.py` 也可单独用来注入占位符缺失、漏段、重复译文或术语泄漏，后者需要先启用术语锁定。
-
 ## 限制
 
 - 表格可从可抽取且有布局的文字重建行列。提取失败的表体会标在选区未解决项。扫描公式按页核对或校正后原样保留。

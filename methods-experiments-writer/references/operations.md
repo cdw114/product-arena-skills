@@ -4,7 +4,7 @@ PDF scanning proposes candidate facts in the work ledger. Register an exact page
 
 The scanner extracts DOCX, XLSX, JSONL, CSV/TSV (including vertical parameter/value/unit tables) and PDF with supported backends. It extracts explicit physical measurements such as temperature, pressure, concentration, pH and instrument conditions. Extracted materials live in `<work>/extracted/`. For text evidence, pass `--line` to `add_evidence.py`. PDF evidence uses a physical page and a verbatim quote as described in the [PDF guide](pdf_and_scope.md).
 
-Use `reported_run_logs` in the case contract when it identifies the exact log files behind the reported result. For a logged override see the [worked example](worked_example.md). See [writing rules](writing_rules.md) for detailed source review.
+Use `reported_run_logs` in the case contract when it identifies the exact log files behind the reported result. Record the configured value and its logged replacement with their respective source locators. See [writing rules](writing_rules.md) for detailed source review.
 
 Prepare writes a partial result checkpoint before scanning. Finalize audits and delivers the section, parameter table, evidence map, coverage report, author questions, reproducibility checklist, change log, audit reports, manifest and result JSON. The case ID and the output contract fields are retained in the result, with contract fields represented as top-level keys and under `outputs`. An unresolved field is `null`. Pass `--only-contract` when the requested delivery is solely `result.json`. For Word requests, `--docx auto` uses the available renderer and reports missing preview tools.
 
@@ -16,4 +16,4 @@ Review every empirical effect statement against the comparison that produced its
 
 If the caller requests a bare JSON object with an exact list of field names in `case.json`, write the requested values directly, then use `--stage validate --only-contract`. For a plain list of names the validator checks exactly that set and checks the case ID when the list includes `case_id`. It preserves the caller's file on success or failure. Review field values against the scientific sources separately.
 
-For an acceptance run use [logged delivery validation](../docs/acceptance.md). Run `python3 "$SKILL_DIR/scripts/selftest.py"` in a maintenance copy. When working through multiple cases, finish them in the same session with separate work and output directories as described in the [batch workflow](batch_workflow.md).
+Run the validate stage against the final output directory and inspect the returned status and issues.

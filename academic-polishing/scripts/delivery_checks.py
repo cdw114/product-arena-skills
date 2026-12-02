@@ -70,8 +70,9 @@ def _significance(text: str) -> list[str]:
 
 
 _QUANTITY_ROLES = {
-    "reciprocal_lambda": re.compile(r"(?<![\d.])(?P<value>\d+)\s*/\s*Λ"),
+    "symbolic_ratio": re.compile(r"(?<![\d.])(?P<value>\d+)\s*/\s*(?P<symbol>[A-Za-zΑ-Ωα-ω])(?![A-Za-zΑ-Ωα-ω])"),
     "qubit_count": re.compile(r"(?P<value>\d+)(?:[-‑– ]qubits?\b|\s*(?:个\s*)?(?:量子比特|比特))", re.I),
+    "sample_count": re.compile(r"(?P<value>\d+)(?:[-‑– ]samples?\b|\s*(?:个\s*)?样本)", re.I),
     "group": re.compile(
         r"(?:(?:\bGroup[ \t]+(?P<en>[A-Z])\b[ \t]+(?:had|reached|yielded|was|measured|received)[ \t]+)"
         r"|(?:(?P<zh>[A-Z])[ \t]*组[ \t]*(?:为|达到|测得|接受)))\s*(?P<value>[+\-−]?\d+)", re.I),
@@ -86,7 +87,11 @@ def _quantity_roles(text, hits):
         for match in pattern.finditer(text):
             start = match.start("value")
             if start in by_start:
-                label = (match["en"] or match["zh"]).upper() if role == "group" else ""
+                label = ""
+                if role == "group":
+                    label = (match["en"] or match["zh"]).upper()
+                elif role == "symbolic_ratio":
+                    label = match["symbol"]
                 owners[start] = (role, label, by_start[start]["value"])
     return owners
 

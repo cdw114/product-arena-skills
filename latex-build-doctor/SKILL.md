@@ -19,9 +19,7 @@ python S/scripts/doctor.py --input input --out output --work work --verify-rebui
 
 打开受影响页，查内容、边界和引用。页审过期时，在待办中写出新版 PDF 哈希、物理页、应读到的改后文字或边界，以及复查后要记录的观察与结论。按实测填 `work/plan.json`，额外契约字段放 `fields`。
 
-```json
-{"requirements":[{"id":"r1","request":"题面要求","status":"done","evidence":[{"file":"fixed/实际文件","contains":["源码原文"]}]}],"page_reviews":[{"page":1,"pdf_sha256":"当前哈希","outcome":"pass","checks":["该页具体观察"]}]}
-```
+计划从空的 `requirements` 和 `page_reviews` 数组开始。按题面填写要求、当前状态和导出源码证据。每个已审页面记录实际物理页、当前 PDF 哈希、检查内容与结论。
 
 ```text
 python S/scripts/delivery.py --out output --plan work/plan.json --verify-rebuild

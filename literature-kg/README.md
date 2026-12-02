@@ -26,16 +26,6 @@ scripts/
   assemble_result.py           Builds result.json (with contract aliases) and kg_report.md
   validate_result.py           Strict E01–E09 validator + query replay + validation.json
   export_graph.py              GraphML / JSON / Cypher / Mermaid / DOT exporter
-examples/
-  minimal.md                   End-to-end two-paper synthetic walkthrough and sample output
-  incremental.md               Incremental graph update walkthrough (--base-graph / --incremental-out)
-references/
-  benchmark.md                 Synthetic baseline vs Skill comparison and reproducibility command
-tests/
-  test_literature_kg.py        Regression test suite
-  fixtures/benchmark/cases.json Synthetic benchmark fixtures (non-official)
-scripts/
-  run_benchmark.py             Reproducible baseline vs Skill benchmark runner
 GITHUB_URL.txt                 Public repository URL
 ```
 
@@ -84,21 +74,3 @@ python3 "$SKILL_DIR/scripts/validate_result.py" --result /app/output/result.json
 | `E07` | `merge` without `merge_basis`, `keep_separate` without `reason`, or `merged_from` leakage | Fix `alignment.json` and rerun `apply_alignment.py`. |
 | `E08` | Duplicate node/edge/source/query IDs | Deduplicate IDs or omit `--id` to let `graph_op.py` generate stable unique IDs. |
 | `E09` | `page` modified or fabricated when paragraph has no input `page` | Omit `page` unless supplied by the paragraph store (`page_source: "input"`). |
-
-## Changelog & Maintenance
-
-- **v2.4.0**: Added `find_paragraphs.py --tables [--json]` HTML/Markdown table parser (expanding `rowspan`/`colspan` and emitting exact `verbatim_row` quotes); added `resourceId`, split-block ID disambiguation (`#2`), `document_title`, and table/caption/equation `section_path` fallbacks in `inspect_inputs.py`; configured UTF-8 stdout/stderr in `kg_common.py` for Windows GBK consoles; upgraded numeric grounding for LaTeX `\sim`/`\%`, `−`, `mean ± SD`, ranges (`40-60`), and approximations (`>90`); added optional `uncertainty` on `reports_value` and `--overwrite-fields` on `batch --upsert`; suppressed IUPAC locant number false positives (`poly-4-vinylpyridine`) in `validate_result.py`; escaped `|` in `kg_report.md` Markdown tables; and documented single-paper fast path and `search` matching scope.
-- **v2.3.0**: Added `find_paragraphs.py --dump [--start N] [--limit M] [--out]` for sequential full-paper reading; added `quote_start`/`quote_end` anchor slicing and `--snap-verbatim` ligature/smart-quote/whitespace snapping in `graph_op.py`; added `query_kg.py --probe` and actionable `--support` error hints; added multi-format `export_graph.py --format a,b --out-dir` (`all`); added optional `canonical_name` override on merge and expanded `keep_separate` relations in `apply_alignment.py`; recognized `v1.1`-style version numbers in `value_grounded_in_quotes`; fixed direct low-confidence edge uncertainty labeling and enriched Incremental Update reporting in `assemble_result.py`; auto-set `min_queries: 3` in `scope.json` under `--profile competition`.
-- **v2.2.0**: Fixed hyphenated numbers (`CIFAR-10`) and Unicode scientific notation (`10⁻⁹` ↔ `1e-9`) in numeric grounding, stripped `As reported by <DOI>: ` prefix before checking definition numbers, preserved historical `alignment_summary` across incremental updates and upgraded `cited` → `author` definitions on merge, skipped already-decided pairs and short-acronym substring noise in `align_candidates.py`, prioritized `support` evidence quotes in `kg_report.md`, added `reports_value` labels in Mermaid/DOT, added multi-ID `find_paragraphs.py --id a,b`, and mapped nested `sections` trees onto `blocks` for `pdfparse/v1` JSON inputs.
-- **v2.1.0**: Fixed `value_grounded_in_quotes` whole-token numeric matching, paper-title `section_path` leakage, synthetic JSON ID cross-file deduplication, `sys.dont_write_bytecode = True` across all scripts, fault-tolerant `query_kg.py --batch`, explicit `custom_type: <name>` validation, and added synthetic gain benchmark (`scripts/run_benchmark.py`).
-- **v2.0.0**: Fixed `{"required": [...]}` contract resolution, added `graph_op.py batch`/CRUD, upgraded JATS `<table-wrap>`/`<fig>`/`<alternatives>`, added acronym/cross-type/CJK alignment, `search` & undirected `path` queries, honest `--verified-empty`/`--not-reported`, and `kg_report.md` + `validation.json`.
-- **v1.0.0**: Initial `literature-kg` release.
-
-Run the full regression suite and synthetic benchmark from this directory:
-
-```bash
-python3 -B -m unittest discover -s tests -v
-python3 -B scripts/run_benchmark.py
-```
-
-Keep `SKILL.md`, `references/*.md`, and `validate_result.py` synchronized whenever modifying schema fields or query operations.

@@ -87,7 +87,7 @@ def backfill(target_raw: str, marks_json: list[dict], glossary: dict[str, Any],
         prev_end, prev_mark, prev_rendered = m.end(), mk, rendered
     parts.append(target_raw[pos:])
     out = "".join(parts)
-    # Collapse duplicate parenthetical abbreviation when locked target already includes it, e.g. "单元（GELU）（GELU）"
+    # Collapse duplicate parenthetical abbreviation when locked target already includes it
     for tgt_val in {m["tgt"] for m in log if m.get("kind") == "TERM" and m.get("action") == "backfill"}:
         m_abbr = re.search(r"[（(]([A-Za-z0-9\-]{2,16})[）)]\s*$", tgt_val)
         if m_abbr:

@@ -18,8 +18,7 @@ The checker normalizes:
 - Spurious spaces inserted between CJK characters across PDF line breaks.
 
 It **preserves** hard hyphens, leading signs (`+` vs `-`), equality and
-inequality operators, decimal separators, trailing digits (`12.5` will not match
-`12.57`), and percentages (`%`).
+inequality operators, decimal separators, trailing digits when comparing numbers, and percentages (`%`).
 
 Each evidence entry reports `location_exists`, `quote_matched`, and `verified`:
 

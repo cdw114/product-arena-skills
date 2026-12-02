@@ -8,9 +8,6 @@ can match it.
 
 | eid | parameter | value | unit | applies to | source | status |
 |---|---|---|---|---|---|---|
-| E0012 | `train.batch_size` | `64` | samples | dataloader | `materials/config.yaml#/train/batch_size` | ok |
-| E0045 | `weight_decay` | `0.1` | 1 | optimiser | `materials/train-log.txt:11` | ok |
-| E0014 | `train.weight_decay` | `0.01` | 1 | optimiser | `materials/config.yaml#/train/weight_decay` | ok |
 
 ## Rules
 
@@ -24,8 +21,7 @@ can match it.
    already says where it was found.
 4. **`source` is a locator, not a filename.** `materials/config.yaml` alone is not enough:
    the reviewer needs `#/train/learning_rate` to land on the line.
-5. Keep both values when sources record a difference. An explicit override, as in the
-   example, describes the logged execution. Unexplained differences carry
+5. Keep both values when sources record a difference. An explicit override describes the logged execution. Unexplained differences carry
    `status: conflict` and generate a question.
 6. Cite the evidence for the parameter, its meaning and its value in a hand-written table.
    For two same-valued settings, use the citation for each setting separately.

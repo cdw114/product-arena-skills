@@ -6,7 +6,7 @@ Each batch file (batches/B01.json) contains:
   {
     "batch_id": "B01", "target_lang": "zh", "glossary": {term_id: {source, target, abbr}},
     "segments": [{"id": "S001", "role": "body", "page": 1, "context": "...", "masked": "...",
-                  "marks": [{"surface": "⟦NUM#0001⟧", "kind": "NUM", "original": "3.5 mg"}], ...}]
+                  "marks": [{"surface": "⟦NUM#0001⟧", "kind": "NUM", "original": "<quantity with unit>"}], ...}]
   }
 The agent translates `masked` → target language, copying every ⟦..⟧ token verbatim, and writes
   translations.json = {"S001": "...", "S002": "..."}
@@ -32,8 +32,7 @@ translation at the position where the original span belongs (respecting {lang_na
 Do NOT translate, transliterate, split, merge, renumber or delete any ⟦..⟧ token.
 REF tokens already include the reference label and any protected panel letters. NUM tokens already
 include all units or percentage signs shown in their original spans. Read the batch item's marks
-before adding words or symbols next to a token. For example, an original span of "95%" needs no "%"
-after its NUM token, and a span of "3.5 days" needs no extra duration unit in the translation.
+before adding words or symbols next to a token. Keep any unit already included inside the token.
 
 Glossary (locked; already masked as ⟦TERM#..⟧ — just copy the token):
 {glossary_block}

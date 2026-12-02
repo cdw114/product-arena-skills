@@ -158,8 +158,10 @@ def audit_comparisons(draft, rows, input_dir, work):
             # Explicit scalar benchmark comparisons: require the benchmark term
             # immediately before this row's value, rather than anywhere in a paragraph.
             value = re.escape(str(row["value"]))
+            benchmark_term = "|".join(BENCHMARKS.values())
+            descriptor = rf"(?:(?!(?:{benchmark_term}))[A-Za-z\u3400-\u9fff \t-]){{0,42}}?"
             for key, term in BENCHMARKS.items():
-                before = r"(?:" + term + r")(?:的|寿命|物理|量子|比特|基准|为|高|长|physical|qubit|lifetime|\s)*" + value + r"\s*(?:倍|times|fold)"
+                before = r"(?:" + term + r")" + descriptor + value + r"\s*(?:倍|times|fold)"
                 after = value + r"\s*(?:倍|times|fold)(?:\s+(?:the|as|long|as|of)|的|于|相比)*\s*(?:" + term + r")"
                 if not (re.search(before, block, re.I) or re.search(after, block, re.I)):
                     continue

@@ -340,7 +340,7 @@ def _is_table_candidate_valid(
     fig_caps: list[float],
     tab_caps: list[float],
 ) -> bool:
-    """Filter out diagram boxes, attention heatmaps, and header-only stubs from find_tables()."""
+    """Filter out diagram boxes, heatmaps, and header-only stubs from find_tables()."""
     if len(cleaned_rows) < 2:
         return False
     ncols = max((len(r) for r in cleaned_rows), default=0)
@@ -372,7 +372,7 @@ def _is_table_candidate_valid(
 
 def _norm_table_cell(s: str) -> str:
     txt = _norm(s)
-    # Collapse LaTeX math-mode spaces around decimal points inside table cells (e.g., "3 . 3" -> "3.3")
+    # Collapse LaTeX math-mode spaces around decimal points inside table cells
     return re.sub(r"(?<=\d)\s+\.\s+(?=\d)", ".", txt)
 
 
@@ -1195,9 +1195,12 @@ _VENUE_FOOTER_RE = re.compile(
     r"Springer|Elsevier|©|c⃝|Copyright|Under review)",
     re.I,
 )
-_FIG_LABEL_WORDS_RE = re.compile(
-    r"\b(?:Epoch|Noise Strength|Log Loss|Test Set|Training|Accuracy|Error|GELU|ReLU|ELU)\b"
-)
+
+
+def _short_figure_label(text: str) -> bool:
+    """Short non-sentence text in the drawing area or adjacent to a caption."""
+    return (len(text) <= 40 and len(text.split()) <= 4
+            and not re.search(r"[.!?。！？:：;；]$|[,，;；]", text))
 
 
 def _bbox_overlaps_pad(a: list[float], b: list[float], pad: float = 8.0) -> bool:
@@ -1278,7 +1281,7 @@ def _tag_noise_and_figtext(
                     and any(_bbox_overlaps_pad(b.bbox, cl, pad=8.0) for cl in clusters)
                     and (
                         bool(re.fullmatch(r"[\d.\-−+,%\s/()]+", t))
-                        or (len(t.split()) <= 5 and bool(_FIG_LABEL_WORDS_RE.search(t)))
+                        or _short_figure_label(t)
                     )
                 ):
                     b.kind = K_FIGTEXT
@@ -1309,7 +1312,7 @@ def _tag_noise_and_figtext(
                         len(pt) <= 45
                         and (
                             bool(re.fullmatch(r"[\d.\-−+,%\s/()]+", pt))
-                            or bool(_FIG_LABEL_WORDS_RE.search(pt))
+                            or (prev.font_size <= body and _short_figure_label(pt))
                             or (prev.font_size > 0 and prev.font_size < body * 0.92 and len(pt.split()) <= 5)
                         )
                     )

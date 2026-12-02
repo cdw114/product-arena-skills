@@ -219,7 +219,7 @@ def is_heading_line(line: str) -> bool:
         return True
     nm = NUM_HEAD.match(s_clean)
     if nm and len(s_clean) < 90 and not s_clean.endswith(("。", ".", "；", ",")):
-        # "1 Introduction" / "4.2 Ablation study" but not "0.3 F1 behind ..." or "1.5 times faster ..."
+        # A section number introduces a title; a measurement can also begin a sentence.
         num_parts = [int(p) for p in nm.group(1).split(".") if p.isdigit()]
         rest = nm.group(2)
         if (num_parts and 1 <= num_parts[0] <= 20 and all(p <= 30 for p in num_parts)
@@ -293,8 +293,8 @@ _DECIMAL_LOCATOR_RE = re.compile(
     re.I,
 )
 _MODEL_VERSION_PREFIX_RE = re.compile(
-    r"(?:[A-Za-z][A-Za-z0-9]*[-_]|"
-    r"\b(?:v|version|python|gpt|llama|qwen|claude|gemini|bert|resnet|cuda|torch|tensorflow)\s*-?)$",
+    r"(?:[A-Za-z][A-Za-z0-9]*[-_]|\b(?:model|system|architecture)\s+[A-Za-z][A-Za-z0-9_]*\s+|"
+    r"\b(?:v|version|python|gpt|llama|qwen|claude|gemini|resnet|cuda|torch|tensorflow)\s*-?)$",
     re.I,
 )
 
@@ -642,8 +642,7 @@ def split_authors(raw) -> list:
             continue
         segs = [norm_ws(x) for x in p.split(",") if norm_ws(x)]
         if len(segs) == 2:
-            # "Lee, Kai" / "Kipf, Thomas N" -> ONE author (Surname, Given).
-            # "Dzmitry Bahdanau, Kyunghyun Cho" or "Kipf T N, Welling M" -> TWO authors.
+            # Distinguish an inverted single name from a list of two authors.
             left_ends_initial = bool(re.search(r"\s[A-Z]\.?$", segs[0]))
             right_is_initials = bool(re.match(r"^[A-Z]\.?(\s*[A-Z]\.?)*$", segs[1]))
             left_words = segs[0].split()

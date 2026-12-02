@@ -16,4 +16,4 @@ The [replay tool](../scripts/verify_run.py) runs `run.py validate` on the retain
 
 Replay exit `0` requires both commands to exit `0` and validation status `success`. Exit `1` means that at least one command failed or validation did not declare `success`. A valid `partial`, `cannot_determine`, or `refused` result stays available with its reason. A `validate` exit of `0` alone can accompany a partial result. Review warnings even on a `success` result, including any supplied question IDs with an explicit source gap. Keep the work directory available because the audit uses the retained skeleton path.
 
-Compare heading order, quantitative claims and required answers with the paper. Review formula images and ambiguous table cells when applicable. The replay checks the retained draft against its skeleton and task contract. `run.py selftest` exercises synthetic regressions and reports skill maintenance results only.
+Compare heading order, quantitative claims and required answers with the paper. Review formula images and ambiguous table cells when applicable. The replay checks the retained draft against its skeleton and task contract.

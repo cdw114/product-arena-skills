@@ -31,7 +31,7 @@ New node IDs use the entity type, name, and source ID. New edge IDs use the endp
 | `src`, `dst` | node id | yes | Direction: `src` is the grammatical subject of the evidence sentence (`src != dst`) |
 | `evidence` | evidence[] | yes, ≥1 | Verbatim evidence items |
 | `conditions` | string | yes (may be `""`) | Paper-local conditions copied from context (sample, hyper-params, population). **Never combined across papers** |
-| `metric`, `value`, `unit` | string/number | for `reports_value` | Use `--metric`, `--value`, optional `--unit`, and optional `--uncertainty`. `value` accepts single numbers, `mean ± SD`, numeric ranges (`40-60`), or approximations (`>90`, `~0.3`), and must be grounded in its cited quote(s) (LaTeX `\sim`/`\%` and Unicode `−` supported) |
+| `metric`, `value`, `unit` | string/number | for `reports_value` | Use `--metric`, `--value`, optional `--unit`, and optional `--uncertainty`. `value` accepts single numbers, `mean ± SD`, numeric ranges, or qualified values with their bounds or approximation signs, and must be grounded in its cited quote(s) (LaTeX `\sim`/`\%` and Unicode `−` supported) |
 | `evidence_strength` | enum | yes | `direct` / `indirect` (`cooccurrence_only` is forbidden) |
 | `attribution` | enum | yes | `author` / `cited` / `background` |
 | `confidence` | enum | yes | `high` / `medium` / `low` |
@@ -48,13 +48,13 @@ New node IDs use the entity type, name, and source ID. New edge IDs use the endp
 - `quote`: Exact nonempty substring of the stored paragraph text, including its punctuation and whitespace.
 - Inline math is linearized in paragraph text; copy it as-is, verify against `WORK/jats-verification/` if available, and log ambiguities in `uncertainties.json` with `reason: linearized_math`.
 - **Batch shorthand, anchors & upsert**: In `graph_op.py batch`, nodes and edges may either provide an `evidence: [...]` array or flat shorthand (`"source"`, `"paragraph"`, `"quote"`). Instead of copying long verbatim strings manually, pass `"quote_start"` (and optional `"quote_end"`) to slice exact verbatim text from the paragraph store, or pass `--snap-verbatim` to snap minor ligature (`ﬁ`/`ﬂ`), smart-quote, dash, or whitespace differences to a unique verbatim substring. For HTML/Markdown tables, use `find_paragraphs.py --tables --out WORK/tables.json` and cite `verbatim_row` (or `quote_start`/`quote_end`). By default `--upsert` appends evidence and fills empty definitions; pass `--overwrite-fields` to overwrite existing node `definition`, `canonical_name`, `attribution`, and `confidence`. `assemble_result.py` automatically appends `third_party_report`, `low_confidence_edge`, and `indirect_evidence` items to `uncertainties`.
-- **Variants vs family nodes**: When a paper reports numbers for specific model configurations (e.g., `Transformer (big)` vs `Transformer (base)`), attach `reports_value` edges to the specific variant node and keep shared architectural edges (`uses`, `evaluated_on`) on the family or variant node as appropriate.
+- **Variants vs family nodes**: When a paper reports numbers for specific model configurations, attach `reports_value` edges to the specific variant node and keep shared architectural edges (`uses`, `evaluated_on`) on the family or variant node as appropriate.
 
 ## Relation catalogue
 
 | type | direction | example |
 |---|---|---|
-| `uses` | method → data/model | "we fine-tune RoBERTa on SST-2" |
+| `uses` | method → data/model | "the method uses the supplied dataset" |
 | `evaluated_on` | model/method → dataset | |
 | `proposed_by` | method/model → researcher (or paper) | |
 | `compared_with` | A → B (A is the subject) | |

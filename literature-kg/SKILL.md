@@ -31,10 +31,10 @@ If a batch reports `REVIEW_QUOTE`, inspect the source and the complete `source_q
 
 For `REVIEW_LOCATION`, read the submitted and suggested passages in context. The complete quotation occurs once in a different paragraph of the same paper. Verify the entity, condition and attribution, then update the paragraph ID on the relevant graph item and query citation. Run the batch and queries again.
 
-- [Minimal batch and query example](examples/minimal.md) · [Schema](references/schema.md) · [Query filters, claims, and replay](references/queries.md)
+- [Schema](references/schema.md) · [Query filters, claims, and replay](references/queries.md)
 - [Evidence rules and alignment](references/evidence-rules.md) · [PDF checks and observation audit](references/evidence-audit.md) · [Extraction and update options](references/workflow-options.md)
 - [Harbor profile](references/competition.md) · [Output contract](references/output-contract.md)
-- [Maintenance and handoff](AGENTS.md) · [Offline acceptance](references/benchmark.md#portable-acceptance)
+- [Maintenance and handoff](AGENTS.md)
 
 ### Query batch syntax
 

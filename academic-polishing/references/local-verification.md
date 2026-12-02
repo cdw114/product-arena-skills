@@ -25,20 +25,14 @@ function Invoke-PolishingCheck([string]$stage, [string[]]$commandArgs) {
 }
 ```
 
-## 验收随附示例
+## 验收本次稿件
 
-```powershell
-$case = (Resolve-Path 'examples/split/case.json').Path
-$work = Join-Path $run 'work'
-$out = Join-Path $run 'output'
+将本次输入的绝对路径赋给 $case，选择工作目录 $work 和输出目录 $out。初始化后按任务编辑工作稿和[修改台账](edit-ledger.md)，然后执行核对。
+
+~~~powershell
 Invoke-PolishingCheck 'init' @('init', '--case', $case, '--work', $work, '--out', $out)
-Copy-Item -LiteralPath 'examples/split/revised.md' -Destination (Join-Path $work 'revised.md')
-Copy-Item -LiteralPath 'examples/split/ledger.json' -Destination (Join-Path $work 'ledger.json')
+# 在工作目录中保存本次改稿、台账及题面要求的附加材料。
 Invoke-PolishingCheck 'verify' @('verify', '--case', $case, '--work', $work, '--out', $out)
-```
+~~~
 
-检查 `logs/verify.json` 的退出状态为 0，`output/result.json` 的 `status` 为 `complete`，成稿保留 A 组 12 mg、B 组 18 mg，台账有一条拆句记录。证据包括 `logs/*.json`、`logs/*.log`、`output/audit_report.json` 和输出成品。样例结论适用于这份短稿。
-
-## 验收实际润色交付
-
-将上面的 `$case` 换成本次案例绝对路径。按任务执行 `init`，验收前保存实际工作稿、[修改台账](edit-ledger.md)和要求的补充产物。初始化时可按 [Harbor 运行约定](harbor-runtime.md)追加 `--task-md`、`--source` 等参数。用上面的 `verify` 命令核对本次交付，复跑时用新阶段名保留每次日志。退出状态为 2 时，结合 `audit_report.json` 和 `result.json` 定位待处理项。最终仍需按题面对照全文，核实限定条件、主张和引文归属。普通直接交付的短稿可按 [SKILL.md](../SKILL.md) 人工复核。
+查看运行日志、audit_report.json 与 result.json。退出状态为 2 时回读标出的差异，核对原文、成稿和适用条件。初始化的可选参数见[运行约定](harbor-runtime.md)。

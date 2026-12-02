@@ -10,10 +10,7 @@ them the identity or relationship intended in your notes.
   When authors distinguish a family name from the model used for study results,
   put both names and their relationship in the card's method field with the
   source quote. Preserve any stated exception and keep comparison variants
-  tied to their own result or experiment. Validation can add an explicit
-  family and default pair from a matched section citation when both source
-  statements appear in the same block and the method is still generic. Read
-  other formulations in context and write the relationship in the card directly.
+  tied to their own result or experiment. Use the cited statements to record the relationship explicitly in the draft.
 - **Quantity.** Read back the estimate, error/bounds, unit, statistic and
   conditions as one result. Preserve the actual source-scale numeric values
   in structured `value` or `quantities` and cite the matched quotes containing

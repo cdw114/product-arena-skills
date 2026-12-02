@@ -129,7 +129,7 @@ def check_segment(sid: str, src: str, tgt_raw: str, marks_json: list[dict], glos
         issues.append({"type": "placeholder_duplicated", "severity": "fail", **d})
     issues.extend(leftover_issues)
     # 1b placeholder order: numeric/citation/xref/math spans that swap relative order → likely value attached
-    #     to the wrong quantity (e.g. "trained for 41.8, scoring 3.5 days"). warn (word order can legitimately change).
+    #     to the wrong quantity. Warn because legitimate translations can change word order.
     ORDER_KINDS = ("NUM", "CITE", "REF", "MATH")
     src_seq = _ph_order(masked_src, ORDER_KINDS)
     tgt_seq = _ph_order(tgt_raw, ORDER_KINDS)

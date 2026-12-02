@@ -209,12 +209,10 @@ def source_text(ctx, item):
 
 
 # --------------------------------------------------------------------------- #
-# fact-level review (leak point 2)
+# fact-level review
 # --------------------------------------------------------------------------- #
 # A locator existing only proves the pointer is valid. It does not prove the
-# sentence is true. The known failure this guards against: a draft says the model
-# "uses encoder-decoder attention" while the source only has a decoder, and the
-# review passes because section 3 exists.
+# sentence is true. Review the specific factual claim against its cited passage.
 
 FACT_DIMENSIONS = [
     ("architecture", re.compile(

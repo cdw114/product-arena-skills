@@ -47,8 +47,8 @@ Symptom: `sections.md` has axis tick noise, flattened tables, or missing image n
   `kind: "table"` with Markdown in `skeleton.tables`. View all tables cleanly with:
   `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --tables`
 - Both Markdown rows copied from `--tables` and raw ` ; `-delimited table block
-  text are accepted by `validate`; scientific notation (`3.3e18`, `3.3×10^18`)
-  also matches PDF-spaced forms (`3.3 · 10 18`).
+  text are accepted by `validate`; scientific notation (`2.5e6`, `2.5×10^6`)
+  also matches PDF-spaced forms (`2.5 · 10 6`).
 - If a complex multi-level header or sparse spanning column leaves column
   alignment ambiguous in text extraction, render that page to PNG (e.g., via
   `pdftoppm` or `fitz.Page.get_pixmap()`) to verify visual column ownership
@@ -68,7 +68,7 @@ Symptom: `sections.md` shows `[TRUNCATED]` after 6,000 characters.
   `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --section s3.2`
 - Or inspect by page or search keyword:
   `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --page 5`
-  `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --search "CIFAR-100"`
+  `python3 "$SKILL_DIR/scripts/run.py" inspect /app/work --search "<source term>"`
 
 ## 6. Non-PDF inputs and missing PyMuPDF
 

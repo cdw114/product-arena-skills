@@ -1,3 +1,3 @@
-# LaTeX 写作与编译
+# LaTeX 稿件处理
 
-处理稿件只读 [SKILL.md](SKILL.md) 起步。维护技能时查[本地回归](README.md#本地回归)，中断后可用[交接模板](docs/state/HANDOFF.md)。
+从 [SKILL.md](SKILL.md) 进入本轮工程。交付时核对[结果契约](references/result-contract.md)，中断后用[交接模板](docs/state/HANDOFF.md)记录当前工程、版本和待办。

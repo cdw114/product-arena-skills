@@ -58,14 +58,14 @@ python -B "/path/to/papertrans/scripts/verify_run.py" --work "." --evidence "/pa
 
 ## 预算、环境与异常
 
-**请求预算规划**：`1（术语审核）+ n_batches（翻译）+ 允许 1 轮 fail 段重译（≤ n_batches）+ 1（终检）≤ 64`。若 `request_budget_estimate > 60`，加大 `--budget-tokens 4200` 重跑 prepare（每次回复上限 16k token，批内源文 ~4k token 时译文+JSON 开销约 6–8k）。
+按当前运行的请求与输出限制核对批次数。需要调节单批源文大小时，修改 --budget-tokens 后重新运行 prepare。
 
 - 标准环境使用 Python ≥ 3.10。用 `pip install -r requirements.txt` 安装固定版本的 PyMuPDF。在离线环境中优先使用本机已有的锁定版本。`plan.json.run.parser_provenance` 记录实际加载的绑定、底层引擎、安装元数据和固定版本是否匹配。若解析回退至 `pypdf` 或 `pdftotext`，可在其中的 `fallback_errors` 查看原因。
 - Windows 控制台需 `PYTHONUTF8=1`；所有 JSON 读写都用 `utf-8-sig`，模型写出的带 BOM 文件也能读。
 
 - 每份 PDF 在独立工作目录里从首次 `prepare` 开始计时。同一 PDF、case ID 及目标语言下调整选区会保留起始时间。译文合并时用 `--origin model|manual|replay|simulation` 标注来源。首次翻译完成就执行 `verify`，随后再补救。可用 `record-change --elapsed-s` 记录看图、人工校正和语义复核的实际用时。`result.json.run` 和 `run_events.jsonl` 记录实际操作及耗时。模型请求和 token 是否达到上限，以运行器提供的计量为准。
 - 模型步骤：术语审核 1 次；翻译 n 次（≈8–16）；重译 ≤ n 次；总请求 ≤ 1+2n+1，n ≤ 28 时满足 64。
-- 若 900 s 快到期而批次未完：先 `verify` + `assemble`（未译段自动 fail → partial），把产物写进 `/app/output`，再继续；**任何时候 /app/output 都要有一份可交付的 result.json**。
+- 若运行时间将尽而批次未完：先 `verify` + `assemble`（未译段自动 fail → partial），把产物写进 `/app/output`，再继续；**任何时候 /app/output 都要有一份可交付的 result.json**。
 
 ### 异常处置
 

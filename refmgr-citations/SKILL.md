@@ -45,7 +45,7 @@ python "$SKILL_DIR/scripts/run_case.py" --input /input --work /app/work --out /a
 ## 3. 补引与逐句核验
 
 1. 用 `--insertions` 提供 [补引锚点](references/rules.md)（`sentence`、`anchor`、`ref_keys`，同句重复加 `paragraph`）。句末补引核验整句；只支持完整独立分句时用 `after-claim`。范围过窄则保留原句，以 `scope_gap` 记录候选与差距，脚本列入 `deferred_insertions`。换引也按实际挂引范围核对。
-2. `insert+consistency` 先带补引表在工作目录探测插入后的 `cid`；普通 `consistency` 直接读 `claim_citation.pairs`。按 [(cid, ref_id) 模板](examples/model/claim_matches.json) 填判定；`supports` 或 `mismatch` 必填 `claim_focus`、`basis` 和 `evidence`（`kind`、`source`、`locator`、`excerpt`）。非摘要证据登记 `evidence_source_role`；出处核对与论断支持分别写。库外标记由脚本处理。
+2. `insert+consistency` 先带补引表在工作目录探测插入后的 `cid`；普通 `consistency` 直接读 `claim_citation.pairs`。在新的 JSON 数组中为每个已核查的组合填写 `cid`、`ref_id` 和 `verdict`；`supports` 或 `mismatch` 必填 `claim_focus`、`basis` 和 `evidence`（`kind`、`source`、`locator`、`excerpt`）。非摘要证据登记 `evidence_source_role`；出处核对与论断支持分别写。库外标记由脚本处理。
 3. 带 `--claim-matches` 重跑；联合补引交付加 `--require-insertion-support`。检查跳过、待核条目，并分别说明实际稿件动作及证据判定。
 
 ## 4. 契约对齐与交付前自查
@@ -54,7 +54,7 @@ python "$SKILL_DIR/scripts/run_case.py" --input /input --work /app/work --out /a
 - 核对正文、`citation_map.json`、稿末表与导出表可双向追溯，非引用内容和定位符保真；检查 `fidelity`、`status_reason`、复核项与文件是否存在。
 - 按契约交付。自定义报告先写到输出目录，再通过 `--output-plan` 登记后重跑。检查 `output_contract_check` 的缺项和错误，保留真实待核状态。
 
-仅按需查 [运行细则](references/workflow-details.md)、[引用规则](references/rules.md)、[格式映射](references/format-map.md)、[常见错漏](references/failure-modes.md)。维护与复跑见 [交接](docs/state/HANDOFF.md) 和 [离线样例](examples/README.md)。
+仅按需查 [运行细则](references/workflow-details.md)、[引用规则](references/rules.md)及[格式映射](references/format-map.md)。
 
 RIS 的一个 KW 标签对应一个关键词；缩进续行接到前一项。同一关键词内可含多个英文单词。要求转换国标时，以公开入口输出的 references_gbt7714.txt 逐行同步文末表。手工交付期刊论文时也要保留 [J] 等文献类型标识及目标格式的出版项顺序。若作为去重依据的 DOI 已在原库提供，核对 canonical library、规范参考文献及可编辑稿的该条目都保留它；可将导出的条目直接用于稿末。
 正文仅有 [1]、[2] 不能证明归属正确。按每个原始标记回查原稿末尾的作者、题名，再逐项对照新号题录。原材料未记录访问日期时，不用运行日期或当天日期补填。

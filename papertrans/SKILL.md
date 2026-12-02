@@ -51,7 +51,7 @@ python3 -B -m papertrans.cli verify "$OUT" --lang zh
 python3 -B -m papertrans.cli assemble "$OUT" --case "$CASE" --lang zh --publish /app/output
 ```
 
-交付 `bilingual.md`、`bilingual.json`、`glossary_used.json` 和 `result.json`。检查双语段及物理页定位、术语说明、案例 ID、状态、未决项和 `output_contract`。评测预算为 64 次模型请求、900 秒、每次回复 16k token（含推理）。查看 `request_budget_estimate`。时间将尽时先发布当前产物和 `result.json`，由核验记录缺段和失败。
+交付 `bilingual.md`、`bilingual.json`、`glossary_used.json` 和 `result.json`。检查双语段及物理页定位、术语说明、案例 ID、状态、未决项和 `output_contract`。按当前任务预算检查批次数与 `request_budget_estimate`。时间将尽时先发布当前产物和 `result.json`，由核验记录缺段和失败。
 
 ## 本地验收并留存证据
 

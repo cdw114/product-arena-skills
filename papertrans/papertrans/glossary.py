@@ -16,8 +16,8 @@ Candidate scoring:
   - stoplist of generic academic English; abbreviation pairing "long form (ABBR)" detected automatically
 
 Glossary JSON format (glossary.json / glossary_reviewed.json):
-  {"T001": {"source": "graph neural network", "target": "图神经网络", "abbr": "GNN",
-            "pos": "noun", "domain": "ML", "note": "", "status": "approved"},
+  {"T001": {"source": "standard deviation", "target": "标准差", "abbr": "SD",
+            "pos": "noun", "domain": "", "note": "", "status": "approved"},
    ...}
   status ∈ approved | proposed | rejected | keep (do not translate, e.g., proper nouns)
 """
@@ -256,8 +256,7 @@ def extract_candidates(segments: list[dict[str, Any]], top_k: int = 40, min_weig
 
 def _collapse_nested(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop a candidate if it is a strict sub-phrase of a higher/equal-ranked candidate whose weight is
-    ≥ 60% of the sum (nested n-grams like 'scaled dot-product' ⊂ 'scaled dot-product attention').
-    Also merge simple plural variants ('training cost' ≡ 'training costs')."""
+    ≥ 60% of the sum. Also merge simple plural variants."""
     # merge plural variants
     merged: dict[str, dict[str, Any]] = {}
     best_counts: dict[str, int] = {}

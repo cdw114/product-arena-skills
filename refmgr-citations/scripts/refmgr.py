@@ -165,7 +165,7 @@ def normalise_arxiv_id(raw: str) -> str:
 
 
 def base_arxiv_id(raw: str) -> str:
-    """Return the versionless base arXiv identifier (e.g. '1706.03762v7' -> '1706.03762')."""
+    """Return the versionless base arXiv identifier."""
     return re.sub(r"v\d+$", "", normalise_arxiv_id(raw), flags=re.I)
 
 
@@ -736,7 +736,7 @@ def author_keys(authors: Iterable[str]) -> List[str]:
     """Family-name keys, lowercased, diacritics folded, for matching.
     CJK names yield full name, surname (first char), and reversed order;
     2-token pinyin names emit the Chinese surname key; >=3-token un-comma'd Western names
-    also emit composite-surname tokens/joined forms (e.g. 'Tjong Kim Sang', 'van der Maaten')."""
+    also emit composite-surname tokens/joined forms."""
     keys: List[str] = []
     for a in authors:
         raw = (a or "").strip()
@@ -769,7 +769,7 @@ def author_keys(authors: Iterable[str]) -> List[str]:
                         if cand and cand not in keys:
                             keys.append(cand)
                 elif len(toks) >= 4:
-                    # Skip leading given name and single-letter initials (e.g. 'Erik F Tjong Kim Sang')
+                    # Skip leading given name and single-letter initials
                     tail = [nt for nt in norm_toks[1:-1] if len(nt) >= 2]
                     for nt in tail:
                         if nt not in keys:
@@ -862,7 +862,7 @@ def _apa_sentence_case(title: str) -> str:
             return part
         if part == "I" or part.startswith(("I'", "I’")):
             return part
-        # Preserve acronyms (BERT, GELU, NLP) and mixed-case proper/tech names (PyTorch, ReLU, GELUs, CIFAR-10)
+        # Preserve acronyms and mixed-case names supplied by the record.
         if (len(part) >= 2 and part.isupper()) or any(ch.isupper() for ch in part[1:]):
             return part
         low = part.lower()
@@ -989,7 +989,7 @@ _LATEX_ACCENTS = {
 
 
 def _strip_inner_braces(s: str) -> str:
-    """Remove BibTeX capitalization-protection braces like {BERT} without mangling \\cmd{arg}."""
+    """Remove BibTeX capitalization-protection braces around protected terms without mangling \\cmd{arg}."""
     out: List[str] = []
     i = 0
     n = len(s)
@@ -1590,7 +1590,7 @@ MARKERS = {
         rf"[\(（](?P<pre>(?:see|e\.g\.|cf\.|adapted\s+from|modified\s+from|reproduced\s+from|source\s*:\s*|参见|例如|引自|改编自|改绘自|数据来源(?:于)?|数据改编自|数据引自|资料来源(?:于)?)\s*)?(?P<body>{_AY_ITEM}(?:\s*[;；]\s*{_AY_ITEM}|\s*[,，]\s*{_YEAR_RE})*)\s*(?P<post>,\s*(?:pp?\.\s*)?[^)）\n]*)?[\)）]",
         re.I,
     ),
-    # Narrative: Vaswani et al. (2017), Brown and Mann (2020), LeCun (2015a), 张英等（2020）, 张英与李明 (2020)
+    # Narrative author–year citations, including multi-author and localized forms.
     "author-year-narrative": re.compile(
         rf"(?P<body>"
         rf"(?:[A-Z][A-Za-z\-']+(?:\s+(?:and|&)\s+[A-Z][A-Za-z\-']+|\s+et\s+al\.?)?)\s*[\(（]\s*{_YEAR_RE}\s*[\)）]"
@@ -1619,7 +1619,7 @@ _NARRATIVE_STOPWORDS = {
     "model", "dataset", "benchmark", "method", "system", "release", "phase", "stage",
     "step", "epoch", "round", "trial", "study", "experiment", "baseline",
     "imagenet", "cifar", "mnist", "coco", "squad", "glue", "superglue", "mmlu",
-    "bert", "roberta", "gpt", "llama", "resnet", "vit", "transformer", "chatgpt",
+    "gpt", "llama", "resnet", "vit", "transformer", "chatgpt",
     "pytorch", "tensorflow", "linux", "windows", "python", "covid", "sars",
     "图", "表", "第", "年", "在", "于", "截至", "自", "约",
 }
@@ -1643,7 +1643,7 @@ _JOURNAL_REF_BOUNDARY = re.compile(
     r"code availability|online content|additional information|extended data)[ \t]*$|"
     r"(?:publisher['’]s note|open access\s+this article|acknowledgements?|author contributions|"
     r"competing interests|supplementary information|peer review information|"
-    r"reprints and permissions|Google Quantum AI and Collaborators)\b|©|<!-- refmgr-protected -->)",
+    r"reprints and permissions|(?:[^\W\d_]+[ \t]+){1,8}and[ \t]+collaborators[ \t]*$)\b|©|<!-- refmgr-protected -->)",
     re.I | re.M,
 )
 _REF_PAGE_TAIL = re.compile(
@@ -1840,7 +1840,7 @@ def parse_manuscript(text: str, path: str = "") -> Manuscript:
                     if nxt["level"] <= ref_level or _NON_REF_SECTION.search(nxt["title"]):
                         end_pos = nxt["start"]
                         break
-                # Also stop at un-hashed PDF appendix/table headings (e.g. "A\nNEURAL NETWORK..." or "A APPENDIX...")
+                # Also stop at un-hashed PDF appendix/table headings
                 ref_start_line = h["line"] + 1
                 for li in range(ref_start_line, len(lines)):
                     if offs[li] >= end_pos:
@@ -2510,7 +2510,7 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
     ym_paren = re.search(r"[\(（]((?:1[5-9]|20)\d{2})([a-z])?[\)）]", t_no_id)
     ym_end_pub = None
     if not ym_paren:
-        # Book / chapter end paren like "(Springer, New York, 2008)."
+        # A book or chapter can end with publisher, place and year in parentheses.
         ym_end_pub = re.search(
             r"\(([^()]{2,80}?,\s*((?:1[5-9]|20)\d{2}))\)(?:\s+(\d{1,5}\s*[-–—]\s*\d{1,5}))?\s*\.?\s*$",
             t_no_id,
@@ -2554,7 +2554,7 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
 
     if ym_paren_is_end or ym_end_pub:
         # Nature / ACS / RSC end-parenthesized year format:
-        # "Authors. Title. Journal Vol, Pages (2014)." or "Author. in Book ... (Publisher, City, 2008)."
+        # Recognize journal and chapter records with a trailing year.
         body = t_no_id[:(ym_paren.start() if ym_paren else ym_end_pub.start())].strip(" .")
         if ym_end_pub:
             pub_parts = [p.strip() for p in ym_end_pub.group(1).split(",") if p.strip()]
@@ -2980,7 +2980,7 @@ def _pymupdf_extract_page(page, page_idx: int) -> str:
                 prev = buf.rstrip()
                 # Exclude line starts, page-1 title/author affiliation zone, numbers/units/math, and signed exponents
                 looks_like_unit = bool(_UNIT_BEFORE_SUP.search(prev)) or bool(re.search(r"(?:\d[dxyz]|\bO\([a-z])$", prev))
-                if re.search(r"(?:CAID\s*\d|CASP\d+|v\.\d+(?:\.\d+)*)$", prev):
+                if re.search(r"(?:\b[A-Z]{4,}[ \t-]?\d+|v\.\d+(?:\.\d+)*)$", prev):
                     looks_like_unit = False
                 if is_pure_num_cite and prev and not looks_like_unit and not protected:
                     compact = re.sub(r"\s+", "", norm_st)

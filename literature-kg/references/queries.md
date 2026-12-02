@@ -4,8 +4,8 @@ Single query:
 
 ```bash
 python3 "$SKILL_DIR/scripts/query_kg.py" --graph WORK/graph.aligned.json --query reports --node MODEL_ID \
-  --id Q1 --question "Which accuracy did each paper report?" \
-  --answer "Paper A reports 90% and paper B reports 88% on a different split." \
+  --id Q1 --question "QUESTION_TEXT" \
+  --answer "ANSWER_GROUNDED_IN_RETURNED_EVIDENCE" \
   --support EDGE_A --support EDGE_B --out WORK/queries/Q1.json
 ```
 
@@ -34,7 +34,7 @@ Use the exact ID and wording from `scope.questions`. Run `--probe` (with `--batc
 
 For a particular route, supply `edge_ids` in traversal order. The query checks continuity, direction, endpoints, and any requested edge type. A route can also include `observation_edges` listing structured `reports_value` edges incident to any node on that route. They return with the query for observation claims and do not add steps to the route.
 
-For a requested subset of reported values, use `source` and `report_conditions` or `report_columns` in the batch spec. The latter two are lists of exact labels, corresponding to repeatable CLI flags. Labels within a list are alternatives. When both lists are present, a result must satisfy both. A column matches the structured value's `observation.value.table_cell.column`. For example, an irradiation study might query `{"id":"Q2","query":"reports","node":"n:hardness","source":"alloy-study","report_columns":["10 minutes","30 minutes"]}`. Keep distinct conditions in the graph even when their reported values match. Check the actual returned row count and conditions before writing any interpretation.
+For a requested subset of reported values, use `source` and `report_conditions` or `report_columns` in the batch spec. The latter two are lists of exact labels, corresponding to repeatable CLI flags. Labels within a list are alternatives. When both lists are present, a result must satisfy both. A column matches the structured value's `observation.value.table_cell.column`. Keep distinct conditions in the graph even when their reported values match. Check the actual returned row count and conditions before writing any interpretation.
 
 Export JSON and assemble with `--query-batch WORK/queries_spec.json` to execute the spec on the delivered `graph.json`. Assembly includes standalone replay instructions, the exact spec, Python code and query JSON files. The report displays the replayed rows, routes and direct relations alongside any authored answers. For comparison questions, cite the relevant evidence of data and method provenance when interpreting direct relations. A comparison relation alone establishes neither shared data nor measurement identity.
 

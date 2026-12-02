@@ -23,44 +23,23 @@ contract keys. Copy and complete it into `/app/work/notes_draft.json`.
   },
 
   "findings": [
-    {
-      "statement": "The treated films had higher tensile strength than the untreated films.",
-      "conditions": "Same film thickness and crosshead speed",
-      "comparison": "Untreated films",
-      "metric": "Tensile strength",
-      "value": 18,
-      "unit": "% relative increase",
-      "evidence": [{"anchor": "p4:b2", "quote": "tensile strength increased by 18% relative to untreated films"}],
-      "review": "supported"
-    }
+    {"statement": "<reported finding>", "metric": "<metric>", "value": "<reported value>",
+     "unit": "<source unit>", "review": "supported",
+     "evidence": [{"anchor": "p1:b2", "quote": "<source passage>"}]}
   ],
-
   "sections": [
-    {
-      "sid": "s3.2",
-      "purpose": "Introduce attention as the sole mixing mechanism.",
-      "link_to_previous": "Solves the sequential-computation cost raised in §3.1.",
-      "method": "Compute scaled dot-product attention across all token pairs.",
-      "results": "Reaches 28.4 BLEU on WMT14 En-De.",
-      "conclusion": "Attention replaces recurrence entirely.",
-      "limitations": "",
-      "figures": ["F2"],
-      "not_reported": null,
-      "evidence": [{"anchor": "p3:b5", "quote": "..."}]
-    }
+    {"sid": "s1", "purpose": "<section purpose>", "method": "<method reported here>",
+     "results": "<result>", "conclusion": "<conclusion>", "figures": [],
+     "evidence": [{"anchor": "p1:b2", "quote": "<source passage>"}]}
   ],
-
   "knowledge_points": [
-    {"id": "KP-001", "term": "Self-attention", "aliases": ["intra-attention"],
-     "type": "concept", "statement": "...", "conditions": "...",
-     "related": ["KP-002"], "evidence": [{"anchor": "p3:b7", "quote": "..."}]}
+    {"id": "KP-001", "term": "<term>", "aliases": [], "type": "concept",
+     "statement": "<definition>", "evidence": [{"anchor": "p1:b2", "quote": "<source passage>"}]}
   ],
-
   "answers": [
-    {"qid": "Q1", "question": "What replaces recurrence?",
-     "answer": "...", "evidence": [{"anchor": "p2:b1", "quote": "..."}]}
+    {"qid": "Q1", "question": "<user's question>", "answer": "<supported answer>",
+     "evidence": [{"anchor": "p1:b2", "quote": "<source passage>"}]}
   ],
-
   "case_outputs": {},
   "case_output_reasons": {},
   "uncertainty": ["Figure 3 was a raster image; the axis values could not be read."],

@@ -9,7 +9,6 @@
     python scripts/run.py validate WORK_DIR OUT_DIR [case.json] [task.md]
                                    (or --work WORK --out OUT [--case-json ...] [--task-md ...])
     python scripts/run.py check    OUT_DIR [--case case.json]
-    python scripts/run.py selftest [DIR]
 
 Equivalent to run.sh; both call the same underlying scripts.
 """
@@ -109,9 +108,6 @@ def main(argv: list[str]) -> int:
         if not rest:
             return _call([sys.executable, "-B", os.path.join(HERE, "audit.py"), "."])
         return _call([sys.executable, "-B", os.path.join(HERE, "audit.py"), *rest])
-    if cmd == "selftest":
-        out = rest[0] if rest else "_selftest"
-        return _call([sys.executable, "-B", os.path.join(HERE, "selftest.py"), out])
     return usage()
 
 

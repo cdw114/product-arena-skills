@@ -1,5 +1,3 @@
-# literature-kg directory guide
+# Literature graph operations
 
-- **First use.** Start at [SKILL.md](SKILL.md) for 阅读15, literature knowledge graphs, or citation-backed graph queries. Run the workflow on the supplied corpus in separate WORK and OUTPUT directories. Use [the minimal example](examples/minimal.md) for starter JSON and [the competition profile](references/competition.md) when the task uses Harbor.
-- **Maintenance or recovery.** If a run Handoff exists, open the copy in that run's WORK directory. Use [the handoff template](docs/state/HANDOFF.md) to record the scope and checkpoint when needed. Reuse an indexed corpus only while its inputs and extraction settings match. Use [the incremental example](examples/incremental.md) for an intentional corpus update.
-- **Acceptance.** Run [the portable synthetic acceptance command](references/benchmark.md#portable-acceptance) after maintaining the skill. For a live corpus, follow [SKILL.md](SKILL.md) to validate the result and check its evidence against the supplied papers.
+Use [SKILL.md](SKILL.md) for the workflow and [the evidence rules](references/evidence-rules.md) for grounding and alignment. Keep corpus-specific queries, identifiers, outputs and validation logs in the current run directory. For an interrupted run, record the current input set, checkpoint and open questions in a copy of the [handoff template](docs/state/HANDOFF.md).

@@ -14,7 +14,7 @@ _PARAGRAPH_BREAK = re.compile(r"\n[^\S\n]*\n+")
 _SENTENCE_BREAK = re.compile(r"(?<=[!?。！？])\s*|(?<=\.)\s+(?=[A-Z\u4e00-\u9fff])")
 _CLAUSE_BREAK = re.compile(r"[,;!?。！？]|\.(?!\d)")
 
-_METRIC = r"median\s+(?:test\s+)?error\s+rates?"
+_METRIC = r"(?:(?:mean|median|average)\s+)?(?:(?:test|validation|training)\s+)?(?:error\s+rates?|success\s+rates?|scores?|accurac(?:y|ies)|yields?)"
 _NAME = r"(?:Group\s+[A-Z0-9]+|[A-Z][A-Za-z0-9-]*)"
 _VALUE = r"\d+(?:\.\d+)?\s*%"
 _VERB = r"(?:obtains?|achieves?|yields?|records?|reaches?|had|has|have)"

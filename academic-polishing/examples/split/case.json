@@ -1,5 +1,0 @@
-{
-  "case_id": "example-split",
-  "text": "Group A received 12 mg, whereas group B received 18 mg.",
-  "task": "Split the sentence and preserve the dose assigned to each group."
-}

@@ -28,7 +28,7 @@ For each question, record which claim IDs answer it and which requested items re
 
 - Give each claim one independently checkable proposition. Split independent coordinated statements and individual links in a causal chain. Keep the comparison, scope and units with the result they qualify. Preserve negation, hedging, authorship and vague quantifiers. Keep printed numeric precision and units. Use a quoted string for a magnitude with significant trailing zeros or other formatting to preserve.
 - Use the smallest passage or reviewed set of fragments that establishes the claim. Include enough context to resolve pronouns and comparisons. Use a separate located `controlling_quote` if another sentence supplies a necessary limit. For body-level data, use the body passage. Put matching abstract wording in `supporting_evidence`. When sources disagree, preserve both spans, mark the conflict and explain how it limits the answer.
-- Match each value to its entity, metric and experimental conditions. For example, if a sentence gives Group A 28.4 BLEU and Group B 24.1 BLEU, extract one result per group and cite the clause that establishes it. For tables, quote the source row and use the printed row and column labels in `locator.table`. The checker can use Markdown or fixed-layout text with separated columns. If a cell is blank or the text layer misaligns columns, verify against the original table and record ambiguity where the cell cannot be established. For figures, record `locator.figure` and locate the caption or accompanying text.
+- Match each value to its entity, metric and experimental conditions. For independent results reported for multiple groups, cite the clause that establishes each group’s result. For tables, quote the source row and use the printed row and column labels in `locator.table`. The checker can use Markdown or fixed-layout text with separated columns. If a cell is blank or the text layer misaligns columns, verify against the original table and record ambiguity where the cell cannot be established. For figures, record `locator.figure` and locate the caption or accompanying text.
 - Use `direct` for claims stated in the material. Use `inferred` for deductions with an explicit rationale and an acyclic chain of claim IDs grounded in direct evidence. Use `not_reported` only for a task item absent from the reviewed scope. Its quote is empty and its offset is null. Use unresolved reason `not_extracted` for an omitted reported item, `not_verified` for unread or unverified material, and `text_quality` for a source-text defect that prevents verification. Use `supplement_unavailable` with a detail for supplementary material outside the supplied files. Set `review_required: true` for evidence needed by a requested conclusion. A documented text-quality or optional verification limitation may use `review_required: false` when the delivered claims have independent evidence. Keep reported `associated with` wording and its association strength. Date names and time-unit variants are normalized by the checker.
 - Provide page, paragraph, sentence or adjacent `prefix`/`suffix` hints when the same wording appears more than once. The builder searches across presentation ligatures, soft hyphens and wrapped words, then stores the exact original source slice and offsets, retaining PDF line breaks. If several matches survive, review the candidates. If the quote cannot be located, correct the draft from the source or keep the item in `unresolved`. A location failure supplies no premises for a deduction.
 - Add relations when requested or needed to express a supported connection. Each edge requires a quote and two existing claim IDs. When an abstract restates an identical body claim, keep one assertion plus supplementary evidence. Keep distinct claims for different populations, conditions or metrics.
@@ -39,21 +39,7 @@ A lower-bounded numerator divided by a known positive denominator gives a lower 
 
 When estimates share observations, a difference in central values and a change in interval width describe different quantities. To report the significance of a difference, cite the authors' comparison or use an uncertainty for the difference that accounts for covariance. Combining marginal errors in quadrature requires established independence or zero covariance. Keep each data combination with its own estimate, and distinguish the authors' stated precision from your arithmetic.
 
-A draft claim can use flat quote and locator fields. The builder will nest them under `evidence`.
-
-```yaml
-- id: A1
-  text: Group A scored 28.4 BLEU on the English-to-German task.
-  claim_type: result
-  subject: Group A
-  predicate: scored
-  object: 28.4 BLEU
-  qualifiers: {magnitude: 28.4, unit: BLEU, metric: BLEU, population: the English-to-German task}
-  quote: "Group A scored 28.4 BLEU on the English-to-German task."
-  locator: {page: 2, prefix: "Results."}
-  relation: direct
-  confidence: high
-```
+A draft claim can use flat quote and locator fields. Supply its ID, type, subject, predicate, object and statement from the source. Add the exact quotation and its locator. The builder nests the evidence during finalisation.
 
 ## Build the bundle
 
@@ -69,7 +55,7 @@ Pass `--doc doc.json`, `--relations relations.json` or `--unresolved unresolved.
 
 Use a new `--log` path for each build. The complete JSON records the Skill version, source hashes, physical page scope and first-pass failures independently of console capture. Review the answers, claims and quotes in `report.md`. Check units, which entity each value describes, negation, uncertainty and conditions. The script detects common mismatches in numbers, unit pairs, parallel clauses and table cells. Review cases involving pronouns, distant context, multiple clauses, or other associations that require reading the passage. Fix the input drafts and rerun.
 
-Write `fields.json` using the shape in the case's output contract. For prose, use `{"answer":"Group A scored 28.4 BLEU [A1]."}`. For per-question objects, link answers using the contract's evidence fields, for example `"claim_ids":["A1"]` when allowed. After reviewing the scope and evidence, rerun `finalise` with `--fields fields.json --status success`. Pending evidence, missing required fields, invalid claim references or failed checks keep the result partial. Use `--status partial` when work remains even if automated checks pass. When the source is unavailable, pass the extractor metadata and an empty assertion array to produce a failed result with a source diagnostic. Use `--unresolved` for gaps identified during reading. The builder writes one status to JSON, the report and CLI output.
+Write `fields.json` using the shape in the case's output contract. In prose answers, cite the IDs of supporting assertions beside each reported fact. For per-question objects, link answers using the contract's evidence fields, for example `"claim_ids":["A1"]` when allowed. After reviewing the scope and evidence, rerun `finalise` with `--fields fields.json --status success`. Pending evidence, missing required fields, invalid claim references or failed checks keep the result partial. Use `--status partial` when work remains even if automated checks pass. When the source is unavailable, pass the extractor metadata and an empty assertion array to produce a failed result with a source diagnostic. Use `--unresolved` for gaps identified during reading. The builder writes one status to JSON, the report and CLI output.
 
 | Output | Contents |
 |---|---|
@@ -86,7 +72,5 @@ If the same conclusion appears in a JSON answer and a reader-facing summary, ver
 For a requested inline TriG excerpt, a graph label does not supply the subject of its first triple. Write explicit subjects inside each graph, for example `ex:pubinfo { ex:unit dct:identifier "unit-1" . }`. Omit unknown RDF metadata. Include the directed edge itself as well as its statement ID. Link each provenance record to the claim and retain the supplied page and sentence identifiers. Character offsets require the actual extracted text. In JSON-LD use `{"@id":"ex:A1"}` for an IRI-valued endpoint unless its context coerces strings to `@id`. Inspect queried terms and graph contents after parsing.
 
 When resuming after an edit, list the parser action in the handoff. If regeneration again returns `rdf_parse=not_run`, parse the new file with a local TriG reader before recording successful verification. If no reader is available, keep that specific check pending.
-
-Use the [synthetic example](minimal-example.md) to check a local installation. The development checkout also includes regression tests. Run them with `python3 -B -m unittest discover -s "$SKILL_DIR/tests" -v`.
 
 For a batch of cases, complete all requested cases in the same session and keep each case's drafts, metadata and outputs in its own directory. Build a final batch summary with `python3 "$SKILL_DIR/scripts/np_batch.py" <case1/result.json> <case2/result.json> <case3/result.json> --out batch_summary.json`. This reads status, question coverage, assertion counts and unresolved counts from the delivered JSON. Compare each answer with every requested subitem before reporting completion.

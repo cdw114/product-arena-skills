@@ -26,4 +26,4 @@ python3 "$SKILL_DIR/scripts/run_case.py" --stage finalize --input /input --work 
 
 Resolve audit findings against the sources. Check measurement roles in context. List the requested files and case ID in `result.json`. Run `--stage validate` on the exact delivery directory. Fix any `execution.issues` before delivery.
 
-Read [operations](references/operations.md) for optional inputs, output switches and status details, [batch workflow](references/batch_workflow.md) for multiple cases, or [AGENTS.md](AGENTS.md) for maintenance and handoff.
+Read [operations](references/operations.md) for optional inputs, output switches and status details, [batch workflow](references/batch_workflow.md) for multiple cases.

@@ -1245,8 +1245,7 @@ def _split_structured_abstract(page: list[dict]) -> list[dict]:
 
 
 def _split_leading_subheading(page: list[dict]) -> list[dict]:
-    """A merged paragraph starting with a numbered sub-heading ('3.2.3' / 'Applications of Attention …' or
-    '3.5 Positional Encoding Since …') is split into a heading block + body block."""
+    """Split a numbered subheading and its following prose into separate blocks."""
     out = []
     for b in page:
         lines = b.get("lines") or []
@@ -1692,7 +1691,7 @@ def parse_pdf(pdf: Path, backend: str = "auto", max_pages: int | None = None,
             looks_author = (
                 (AUTHOR_RE.search(t) and not t.endswith((".", "?", "!")))       # emails / institutions
                 or (bool(NAME_LINE_RE.match(t1)) and len(t1) <= 120
-                    and not re.search(r"\b(?:Is|Are|Was|The|Of|And|For|To|In|On|With|By|A|An)\b", t1))  # "Jacob Devlin Ming-Wei Chang ..."
+                    and not re.search(r"\b(?:Is|Are|Was|The|Of|And|For|To|In|On|With|By|A|An)\b", t1))
                 or (single_name and len(t1) <= 60 and not re.search(r"\b(?:Is|Are|Was|The|Of|And|For|To|In|On|With|By|A|An)\b", t1))
                 or (b.get("bbox") and title.get("bbox") and b["bbox"][1] < title["bbox"][3] + 0.22 * (doc_pages[0].get("height") or 792) and not t.endswith((".", "?", "!", ":"))
                     and b["n_chars"] < 300 and words and func / len(words) <= FUNC_RATIO

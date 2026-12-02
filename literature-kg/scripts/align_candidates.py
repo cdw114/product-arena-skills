@@ -7,7 +7,7 @@ Usage:
 Candidate signals:
   exact_alias        normalised alias/canonical match across two nodes from different sources
   acronym_match      initialism / acronym match (e.g. "GNN" <-> "Graph Neural Network")
-  containment        one name is a substring of the other (e.g. "RoBERTa" ⊂ "RoBERTa-large") -> FLAG: may be different object
+  containment        one name is a substring of the other -> FLAG: may be different object
   jaccard            token Jaccard on canonical names >= threshold, same type
   same_type_token    same type + one shared distinctive token (len>=4 or CJK bigram)
   cross_type_exact   exact normalized name match across different entity types -> FLAG: reconcile type

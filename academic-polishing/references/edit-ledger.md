@@ -19,12 +19,6 @@ Harbor 从 `work/ledger.json` 生成 `edit_ledger.json` 和 `edit_ledger.md`。�
 | `hedge_adjust` | 任务明确授权的主张强度调整，说明原词、新表达及任务依据 |
 | `other` | 其他可追溯的实际修改 |
 
-下面这条记录覆盖了拆句前后的两个组别。
-
-```json
-{"edit_id":"E01","edit_type":"long_sentence_split","source_excerpt":"A 组为 12 mg，而 B 组为 18 mg。","revised_excerpt":"A 组为 12 mg。B 组为 18 mg。","reason":"拆开长句，保留两组名称与对应的计量结果。"}
-```
-
 ## 审计与授权
 
 理由写实际改动及其依据。脚本会核对“原句 37 词”“改文 35 词”等可识别的明确说法。也可用 `"reason_word_counts":{"source_excerpt":37,"revised_excerpt":35}` 记录。计数范围是该条摘录，英文以空白分词。解释证据归属时，回看完整句和相邻段落。区分实验条件、公式变量及研究者的观察，行内数学排版本身无法说明数值的角色。

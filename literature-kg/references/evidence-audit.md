@@ -6,16 +6,9 @@ Use `--evidence-audit` when assembling a new run. It requires structured answers
 
 In a batch `reports_value` edge, keep the usual `metric`, `value` and `evidence`. Add an `observation` whose fields each have `value` and `raw`, with `paragraph_id` and an exact `context` when needed. Keep numeric conditions in those fields so the validator and the report can use them.
 
-For example, if an evidence quote from `p7` reads `123 (19%) of 659 participants`:
+For a count or fraction, record each reported component in an object such as `numerator` or `denominator`. Include its numeric `value`, original `raw` text, source `paragraph_id` and a verbatim `context` that identifies its group.
 
-```json
-{
-  "numerator": {"value": 123, "raw": "123", "context": "123 (19%) of 659 participants", "paragraph_id": "p7"},
-  "denominator": {"value": 659, "raw": "659", "context": "123 (19%) of 659 participants", "paragraph_id": "p7"}
-}
-```
-
-Use `population`, `group`, `comparator`, `outcome`, `timepoint`, `method` and `date` to distinguish measurements. If the denominator appears in a separate passage, cite excerpts that both state the denominator basis. Select a narrow `context` in each excerpt with the group name and exactly one count. Percentages alongside the count are allowed. Use `basis_raw` on the count field when the passage phrases the same basis differently, such as “follow-up form was completed” and “completed follow-up form”. For intervals, anchor `effect_type`, `estimate`, `interval_type` and `interval` to their common expression. Keep the original `1·59` in `raw`, with numeric `1.59` in `value`. A qualified value such as an upper bound needs a matching `operator` next to the number. Use `dispersion` and `dispersion_type` for spreads, and use the interval fields when the authors give a confidence interval.
+Use `population`, `group`, `comparator`, `outcome`, `timepoint`, `method` and `date` to distinguish measurements. If the denominator appears in a separate passage, cite excerpts that both state the denominator basis. Select a narrow `context` in each excerpt with the group name and exactly one count. Percentages alongside the count are allowed. Use `basis_raw` on the count field when the passage phrases the same basis differently, such as “follow-up form was completed” and “completed follow-up form”. For intervals, anchor `effect_type`, `estimate`, `interval_type` and `interval` to their common expression. Preserve the original printed decimal separator in `raw` and use a numerical representation in `value`. A qualified value such as an upper bound needs a matching `operator` next to the number. Use `dispersion` and `dispersion_type` for spreads, and use the interval fields when the authors give a confidence interval.
 
 For a single comparative result with reported counts, use `numerator` and `comparator_numerator` on the same observation. Include `denominator` and `comparator_denominator` when both denominators are evidenced. Cite a separate group-named expression for each arm with its own count pair. Preserve randomisation denominators, completed follow-up, and outcome-record coverage as distinct observations when those populations differ. Record uncertain missing-data handling as a limitation. An approximate upper bound retains `≲` as its operator.
 
@@ -45,8 +38,8 @@ Use `claim_kind` to distinguish `observed`, `derived`, `approximation`, `author_
 Inspect extraction diagnostics for task-critical symbols, table rows and figure captions. A page that mentions a figure may be different from the page with the caption.
 
 ```bash
-python3 "$SKILL_DIR/scripts/pdf_region.py" render --pdf PAPER.pdf --source SOURCE_ID --page 31 --printed-page 30 --id figure25 --label "Figure 25 caption" --out-dir WORK/pdf-reviews
-python3 "$SKILL_DIR/scripts/pdf_region.py" record --review WORK/pdf-reviews/figure25.json --transcription WORK/checked-caption.txt
+python3 "$SKILL_DIR/scripts/pdf_region.py" render --pdf PAPER.pdf --source SOURCE_ID --page PHYSICAL_PAGE --printed-page PRINTED_PAGE --id REVIEW_ID --label "REVIEW_LABEL" --out-dir WORK/pdf-reviews
+python3 "$SKILL_DIR/scripts/pdf_region.py" record --review WORK/pdf-reviews/REVIEW_ID.json --transcription WORK/checked-caption.txt
 ```
 
 Inspect the PNG before writing the transcription. Optionally pass `--dpi` and `--region X Y WIDTH HEIGHT` in pixels at that DPI. `--page` is the one-based PDF page. Record the printed page separately. The review stores both hashes and the pixel coordinates. When an extracted symbol or cell is damaged, keep the original excerpt in graph evidence and use `visual_id` and `paragraph_id` on the affected observation field. Evidence can also carry `visual_id` to link the reviewed figure caption or formula. Assembly copies reviewed images into `pdf-evidence/` beside the result.
@@ -61,10 +54,6 @@ For tasks that specify which papers an answer must use, put their exact source I
 
 ### Literal TeX percentages and physical page citations
 
-If a source literally reads `The median error was \(7.25\%\) for Alloy A.`, a reports_value edge may use `"value":7.25, "unit":"%", "conditions":"Alloy A"`. Give each observation field its own object. Preserve the exact source markup in context. For a descriptive metric use observation.value. Use estimate only when an independently anchored effect_type is also specified. Here is valid JSON for the example:
-
-```json
-{"value":{"value":7.25,"raw":"7.25","context":"\\(7.25\\%\\) for Alloy A","paragraph_id":"p1"},"unit":{"value":"%","raw":"%","context":"\\(7.25\\%\\) for Alloy A","paragraph_id":"p1"}}
-```
+For literal TeX notation, preserve the source markup in the observation context. Give the descriptive measurement and its unit separate objects with their own `value`, `raw`, `context` and `paragraph_id` fields. Use `estimate` for an effect only when its `effect_type` is independently anchored.
 
 The raw percent character is an exact substring of the TeX source. Use an exact context containing the correct group and its number. A scalar observation.unit is invalid. To show page citations in the assembled answer, set `"include_page":true` on a quote claim. The renderer uses source_id and the actual page from indexed evidence. Markdown headings of the explicit form `Physical PDF page 4 – Results` supply this metadata. Unlabelled passages cannot produce a verified page citation.

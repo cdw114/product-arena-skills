@@ -147,14 +147,7 @@
 
 ---
 
-## 五、与「示例」的边界
-
-`examples/output/` 是**示例输出**（`examples/README.md` 已声明），用来说明接口形状。
-它的 `case_id` 是 `example-01`，**不是**平台固定案例；它的分数、页数、耗时都不存在，
-不要引用。正式案例的产物只能由本次运行在 `/app/output` 下生成。
-
-
-## 六、内容与文件验收
+## 五、内容与文件验收
 
 `contract.errors` 逐项记录字段路径和错误原因。当前支持的 schema 检查包括对象、数组、字符串、数字、整数、布尔值和 null 类型，嵌套 required/properties/items、enum、const、minItems、minLength 与 pattern。数值类型排除布尔值，number 要求有限数值。这里覆盖上述 schema 子集。
 

@@ -7,7 +7,7 @@ Masked categories (each placeholder is opaque so the translator cannot "translat
   CITE  bracket citations and author-year                                 e.g. [12], [3–5], (Smith et al., 2020)
   REF   cross-references to figures/tables/equations/sections             e.g. Fig. 3, Table 2, Eq. (4), §2.1
   MATH  inline math / symbols / subscripts                                e.g. x_i, T_c, 10^-3, a ∝ b
-  TERM  glossary-locked terms (exact match, case-sensitive, longest-first) e.g. "graph neural network"
+  TERM  glossary-locked terms (exact match, case-sensitive, longest-first) e.g. "sample holder"
 
 Placeholder format: ⟦K#0001⟧  — the translator is told to copy these tokens verbatim.
 `restore()` puts the original span back after translation and records every placeholder used.
@@ -78,7 +78,7 @@ XREF_RE = re.compile(
     r"|(?:§|§§)\s*\d+(?:\.\d+)+(?:\s*(?:[–\-–]|and|to)\s*\d+(?:\.\d+)*)*)",
     re.I)
 # Figure panels are subordinate to their figure number. Keep a panel group
-# ("Figure 2, A to C", "Fig. 2A–C", "Fig. 2 (A–C)") inside one REF mark.
+# and its parent figure number together inside one REF mark.
 _FIGURE_LABEL = r"(?:\b(?:Extended\s+Data\s+|(?:Supplementary|SI)\s+)?Fig(?:ure)?s?\.?|扩展数据图|补充图|附图|图)"
 _PANEL_LETTER = r"[A-Z](?![A-Za-z0-9])"
 _PANEL_CONNECTOR = r"\s*(?:(?:[,，]\s*)?\b(?:and|to)\b|[–—−\-、，,和至与])\s*"
@@ -105,7 +105,7 @@ MATH_TOKEN_RE = re.compile(
     r"|"
     r"(?<![A-Za-z0-9])(?!(?:a|an)\s+[∼~]\s*\d+[.·\d]*\s*(?:μas|µas|mm|cm|nm|kg|mg)\b)[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\})?\s*[=±<>≤≥≈∝∼]\s*"
     r"(?:[−\-+]?\d+(?:[.·]\d+)?(?:\^\{?[-−]?\d+\}?)?(?:[eE][−\-+]?\d+)?|[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\})?[A-Za-z0-9_]*|\()"  # H = 768, d_k = 64, x = 3 (not 0x = x)
-    r"|(?<![A-Za-z])[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\}|\^\{?[-−]?\d+\}?)+"        # x_i, T_c, 0.044715x^{3}
+    r"|(?<![A-Za-z])[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\}|\^\{?[-−]?\d+\}?)+"        # x_i, T_c, x^{3}
     r"|[∑∏∫√∂∇∞±]\s*[\w{(]*"
     r"|[≤≥≠∝≅≡≪≫∼→←↔⇌]"
     r")")
@@ -230,7 +230,7 @@ def localize_ref(original: str, lang: str = "zh") -> str:
         if m:
             rest = s[m.end():]
             if _FIGURE_XREF_RE.fullmatch(s):
-                # "Figure 2, A to C" is a group of panels, not a comma between figures.
+                # A comma can introduce the panel range of the preceding figure.
                 rest = re.sub(rf"(?<=\d)\s*[,，]\s*(?={_PANEL_LETTER}{_PANEL_NEXT})", "", rest, flags=re.I)
             rest = _connectors(rest)
             return f"{zh}{rest}" if rest else original

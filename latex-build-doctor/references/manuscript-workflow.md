@@ -30,42 +30,13 @@
 python scripts/manuscript.py --out output --plan manuscript-plan.json --report work/manuscript-checks.json
 ```
 
-计划示例中的数量仅演示任务配置。
-
-```json
-{
-  "projects": [{
-    "source": "paper/main.tex",
-    "evidence": "paper/evidence.json",
-    "minimum_evidence": 10,
-    "minimum_supplementary": 2,
-    "minimum_han": 1500,
-    "maximum_han": 2200,
-    "fact_review": "paper/fact-review.json"
-  }],
-  "appendix": "evidence-appendix/main.tex",
-  "verify_generated_appendix": true
-}
-```
+在计划的 `projects` 数组中逐稿填写 `source`、`evidence` 和 `fact_review` 路径。题面给出的证据、补充材料与字数限额分别写入 `minimum_evidence`、`minimum_supplementary`、`minimum_han` 和 `maximum_han`。需要核查生成的附录时登记 `appendix` 路径。
 
 `--appendix-tex evidence-appendix/main.tex` 从同一证据清单生成横向 A4 的一张 longtable，用分组行区分稿件，续页重复表头。实际引用行号由源码计算，未引用的条目标明未引用并继续阻止定稿。生成后在批次计划中设置 `appendix` 和 `verify_generated_appendix: true`，逐行核对分组、证据内容、顺序和实际引用位置。手工维护的既有附录可沿用编号覆盖检查。调整列宽和页眉后仍须实编并查页。常见数学符号与上下标转为显式 TeX。
 
 ## 事实核对与状态
 
-回原 PDF 对照每条主张的完整条件，核对所有比较表行、关键公式及更正。结构检查自动完成，语义判断由实际审阅记录。fact-review.json 记录当前稿件与证据文件哈希，格式如下。
-
-```json
-{
-  "source_sha256": "当前 main.tex 的 SHA-256",
-  "evidence_sha256": "当前 evidence.json 的 SHA-256",
-  "checks": [{
-    "id": "A-01",
-    "outcome": "pass",
-    "source_location": "原文.pdf，物理页 3，表 1",
-    "explanation": "实际核对的主张、比较条件与原文关系"
-  }]
-}
-```
+回原 PDF 对照每条主张的完整条件，核对所有比较表行、关键公式及更正。结构检查自动完成，语义判断由实际审阅记录。fact-review.json 记录当前稿件与证据文件哈希，保存在 `source_sha256` 和 `evidence_sha256`。每项实际审阅在 `checks` 中填写证据 `id`、原件物理页和位置 `source_location`、核实的内容 `explanation` 以及对应结论 `outcome`。
 
 未查到支持的项目用 pending，明确冲突用 fail。脚本核对记录是否完整和哈希是否仍对应当前文件。记录本身代表 Agent 的判断，原始来源仍应保留供复核。源码或证据变更后重新检查相应主张，再绑定新的哈希。
 

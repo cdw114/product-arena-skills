@@ -1,1 +1,0 @@
-Model A scored 28.4 BLEU on the synthetic task.

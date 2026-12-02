@@ -32,7 +32,7 @@ Compare prose, captions and plotted samples at their stated scope. If a timing b
 Before drafting an important numerical comparison, establish:
 
 - Subject and population: all attempted targets, originally reported successes, verified successes or a common comparison subset.
-- Metric and statistic: detection probability versus physical error rate; mean versus median; best-performing baseline versus a typical baseline.
+- Metric and statistic: state the measured quantity, summary statistic and reference used for comparison.
 - Numerator and denominator: a success count over all attempts and a confirmed count over previously reported successes answer different questions.
 - Uncertainty, unit and conditions: retain the stated interval/error, its definition and the aggregation protocol. Do not infer an averaging rule from a scalar alone.
 - Version and attribution: distinguish author measurements, cited prior results, original wording and a supplied correction.
@@ -55,24 +55,7 @@ For a claim where this distinction matters, annotate the cited evidence with sou
 
 Include `exclusive_constraint` only when the source explicitly supports it. Omit unknown fields and cite an additional evidence row if the source of the input definition differs from the source of the value. During finalize, the audit displays the cited claim, source locator and annotated roles together for human comparison. It gives a more specific review item for direct English assertions that the named component alone produced a joint estimate, or that it constrained only its documented sensitivity target. Other phrasings still receive source review. These items are nonblocking.
 
-Pass these reader-verified annotations with `--context` (JSON object) or a batch fact's `context`:
-
-```json
-{
-  "subject": "logical memory",
-  "population": "the tested device and its physical-qubit benchmark",
-  "metric": "lifetime ratio",
-  "statistic": "ratio to the best physical qubit",
-  "benchmark": "best",
-  "source_role": "author",
-  "version": "supplied corrected article",
-  "scope_terms": ["最佳", "best physical qubit"],
-  "forbidden_scope_terms": ["中位数", "median"],
-  "uncertainty_eid": "E0012"
-}
-```
-
-Use actual evidence IDs from the current case. `scope_terms` gives acceptable wording alternatives; absence produces a review item, since context may be in a heading. `forbidden_scope_terms` identifies explicitly incompatible nearby wording, not a list of terms that must never appear anywhere in the paper. Benchmark rules recognize common Chinese/English scalar comparisons. These rules have limited language coverage; human source review remains necessary.
+Pass reader-verified subject, population, metric, statistic, source role and version annotations with --context or the batch fact context. Use evidence IDs from this case. `scope_terms` gives acceptable wording alternatives; absence produces a review item, since context may be in a heading. `forbidden_scope_terms` identifies explicitly incompatible nearby wording, not a list of terms that must never appear anywhere in the paper. Benchmark rules recognize common Chinese/English scalar comparisons. These rules have limited language coverage; human source review remains necessary.
 
 For a reported ratio, `context.ratio` may reference `numerator` and `denominator` evidence IDs, with `scale: 1` for a fraction or `scale: 100` for a percentage. `relative_tolerance` defaults to 0.03 and may be set between 0 and 0.1 to reflect the source's rounding; do not increase tolerance to conceal a disagreement. A missing/nonnumeric operand, zero denominator or inconsistent ratio blocks the audit. Preserve cited operands and mark a computed value `[DERIVED from E####, E####]`; arithmetic agreement alone does not prove that the chosen operands measure the right population.
 
@@ -84,7 +67,7 @@ Read supplied main text, supplementary methods and correction notices before ask
 
 A correction's context may carry `"source_role": "correction"` and `"supersedes": ["E0007"]`. Keep both evidence rows. Identify the same subject, population and metric on both; preserve the original version in a clearly labelled history note. The checker flags a cited superseded claim used as current when those scope fields match, and flags a replacement relationship across explicitly different scopes. A correction to a figure's axis label does not change an unrelated experimental result.
 
-Do not create a replacement relationship merely because two numbers differ. A full evaluation pool and a common subset can both be valid; likewise, 24 confirmed successes among 40 attempts can coexist with 24 confirmed among 30 initially claimed successes. State each denominator. When version or counting rules still cannot reconcile a discrepancy, preserve both passages and ask a narrowly specified question. Do not recompute a missing category by subtraction unless the source establishes an exhaustive partition.
+Do not create a replacement relationship merely because two numbers differ. Identify the evaluated population for each count and state its denominator. When version or counting rules still cannot reconcile a discrepancy, preserve both passages and ask a narrowly specified question. Do not recompute a missing category by subtraction unless the source establishes an exhaustive partition.
 
 A software-version evidence row supports version identity. It does not establish equal inference budgets, shared input data, preprocessing, model-selection rules or fair comparison. Those claims need their own passage or an explicit limitation. Keep cited background results separate from author measurements even when the numbers match.
 

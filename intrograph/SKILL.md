@@ -15,4 +15,4 @@ python -B "$SKILL_DIR/scripts/run_case.py" --input /input --work /app/work --out
 
 运行 `--stage finalize`。查看 `result.json` 的主交付、篇幅和未决项。沿正文和证据表的最终编号核对书目作品、年份及 `source-map.json`。按题面交付。若已有规划且只改正文，直接更新 `work/draft.md`，运行 audit，按新模板更新 `work/review.json`，将每条变动事实的成稿原句逐字粘贴到 `claim`，将支持它的来源原文短摘录粘贴到同条 `source.excerpt`，另填页码、图表或段落定位，再 finalize。重新 plan 会把结果状态写回 partial。
 
-按需查[复核字段、PDF 和交付](references/review.md)、[账本](references/ledgers.md)或[引用格式](references/citation-formats.md)。维护用[交接](docs/state/HANDOFF.md)与[回归验收](docs/state/VALIDATE.md)。
+按需查[复核字段、PDF 和交付](references/review.md)、[账本](references/ledgers.md)或[引用格式](references/citation-formats.md)。

@@ -37,8 +37,8 @@ When a claim interprets a result, use `claim_type: interpretation`. Assign its a
 | `supports` | subject is evidence for object | A3 (dose-response) supports A1 (efficacy) |
 | `contradicts` | subject and object cannot both hold as stated | abstract vs body numbers |
 | `refines` | subject narrows object in scope or precision | If the source says adding observations tightens an estimate of the same parameter, the updated estimate refines the baseline. |
-| `qualifies` | subject states a condition under which object holds | A4 (only in p53-WT) qualifies A1 |
-| `depends_on` | subject depends on the method, input or result in object | A7 (IC50) depends_on A6 (assay) |
+| `qualifies` | subject states a condition under which object holds | A condition restricts the scope of a result |
+| `depends_on` | subject depends on the method, input or result in object | An estimate depends on a measurement method |
 | `same_as` | same scientific fact, including referent and conditions | Restatements about the same experiment may link across document versions. Identical numbers or quotes from independent experiments do not establish identity. |
 | `derived_from` | subject is calculated from object | A9 (fold change) derived_from A8 (raw values) |
 | `extends` | subject generalises object beyond its stated scope | A11 extends A10 |
@@ -86,6 +86,6 @@ Read `can` in context. A method capability retains the stated scope. A possible 
 | multiple subjects | "X and Y both increased" | 2 claims |
 | multiple predicates | "X increased and caused Y" | 2 claims |
 | causal chain | "A causes B causes C" | A->B, B->C |
-| coordinated clauses | "assays ran at pH 7.4, and cells grew at 37 C" | 2 claims |
-| condition as finding | "only when p53 is intact" | own claim + `qualifies` |
-| contrast with values | "48% vs 12% reduction" | one bound comparison if the figures describe a single contrast. Split independent propositions and retain the relevant comparator. |
+| coordinated clauses | two distinct conditions on separate procedures | 2 claims |
+| condition as finding | a stated prerequisite | own claim + `qualifies` |
+| contrast with values | two group values in one comparison | one bound comparison if the figures describe a single contrast. Split independent propositions and retain the relevant comparator. |

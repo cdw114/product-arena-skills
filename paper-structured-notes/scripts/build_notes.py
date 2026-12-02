@@ -175,85 +175,6 @@ def distinct_discrepancy_evidence(evidence, blocks):
     return len(sentences) >= 2
 
 
-def add_reported_model_default(card: dict, section_notes: list[dict], blocks: dict, zh: bool) -> None:
-    """Enrich an existing method only from an explicit, cited family/default pair."""
-    method = card.get("method")
-    if not isinstance(method, dict) or method.get("source", "reported") != "reported":
-        return
-    value = method.get("value")
-    if not isinstance(value, str) or not value.strip() or not isinstance(method.get("evidence"), list):
-        return
-
-    name = r"[A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9]"
-    default_patterns = (
-        r"\bUnless otherwise (?:stated|noted|specified)(?: in the text)?, "
-        r"(?:all models used in this (?:paper|study) correspond to|this (?:paper|study) uses|we use) "
-        r"(?P<name>" + name + r")\.",
-        r"\bThroughout this (?:paper|study),? we use (?P<name>" + name
-        + r") unless (?:otherwise (?:stated|noted|specified)|(?:stated|noted|specified) otherwise)\.",
-    )
-    family_patterns = (
-        r'\bWe use (?:the (?:label|name|term) )?[“"](?P<name>' + name
-        + r')[”"] to refer to (?:this|the) model (?:series|family)(?: generally)?\.',
-        r"\b(?P<name>" + name + r") (?:denotes|names) (?:this|the) model (?:series|family)\.",
-    )
-    candidates = {}
-    for section in section_notes:
-        prose = " ".join(str(section.get(field) or "") for field in ("method", "results", "conclusion"))
-        for ev in section["evidence"]:
-            if not ev["quote_matched"]:
-                continue
-            anchor = ev["anchor"].strip()
-            text = " ".join(blocks.get(anchor, {}).get("text", "").split())
-            defaults = [m for pattern in default_patterns for m in re.finditer(pattern, text, re.I)]
-            families = [m for pattern in family_patterns for m in re.finditer(pattern, text, re.I)]
-            if not defaults or not families:
-                continue
-            if len(defaults) != 1 or len(families) != 1:
-                return
-            default, family = defaults[0], families[0]
-            version, label = default["name"], family["name"]
-            if version == label or not all(name in prose for name in (version, label)):
-                continue
-            if not any(has_quote(ev["quote"], claim.group()) for claim in (default, family)):
-                continue
-            candidates.setdefault((label, version), [
-                {"anchor": anchor, "quote": claim.group()} for claim in (family, default)
-            ])
-    if len(candidates) != 1:
-        return
-    (label, version), evidence = next(iter(candidates.items()))
-    card_text = " ".join(
-        str(entry.get("value") or "") if isinstance(entry, dict) else str(entry)
-        for field, entry in card.items() if field in ("research_question", "method")
-    )
-    name_start, name_end = r"(?<![A-Za-z0-9_.-])", r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
-    family_token = name_start + re.escape(label)
-    has_version = re.search(name_start + re.escape(version) + name_end, value)
-    families_in_card = re.search(family_token + name_end, card_text)
-    if not (has_version or families_in_card):
-        return
-    variants = re.findall(family_token + r"(?:[A-Za-z0-9_-]|\.[A-Za-z0-9])[A-Za-z0-9_.-]*", value)
-    if any(variant.rstrip(".") != version for variant in variants):
-        return
-    if has_version and re.search(r"对照|消融|特定实验|\b(?:compar(?:e|ed|ison)|baseline|ablation|selected experiment)\b", value, re.I):
-        return
-    has_family_relation = re.search(family_token + name_end, value) and re.search(
-        r"模型(?:系列|家族)|\bmodel (?:series|family)\b", value, re.I
-    )
-    if has_version and has_family_relation and re.search(r"默认|除非|另有说明|\b(?:default|unless)\b", value, re.I):
-        return
-    if has_version:
-        note = (f"“{label}”指该模型系列。除非另有说明，上述版本是本文默认设置。" if zh
-                else f"{label} names the model family. The stated version is the default unless otherwise specified.")
-    else:
-        note = (f"“{label}”指模型系列。除非另有说明，本文使用 {version}。" if zh
-                else f"{label} names the model family. This paper uses {version} unless otherwise stated.")
-    method["value"] = value.rstrip() + (" " if zh or value.rstrip().endswith((".", "!", "?")) else ". ") + note
-    for ev in evidence:
-        if ev not in method["evidence"]:
-            method["evidence"].append(ev)
-
 
 def _same_block_hint(block_text: str, quote: str) -> str | None:
     """Locate closest excerpt inside the same block when exact quote matching fails."""
@@ -427,36 +348,35 @@ def check_numeric_grounding(finding: dict, checked_ev: list[dict], blocks: dict[
     corpus_dec = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", corpus)
     corpus_dec = re.sub(r"(?<![\w.,])\d{1,3}(?:,\d{3})+(?!\d|,\d)",
                         lambda match: match.group().replace(",", ""), corpus_dec)
-    count_units = {"构型":"configuration", "结构":"structure", "configuration":"configuration",
-                   "configurations":"configuration", "structure":"structure", "structures":"structure"}
-    count_noun = count_units.get(str(finding.get("unit") or "").strip().lower())
-    if count_noun:
-        from decimal import Decimal
-        scales = {"k":1000, "K":1000, "M":1000000}
-        compact_count = re.compile(
-            r"(?<![\w.,+−-])(\d+(?:\.\d+)?)([kKM])\s+"
-            r"(?:(?:unique|training|atomic|MP)\s+){0,2}(configurations?|structures?)\b")
-        def expand_count(match):
-            if match[3].rstrip("s") != count_noun:
-                return " "
-            return format(Decimal(match[1]) * scales[match[2]], "f") + " " + match[3]
-        corpus_dec = compact_count.sub(expand_count, corpus_dec)
-
-    # A spelled-out count must name the object counted. A generic classifier
-    # such as 个 is informative only when the metric identifies DFT calculations.
+    # Normalize counts only when the unit or metric identifies the measured
+    # object in the cited passage. Ordinary decimals remain directly comparable.
     raw_unit = re.split(r"[（(]", str(finding.get("unit") or ""), maxsplit=1)[0].strip()
-    metric = str(finding.get("metric") or "")
-    words = "zero one two three four five six seven eight nine ten".split()
-    if raw_unit in {"题", "题目", "problems", "problem"}:
-        phrasing = r"(?<!not )(?<!never )\b(?:solves|solved)\s+(?P<count>WORDS)\s+problems?\b"
-    elif (raw_unit in {"个", "次", "calculations", "calculation"} and "DFT" in metric
-            and re.search(r"计算|calculation", metric, re.I)):
-        phrasing = r"\bwith\s+(?:just\s+)?(?P<count>WORDS)\s+single[-‐]point\s+DFT\s+calculations?\b"
-    else:
-        phrasing = None
-    if phrasing:
-        pattern = phrasing.replace("WORDS", "|".join(words))
-        corpus_dec = re.sub(pattern, lambda m: str(words.index(m["count"].lower())), corpus_dec, flags=re.I)
+    count_labels = {"题": "problem", "题目": "problem", "样本": "sample", "构型": "configuration",
+                    "结构": "structure", "试验": "trial", "患者": "patient", "组": "group"}
+    label = count_labels.get(raw_unit, raw_unit)
+    nouns = re.findall(r"\b[A-Za-z]{2,}\b", label)
+    if raw_unit in {"个", "次"}:
+        nouns = re.findall(r"[A-Za-z]{2,}", str(finding.get("metric") or ""))
+    if nouns:
+        from decimal import Decimal
+        labels = "|".join(re.escape(noun.lower().removesuffix("s")) + "s?" for noun in nouns)
+        words = "zero one two three four five six seven eight nine ten eleven twelve".split()
+        values = "|".join(words)
+        count = re.compile(r"(?<![\w.,+−-])(?P<number>\d+(?:\.\d+)?[kKM]|" + values
+                           + r")\s+(?P<description>(?:[\w-]+\s+){0,3}(?:" + labels + r")\b)", re.I)
+        def normalize_count(m):
+            number = m["number"]
+            if number.lower() in words:
+                if re.search(r"\b(?:not|never|no)\b[^.;!?]{0,35}$", m.string[:m.start()], re.I):
+                    return m.group()
+                digits = str(words.index(number.lower()))
+            else:
+                scale = {"k": 1000, "K": 1000, "M": 1000000}.get(number[-1])
+                if scale is None:
+                    return m.group()
+                digits = format(Decimal(number[:-1]) * scale, "f")
+            return digits + " " + m["description"]
+        corpus_dec = count.sub(normalize_count, corpus_dec)
 
     found = False
     for v in variants:
@@ -692,7 +612,6 @@ def main(argv: list[str] | None = None) -> int:
     section_notes.sort(key=lambda section: order.get(section.get("sid"), len(order)))
 
     card = draft.get("paper_card") if isinstance(draft.get("paper_card"), dict) else {}
-    add_reported_model_default(card, section_notes, blocks, _detect_language(draft, task_md, [], section_notes, []) == "zh")
     card_out = []
     for fname, desc in CARD_FIELDS.items():
         v = card.get(fname)

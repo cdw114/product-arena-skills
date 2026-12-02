@@ -20,7 +20,6 @@ references/
   notes_draft_schema.md       notes_draft.json 结构说明
   output_contract.md          result.json 结构与 Harbor/案例契约映射
   troubleshooting.md          扫描件/加密/双栏/超长/非中文/图表与表格处理
-  example.md                  完整端到端最小示例（合成数据，非案例答案）
 scripts/
   contract_utils.py           output_contract 解析、自动投影与 Schema 校验
   pdf_extract.py              PDF（PyMuPDF/回退后端）及 MD/TXT/JSON/XML → skeleton.json
@@ -28,24 +27,19 @@ scripts/
   inspect_skeleton.py         按节/页/表/图/关键词检索骨架，定位精确 pN:bM 锚点
   build_notes.py              校验 draft（锚点/数值/覆盖率/契约）→ result.json / notes.md / validation.json
   audit.py                    运行后独立审计（check 子命令）
-  selftest.py                 离线回归测试（纯标准库）
   run.py                      跨平台一键入口
   run.sh                      Bash 一键入口
 ```
 
-`run.sh` 与 `run.py` 等价：`prepare` / `extract` / `inspect` / `locate` / `validate` / `check` / `selftest`。
+`run.sh` 与 `run.py` 等价：`prepare` / `extract` / `inspect` / `locate` / `validate` / `check`。
 
 ## 安装与依赖
 
 | 组件 | 依赖 | 说明 |
 |---|---|---|
-| `prepare`（非PDF）/ `inspect` / `locate` / `validate` / `check` / `selftest` | Python 3.9+ | 纯标准库，无需安装任何第三方包 |
+| `prepare`（非PDF）/ `inspect` / `locate` / `validate` / `check` | Python 3.9+ | 纯标准库，无需安装任何第三方包 |
 | `extract`（PDF 主路径） | `pymupdf` | `pip install pymupdf`；缺失时自动尝试 `pdfplumber`、`pypdf`/`PyPDF2`、`pdftotext` 或内置标准库回退 |
 | OCR（可选） | `pytesseract` + `Pillow` + `tesseract` 二进制 | 仅无文字层扫描件需要 |
-
-```bash
-python3 scripts/run.py selftest _selftest
-```
 
 不需要网络、不需要 API key、不写任何个人路径。
 
@@ -59,7 +53,7 @@ python3 scripts/run.py prepare --case /input/case.json --work /app/work --checkp
 python3 scripts/run.py inspect /app/work --overview
 python3 scripts/run.py inspect /app/work --section s3.1
 python3 scripts/run.py inspect /app/work --tables
-python3 scripts/run.py locate /app/work "median test set error is 12.57%"
+python3 scripts/run.py locate /app/work "<原文连续引文>"
 
 # 3) 基于 /app/work/notes_draft.template.json 填写 /app/work/notes_draft.json
 
@@ -89,11 +83,3 @@ python3 scripts/run.py check /app/output --case /input/case.json
 | 图表仅图片不可机读 | 锚点退到图注或最近段落，数值标 `uncertain`，写入 `uncertainty` |
 | 预算紧张 | `prepare --checkpoint` 开局即落盘有效 `partial` 产物，分批补全重跑 `validate` |
 | 锚点/数值校验失败 | 根据 `validation.json` 中的 `suggested_anchor` 或 `locate` 修正后重跑 |
-
-## 自测
-
-```bash
-python3 scripts/run.py selftest _selftest
-```
-
-离线回归测试覆盖：基础锚点与正负号保护、中文标题与 CJK 引文、PDF 噪声/图轴过滤、Markdown/JSON/XML 多格式抽提、`prepare` 脚手架与早期 checkpoint、`inspect`/`locate`、数值落地校验、Harbor `output_contract` 自动投影与 Schema 校验以及 `audit.py` 一致性检查。

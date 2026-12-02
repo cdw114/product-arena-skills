@@ -555,12 +555,12 @@ def _protected_occurrences(raw: str, fmt: str, lang: str, *, pdf_extracted=False
     for h in _number_hits(prose):
         add("numbers", h["start"], h["end"], _number_value(h["text"]))
     for h in _hedge_hits(_mask(prose, presentation_verbs)):
-        if h["text"] == "All" and raw[h["end"]:h["end"] + 5] == "-Atom" and re.search(r"\b[A-Z][A-Za-z0-9]+\s+$", raw[:h["start"]]):
+        if h["text"] == "All" and re.match(r"[-‑][A-Z][\w-]*\b", raw[h["end"]:]) and re.search(r"\b[A-Z][A-Za-z0-9]+\s+$", raw[:h["start"]]):
             continue
         add("hedge_words", h["start"], h["end"], _norm(h["text"]).replace("’", "'"), strength=h["strength"])
 
-    for match in re.finditer(r"\btrue(?:\s+|[-‑])blind\b", prose, re.I):
-        add("claim_cues", *match.span(), "input_condition:true_blind")
+    for match in re.finditer(r"\b(?:true|single|double|triple)(?:\s+|[-‑])blind(?:ed)?\b", prose, re.I):
+        add("claim_cues", *match.span(), "input_condition:" + re.sub(r"[\s‑-]+", "_", match.group().casefold()))
     for check in hits:
         hits[check].sort(key=lambda item: item["start"])
 

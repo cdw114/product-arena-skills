@@ -212,7 +212,7 @@ def _dedupe_key(name, display):
     A log line yields both `torch` and `torch_version` for the same 2.1.2, and
     `lr = 3e-4` and `learning_rate = 0.0003` are the same setting. The table is
     for the reader, so it keeps one row per canonical setting & value while
-    preserving distinct physical stages and differing values (0.01 vs 0.1).
+    preserving distinct physical stages and differing values.
     """
     leaf = L.param_leaf(name)
     identity = L.parameter_identity(name)

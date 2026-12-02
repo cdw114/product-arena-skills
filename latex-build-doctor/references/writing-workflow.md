@@ -6,37 +6,7 @@ PDF 更新后，把页审待办写到具体改动上。例如图题变更要核�
 
 ## 逐项计划
 
-Agent 从实际任务中提取要求，再用证据核对。以下仅演示接口，源文件、内容、行号和页码须替换为本次结果。
-
-```json
-{
-  "fields": {
-    "custom_summary": "根据本次任务和真实修改撰写的说明"
-  },
-  "requirements": [
-    {
-      "id": "table-width",
-      "request": "保留表中数据，将指定表格放入单栏",
-      "status": "done",
-      "pages": [2],
-      "evidence": [
-        {
-          "file": "fixed/sections/results.tex",
-          "contains": ["\\begin{tabularx}{\\columnwidth}", "12.34", "\\label{tab:results}"]
-        }
-      ]
-    }
-  ],
-  "page_reviews": [
-    {
-      "page": 2,
-      "pdf_sha256": "从当前 result.json 的 build.pdf_sha256 读取",
-      "outcome": "pass",
-      "checks": ["表格边界在单栏内", "各数据行、单位和表下注释完整", "正文引用正确"]
-    }
-  ]
-}
-```
+从本轮任务提取要求。`fields` 填契约要求的附加字段，`requirements` 记录每项原始要求、标识和状态。检查当前 PDF 后，在 `page_reviews` 中填写物理页码、当前 PDF 的 SHA-256、检查内容和实际结论。
 
 `requirements` 的 `status` 可为 `done`、`pending` 或 `blocked`。后两者写 `reason`，脚本将对应项标为未完成。完成项应附 `evidence`，其中 `file` 相对交付目录，`contains` 为文件中实际存在的字符串。可加 `line`、`end_line` 限定核对范围。证据可来自源码、diff、编译日志或本次生成的说明文件。总报告和 `result.json` 会在验收时刷新，证据宜直接引用稳定的源文件与日志。
 
@@ -128,12 +98,5 @@ Agent 从实际任务中提取要求，再用证据核对。以下仅演示接�
 ### H. 诚实性
 
 - [ ] 没有编造版本号、页数、耗时、评分
-- [ ] 没有把 `examples/` 的产物当正式结果
 - [ ] 没有在无引擎时声称编译通过
 - [ ] `uncertainties` 非空至少一条（除极端干净的 `success`）
-
-### I. 技能维护自测
-
-- [ ] `python3 scripts/selftest.py` 全通过，构建改动另用 `--real-tex` 核验
-- [ ] 同输入跑两次，`diagnostics` 与 `fixes` 一致（幂等）
-

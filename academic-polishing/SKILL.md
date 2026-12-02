@@ -15,6 +15,6 @@ description: Polish or proofread Chinese and English academic writing. Use for �
 
 短稿直接回读。长稿可用 `python scripts/polish_audit.py compare --source 原文 --revised 改文` 定位差异，逐项判断语义。遇到 PDF、双语或更正函，读[来源与双语核对](references/source-and-bilingual.md)。文体、术语或记号疑难按需查[文体](references/register.md)、[术语](references/terminology.md)、[格式](references/constraints.md)或[保真范围](references/protected-spans.md)。
 
-结构化交付按[本地运行与验收](references/local-verification.md)执行 `run_case.py init`、编辑工作稿和[台账](references/edit-ledger.md)、再 `verify`。用台账的来源核对记录把已解决事项与作者问题分别导出。Harbor 按[运行约定](references/harbor-runtime.md)及题定交付。维护或恢复见[目录导航](AGENTS.md)和[交接模板](docs/state/HANDOFF.md)。
+结构化交付按[本地运行与验收](references/local-verification.md)执行 `run_case.py init`、编辑工作稿和[台账](references/edit-ledger.md)、再 `verify`。用台账的来源核对记录把已解决事项与作者问题分别导出。Harbor 按[运行约定](references/harbor-runtime.md)及题定交付。恢复工作时复用同一份输入、工作目录和台账。
 结构化台账的 edit_type 必须选自 init 输出的 edit_types_allowed。主谓一致、时态或单复数统一填 grammar；把具体语法现象写入 reason，勿另造类型。
 无法读取 init 时，台账仍须使用允许的类型 grammar、syntax、punctuation、long_sentence_split、word_choice、terminology、register、hedge_adjust、connective、translationese、redundancy、citation_format、structure、format、other。删赘词用 redundancy，reason 写出实际删除的完整字符。

@@ -2,7 +2,7 @@
 
 Ask for the missing decision or record. Include the exact file, run, checkpoint or result that would establish the answer.
 
-- Logged override. “`materials/train-log.txt` records weight decay of `0.1` after overriding the configuration value `0.01`. Does this execution correspond to the reported result? Check the result's checkpoint or run ID.”
+- Logged override. Identify the input, execution and source location that establish which setting governed the reported result.
 - Unexplained disagreement. “These two records name different inputs for the reported run. Which input revision appears in its manifest?”
 - Missing implementation. “Which checkpoint-selection rule produced the test result? Check the evaluation code and run record.”
 

@@ -21,12 +21,9 @@ points** (searchable entries). Both use the anchor rules in `anchor_format.md`.
 
 ```json
 "method": {
-  "value": "Transformer: 6 encoder/decoder layers, d_model=512, 8 heads, trained on WMT 2014 En-De (4.5M sentence pairs) for 100k steps.",
+  "value": "<method and conditions reported in the source>",
   "source": "reported",
-  "evidence": [
-    {"anchor": "p3:b12", "quote": "we use a stack of 6 identical layers"},
-    {"anchor": "p7:b4", "quote": "trained for a total of 100,000 steps or 12 hours"}
-  ]
+  "evidence": [{"anchor": "p1:b2", "quote": "<verbatim source passage>"}]
 }
 ```
 
@@ -68,5 +65,4 @@ Rules:
 | `evidence` | At least one block anchor + quote. |
 
 Merge rule: same idea under two names → one entry, the second name goes in
-`aliases`. Different ideas under the same word (e.g. "attention" as a mechanism vs
-as a measured weight) → separate entries whose `statement` disambiguates.
+`aliases`. Different concepts with the same name → separate entries whose `statement` disambiguates.
