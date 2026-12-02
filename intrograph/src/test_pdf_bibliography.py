@@ -14,6 +14,32 @@ import scratch
 
 
 class PdfTitleTests(unittest.TestCase):
+    def test_reprint_cover_and_page_text_survive_pdf_stream_limit(self):
+        try:
+            import pymupdf
+            from pypdf import PageObject
+            from pypdf.errors import LimitReachedError
+        except ImportError:
+            self.skipTest("Requires PyMuPDF and a pypdf release with stream limits")
+        directory = scratch.make_scratch("intrograph_reprint_")
+        self.addCleanup(scratch.cleanup, directory)
+        path = str(Path(directory) / "article.pdf")
+        with pymupdf.open() as doc:
+            cover = doc.new_page()
+            cover.insert_text((60, 70), "This is an electronic reprint of the original article.")
+            page = doc.new_page()
+            page.insert_text((60, 65), "Optical Diameter Measurements", fontsize=21)
+            for i in range(6):
+                page.insert_text((60, 112 + i * 16), "An example measurement with two references.", fontsize=10)
+            doc.save(path)
+        with patch.object(PageObject, "extract_text", side_effect=LimitReachedError("fixture token limit")):
+            index = P.index_pdf(path)
+        self.assertEqual(index["title"], "Optical Diameter Measurements")
+        page_text = next(row for row in index["sections"] if row["number"] == "pdf-p002-reading")
+        self.assertIn("example measurement", page_text["text"])
+        self.assertEqual(page_text["page"], 2)
+        self.assertTrue(any("stream limit" in warning for warning in index["extraction"]["warnings"]))
+
     def test_wrapped_title_uses_page_layout_and_index_preserves_page_references(self):
         try:
             import pymupdf

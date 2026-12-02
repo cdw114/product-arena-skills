@@ -39,11 +39,15 @@ When a claim interprets a result, use `claim_type: interpretation`. Assign its a
 | `refines` | subject narrows object in scope or precision | If the source says adding observations tightens an estimate of the same parameter, the updated estimate refines the baseline. |
 | `qualifies` | subject states a condition under which object holds | A4 (only in p53-WT) qualifies A1 |
 | `depends_on` | subject depends on the method, input or result in object | A7 (IC50) depends_on A6 (assay) |
-| `same_as` | identical S-P-O and qualifiers | abstract vs body restatement |
+| `same_as` | same scientific fact, including referent and conditions | Restatements about the same experiment may link across document versions. Identical numbers or quotes from independent experiments do not establish identity. |
 | `derived_from` | subject is calculated from object | A9 (fold change) derived_from A8 (raw values) |
 | `extends` | subject generalises object beyond its stated scope | A11 extends A10 |
 | `part_of` | subject is a component of object | A12 part_of A13 |
 | `compared_to` | subject is measured against object | A14 compared_to A15 |
+
+A proposed explanation and the observation it discusses can be stored as separate claims. Add `qualifies` only when the subject limits the target's scope or evidential strength. A missing measurement may limit a proposed explanation while leaving the observed value intact. If the relation spans adjacent clauses, quote enough of both to identify the link. Omit an edge when no predicate represents the source's relation.
+
+For an explicit erratum, preserve the old statement with its version, identify the corrected value and cite the correction in the change record. Replacement of a mistaken value does not by itself establish a refinement in precision.
 
 ## confidence
 

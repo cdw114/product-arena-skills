@@ -512,7 +512,7 @@ def norm_number(value):
             return None
     if not isinstance(value, str):
         return None
-    s = value.strip().replace(",", "")
+    s = value.strip().replace(",", "").replace("−", "-")
     m = NUM_RE.match(s)
     if not m:
         return None

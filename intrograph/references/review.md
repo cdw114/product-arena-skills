@@ -4,7 +4,7 @@ PDF 入库后先查看 manuscript_index.json 的 extraction、reflist_n 和缺�
 
 证据行从交付正文原句起查，用实际文件、从 1 起算的 PDF 物理 `page`、定位和短摘录一起复核。沿证据表中的交叉引用查到最终书目和原页，确认作品身份、年份和支撑的分句。引用架构论文后另陈述本文采用的版本或测量结果，给后者标主稿方法或结果位置。图表核对图内标签及图注，摘录保留数值条件。PDF 编号书目用 `locator_type: bibliography`，`locator` 填附件原编号，`excerpt` 填原条目片段。书目行只用于确认题录；转述的科学结论另定位到附件正文并用 `attributed_ref_id` 记录被转述作品。`ref_id` 单独使用时指所引作品的摘要或笔记，也可配合书目定位核验身份。同一句有多个来源时，在 facts 按分句记录。
 
-补充材料和作者更正独立定位。source_file 写实际来源文件，correction 的 source 另填 applies_to，说明覆盖的图、结论或版本范围。相同数字引用在各文档中分别编号。补充材料文献使用 library.json 中独立的 citekey，或显式 source_file 加原编号解析，交付时以 citation_map 核对身份。
+补充材料和作者更正独立定位。source_file 写实际来源文件，correction 的 source 另填 applies_to，说明覆盖的图、结论或版本范围。在交付给读者的证据表中，分别列出原图所在页和更正自身所在页，并说明更正涉及哪个数据点或整张图的误差定义。相同数字引用在各文档中分别编号。补充材料文献使用 library.json 中独立的 citekey，或显式 source_file 加原编号解析，交付时以 citation_map 核对身份。
 
 主稿指定与材料角色可用 `case.json.manuscript` 和 `case.json.materials`。后者的 `kind` 可标 `supplement`、`notes` 或 `correction`。局部任务用 `--parts` 指定范围，保留范围外原文及原引文编号。定稿自定义字段写在 `work/contract_values.json`。题面另要求可读证据文件或指定文件名时，按题面保存并核对 `result.json` 的指向。
 

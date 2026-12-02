@@ -10,11 +10,24 @@ from np_table import located_span, table_cell
 DECIMAL = r"[+\-−]?(?:\d+(?:,\d{3})*(?:[.·]\d+)?|[.·]\d+)(?:[eE][+\-−]?\d+)?"
 NUMBER = re.compile(rf"(?<![A-Za-z0-9_.]){DECIMAL}(?![A-Za-z0-9_]|\.\d|,\d{{3}})")
 FORMULA_NUMBER = re.compile(r"(?<![0-9.])[+\-−]?\d+\.\d+(?:[eE][+\-−]?\d+)?")
-UNIT = r"(?:%|°\s*[CF]|mg/kg|µg/kg|μg/kg|ug/kg|kg|mg|µg|μg|ug|ng|g|mL|ml|mm|cm|km|(?-i:m)|Mpc|(?:µ|μ|u)as|GHz|mM|µM|μM|uM|nM|ms|days?|hours?|seconds?|BLEU|fold|微角秒|毫米|天|％|个百分点)"
+UNIT = r"(?:%|°\s*[CF]|mg/kg|µg/kg|μg/kg|ug/kg|kg|mg|µg|μg|ug|ng|g|mL|ml|mm|cm|km|(?-i:m)|Mpc|(?:µ|μ|u)as|GHz|mM|µM|μM|uM|nM|ms|days?|hours?|hrs?|(?-i:h)|years?|yrs?|seconds?|BLEU|fold|微角秒|毫米|小时|天|％|个百分点)"
 MEASUREMENT = re.compile(rf"(?<![A-Za-z0-9_.])({DECIMAL}(?:\s*[-–]\s*{DECIMAL})?)\s*[-–]?\s*({UNIT})(?![A-Za-z0-9_/]|\.\d)", re.I)
 INCREASE = re.compile(r"\b(?:increas(?:e|es|ed|ing)|rose)\b|上升|增加|升高|提高", re.I)
 DECREASE = re.compile(r"\b(?:decreas(?:e|es|ed|ing)|fell)\b|下降|减少|降低", re.I)
 INEQUALITY = re.compile(rf"(<=|>=|≤|≥|<|>)\s*({DECIMAL})")
+COMPARISON_ZH = {"不大于": "<=", "不超过": "<=", "至多": "<=", "小于等于": "<=",
+                 "不小于": ">=", "不少于": ">=", "至少": ">=", "大于等于": ">=",
+                 "小于": "<", "低于": "<", "大于": ">", "高于": ">"}
+VERBAL_INEQUALITY = re.compile(
+    rf"(?<![不未非])(?<!没有)({'|'.join(COMPARISON_ZH)})\s*({DECIMAL})")
+COMPARISON_EN = {"at most": "<=", "no more than": "<=", "not greater than": "<=",
+                 "at least": ">=", "no less than": ">=", "not less than": ">=",
+                 "less than": "<", "greater than": ">", "more than": ">"}
+ENGLISH_INEQUALITY = re.compile(
+    rf"(?<!not )(?<!no )\b({'|'.join(COMPARISON_EN)})\s+({DECIMAL})", re.I)
+REPORTED_STATISTIC = re.compile(
+    rf"(?:\b(median|mean|average)\b\s*(?:value\s*)?(?:was\b|is\b|[:=])"
+    rf"|(中位数|中位值|均值|平均值)\s*(?:为|是|[:：=]))\s*({DECIMAL})(?!\d|\.\d)", re.I)
 NEGATION = re.compile(r"\b(?:no|not(?!\s+only\b)|never|without|neither|none|unable(?: to)?|cannot|failed to)\b|并未|没有|无法|不能|无一|无显著|不显著")
 HEDGE = re.compile(r"\b(?:may(?!\s+(?:\d{4}\b|\d{1,2}(?:,|\s+\d{4})))|might|could|suggest(?:s|ed)?|unlikely|likely|possibl[ey]|potentially|appear(?:s|ed)?)\b|可能|提示|或许|相关", re.I)
 EPISTEMIC_CAN = re.compile(r"\bcan\s+(?:also\s+)?(?:be|become)\s+(?:affected|biased|confounded|contaminated|misleading)\b", re.I)
@@ -66,7 +79,8 @@ def contains(text, phrase):
 
 def measurements_in(text):
     aliases = {"微角秒": "μas", "µas": "μas", "uas": "μas", "毫米": "mm", "天": "day",
-               "％": "%", "days": "day", "hours": "hour", "seconds": "second"}
+               "％": "%", "days": "day", "hours": "hour", "seconds": "second", "h": "hour",
+               "hr": "hour", "hrs": "hour", "小时": "hour", "years": "year", "yr": "year", "yrs": "year"}
     return {(decimal_text(value), aliases.get(unit.casefold(), unit.casefold()))
             for value, unit in MEASUREMENT.findall(compact(text))}
 
@@ -86,8 +100,11 @@ def hedge_kinds(text):
 
 
 def inequalities(phrase):
-    return {(op.replace("≤", "<=").replace("≥", ">="), number)
-            for op, number in INEQUALITY.findall(phrase)}
+    symbolic = {(op.replace("≤", "<=").replace("≥", ">="), number)
+                for op, number in INEQUALITY.findall(phrase)}
+    verbal = {(COMPARISON_ZH[op], number) for op, number in VERBAL_INEQUALITY.findall(phrase)}
+    return symbolic | verbal | {(COMPARISON_EN[op.lower()], number)
+                                for op, number in ENGLISH_INEQUALITY.findall(phrase)}
 
 
 def numeric_tokens(phrase):
@@ -275,10 +292,18 @@ def distributed_count(statement, assertion, source_text):
     return bool(pair and pair[1].casefold() != pair[2].casefold())
 
 
+NAMED_ARM_COUNT_ZH = re.compile(
+    r"((?:算法|设置|模式|条件|台架)\s*[A-Za-z0-9][A-Za-z0-9_-]*|(?:[A-Za-z0-9]+|[甲乙丙丁])组)"
+    r"\s*(?:达标|成功|通过)(?:数为|数|为)?\s*\d+\s*(?:枚|个|例|件|次|人|名)")
+
+
 def independent_counts(assertion, source_text=None):
     if assertion.get("claim_type") not in {"result", "observation"} or assertion.get("result_binding"):
         return False
     statement = assertion.get("text") or ""
+    arms = {re.sub(r"\s+", "", label) for label in NAMED_ARM_COUNT_ZH.findall(statement)}
+    if len(arms) > 1:
+        return True
     counts = event_counts(statement)
     return (len(set(counts)) > 1 or bool(len(counts) > 1 and re.search(COUNT_CONTRAST, statement, re.I))
             or bool(counts and re.search(COUNT_CONTRAST + r"\d+", EVENT_COUNT.sub(" ", statement), re.I))
@@ -492,6 +517,15 @@ def claim_support(assertion):
     return [e for e in assertion.get("supporting_evidence") or [] if not e.get("context_only")]
 
 
+def reported_statistics(text):
+    """Map explicitly reported values to mean/median labels; allow either when both occur."""
+    by_value = {}
+    for english, chinese, value in REPORTED_STATISTIC.findall(text):
+        label = "median" if (english or chinese).lower() in {"median", "中位数", "中位值"} else "mean"
+        by_value.setdefault(value, set()).add(label)
+    return by_value
+
+
 def claim_differences(assertion, source_text):
     ev = assertion["evidence"]
     quote = normalized_quote(ev)
@@ -539,6 +573,11 @@ def claim_differences(assertion, source_text):
     if unsupported_splits:
         issues.append(f"dataset split absent from evidence: {', '.join(sorted(unsupported_splits))}")
     directed_scope = f"{result_scope} {shared}"
+    if assertion.get("claim_type") in {"result", "observation"}:
+        source_stats = reported_statistics(qualifier_source)
+        for value, labels in reported_statistics(statement).items():
+            if value in source_stats and labels - source_stats[value]:
+                issues.append(f"reported mean or median for {value} differs from evidence")
     direction = (bool(INCREASE.search(directed_scope)), bool(DECREASE.search(directed_scope)))
     for wording in (statement, compact(assertion.get("predicate") or "")):
         claimed = (bool(INCREASE.search(wording)), bool(DECREASE.search(wording)))

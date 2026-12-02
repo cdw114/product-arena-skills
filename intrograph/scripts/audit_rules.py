@@ -1078,9 +1078,14 @@ def r14_structure(ctx):
             present_parts.add(p)
             if len(info["paragraphs"]) < 1:
                 r.warn("part_too_short", "%s 部分只有标题没有正文。" % p, part=p)
-        if p == "related_work" and info["present"] and len(info["paragraphs"]) < 2:
-            r.warn("related_work_too_thin",
-                   "相关工作只有 1 段；按维度分组比较通常需要多段或一张比较表。")
+        if p == "related_work" and info["present"]:
+            count = len(info["paragraphs"])
+            if ctx.get("requirements", {}).get("single_related_work_paragraph"):
+                if count > 1:
+                    r.warn("related_work_paragraph_count", "任务要求相关工作一段，正文有 %d 段。" % count)
+            elif count < 2:
+                r.warn("related_work_too_thin",
+                       "相关工作只有 1 段；按维度分组比较通常需要多段或一张比较表。")
     seen = [p for p in (d.get("part_order_seen") or []) if p in req_parts and p in present_parts]
     expected_order = [p for p in L.PART_ORDER if p in seen]
     if len(seen) >= 2 and seen != expected_order:
@@ -1161,7 +1166,8 @@ def r16_vacuous(ctx):
 def r17_style_consistency(ctx):
     r = Rule("R17")
     styles = {}
-    for p in ctx["draft"]["paragraphs"]:
+    draft = L.parse_draft(ctx["render_text"], ctx["lang"]) if "render_text" in ctx else ctx["draft"]
+    for p in draft["paragraphs"]:
         for s in p["sentences"]:
             for c in s.get("citations") or []:
                 styles.setdefault(c["kind"], []).append(c["raw"])

@@ -81,6 +81,12 @@ Write `fields.json` using the shape in the case's output contract. For prose, us
 
 Report pages and topics reviewed, any gaps and the OCR pages where applicable. For a separate structural and contract check, run `np_validate.py /app/output/result.json --text text.txt --case /input/case.json`. Without a case, pass `--schema "$SKILL_DIR/schemas/nanopub.schema.json"` to check the result schema.
 
+If the same conclusion appears in a JSON answer and a reader-facing summary, verify the citations in both places. Cite the count claims next to reported rates and the method claims next to endpoint definitions. A shared denominator does not identify individual transitions; preserve any such uncertainty when interpreting marginal results.
+
+For a requested inline TriG excerpt, a graph label does not supply the subject of its first triple. Write explicit subjects inside each graph, for example `ex:pubinfo { ex:unit dct:identifier "unit-1" . }`. Omit unknown RDF metadata. Include the directed edge itself as well as its statement ID. Link each provenance record to the claim and retain the supplied page and sentence identifiers. Character offsets require the actual extracted text. In JSON-LD use `{"@id":"ex:A1"}` for an IRI-valued endpoint unless its context coerces strings to `@id`. Inspect queried terms and graph contents after parsing.
+
+When resuming after an edit, list the parser action in the handoff. If regeneration again returns `rdf_parse=not_run`, parse the new file with a local TriG reader before recording successful verification. If no reader is available, keep that specific check pending.
+
 Use the [synthetic example](minimal-example.md) to check a local installation. The development checkout also includes regression tests. Run them with `python3 -B -m unittest discover -s "$SKILL_DIR/tests" -v`.
 
 For a batch of cases, complete all requested cases in the same session and keep each case's drafts, metadata and outputs in its own directory. Build a final batch summary with `python3 "$SKILL_DIR/scripts/np_batch.py" <case1/result.json> <case2/result.json> <case3/result.json> --out batch_summary.json`. This reads status, question coverage, assertion counts and unresolved counts from the delivered JSON. Compare each answer with every requested subitem before reporting completion.

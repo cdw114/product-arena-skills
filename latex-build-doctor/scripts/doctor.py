@@ -305,7 +305,8 @@ def plan_brace_repair(proj, diag, tree_dir):
     src_line = (diag.context or {}).get("source_line") or ""
     inc_m = T.INCLUDE_RE.search(src_line)
     if inc_m:
-        resolved = proj.resolve_include(inc_m.group(2), rel)
+        requested = inc_m.group("braced") or inc_m.group("bare") or ""
+        resolved = proj.resolve_include(requested, rel)
         if resolved:
             cand_rels.append(resolved)
     for child in proj.includes.get(rel, []) + proj.tex_files():
@@ -450,9 +451,11 @@ def plan_alignment_tab(proj, diag, tree_dir):
             diag.line, enclosing
         )
     target = lines[diag.line - 1]
-    if "tabular" in target or "align" in target:
+    active_line = T.strip_comments(T.mask_verbatim(text)).split("\n")[diag.line - 1]
+    envs = re.findall(r"\\(?:begin|end)\s*\{([^}]+)\}", active_line)
+    if any(env in ALIGN_TABLE_ENVS for env in envs) or re.search(r"\\[A-Za-z@]*(?:align|tabular)[A-Za-z@]*", active_line):
         return None, "the '&' may be a legitimate alignment tab; hand this to a human"
-    m = re.search(r"(?<!\\)&", target)
+    m = re.search(r"(?<!\\)&", active_line)
     if not m:
         return None, "no unescaped '&' on the reported line"
     new = target[:m.start()] + "\\&" + target[m.start() + 1:]

@@ -7,6 +7,8 @@ description: Draft, revise, or audit a research Methods, Experimental Setup, or 
 
 Read the task, contract and sources. For wording-only edits, edit directly and provide the required manifest.
 
+For labeled excerpts supplied inline, cite their original labels. If a deliverable uses numbered evidence IDs instead, include an explicit mapping from each ID to its source label or file locator.
+
 Set `SKILL_DIR` to this skill's directory. In Harbor use the actual input/output paths and the 64-request / 900-second budget.
 
 ```bash

@@ -78,6 +78,8 @@ For a reported ratio, `context.ratio` may reference `numerator` and `denominator
 
 ## Apply corrections at the scope they change
 
+Check whether the supplied main PDF already incorporates the correction. If so, identify the earlier value from the amendment's account of the original report, and cite the revised main PDF for the current value.
+
 Read supplied main text, supplementary methods and correction notices before asking the author to resolve a fact. Reopen the relevant source passage, not just a scanner excerpt.
 
 A correction's context may carry `"source_role": "correction"` and `"supersedes": ["E0007"]`. Keep both evidence rows. Identify the same subject, population and metric on both; preserve the original version in a clearly labelled history note. The checker flags a cited superseded claim used as current when those scope fields match, and flags a replacement relationship across explicitly different scopes. A correction to a figure's axis label does not change an unrelated experimental result.

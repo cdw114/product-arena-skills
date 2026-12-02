@@ -182,13 +182,14 @@ def audit_inputs_changed(audit, draft_path, work, input_dir=None):
                        and r.get("source_file", "").lower().endswith(".pdf")}
     if cited_pdf_files - set(audit.get("pdf_source_sha256") or {}):
         return True
-    if audit.get("pdf_source_sha256"):
+    source_hashes = {**(audit.get("scanned_source_sha256") or {}), **(audit.get("pdf_source_sha256") or {})}
+    if source_hashes:
         from pdf_sources import source_path
         if not input_dir:
             input_dir = (L.load_json(os.path.join(work, "inventory.json")) or {}).get("input")
         if not input_dir:
             return True
-        for rel, expected in audit["pdf_source_sha256"].items():
+        for rel, expected in source_hashes.items():
             try:
                 if not expected or expected != L.sha256_file(source_path(input_dir, rel)):
                     return True
@@ -276,7 +277,8 @@ def build_param_table(rows):
     seen = set()
     kept = []
     for r in candidates:
-        key = _dedupe_key(r["name"], r["display"])
+        key = (("pdf", r["eid"]) if r.get("source_file", "").lower().endswith(".pdf")
+               else _dedupe_key(r["name"], r["display"]))
         context = r.get("context") or {}
         if isinstance(context, dict) and context:
             key = (key, tuple(context.get(k, "") for k in (
@@ -291,14 +293,19 @@ def build_param_table(rows):
     writer = csv.writer(csv_buf, lineterminator="\n")
     writer.writerow(["eid", "parameter", "value", "unit", "applies_to", "source_locator", "status"])
     for r in kept:
-        target = L.target_of(r["name"], r.get("applies_to") or "")
+        if r.get("source_file", "").lower().endswith(".pdf"):
+            target = r.get("applies_to") or "—"
+            if target == os.path.basename(r["source_file"]):
+                target = "—"
+        else:
+            target = L.target_of(r["name"], r.get("applies_to") or "")
         context = r.get("context") or {}
         if isinstance(context, dict):
             scope = "; ".join(str(context[k]) for k in (
                 "subject", "population", "metric", "statistic", "version", "source_role") if context.get(k))
             if scope:
                 target += " (" + scope + ")"
-        unit = _unit_for(r)
+        unit = (r.get("unit") or "—") if r.get("source_file", "").lower().endswith(".pdf") else _unit_for(r)
         lines.append("| %s | `%s` | `%s` | %s | %s | `%s` | %s |" % (
             r["eid"], _cell(r["name"]), _cell(r["display"]), unit,
             _cell(target), r["source_locator"], r["status"]))
@@ -679,6 +686,11 @@ def main(argv=None):
     if stale_audit:
         audit = {}
         audit_cov = {}
+    # PDF pattern matches are leads. The delivered ledger and its tables carry
+    # only page-anchored facts used by the author in the draft or companions.
+    cited = set(audit.get("document_eids", []))
+    rows = [row for row in rows if not row.get("source_file", "").lower().endswith(".pdf")
+            or (row.get("eid") in cited and row.get("source_sha256") and row.get("quote") and row.get("page"))]
     author_questions = L.draft_questions(draft_text)
     author_open_elements = {q["element"] for q in author_questions}
 
@@ -790,7 +802,7 @@ def main(argv=None):
                 put(name, L.read_text(source))
         evidence_path = os.path.join(args.out, "evidence.json")
         questions_path = os.path.join(args.out, "open_questions.json")
-        L.write_json(evidence_path, w["evidence"])
+        L.write_json(evidence_path, {**w["evidence"], "rows": rows})
         L.write_json(questions_path, {"questions": build_questions_machine(gaps, conflicts)})
         files.update({"evidence.json": evidence_path, "open_questions.json": questions_path})
 
@@ -951,7 +963,7 @@ def main(argv=None):
         "audit_verdict": audit_verdict,
         "audit_counts": audit.get("counts", {}),
         "audit_inputs": {key: audit[key] for key in (
-            "draft_sha256", "evidence_sha256", "pdf_source_sha256", "companion_sha256") if key in audit} if audit else None,
+            "draft_sha256", "evidence_sha256", "pdf_source_sha256", "scanned_source_sha256", "companion_sha256", "document_eids") if key in audit} if audit else None,
         "claim_scope": audit.get("claim_scope", {}),
         "gaps_open": len(open_gaps),
         "gaps_closed_by_draft": [str(g.get("id")) for g in resolved_gaps],

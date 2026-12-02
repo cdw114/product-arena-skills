@@ -633,7 +633,8 @@ def run_gap_revision(tmp):
         "uncurated pool [10]. Taken together, those settings motivate an evaluation in which the "
         "subset is selected before pretraining, the downstream label budget is fixed, and changes "
         "in predictive performance and pretraining cost are both measured. This paper applies "
-        "that evaluation to a coverage-based subset chosen in a fixed spectral embedding before pretraining."
+        "that evaluation to a coverage-based subset chosen in a fixed spectral embedding before pretraining. "
+        "An ablation separates the effect of the coverage score from the choice of encoder."
     )
     revised, replacements = re.subn(r"(?s)(?<=<!-- part:gap -->).*?(?=<!-- /part:gap -->)",
                                     "\n" + replacement + "\n", draft)

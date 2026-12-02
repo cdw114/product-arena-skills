@@ -60,7 +60,11 @@ def value_in_quote(value, text):
     """Match a whole numeric token, so 10 is not supported by 100 or -10."""
     target = L.norm_number(value.replace("−", "-") if isinstance(value, str) else value)
     if target is not None:
-        if any(L.same_number(target, L.norm_number(m.group(0))) for m in L.NUM_RE.finditer(text.replace("−", "-"))):
+        # In a stated multiplicative range the separator does not negate its upper endpoint.
+        comparable = re.sub(
+            r"(?<![\w.−-])(\d+(?:\.\d+)?)\s*[-–−]\s*(\d+(?:\.\d+)?)(?=\s*(?:×|times)\s*(?:faster|slower|higher|lower)\b)",
+            r"\1 to \2", text, flags=re.I)
+        if any(L.same_number(target, L.norm_number(m.group(0))) for m in L.NUM_RE.finditer(comparable.replace("−", "-"))):
             return True
         words = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split()
         if target.is_integer() and 0 <= target < len(words):

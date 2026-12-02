@@ -1728,6 +1728,58 @@ def _merge_split_headings(lines: list) -> list:
     return out
 
 
+def parse_jats_manuscript(text, path):
+    """Keep JATS section/caption IDs tied to the original, unpaginated article."""
+    article = ET.fromstring(text)
+    if article.tag.rsplit("}", 1)[-1] != "article":
+        return parse_manuscript(text, path)
+    for element in article.iter():
+        element.tag = element.tag.rsplit("}", 1)[-1]
+    def content(element):
+        return norm_ws("".join(element.itertext())) if element is not None else ""
+
+    title = content(article.find("./front/article-meta/title-group/article-title"))
+    abstract = content(article.find("./front/article-meta/abstract"))
+    sections = []
+    for node in [*article.findall("./body/sec"), *article.findall(".//body//fig")]:
+        element_id = node.get("id")
+        if not element_id:
+            continue
+        section_title = content(node.find("title")) or content(node.find("label"))
+        sections.append({"number": "jats:" + element_id, "title": section_title,
+                         "level": 1 if node.tag == "sec" else 2, "text": content(node), "line": 0})
+    references = []
+    entries = []
+    for ref in article.findall("./back/ref-list/ref"):
+        label = content(ref.find("label"))
+        if label:
+            raw = norm_ws(" ".join(ref.itertext()))
+            references.append("[" + label + "] " + raw)
+            if label.rstrip(".").isdigit():
+                entry = parse_ref_string(raw)
+                structured = ref.find("element-citation")
+                if structured is not None:
+                    names = [" ".join(filter(None, [content(n.find("given-names")), content(n.find("surname"))]))
+                             for n in structured.findall("./person-group/name")]
+                    entry.update(title=content(structured.find("article-title")) or entry.get("title", ""),
+                                 authors=names or entry.get("authors", []),
+                                 venue=content(structured.find("source")), volume=content(structured.find("volume")),
+                                 doi=content(structured.find("pub-id[@pub-id-type='doi']")))
+                    year = content(structured.find("year"))
+                    if year.isdigit():
+                        entry["year"] = int(year)
+                    if structured.find("./person-group/etal") is not None:
+                        entry["authors_truncated"] = True
+                entry.update(raw=raw, reflist_number=int(label.rstrip(".")), source="manuscript_reflist")
+                entries.append(entry)
+    plain = "\n\n".join(["# " + title, "## Abstract", abstract, *(
+        "## " + section["title"] + "\n\n" + section["text"] for section in sections if section["level"] == 1),
+        "## References", *references])
+    document = parse_manuscript(plain, path)
+    document.update(title=title, abstract=abstract, sections=sections, reflist=entries, reflist_n=len(entries))
+    return document
+
+
 def parse_manuscript(text: str, path: str = "") -> dict:
     """Structural index of the manuscript: what the contribution ledger can point at."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -2154,8 +2206,9 @@ PART_ALIASES = {
 SLOT_RE = re.compile(r"<!--\s*part:\s*([a-z_]+)\s*-->", re.I)
 SLOT_END_RE = re.compile(r"<!--\s*/part:\s*([a-z_]+)\s*-->", re.I)
 DRAFT_APPENDIX_RE = re.compile(
-    r"^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:references|bibliography|参考文献|"
-    r"source map|出处映射|evidence limits|证据限制|(?:citation )?numbering map|"
+    r"^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:references|bibliography|参考文献|文献表|"
+    r"source map|出处映射|evidence limits|证据限制|evidence notes?|证据定位|"
+    r"(?:citation )?numbering map|"
     r"original to output citation numbers)(?:\s*[:：]|\s*[（(][^)]*[）)])?(?:\*\*)?\s*$",
     re.I | re.M,
 )

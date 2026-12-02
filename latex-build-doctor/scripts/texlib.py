@@ -126,7 +126,7 @@ def mask_verbatim(text):
         re.S)
 
     def repl(m):
-        return "\n" * m.group(0).count("\n")
+        return re.sub(r"[^\n]", " ", m.group(0))
 
     masked = pattern.sub(repl, text)
     inline_verb = re.compile(r"\\verb\*?([^\sA-Za-z*])[^\n]*?\1")
@@ -303,7 +303,9 @@ ENGINE_HINTS_CLASS = {
 # project discovery
 # --------------------------------------------------------------------------------------
 
-INCLUDE_RE = re.compile(r"\\(input|include|subfile|Import|subimport)\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}")
+INCLUDE_RE = re.compile(
+    r"\\(?:input|include|subfile|Import|subimport)\s*(?:\[[^\]]*\])?\s*\{(?P<braced>[^}]*)\}"
+    r"|\\input[ \t]+(?P<bare>[\w./-]+)(?=\s|\\|$)")
 DOCUMENTCLASS_RE = re.compile(r"\\documentclass\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}")
 PACKAGE_RE = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}")
 BIBLIOGRAPHY_RE = re.compile(r"\\bibliography\s*\{([^}]*)\}")
@@ -478,7 +480,7 @@ def discover(root, max_scan=4000, exclude_paths=()):
         except OSError:
             continue
         proj.encodings[rel] = enc
-        s, why = _score_main(rel, strip_comments(text), len(proj.tex_files()))
+        s, why = _score_main(rel, strip_comments(mask_verbatim(text)), len(proj.tex_files()))
         if s > 0:
             proj.main_candidates.append((rel, s, "; ".join(why)))
     proj.main_candidates.sort(key=lambda t: (-t[1], t[0]))
@@ -619,7 +621,7 @@ def discover(root, max_scan=4000, exclude_paths=()):
             continue
         kids = []
         for im in INCLUDE_RE.finditer(txt):
-            requested = im.group(2).strip()
+            requested = (im.group("braced") or im.group("bare") or "").strip()
             resolved = proj.resolve_include(requested, rel)
             if resolved:
                 kids.append(resolved)
@@ -662,7 +664,7 @@ def detect_engine(proj, log_text=None):
     pkg_names = {p["name"] for p in proj.packages}
     for c in proj.classes:
         cl = c.lower()
-        if cl in ENGINE_HINTS_CLASS:
+        if cl in ENGINE_HINTS_CLASS and ENGINE_HINTS_CLASS[cl] != "pdflatex":
             eng = ENGINE_HINTS_CLASS[cl]
             return {"engine": eng, "reason": "class %s requires %s" % (cl, eng),
                     "evidence": ["\\documentclass / \\LoadClass{%s}" % cl], "confidence": "high"}
@@ -708,9 +710,8 @@ def detect_engine(proj, log_text=None):
 def detect_bib_backend(proj):
     names = {p["name"] for p in proj.packages}
     if "biblatex" in names:
-        opts = " ".join(p.get("opts", "") for p in proj.packages if p["name"] == "biblatex")
-        compact = opts.replace(" ", "")
-        if any(tok in compact for tok in ("backend=bibtex", "backend=bibtex8", "backend=bibtexu")):
+        opts = ",".join(p.get("opts", "") for p in proj.packages if p["name"] == "biblatex")
+        if re.search(r"(?:^|,)\s*backend\s*=\s*(?:\{\s*bibtex[8u]?\s*\}|bibtex[8u]?)\s*(?=,|$)", opts):
             return {"backend": "bibtex", "reason": "biblatex with backend=bibtex"}
         return {"backend": "biber", "reason": "biblatex default backend is biber"}
     if not proj.bib_files:
@@ -2045,8 +2046,9 @@ def parse_bib(path):
 
 
 CITE_CMD_RE = re.compile(
-    r"\\(?:no)?cite[A-Za-z]*\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}")
-REF_CMD_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref|nameref)\*?\s*\{([^}]*)\}")
+    r"\\(?:(?:no)?cite[A-Za-z]*|[Pp]arencite|[Tt]extcite|[Aa]utocite|[Ff]ootcite)"
+    r"\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}")
+REF_CMD_RE = re.compile(r"\\(?:ref|eqref|autoref|cref|Cref|pageref|nameref|[vV]ref|vpageref)\*?\s*\{([^}]*)\}")
 REFRANGE_CMD_RE = re.compile(r"\\(?:c|C)(?:page)?refrange\*?\s*\{([^}]*)\}\s*\{([^}]*)\}")
 LABEL_CMD_RE = re.compile(r"\\label\s*\{([^}]*)\}")
 BIBITEM_CMD_RE = re.compile(r"\\bibitem(?:\[[^\]]*\])?\s*\{([^}]*)\}")
@@ -2070,7 +2072,10 @@ def scan_citations_and_refs(proj, rels=None):
             for k in m.group(1).split(","):
                 k = k.strip()
                 if k:
-                    cites.append({"key": k, "file": rel, "line": line_of_offset(txt, m.start())})
+                    cite = {"key": k, "file": rel, "line": line_of_offset(txt, m.start())}
+                    if k == "*" and m.group(0).startswith(r"\nocite"):
+                        cite["all_entries"] = True
+                    cites.append(cite)
         for m in REF_CMD_RE.finditer(txt):
             for k in m.group(1).split(","):
                 k = k.strip()
@@ -2107,11 +2112,12 @@ def compute_bib_closure(proj, scan=None, bib_entries=None):
             if proj.exists(cand):
                 bib_keys.update(parse_bbl(proj.abs(cand)).get("keys", []))
     label_keys = {l["key"] for l in scan["labels"]}
-    cite_keys = {c["key"] for c in scan["citations"]}
+    all_entries = any(c.get("all_entries") for c in scan["citations"])
+    cite_keys = {c["key"] for c in scan["citations"] if not c.get("all_entries")}
     ref_keys = {r["key"] for r in scan["references"]}
     missing = sorted(cite_keys - bib_keys)
     undefined_refs = sorted(ref_keys - label_keys)
-    unused = sorted(bib_keys - cite_keys)
+    unused = [] if all_entries else sorted(bib_keys - cite_keys)
     return {
         "cite_keys": len(cite_keys),
         "bib_keys": len(bib_keys),

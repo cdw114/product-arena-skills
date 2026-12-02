@@ -226,7 +226,7 @@ def tex_escape(value):
                     "#": r"\#", "_": r"\_", "{": r"\{", "}": r"\}",
                     "~": r"\textasciitilde{}", "^": r"\textasciicircum{}", "…": r"\dots{}",
                     "\r": "", "\n": " "}
-    math_symbols = {"≤": r"\leq", "≥": r"\geq", "≈": r"\approx", "∝": r"\propto",
+    math_symbols = {"≤": r"\leq", "≥": r"\geq", "≈": r"\approx", "∝": r"\propto", "∗": r"\ast",
                     "ε": r"\varepsilon", "μ": r"\mu", "Λ": r"\Lambda", "λ": r"\lambda",
                     "σ": r"\sigma", "Σ": r"\Sigma", "Δ": r"\Delta", "δ": r"\delta",
                     "α": r"\alpha", "β": r"\beta", "γ": r"\gamma", "θ": r"\theta",

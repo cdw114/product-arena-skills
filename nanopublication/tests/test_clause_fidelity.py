@@ -13,6 +13,17 @@ def audit(quote, statement, subject, **kwargs):
 
 
 class ClauseFidelityTests(unittest.TestCase):
+    def test_reported_statistic_keeps_its_label(self):
+        for quote, wrong in (("The median was 17 mm.", "The mean was 17 mm."),
+                             ("The average value was 17 mm.", "The median was 17 mm."),
+                             ("中位数为17毫米。", "平均值为17毫米。")):
+            with self.subTest(quote=quote):
+                self.assertFalse(audit(quote, quote, "sensor"))
+                self.assertIn("mean or median", " ".join(audit(quote, wrong, "sensor")))
+        both = "The mean was 17 mm. The median was 17 mm."
+        self.assertFalse(audit(both, "The mean was 17 mm.", "sensor"))
+        self.assertFalse(audit("The mean square error was 17.", "The mean square error was 17.", "error"))
+
     def test_shared_subject_keeps_its_coordinated_values(self):
         cases = [
             ("We study time-constrained settings with 4.5-h and 1.5-h limits for AlphaGeometry in Methods.",

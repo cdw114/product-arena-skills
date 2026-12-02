@@ -33,7 +33,9 @@ def requirements(case, task_md):
     text = "\n\n".join("%s\n%s" % item for item in sources if item[1].strip())
     ranges = []
     for origin, content in sources + [("length_limit", str(case.get("length_limit") or ""))]:
-        for match in re.finditer(r"(\d[\d,]*)\s*[-–—~～至到]\s*(\d[\d,]*)\s*(words?|词|字|characters?)", content, re.I):
+        for match in re.finditer(
+                r"(\d[\d,]*)\s*[-–—~～至到]\s*(\d[\d,]*)\s*"
+                r"(?:个\s*)?(words?|(?:英文|英语)?(?:单词|词)|字|characters?)", content, re.I):
             low, high = (int(match[i].replace(",", "")) for i in (1, 2))
             unit = "characters" if match[3].lower() in ("字", "character", "characters") else "words"
             ranges.append({"min": low, "max": high, "unit": unit, "source": origin})
@@ -67,8 +69,16 @@ def requirements(case, task_md):
             "background": ("background", "研究背景"), "contributions": ("contribution", "贡献")
         }.items() if any(label.startswith(value) for value in labels))
     preserve = bool(re.search(r"preserve[^.\n]{0,60}(?:citation|number)|保留[^。\n]{0,25}(?:引用|编号)", text, re.I))
+    paragraph_request = re.compile(
+        r"(?:related\s+work|相关工作)\s*[,，:：]?\s*(?:各(?:写|用)?|仅(?:写|用)?|只(?:写|用)?|写成|写|用)?\s*(?:一|1)\s*段"
+        r"(?=\s*(?:[,，。.;；]|$))|\brelated\s+work\s+in\s+(?:exactly\s+one|a\s+single|one)\s+paragraph"
+        r"(?=\s*(?:[,.;]|$))", re.I)
+    single_related = any(paragraph_request.search(sentence) and
+                         not re.search(r"不要|不(?:要|应|得|必|要求)|无需|禁止|\b(?:not|never|avoid)\b", sentence, re.I)
+                         for sentence in re.split(r"[。！？.!?；;\n]", text))
     return {"text": text, "sources": [name for name, value in sources if value.strip()],
-            "length": ranges, "conflicts": conflicts, "parts": parts, "preserve_numbering": preserve}
+            "length": ranges, "conflicts": conflicts, "parts": parts, "preserve_numbering": preserve,
+            "single_related_work_paragraph": single_related}
 
 
 def validate_length(draft, limits):
@@ -80,7 +90,9 @@ def validate_length(draft, limits):
     # Formula contents are one word unit, independently of LaTeX syntax.
     body = re.sub(r"\$\$[\s\S]*?\$\$|(?<!\\)\$(?:\\.|[^$])*?\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]", " formula ", body)
     body = L.strip_md(body)
-    counts = {"words": len(re.findall(r"\b[\w]+(?:[-’'][\w]+)*\b", body)),
+    # A decimal quantity is one token; keep its printed point for character counts.
+    word_body = re.sub(r"(?<=\d)\.(?=\d)", "", body)
+    counts = {"words": len(re.findall(r"\b[\w]+(?:[-’'][\w]+)*\b", word_body)),
               "characters": len(re.sub(r"\s", "", L.strip_md(body)))}
     failures = [row for row in limits if counts[row["unit"]] < row["min"] or
                 (row["max"] is not None and counts[row["unit"]] > row["max"])]
@@ -389,18 +401,23 @@ def semantic_review(ctx):
                 excerpt and any(excerpt in p["text"] for p in ctx["draft"]["paragraphs"]) for excerpt in excerpts):
             issues.append("机制覆盖仍有缺口或对应的正文原句无效。")
     comparisons = review.get("direct_comparisons", [])
-    if (re.search(r"nearest|closest|最接近|直接对照", ctx.get("effective_task", ""), re.I) and
-            not any(c.get("role") == "prior_work" or c.get("not_specified_reason") for c in comparisons)):
-        issues.append("任务要求比较最接近的方法，请记录原文指定的直接对照及正文对应句，或说明原文未指定。")
+    nearest_accounted_for = False
     related_body = ctx["draft"]["parts"]["related_work"]["text"]
     for comparison in comparisons:
-        if comparison.get("not_specified_reason") and source_excerpt(ctx, comparison.get("source") or {}):
+        reason = comparison.get("not_specified_reason")
+        if isinstance(reason, str) and reason.strip() and source_excerpt(ctx, comparison.get("source") or {}):
+            nearest_accounted_for = True
             continue
         claim = comparison.get("draft_excerpt") or ""
         if (not claim or claim not in related_body or not comparison.get("work") or
                 comparison.get("role") not in ("prior_work", "ablation") or
                 not source_excerpt(ctx, comparison.get("source") or {})):
             issues.append("直接对照需在相关工作正文交代对象和角色，并附原文依据。")
+        elif comparison.get("role") == "prior_work":
+            nearest_accounted_for = True
+    if (re.search(r"nearest|closest|最接近|直接对照", ctx.get("effective_task", ""), re.I) and
+            not nearest_accounted_for):
+        issues.append("任务要求比较最接近的方法，请记录原文指定的直接对照及正文对应句，或说明原文未指定。")
     has_context_paragraph = False
     has_substantive_comparison = False
     rows = {(row.get("part"), row.get("index")): row for row in review.get("paragraphs", [])}
@@ -487,9 +504,11 @@ def gap_assessments(ctx):
         if valid and row["coverage"] == "unresolved":
             valid = False
         if valid and row["coverage"] == "covered":
-            needed = set(row.get("needed_conditions") or [])
-            tested = set(row.get("tested_conditions") or [])
-            valid = bool(needed and needed <= tested)
+            needed = row.get("needed_conditions")
+            tested = row.get("tested_conditions")
+            valid = (isinstance(needed, list) and isinstance(tested, list) and bool(needed)
+                     and all(isinstance(label, str) and label.strip() for label in needed + tested)
+                     and set(needed).issubset(tested))
         if valid and row["coverage"] == "partial":
             valid = bool(row.get("remaining_limits") and row.get("revised_claim"))
         results.append({"gap_id": gap.get("gap_id"), "valid": bool(valid), "assessment": row})

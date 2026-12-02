@@ -31,8 +31,14 @@ import mew_lib as L  # noqa: E402
 from add_evidence import _resolve_source_lines  # noqa: E402
 
 EID_RE = re.compile(r"\[(E\d{4})\]")
+
+
+def expand_citation_lists(text):
+    """Normalize simple bracketed lists for the existing single-ID audits."""
+    return re.sub(r"\[(E\d{4}(?:\s*[,，]\s*E\d{4})+)\]",
+                  lambda m: "".join(f"[{eid}]" for eid in re.findall(r"E\d{4}", m[1])), text)
 TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?(?:%|[KMB])?(?![A-Za-z0-9_]|\.\d)"
 )
 VERSION_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)*)\b")
 DOCREF_RE = re.compile(
@@ -204,7 +210,7 @@ PLATITUDES = [
 HEADING_NUM_RE = re.compile(r"(?m)^(#{1,6}[ \t]+)(\d+(?:\.\d+)*)")
 LIST_NUM_RE = re.compile(r"(?m)^([ \t]{0,8})(\d+)([.)][ \t])")
 DERIVED_RE = re.compile(r"\[DERIVED(?:\b[^\]]*)?\]", re.I)
-HYPHEN_ID_RE = re.compile(r"(?<=[A-Za-z]-)\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+HYPHEN_ID_RE = re.compile(r"(?<=[A-Za-z]-)\d+(?:\.\d+)?[KMB]?(?![A-Za-z0-9_])")
 UNIT_EXP_RE = re.compile(r"(?<=[A-Za-z°℃])\^(?:\{[-+]?\d+\}|[-+]?\d+)")
 INSTRUMENT_MODEL_RE = re.compile(
     r"\b(?:ASAP|Agilent|Bruker|Shimadzu|PerkinElmer|Thermo|Waters|Zeiss|JEOL|FEI|Hitachi|Rigaku|Malvern|Mettler|Anton\s+Paar|Micromeritics)"
@@ -1042,6 +1048,7 @@ def main(argv=None):
         print(json.dumps({"status": "failed", "error": "draft is not readable text: %s" % args.draft}), file=sys.stderr)
         return 2
 
+    draft = expand_citation_lists(draft)
     ledger_path = os.path.join(args.work, "evidence.json")
     ledger = L.load_json(ledger_path) or {}
     rows = ledger.get("rows", [])
@@ -1061,15 +1068,12 @@ def main(argv=None):
     coverage = audit_coverage(draft, simulation, experimental)
     repro = audit_repro(draft, simulation, experimental)
     limitations = audit_limitations(draft, simulation, experimental)
-    citations = audit_citations(draft, rows)
     cited_set = set(EID_RE.findall(draft))
     for m in DERIVED_RE.finditer(draft):
         cited_set.update(re.findall(r"\b(E\d{4})\b", m.group(0)))
     from pdf_sources import audit_pdf, source_hashes
     from claim_scope import audit_comparisons, required_evidence
     source_dir = args.input or inventory.get("input")
-    checked_set = required_evidence(rows, cited_set)
-    provenance_issues = audit_pdf(rows, checked_set, source_dir, args.work)
     scope_issues, scope_review = audit_comparisons(claims, rows, source_dir, args.work)
     from parameter_schedule import audit_schedules
     documents = [(os.path.basename(args.draft), draft)]
@@ -1080,10 +1084,22 @@ def main(argv=None):
         if companion is None:
             print(json.dumps({"status": "failed", "error": "companion is not readable text: " + path}), file=sys.stderr)
             return 2
-        documents.append((os.path.basename(path), companion))
+        documents.append((os.path.basename(path), expand_citation_lists(companion)))
         schedules.append(documents[-1])
         companion_hashes[os.path.abspath(path)] = L.sha256_file(path)
     scope_review += audit_schedules(schedules, rows, ledger.get("parameter_schedules") or [])
+    citations = audit_citations("\n\n".join(text for _, text in documents), rows)
+    document_ids = set(cited_set)
+    for _, text in documents[1:]:
+        document_ids.update(EID_RE.findall(text))
+        for match in DERIVED_RE.finditer(text):
+            document_ids.update(re.findall(r"\bE\d{4}\b", match.group(0)))
+    source_ids = required_evidence(rows, document_ids)
+    provenance_issues = audit_pdf(rows, source_ids, source_dir, args.work)
+    cited_files = {row["source_file"] for row in rows if row["eid"] in source_ids}
+    scanned_hashes = {item["relpath"]: item["sha256"] for item in inventory.get("files", [])
+                      if item["relpath"] in cited_files and item.get("sha256")
+                      and not item["relpath"].lower().endswith(".pdf")}
     from attribution import audit_attributions
     attribution_issues = audit_attributions(documents, rows, source_dir, inventory.get("files", []), args.work)
     if os.path.isfile(ledger_path) and rows:
@@ -1129,7 +1145,9 @@ def main(argv=None):
         "draft": os.path.abspath(args.draft),
         "draft_sha256": L.sha256_file(args.draft),
         "evidence_sha256": L.sha256_file(ledger_path) if os.path.isfile(ledger_path) else None,
-        "pdf_source_sha256": source_hashes(rows, checked_set, source_dir),
+        "pdf_source_sha256": source_hashes(rows, source_ids, source_dir),
+        "scanned_source_sha256": scanned_hashes,
+        "document_eids": sorted(source_ids),
         "companion_sha256": companion_hashes,
         "language": lang,
         "verdict": verdict,

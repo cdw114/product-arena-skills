@@ -9,7 +9,7 @@ import introlib as L
 
 def quote_key(text):
     # Retain punctuation, including decimal points and percent signs; collapse PDF wrap-hyphen spaces.
-    s = unicodedata.normalize("NFKC", L.strip_md(text)).casefold()
+    s = unicodedata.normalize("NFKC", L.strip_md(text)).replace("\uf0a0", " ").casefold()
     s = s.translate(str.maketrans("“”‘’", "\"\"''"))
     s = re.sub(r"(?<=[a-z])-\s+(?=[a-z])", "-", s)
     return L.norm_ws(s)

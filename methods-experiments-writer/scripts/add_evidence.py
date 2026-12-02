@@ -216,6 +216,10 @@ def main(argv=None):
         row = ledger.get(eid)
         if anchor:
             row.update(anchor)
+            if "unit" in item:
+                row["unit"] = item["unit"]
+            if item.get("applies_to"):
+                row["applies_to"] = item["applies_to"]
         if item.get("context"):
             row["context"] = item["context"]
         added.append({"eid": eid, "name": name, "value": item["value"], "locator": row["source_locator"]})

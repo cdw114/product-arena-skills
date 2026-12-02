@@ -327,6 +327,8 @@ def _load_declared_material(input_dir, item, kind_hint=""):
 
 def _parse_document(material):
     path = material["path"]
+    if material["ext"] == ".xml":
+        return L.parse_jats_manuscript(material["text"], path)
     if material["ext"] != ".pdf":
         return L.parse_manuscript(material["text"], path)
     from pdf_index import index_pdf, pdf_title
@@ -1195,11 +1197,15 @@ def _assemble(case, ctx, work, out, audit=None):
 # audit / finalize
 # --------------------------------------------------------------------------- #
 
-def stage_audit(case, ctx, work, out):
+def stage_audit(case, ctx, work, out, for_delivery=False):
     d = _load_draft(ctx)
     if not d["text"].strip():
         log("WARN no draft at %s" % d["path"])
+    if for_delivery:
+        Q.renumber(ctx)
     report = A.run_audit(ctx)
+    if for_delivery:
+        report["citation_style_body_sha256"] = L.sha256_text(ctx.get("render_text") or d["body_text"])
     report["semantic_review"] = Q.semantic_review(ctx)
     report["gap_assessments"] = Q.gap_assessments(ctx)
     report["prose_counts"], _ = Q.validate_length(d, [])
@@ -1254,16 +1260,17 @@ def _prose_gaps(ctx, res):
 
 def stage_finalize(case, ctx, work, out, audit):
     _load_draft(ctx)
-    if audit.get("draft_sha256") != L.sha256_text(ctx["draft"]["text"]):
-        audit = stage_audit(case, ctx, work, out)
-    else:
-        # Resolved IDs belong to the freshly parsed sentences. A cached audit
-        # can attest to this draft's hash without hydrating its in-memory citations.
-        A.resolve_draft(ctx)
+    # The style check belongs to the rendered body. Citation identity still
+    # resolves against the source numbering and the unconverted working draft.
+    A.resolve_draft(ctx)
+    Q.renumber(ctx)
+    if (audit.get("draft_sha256") != L.sha256_text(ctx["draft"]["text"])
+            or audit.get("citation_style_body_sha256") != L.sha256_text(ctx.get("render_text") or ctx["draft"]["body_text"])):
+        audit = stage_audit(case, ctx, work, out, for_delivery=True)
+        Q.renumber(ctx)
     # Check the draft that is actually being delivered, even for direct callers.
     audit["semantic_review"] = Q.semantic_review(ctx)
     audit["gap_assessments"] = Q.gap_assessments(ctx)
-    Q.renumber(ctx)
     res, clean, cited_ids, entries = _assemble(case, ctx, work, out, audit)
     _fill_contract(case, res, work=work)
     pending = list((audit.get("semantic_review") or {}).get("issues") or [])
@@ -1429,7 +1436,7 @@ def main(argv=None):
     try:
         if a.stage == "plan":
             return 0
-        audit = stage_audit(case, ctx, work, out)
+        audit = stage_audit(case, ctx, work, out, for_delivery=a.stage in ("auto", "finalize"))
         if a.stage in ("auto", "finalize"):
             if not (ctx["draft"]["text"] or "").strip():
                 log("no draft yet; audit written, result.json left at the partial state written by plan")

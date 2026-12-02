@@ -81,7 +81,12 @@ def _split_etal(authors: list) -> tuple:
         if _ET_AL_RE.fullmatch(s):
             has_etal = True
         else:
-            clean.append(s)
+            suffix = re.search(r",?\s+et\s+al\.?$", s, re.I)
+            if suffix:
+                has_etal = True
+                s = s[:suffix.start()].rstrip(" ,")
+            if s:
+                clean.append(s)
     return clean, has_etal
 
 
@@ -224,6 +229,8 @@ def render_ieee(e: dict, number: int = None) -> str:
     manuscript, and the reason GB/T 7714 is not forced onto English references."""
     def au(a):
         a = L.norm_ws(a)
+        if re.search(r"\b(?:Collaboration|Consortium|Working Group)(?:\s+et\s+al\.?)?$", a, re.I):
+            return a
         if "," in a:
             sur, given = a.split(",", 1)
         else:

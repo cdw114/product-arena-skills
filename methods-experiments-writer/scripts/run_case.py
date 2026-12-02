@@ -52,8 +52,12 @@ def review_delivery(result, contract, args, external):
                 issues.append({"stage": "validate", "kind": "missing_artifact", "file": file,
                                "message": "a declared deliverable must exist in the output directory"})
                 continue
+            size = os.path.getsize(path)
+            if size == 0 and entry.get("bytes") != 0:
+                issues.append({"stage": "validate", "kind": "empty_artifact", "file": file,
+                               "message": "a primary deliverable is empty; declare bytes=0 if intentional"})
             if ("sha256" in entry and entry["sha256"] != L.sha256_file(path)
-                    or "bytes" in entry and entry["bytes"] != os.path.getsize(path)):
+                    or "bytes" in entry and entry["bytes"] != size):
                 issues.append({"stage": "validate", "kind": "changed_artifact", "file": file,
                                "message": "deliverable differs from the recorded hash or size"})
         paths[os.path.abspath(path)] = os.path.relpath(path, args.out).replace(os.sep, "/")
@@ -98,6 +102,33 @@ def record_stage(out, stage, completed, issues=None):
     return result
 
 
+def check_exact_field_list(args):
+    """Return a non-mutating structural receipt for a caller-authored flat result."""
+    _, task = S.pick_task_text(args.input)
+    contract, case = S.read_case(S.pick_case_file(args.input), task)
+    fields = case.get("output_contract") or case.get("outputContract") or case.get("contract")
+    if not isinstance(fields, list) or not fields or not all(isinstance(f, str) and f.strip() for f in fields):
+        return None
+    expected = {f.strip() for f in fields}
+    result = L.load_json(os.path.join(args.out, "result.json"))
+    issues = []
+    if isinstance(result, dict):
+        producer = result.get("skill")
+        if (isinstance(producer, dict) and producer.get("name") == "methods-experiments-writer"
+                and {"field_manifest", "output_contract_source", "version_and_boundaries"} <= result.keys()
+                and result.keys() != expected):
+            return None
+        issues.extend({"kind": "missing_contract_field", "field": field} for field in sorted(expected - result.keys()))
+        issues.extend({"kind": "unexpected_field", "field": field} for field in sorted(result.keys() - expected))
+        expected_id = contract.get("case_id")
+        if "case_id" in expected and expected_id and result.get("case_id") != expected_id:
+            issues.append({"kind": "case_mismatch", "field": "case_id"})
+    else:
+        issues.append({"kind": "invalid_result", "message": "expected one JSON object"})
+    print(json.dumps({"check": "exact_field_list", "issues": issues}))
+    return 1 if issues else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--stage", required=True, choices=("prepare", "finalize", "validate"))
@@ -115,6 +146,10 @@ def main(argv=None):
     external = False
     stage = "initialize"
     try:
+        if args.stage == "validate" and args.only_contract:
+            check = check_exact_field_list(args)
+            if check is not None:
+                return check
         L.ensure_dir(args.out)
         L.ensure_dir(args.work)
         if args.stage == "prepare" or not os.path.isfile(os.path.join(args.out, "result.json")):
@@ -193,10 +228,10 @@ def main(argv=None):
             draft, _ = E.read_draft(args.work, plan)
             if E.audit_inputs_changed(audit, draft, args.work, args.input):
                 issues.append({"stage": "audit", "kind": "stale_audit",
-                               "message": "draft, companion, evidence or cited PDF changed after the delivered audit"})
+                               "message": "draft, companion, evidence or cited source differs from its audited version"})
             from pdf_sources import audit_pdf
             rows = (L.load_json(os.path.join(args.work, "evidence.json")) or {}).get("rows", [])
-            cited = {r["eid"] for r in rows if r.get("cited_in_draft")}
+            cited = set(audit.get("document_eids") or [r["eid"] for r in rows if r.get("cited_in_draft")])
             from claim_scope import required_evidence
             cited = required_evidence(rows, cited)
             issues.extend({"stage": "audit", "kind": "invalid_pdf_source", **issue}

@@ -261,6 +261,8 @@ def _reading_order_title(document):
 
     try:
         page = document[0]
+        if len(document) > 1 and re.match(r"\s*This is an electronic reprint\b", page.get_text(), re.I):
+            page = document[1]
         lines = []
         for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
             for line in block.get("lines", []):
@@ -271,8 +273,13 @@ def _reading_order_title(document):
                     lines.append((line["bbox"][1], max(span["size"] for span in spans),
                                   "".join(span["text"] for span in spans)))
         front_text = " ".join(text for y, _, text in sorted(lines) if y < page.rect.height * 0.35)
-        return (_layout_title(lines, page.rect.height)
-                or _verified_metadata_title((document.metadata or {}).get("title"), front_text))
+        layout_title = _layout_title(lines, page.rect.height)
+        metadata = (document.metadata or {}).get("title")
+        if layout_title and metadata and L.norm_cmp(metadata).startswith(L.norm_cmp(layout_title)):
+            for block in page.get_text("blocks"):
+                if block[1] < page.rect.height * 0.35 and _verified_metadata_title(metadata, block[4]):
+                    return L.norm_ws(metadata)
+        return layout_title or _verified_metadata_title(metadata, front_text)
     except (RuntimeError, ValueError):
         return ""
 
@@ -325,7 +332,7 @@ def _blocks(text):
 
 
 def index_pdf(path):
-    from pypdf import PdfReader
+    from pypdf import PdfReader, errors
     reader = PdfReader(path)
     pages, sections = [], []
     refs_by_number = defaultdict(list)
@@ -333,6 +340,7 @@ def index_pdf(path):
     numbered_notes = set()
     title_lines = []
     title = ""
+    fallback_pages = []
     with _reading_order_document(path) as reading_order:
         for page_number, page in enumerate(reader.pages, 1):
             columns = [[], []]
@@ -346,7 +354,18 @@ def index_pdf(path):
                         y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
                         title_lines.append((float(page.mediabox.top) - y, size * abs(cm[3]), text))
 
-            plain = page.extract_text(visitor_text=collect)
+            try:
+                plain = page.extract_text(visitor_text=collect)
+            except getattr(errors, "LimitReachedError", ()) as exc:
+                if not reading_order:
+                    raise ValueError(f"PDF text stream limit at physical page {page_number}") from exc
+                layout_page = reading_order[page_number - 1]
+                columns = [[], []]
+                for block in layout_page.get_text("blocks"):
+                    if block[6] == 0:
+                        columns[int(block[0] >= midpoint)].append(block[4])
+                plain = layout_page.get_text()
+                fallback_pages.append(page_number)
             if page_number == 1:
                 height = float(page.mediabox.height)
                 front_text = " ".join(text for y, _, text in sorted(title_lines) if 0 < y < height * 0.35)
@@ -356,7 +375,11 @@ def index_pdf(path):
             found_on_page = []
             location = {"page": page_number, "source_file": path}
             if reading_order:
-                for ref in _ieee_page_rows(reading_order[page_number - 1].get_text(), location):
+                reading_text = reading_order[page_number - 1].get_text()
+                if reading_text.strip():
+                    page_locator = f"pdf-p{page_number:03d}-reading"
+                    sections.append(dict(location, level=3, number=page_locator, title=page_locator, text=reading_text))
+                for ref in _ieee_page_rows(reading_text, location):
                     ieee_by_number[ref["reflist_number"]].append(ref)
             for column, fragments in enumerate(columns, 1):
                 column_location = dict(location, column=column)
@@ -417,6 +440,8 @@ def index_pdf(path):
             doc["reflist"][index] = _merge_ieee_reference(ref, match)
     missing = sorted(set(range(1, max(refs_by_number, default=0) + 1)) - refs_by_number.keys() - numbered_notes)
     warnings = []
+    if fallback_pages:
+        warnings.append(f"PyMuPDF text blocks used after pypdf stream limit on pages {fallback_pages}")
     if not doc["reflist_n"]:
         warnings.append("No bibliography recovered; verify PDF references")
     if missing:

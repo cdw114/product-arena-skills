@@ -52,6 +52,61 @@ class BaseCase(unittest.TestCase):
 
 
 class DeliveryTests(BaseCase):
+    def test_related_work_paragraph_count_respects_scoped_instructions(self):
+        draft = "## Related Work\n\nSeveral studies compared these methods."
+        cases = [
+            ("Introduction 与 Related Work，各一段。", draft, []),
+            ("Write Related Work in exactly one paragraph.", draft, []),
+            ("Introduction 一段，Related Work 自定。", draft, ["related_work_too_thin"]),
+            ("相关工作一段以上。", draft, ["related_work_too_thin"]),
+            ("不要把相关工作写成一段。", draft, ["related_work_too_thin"]),
+            ("Do not write Related Work in one paragraph.", draft, ["related_work_too_thin"]),
+            ("Write the related work.", draft, ["related_work_too_thin"]),
+            ("相关工作写成一段。", draft + "\n\nLater studies measured variability.", ["related_work_paragraph_count"]),
+            ("相关工作写成一段。", "## Background\n\nContext.", ["part_missing"]),
+        ]
+        for task, text, expected in cases:
+            with self.subTest(task=task, text=text):
+                ctx = {"draft": L.parse_draft(text, "en"), "required_parts": ["related_work"],
+                       "requirements": Q.requirements({}, task)}
+                self.assertEqual([f["code"] for f in A.r14_structure(ctx).result()["findings"]], expected)
+
+    def test_citation_style_audits_export_without_masking_unconverted_markers(self):
+        ctx = self.plan()
+        ctx["intent"]["mode"] = "create"
+        ctx["target_citation_style"] = "numeric"
+        for key, preserve, expected in (("kipf2017gcn", False, False),
+                                        ("missing-reference", False, True), ("kipf2017gcn", True, True)):
+            with self.subTest(key=key, preserve=preserve):
+                ctx["requirements"]["preserve_numbering"] = preserve
+                (self.work / "draft.md").write_text("## Related Work\n\nPrior results [@%s]." % key, encoding="utf-8")
+                working = C.stage_audit(self.case, ctx, str(self.work), str(self.out))
+                def mismatched(report):
+                    return any(f["code"] == "citation_style_mismatch" for rule in report["checks"]
+                               if rule["id"] == "R17" for f in rule["findings"])
+                self.assertTrue(mismatched(working))
+                C.stage_finalize(self.case, ctx, str(self.work), str(self.out), working)
+                final = json.loads((self.out / "audit_report.json").read_text(encoding="utf-8"))
+                self.assertEqual(mismatched(final), expected)
+                clean = (self.out / "introduction_related_work.md").read_text(encoding="utf-8")
+                self.assertIn("[@%s]" % key if expected else "[1]", clean)
+
+    def test_declared_jats_keeps_unpaginated_ids_and_separate_reference_numbers(self):
+        xml = """<article><front><article-meta><title-group><article-title>Optics report</article-title>
+        </title-group></article-meta></front><body><sec id="s1"><title>Results</title><p>Observed drift.</p>
+        <fig id="f1"><label>Figure 1</label><caption>Two scans.</caption></fig></sec></body><back><ref-list>
+        <ref id="bib3"><label>3</label><element-citation><article-title>Prior scans</article-title>
+        <year>2019</year></element-citation></ref><ref id="bib9"><label>9</label><element-citation>
+        <article-title>Prior lenses</article-title><year>2021</year></element-citation></ref>
+        </ref-list></back></article>"""
+        idx = C._parse_document({"ext": ".xml", "path": "optics.xml", "text": xml})
+        self.assertEqual(idx["path"], "optics.xml")
+        self.assertEqual(idx["title"], "Optics report")
+        self.assertEqual([s["number"] for s in idx["sections"]], ["jats:s1", "jats:f1"])
+        self.assertFalse(any("page" in s for s in idx["sections"]))
+        self.assertEqual([(r["reflist_number"], r["title"], r["year"]) for r in idx["reflist"]],
+                         [(3, "Prior scans", 2019), (9, "Prior lenses", 2021)])
+
     def test_task_heading_case_id_survives_fresh_finalize(self):
         (self.input / "case.json").unlink()
         (self.input / "task.md").write_text(
@@ -140,6 +195,20 @@ class DeliveryTests(BaseCase):
         counts, _ = Q.validate_length(L.parse_draft(text, "en"), [])
         self.assertEqual(counts["words"], 4)
 
+    def test_evidence_note_is_an_appendix_only_as_a_separate_label(self):
+        body = "## Introduction\n\nOur evidence notes reveal drift.\n"
+        for heading in ("### Evidence note", "**证据定位**"):
+            counts, _ = Q.validate_length(L.parse_draft(body + "\n" + heading + "\nTable two.", "en"), [])
+            self.assertEqual(counts["words"], 5)
+
+    def test_chinese_bibliography_heading_preserves_prose_mentions(self):
+        paragraph = "我们从文献表提取了题录。文献表中的年份只用于对照。"
+        body = "## 引言\n\n" + paragraph
+        for heading in ("### 文献表", "**文献表**"):
+            draft = L.parse_draft(body + "\n\n" + heading + "\n\n[1] 杜等. 参考池校准.", "zh")
+            self.assertEqual([row["text"] for row in draft["paragraphs"]], [paragraph])
+            self.assertEqual(Q.validate_length(draft, [])[0]["characters"], len(paragraph))
+
     def test_nearest_method_cannot_be_supplied_only_as_ablation(self):
         ctx = self.plan()
         ctx["effective_task"] = "Compare the nearest pretraining approaches."
@@ -149,6 +218,17 @@ class DeliveryTests(BaseCase):
         result = Q.semantic_review(ctx)
         self.assertTrue(any("最接近" in issue for issue in result["issues"]))
 
+    def test_nearest_method_exception_needs_substantive_reason(self):
+        ctx = self.plan()
+        ctx["effective_task"] = "Compare the closest prior method."
+        review = Q.review_template(ctx)
+        source = {"locator_type": "section", "locator": "3",
+                  "excerpt": "The selection budget is the only new hyperparameter."}
+        for reason, expected_issue in ((" ", True), ("The section specifies no closest baseline.", False)):
+            review["direct_comparisons"] = [{"not_specified_reason": reason, "source": source}]
+            C.write_json(str(self.work / "review.json"), review)
+            self.assertEqual(any("最接近" in issue for issue in Q.semantic_review(ctx)["issues"]), expected_issue)
+
     def test_direct_comparison_must_appear_in_related_work_body(self):
         ctx = self.plan()
         review = Q.review_template(ctx)
@@ -157,6 +237,18 @@ class DeliveryTests(BaseCase):
                                          "source": {}}]
         C.write_json(str(self.work / "review.json"), review)
         self.assertTrue(any("相关工作正文" in issue for issue in Q.semantic_review(ctx)["issues"]))
+
+    def test_word_count_treats_decimal_measurements_as_single_words(self):
+        for text, words in (("The deviation was 0.34.", 4), ("0.34 and 0.30", 3),
+                            ("We measured 3. Four remained.", 5)):
+            counts, _ = Q.validate_length(L.parse_draft("## Introduction\n\n" + text, "en"), [])
+            self.assertEqual(counts["words"], words)
+            self.assertEqual(counts["characters"], len(text.replace(" ", "")))
+
+    def test_word_ranges_in_chinese_editor_instructions(self):
+        req = Q.requirements({}, "成稿 85–95 个英文词；仪器工作范围 16–32 Hz。")
+        self.assertEqual(req["length"], [
+            {"min": 85, "max": 95, "unit": "words", "source": "task.md"}])
 
     def test_both_task_files_and_local_scope(self):
         (self.input / "task.md").write_text("Only revise the Research Gap. Preserve citation numbering. 80-120 words.", encoding="utf-8")
@@ -286,6 +378,16 @@ class DeliveryTests(BaseCase):
         row = self.gap_record(ctx, "covered")
         C.write_json(str(self.work / "review.json"), {"draft_sha256": L.sha256_text(ctx["draft"]["text"]), "gap_assessments": [row]})
         self.assertTrue(Q.gap_assessments(ctx)[0]["valid"])
+
+    def test_covered_gap_needs_whole_nonempty_condition_labels(self):
+        ctx = self.plan()
+        review = Q.review_template(ctx)
+        gap = self.gap_record(ctx, "covered")
+        review["gap_assessments"] = [gap]
+        for needed, tested in (("North to South", "South to North"), ([" "], [" "])):
+            gap.update(needed_conditions=needed, tested_conditions=tested)
+            C.write_json(str(self.work / "review.json"), review)
+            self.assertFalse(Q.gap_assessments(ctx)[0]["valid"])
 
     def test_gap_unresolved_abstract_does_not_cover(self):
         ctx = self.plan()

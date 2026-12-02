@@ -1,5 +1,7 @@
 # Optional operations
 
+PDF scanning proposes candidate facts in the work ledger. Register an exact page and quote, and cite the ID in the draft or an authored companion to include the fact in final parameter tables and source maps. Supply `applies_to` when the experiment, group or stage needs to be explicit.
+
 The scanner extracts DOCX, XLSX, JSONL, CSV/TSV (including vertical parameter/value/unit tables) and PDF with supported backends. It extracts explicit physical measurements such as temperature, pressure, concentration, pH and instrument conditions. Extracted materials live in `<work>/extracted/`. For text evidence, pass `--line` to `add_evidence.py`. PDF evidence uses a physical page and a verbatim quote as described in the [PDF guide](pdf_and_scope.md).
 
 Use `reported_run_logs` in the case contract when it identifies the exact log files behind the reported result. For a logged override see the [worked example](worked_example.md). See [writing rules](writing_rules.md) for detailed source review.
@@ -11,5 +13,7 @@ A missing attachment or contract value, blocking audit issue, or stale audit bin
 Pass each separately written table, appendix or summary as `--companion PATH` at finalize. Validate the actual delivery with `run_case.py --stage validate --input INPUT --work WORK --out FINAL_OUTPUT`. For a task with its own file manifest, `result.json` can declare `case_id` and a `deliverables` list of `{"file": "name.md"}` entries (optional `sha256` and `bytes`). Keep an explicit `case.json` output contract when supplied. For a custom manifest, validation prints a JSON receipt and preserves the delivered files. Findings give the file and line or JSON field.
 
 Review every empirical effect statement against the comparison that produced its outcome. If several conditions changed, describe the difference without ranking causes. A fixed-input monotonicity argument can rule out a direction for that input while leaving the observed difference unexplained. A completed single-factor control supports an effect for its own contrast and endpoint. Cite its design and outcome where the effect is stated. The automated check recognizes common causal wording and explicit comparison limitations in source text, verified PDF quotes and companion files. Recheck less direct phrasing and controls reported across multiple records against the original material.
+
+If the caller requests a bare JSON object with an exact list of field names in `case.json`, write the requested values directly, then use `--stage validate --only-contract`. For a plain list of names the validator checks exactly that set and checks the case ID when the list includes `case_id`. It preserves the caller's file on success or failure. Review field values against the scientific sources separately.
 
 For an acceptance run use [logged delivery validation](../docs/acceptance.md). Run `python3 "$SKILL_DIR/scripts/selftest.py"` in a maintenance copy. When working through multiple cases, finish them in the same session with separate work and output directories as described in the [batch workflow](batch_workflow.md).
