@@ -24,7 +24,6 @@ import os
 import re
 import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -32,11 +31,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import texlib as T
 import checks as C
-from build_workspace import has_pdf, stage_sources
+from build_workspace import build_scratch, has_pdf, stage_sources
 import delivery
 
 SKILL_NAME = "latex-build-doctor"
-SKILL_VERSION = "1.3.1"
+SKILL_VERSION = "1.3.6"
 DEFAULT_BUDGET_S = 420.0
 
 
@@ -252,8 +251,23 @@ def _brace_patch_for_file(rel, path, diag):
     if depth > 0 and unclosed:
         line, _off, _snippet = unclosed[0]
         lines = text.split("\n")
-        target = lines[line - 1] if line - 1 < len(lines) else ""
-        new = target.rstrip() + "}"
+        target = lines[line - 1]
+        code = T.strip_comments(target).rstrip()
+        # A later line, including one starting with a macro, may continue the argument.
+        # Infer its end only for simple text before a closing environment or EOF.
+        simple_arg = re.fullmatch(
+            r"\s*\\(?:caption|chapter|section|subsection|subsubsection|paragraph|title|author|textbf|emph)"
+            r"\*?(?:\[[^][{}]*\])?\s*\{(?:[^{}\\]|\\[%&#_{}$])+", code)
+        following = ""
+        for raw in lines[line:]:
+            following = T.strip_comments(raw).strip()
+            if following and not re.fullmatch(r"\\label\s*\{[^{}]+\}", following):
+                break
+            following = ""
+        if depth != 1 or not simple_arg or (following and not re.fullmatch(r"\\end\s*\{[^{}]+\}", following)):
+            return None, ("unclosed brace at %s:%d; inspect the full argument and place its "
+                          "closing brace at the intended end" % (rel, line))
+        new = target[:len(code)] + "}" + target[len(code):]
         return T.Patch(
             rule="R-CLOSE-BRACE", file=rel, op="replace_line", line=line,
             old=target, new=new,
@@ -284,7 +298,7 @@ def plan_brace_repair(proj, diag, tree_dir):
     if not os.path.isfile(path):
         return None, "cannot locate %s in the working tree" % rel
     patch, status = _brace_patch_for_file(rel, path, diag)
-    if patch:
+    if patch or status:
         return patch, status
     # When TeX reports EOF at an \input{child} line in main.tex, check the included child file(s)
     cand_rels = []
@@ -302,7 +316,7 @@ def plan_brace_repair(proj, diag, tree_dir):
         if not os.path.isfile(cand_path):
             continue
         cpatch, cstatus = _brace_patch_for_file(cand_rel, cand_path, diag)
-        if cpatch:
+        if cpatch or cstatus:
             return cpatch, cstatus
     return None, "no unbalanced brace found in %s, so the cause is elsewhere" % rel
 
@@ -583,9 +597,9 @@ class Builder:
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
     def build(self, plan, label):
-        report = {"passes": [], "commands": [], "bib": None, "stats": {},
+        report = {"passes": [], "commands": [], "step_results": [], "bib": None, "stats": {},
                   "timed_out": False, "checked": False, "success": False, "pdf": None}
-        with tempfile.TemporaryDirectory(prefix="tex-", dir=self.log_dir.parent) as temporary:
+        with build_scratch(self.log_dir.parent, "tex-") as temporary:
             directory = Path(temporary) / "sources"
             stage_sources(self.tree, directory, plan["job"], self.backend,
                           has_bib_sources=self.has_bib_sources)
@@ -638,6 +652,8 @@ class Builder:
             self.runs.append(res)
             report["commands"].append(res["cmd"])
             log_file = self.log_dir / ("pass-%s-%d.log" % (label, idx))
+            report["step_results"].append({"command": res["cmd"], "exit": res["returncode"],
+                                          "log": "build/" + log_file.name})
             console = res.get("output") or ""
             if is_bib:
                 report["bib"] = res
@@ -743,7 +759,7 @@ def render_previews(pdf_path, out_dir, pages=None, page_count=None):
     for tool in PREVIEW_TOOLS:
         if not T._which(tool):
             continue
-        with tempfile.TemporaryDirectory(prefix="preview-", dir=out_dir) as temporary:
+        with build_scratch(out_dir, "preview-") as temporary:
             stem = os.path.join(temporary, "page")
             for page in pages if pages is not None else [None]:
                 res = T.run_command(preview_command(tool, pdf_path, stem, page),
@@ -852,6 +868,7 @@ CONTRACT_SYNONYMS = {
     "report": "__report__",
     "summary": "__report__",
     "report_md": "__report__",
+    "build_report": "__report__",
     "diagnosis_report": "__report__",
     "pdf": "__pdf__",
     "pdf_path": "__pdf__",
@@ -1158,6 +1175,40 @@ def build_sources(proj, diags, findings, patches, build_report):
 # main
 # --------------------------------------------------------------------------------------
 
+def output_filename(name, suffix):
+    """A portable filename for a single artifact at the output root."""
+    if (not isinstance(name, str) or name.startswith(".") or name.strip() != name
+            or not name.lower().endswith(suffix) or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+            or re.match(r"(?i)^(?:con|prn|aux|nul|conin\$|conout\$|(?:lpt|com)[1-9¹²³])(?:[ .]|$)", name)
+            or name.casefold() == "rebuilt.pdf"):
+        raise ValueError("expected a plain %s output filename; got %r" % (suffix, name))
+    return name
+
+
+def check_output_target(out, name, suffix):
+    name = output_filename(name, suffix)
+    path = Path(out) / name
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("output filename is not a regular file: %s" % path)
+    if not path.exists() or name == "report.md":
+        return path
+    previous_path = Path(out) / "result.json"
+    previous = json.loads(previous_path.read_text(encoding="utf-8")) if previous_path.is_file() else {}
+    record = previous.get("build" if suffix == ".pdf" else "deliverables", {}) if isinstance(previous, dict) else {}
+    key = "pdf" if suffix == ".pdf" else "report"
+    if not isinstance(record, dict) or record.get(key) != name or record.get(key + "_sha256") != T.sha256_file(path):
+        raise ValueError("output filename already exists and is not the last managed export: %s" % path)
+    return path
+
+
+def save_result_report(result, out, name, text):
+    path = Path(out) / name
+    T.write_text(path, text)
+    if name != "report.md":
+        result.setdefault("deliverables", {}).update(report=name, report_sha256=T.sha256_file(path))
+    T.write_json(os.path.join(out, "result.json"), result)
+
+
 def clear_previous_pdf(out):
     """Remove a stale export only when the previous result identifies its exact bytes."""
     directory = Path(out).resolve()
@@ -1167,7 +1218,8 @@ def clear_previous_pdf(out):
         if not name or Path(name).name != name or not name.lower().endswith(".pdf"):
             return
         pdf = directory / name
-        if pdf.resolve().parent == directory and pdf.is_file() and T.sha256_file(pdf) == previous.get("pdf_sha256"):
+        if (not pdf.is_symlink() and pdf.resolve().parent == directory and pdf.is_file()
+                and T.sha256_file(pdf) == previous.get("pdf_sha256")):
             pdf.unlink()
     except (FileNotFoundError, KeyError, ValueError, TypeError, AttributeError):
         pass
@@ -1179,6 +1231,9 @@ def main(argv=None):
     ap.add_argument("--out", default="/app/output", help="output directory")
     ap.add_argument("--work", default="/app/work", help="scratch directory")
     ap.add_argument("--project", default=None, help="override the LaTeX project root")
+    ap.add_argument("--case-id", help="case identifier from the task")
+    ap.add_argument("--pdf-name", help="filename of the compiled PDF under --out")
+    ap.add_argument("--report-name", default="report.md", help="Markdown report filename under --out")
     ap.add_argument("--baseline", default=None,
                     help="unmodified baseline project root for diff/before-checks when --project is edited")
     ap.add_argument("--output-plan", default=None,
@@ -1220,6 +1275,14 @@ def main(argv=None):
     args.work = os.path.abspath(args.work)
     os.makedirs(args.out, exist_ok=True)
     os.makedirs(args.work, exist_ok=True)
+    try:
+        if args.pdf_name is not None:
+            check_output_target(args.out, args.pdf_name, ".pdf")
+        check_output_target(args.out, args.report_name, ".md")
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
+    if args.case_id is not None and not args.case_id.strip():
+        ap.error("--case-id cannot be empty")
 
     output_plan = {}
     if args.output_plan:
@@ -1232,7 +1295,7 @@ def main(argv=None):
 
     inputs = load_case(args.input)
     case = inputs["case"] if isinstance(inputs["case"], dict) else {}
-    case_id = T.guess_case_id(args.input, case)
+    case_id = args.case_id.strip() if args.case_id else T.guess_case_id(args.input, case)
     contract = case.get("output_contract")
     say("case_id=%s  output_contract=%s" % (case_id, contract))
 
@@ -1256,10 +1319,13 @@ def main(argv=None):
         }
         _apply_output_plan(result, output_plan)
         fail_report = "# LaTeX 编译诊断与修复报告\n\n- 状态：**failed**\n- 原因：%s\n" % fail_reason
+        if args.case_id:
+            fail_report += "- case_id：%s\n" % case_id
+        if args.report_name != "report.md":
+            result["deliverables"] = {"report": args.report_name}
         result["contract"] = satisfy_contract(result, contract, case=case, report_text=fail_report)
         clear_previous_pdf(args.out)
-        T.write_json(os.path.join(args.out, "result.json"), result)
-        T.write_text(os.path.join(args.out, "report.md"), fail_report)
+        save_result_report(result, args.out, args.report_name, fail_report)
         say("FAILED: no LaTeX sources")
         return 2
 
@@ -1292,10 +1358,13 @@ def main(argv=None):
         }
         _apply_output_plan(result, output_plan)
         fail_report = "# LaTeX 编译诊断与修复报告\n\n- 状态：**failed**\n- 原因：%s\n" % fail_reason
+        if args.case_id:
+            fail_report += "- case_id：%s\n" % case_id
+        if args.report_name != "report.md":
+            result["deliverables"] = {"report": args.report_name}
         result["contract"] = satisfy_contract(result, contract, case=case, report_text=fail_report)
         clear_previous_pdf(args.out)
-        T.write_json(os.path.join(args.out, "result.json"), result)
-        T.write_text(os.path.join(args.out, "report.md"), fail_report)
+        save_result_report(result, args.out, args.report_name, fail_report)
         return 2
 
     for folder in (output / "fixed", output / "build", output / "preview",
@@ -1304,7 +1373,7 @@ def main(argv=None):
                 or folder == work or folder in work.parents
                 or (baseline_root and (baseline_root == folder or folder in baseline_root.parents))):
             ap.error("project/work directory overlaps with generated output: %s" % folder)
-    with tempfile.TemporaryDirectory(prefix="doctor-", dir=work) as temporary:
+    with build_scratch(work, "doctor-") as temporary:
         return run_case(args, inputs, case, case_id, contract, root, proj, why, log, say,
                         temporary, baseline_root=baseline_root, output_plan=output_plan)
 
@@ -1384,8 +1453,12 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
     else:
         def build(label):
             report, diags = builder.build(plan, label)
+            first_error = next(iter(blockers(diags)), None)
             iterations.append({
                 "iteration": len(iterations), "label": label,
+                "step_results": report["step_results"],
+                "first_error": ({"file": first_error.file, "line": first_error.line,
+                                 "message": first_error.message[:200]} if first_error else None),
                 "passes": len(report["passes"]), "stats": report["stats"],
                 "diag_summary": T.summarize(diags),
                 "bib": {k: report["bib"].get(k) for k in ("cmd", "returncode", "reason")}
@@ -1467,7 +1540,7 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
 
     pdf_rel = None
     job = plan["job"]
-    pdf_path = os.path.join(args.out, job + ".pdf")
+    pdf_path = os.path.join(args.out, args.pdf_name or job + ".pdf")
     clear_previous_pdf(args.out)
     if final_report.get("success"):
         if Path(pdf_path).is_symlink():
@@ -1570,6 +1643,7 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
 
     # ---- status ----------------------------------------------------------------------
     live_final = [d for d in final_diags if d.cascade_parent is None]
+    unresolved_references = [d for d in live_final if d.rule in ("W-UNDEF-REF", "W-UNDEF-CITE")]
     remaining_errors = [d for d in live_final
                         if d.severity in ("error", "fatal", "capacity", "missing-file",
                                           "font", "bib")]
@@ -1594,6 +1668,9 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
     if remaining_errors and compiled:
         status = "partial"
         reasons.append("仍有 %d 条错误级诊断未解决。" % len(remaining_errors))
+    if unresolved_references and compiled:
+        status = "partial"
+        reasons.append("末轮日志仍有未定义引文或交叉引用。")
     integrity_errors = [f for f in integrity if f.get("severity") == "error"]
     if integrity_errors:
         status = "partial"
@@ -1629,6 +1706,8 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
         if d.source != "static" and d.severity in BLOCKING_SEVERITIES:
             rc_exp = ((d.root_cause or {}).get("explanation") or d.message or "").strip()
             _add_hr(d.rule, d.file, d.line, rc_exp)
+        elif d.rule in ("W-UNDEF-REF", "W-UNDEF-CITE"):
+            _add_hr(d.rule, d.file, d.line, d.message)
     if bib_failed:
         _add_hr(
             "E-BIB-BACKEND",
@@ -1687,6 +1766,7 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
             "budget_seconds": args.budget,
             "spent_seconds": spent,
             "final_commands": final_report.get("commands", []),
+            "final_steps": final_report.get("step_results", []),
             "bibliography_run": {k: final_report["bib"].get(k)
                                  for k in ("cmd", "returncode", "reason", "skipped")}
                                 if final_report.get("bib") else None,
@@ -1733,7 +1813,7 @@ def run_case(args, inputs, case, case_id, contract, root, proj, why, log, say, t
             "static_checks": "static-checks.json",
             "patches": "fixes/patches.json",
             "diff": "fixes/changes.diff",
-            "report": "report.md",
+            "report": args.report_name,
             "repro": T.safe_rel(os.path.join(args.out, "repro"), args.out),
         },
         "human_review": human_review_items[:60],
@@ -1810,10 +1890,13 @@ def finish_delivery(result, out, contract, case=None, diff_text=None, output_pla
     fixed_dir = os.path.join(out, "fixed")
     build_dir = os.path.join(out, "build")
     source_hashes = result["reproducibility"]["source_hashes"]
+    report_path = check_output_target(out, result["deliverables"].get("report", "report.md"), ".md")
     _apply_output_plan(result, output_plan)
     report_text = format_report(result)
-    T.write_text(os.path.join(out, "report.md"), report_text)
-    task = delivery.task_checks(output_plan or {}, out, pdf_hash, result["build"]["pages"])
+    T.write_text(report_path, report_text)
+    task = delivery.task_checks(output_plan or {}, out, pdf_hash, result["build"]["pages"],
+                                report_name=report_path.name,
+                                pdf_path=Path(out) / result["build"]["pdf"] if pdf_hash else None)
     manuscript = None
     if "manuscript" in (output_plan or {}):
         import manuscript as manuscript_checks
@@ -1876,17 +1959,21 @@ def finish_delivery(result, out, contract, case=None, diff_text=None, output_pla
         result["uncertainties"].extend(messages)
     report_text = format_report(result)
     for field, mapping in result["contract"]["satisfied"].items():
-        if mapping == "mapped_to:report" and isinstance(result.get(field), str) and result[field] != "report.md":
+        if mapping == "mapped_to:report" and isinstance(result.get(field), str) and result[field] != report_path.name:
             result[field] = report_text
         if mapping == "mapped_to:main_result":
             result[field]["status"] = result["status"]
             result[field]["status_reason"] = result["status_reason"]
     T.write_json(os.path.join(out, "acceptance.json"), result["acceptance"])
     result["deliverables"]["brief"] = "brief.json"
-    T.write_json(os.path.join(out, "result.json"), result)
-    T.write_text(os.path.join(out, "report.md"), report_text)
+    save_result_report(result, out, report_path.name, report_text)
+    first_run = next(iter(result["build"]["iterations"]), {})
     T.write_json(os.path.join(out, "brief.json"), {
         "status": result["status"], "reason": result["status_reason"],
+        "first_build_error": first_run.get("first_error"),
+        "first_build_steps": first_run.get("step_results", []),
+        "final_steps": result["build"].get("final_steps", []),
+        "pdf_sha256": pdf_hash,
         "main_tex": result["deliverables"]["main_tex"], "pdf": result["deliverables"]["pdf"],
         "pages": result["build"]["pages"], "preview_pages": result.get("previews", {}).get("pages", []),
         "preview_files": result["deliverables"]["preview_png"],
@@ -1925,6 +2012,24 @@ def format_report(result):
     L.append("## 状态说明")
     L.append("")
     L.append(result["status_reason"])
+    first_run = next(iter(b["iterations"]), {})
+    first_steps = first_run.get("step_results", [])
+    if first_steps:
+        L.extend(["", "## 本轮编译记录", ""])
+        attempts = [("初始副本", first_steps)]
+        if b.get("final_steps") and b["final_steps"] != first_steps:
+            attempts.append(("保留的修复", b["final_steps"]))
+        for title, steps in attempts:
+            L.append(title)
+            L.append("")
+            for step in steps:
+                L.append("- `%s`，退出码 %s，日志 `%s`" %
+                         (step["command"], step["exit"], step["log"]))
+        error = first_run.get("first_error")
+        if error:
+            L.append("")
+            L.append("初次编译报错于 `%s:%s`，`%s`。" %
+                     (error["file"] or "?", error["line"] or "?", error["message"]))
     acceptance = result.get("acceptance")
     if acceptance:
         L.extend(["", "## 任务与交付验收", ""])
@@ -1936,7 +2041,13 @@ def format_report(result):
             L.append("- %s — %s" % (item.get("id", "待补证据"), item.get("request")))
         for error in acceptance["contract_errors"] + task["errors"] + acceptance["runtime_errors"]:
             L.append("- %s — %s" % (error["field"], error["message"]))
-        L.append("交付源码复编核验结果为 %s。" % acceptance["rebuild"].get("success", "未执行"))
+        for review in task["page_reviews"]:
+            L.append("- 物理第 %d 页，%s" % (review["page"], "；".join(review["checks"])))
+        if b["success"] and not task["page_reviews"]:
+            L.append("当前 PDF 的物理页观察待记录。")
+        replay = acceptance["rebuild"]
+        L.append("交付源码独立复编%s。" % ("通过" if replay.get("success") else
+                                     "未通过" if replay.get("attempted") else "待执行"))
     L.append("")
     L.append("## 诊断：修前 vs 修后")
     L.append("")

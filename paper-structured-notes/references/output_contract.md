@@ -46,11 +46,12 @@ is never empty.
                      "anchors_failed": 0, "failures": []},
     "coverage": {
       "body_sections_total": 0, "body_sections_covered": 0,
+      "section_alignment_issue": null,
       "sections_missing": [], "unknown_section_ids": [],
       "card_fields_filled": 0, "card_fields_total": 8,
       "figures_total": 0, "figures_referenced": 0,
       "knowledge_points": 0, "required_question_ids": [], "questions_missing": [],
-      "answers_incomplete": [], "required_output_fields": [],
+      "answers_incomplete": [], "questions_unresolved": [], "required_output_fields": [],
       "output_fields_missing": [], "output_schema_errors": []
     },
     "section_map": []

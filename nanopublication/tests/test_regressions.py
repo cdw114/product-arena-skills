@@ -90,8 +90,9 @@ class NanopublicationTests(unittest.TestCase):
         for value in (28.4, 24.1):
             with self.subTest(value=value):
                 assertion = claim(f"Group A scored {value} BLEU.", quote, locator=locator)
-                code, result, _ = self.run_bundle(source, [assertion])
+                code, result, report = self.run_bundle(source, [assertion])
                 self.assertEqual(code, int(value != 28.4), self.checks(result))
+                self.assertIn("Table 1 / Group A / WMT EN-DE (BLEU)", report)
 
     def test_changed_unit_and_omitted_value(self):
         quote = "Group A reached 20 °C."
@@ -184,9 +185,13 @@ class NanopublicationTests(unittest.TestCase):
                    supporting_evidence=[{"quote": auxiliary, "locator": {"page": 1}}])
         edge = {"id": "R1", "subject": "A1", "predicate": "supports", "object": "A2",
                 "evidence": {"quote": quote, "locator": {"page": 2}}, "confidence": "high"}
-        code, result, _ = self.run_bundle(source, [a1, claim(quote, id="A2", locator={"page": 1})],
-                                          relations=[edge])
+        question = "How well did Group A score?"
+        code, result, report = self.run_bundle(source, [a1, claim(quote, id="A2", locator={"page": 1})],
+                                               relations=[edge], case={"questions": [{"id": "Q1", "text": question}]},
+                                               fields={"answer": [{"question_id": "Q1", "response": "28.4 BLEU [A1]."}]})
         self.assertEqual(code, 0, self.checks(result))
+        self.assertIn("### Q1 " + question, report)
+        self.assertIn("R1 · A1 **supports** A2", report)
         nanopub = result["nanopub"]
         self.assertEqual(nanopub["assertions"][0]["controlling_quote_locator"]["page"], 2)
         self.assertEqual(nanopub["assertions"][0]["supporting_evidence"][0]["locator"]["page"], 1)

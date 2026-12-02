@@ -31,8 +31,11 @@ from contract_utils import (  # noqa: E402
     filled_value,
     sync_status_fields,
 )
-from quality import expected_sections, asset_index, decimal_text, review_checks, table_quantity_issues, quantitative_tokens
-from prepare import find_case_file, find_task_file, question_id, questions_from  # noqa: E402
+from quality import (
+    asset_index, decimal_text, expected_sections, quantitative_tokens, review_checks,
+    section_alignment_issue, table_quantity_issues,
+)
+from prepare import case_id_from, find_case_file, find_task_file, question_id, questions_from  # noqa: E402
 
 CARD_FIELDS = {
     "research_question": "The question/hypothesis the paper addresses (as stated by the authors)",
@@ -107,6 +110,86 @@ def has_quote(text: str, quote: str) -> bool:
             if re.search(tb + re.escape(qt) + ta, tt, re.IGNORECASE):
                 return True
     return False
+
+
+def add_reported_model_default(card: dict, section_notes: list[dict], blocks: dict, zh: bool) -> None:
+    """Enrich an existing method only from an explicit, cited family/default pair."""
+    method = card.get("method")
+    if not isinstance(method, dict) or method.get("source", "reported") != "reported":
+        return
+    value = method.get("value")
+    if not isinstance(value, str) or not value.strip() or not isinstance(method.get("evidence"), list):
+        return
+
+    name = r"[A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9]"
+    default_patterns = (
+        r"\bUnless otherwise (?:stated|noted|specified)(?: in the text)?, "
+        r"(?:all models used in this (?:paper|study) correspond to|this (?:paper|study) uses|we use) "
+        r"(?P<name>" + name + r")\.",
+        r"\bThroughout this (?:paper|study),? we use (?P<name>" + name
+        + r") unless (?:otherwise (?:stated|noted|specified)|(?:stated|noted|specified) otherwise)\.",
+    )
+    family_patterns = (
+        r'\bWe use (?:the (?:label|name|term) )?[“"](?P<name>' + name
+        + r')[”"] to refer to (?:this|the) model (?:series|family)(?: generally)?\.',
+        r"\b(?P<name>" + name + r") (?:denotes|names) (?:this|the) model (?:series|family)\.",
+    )
+    candidates = {}
+    for section in section_notes:
+        prose = " ".join(str(section.get(field) or "") for field in ("method", "results", "conclusion"))
+        for ev in section["evidence"]:
+            if not ev["quote_matched"]:
+                continue
+            anchor = ev["anchor"].strip()
+            text = " ".join(blocks.get(anchor, {}).get("text", "").split())
+            defaults = [m for pattern in default_patterns for m in re.finditer(pattern, text, re.I)]
+            families = [m for pattern in family_patterns for m in re.finditer(pattern, text, re.I)]
+            if not defaults or not families:
+                continue
+            if len(defaults) != 1 or len(families) != 1:
+                return
+            default, family = defaults[0], families[0]
+            version, label = default["name"], family["name"]
+            if version == label or not all(name in prose for name in (version, label)):
+                continue
+            if not any(has_quote(ev["quote"], claim.group()) for claim in (default, family)):
+                continue
+            candidates.setdefault((label, version), [
+                {"anchor": anchor, "quote": claim.group()} for claim in (family, default)
+            ])
+    if len(candidates) != 1:
+        return
+    (label, version), evidence = next(iter(candidates.items()))
+    card_text = " ".join(
+        str(entry.get("value") or "") if isinstance(entry, dict) else str(entry)
+        for field, entry in card.items() if field in ("research_question", "method")
+    )
+    name_start, name_end = r"(?<![A-Za-z0-9_.-])", r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+    family_token = name_start + re.escape(label)
+    has_version = re.search(name_start + re.escape(version) + name_end, value)
+    families_in_card = re.search(family_token + name_end, card_text)
+    if not (has_version or families_in_card):
+        return
+    variants = re.findall(family_token + r"(?:[A-Za-z0-9_-]|\.[A-Za-z0-9])[A-Za-z0-9_.-]*", value)
+    if any(variant.rstrip(".") != version for variant in variants):
+        return
+    if has_version and re.search(r"对照|消融|特定实验|\b(?:compar(?:e|ed|ison)|baseline|ablation|selected experiment)\b", value, re.I):
+        return
+    has_family_relation = re.search(family_token + name_end, value) and re.search(
+        r"模型(?:系列|家族)|\bmodel (?:series|family)\b", value, re.I
+    )
+    if has_version and has_family_relation and re.search(r"默认|除非|另有说明|\b(?:default|unless)\b", value, re.I):
+        return
+    if has_version:
+        note = (f"“{label}”指该模型系列。除非另有说明，上述版本是本文默认设置。" if zh
+                else f"{label} names the model family. The stated version is the default unless otherwise specified.")
+    else:
+        note = (f"“{label}”指模型系列。除非另有说明，本文使用 {version}。" if zh
+                else f"{label} names the model family. This paper uses {version} unless otherwise stated.")
+    method["value"] = value.rstrip() + (" " if zh or value.rstrip().endswith((".", "!", "?")) else ". ") + note
+    for ev in evidence:
+        if ev not in method["evidence"]:
+            method["evidence"].append(ev)
 
 
 def _same_block_hint(block_text: str, quote: str) -> str | None:
@@ -254,11 +337,13 @@ def check_numeric_grounding(finding: dict, checked_ev: list[dict], blocks: dict[
     corpus = " \n ".join(corpus_parts)
     corpus = decimal_text(corpus)
     corpus_dec = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", corpus)
+    corpus_dec = re.sub(r"(?<![\w.,])\d{1,3}(?:,\d{3})+(?!\d|,\d)",
+                        lambda match: match.group().replace(",", ""), corpus_dec)
 
     found = False
     for v in variants:
         before = r"(?<![\d+\-.,])" if v[0].isdigit() else r"(?<![\d.])"
-        after = r"(?![\d.])" if v[-1].isdigit() else ""
+        after = r"(?!\d|[.,]\d)" if v[-1].isdigit() else ""
         if re.search(before + re.escape(v) + after, corpus_dec):
             found = True
             break
@@ -287,7 +372,7 @@ def check_numeric_grounding(finding: dict, checked_ev: list[dict], blocks: dict[
                              r"\1e\2", corpus_dec)
         try:
             expected_number = Decimal(str(val))
-            tokens = re.findall(r"(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?![\w.])", number_text)
+            tokens = re.findall(r"(?<![\w.,])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\w|[.,]\d)", number_text)
             found = expected_number.is_finite() and any(Decimal(token) == expected_number for token in tokens)
         except InvalidOperation:
             pass
@@ -463,24 +548,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 problems.append(f"{where} cites unknown figure or table {fid}")
 
-    parent_ids = {s.get("parent") for s in sections.values() if s.get("parent")}
-    container_sids: set[str] = set()
-    for sid, s in sections.items():
-        if sid == "s0":
-            continue
-        if s.get("is_container") is True:
-            container_sids.add(sid)
-            continue
-        if sid in parent_ids:
-            sub_chars = sum(
-                len(blocks[bid].get("text", ""))
-                for bid in (s.get("block_ids") or [])
-                if bid in blocks and blocks[bid].get("kind") not in ("heading", "artifact", "figure_text", "footnote")
-            )
-            if sub_chars < 25:
-                container_sids.add(sid)
-
-    body_sids = [s["sid"] for s in expected_sections(skel) if s["sid"] not in container_sids]
+    body_sids = [s["sid"] for s in expected_sections(skel)]
+    alignment_issue = section_alignment_issue(skel, body_sids)
     section_counts = Counter(s.get("sid") or "" for s in section_notes)
     covered = set(section_counts) & sections.keys()
     missing_sections = [sid for sid in body_sids if sid not in covered]
@@ -490,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     section_notes.sort(key=lambda section: order.get(section.get("sid"), len(order)))
 
     card = draft.get("paper_card") if isinstance(draft.get("paper_card"), dict) else {}
+    add_reported_model_default(card, section_notes, blocks, _detect_language(draft, task_md, [], section_notes, []) == "zh")
     card_out = []
     for fname, desc in CARD_FIELDS.items():
         v = card.get(fname)
@@ -541,15 +611,27 @@ def main(argv: list[str] | None = None) -> int:
     if os.path.isfile(manifest_path):
         for q in questions_from({"questions": _load(manifest_path)}, None):
             question_map.setdefault(q["qid"], q["question"])
+    question_text = {qid: " ".join(wording.split()) for qid, wording in question_map.items()}
     answers_raw = draft.get("answers") if isinstance(draft.get("answers"), list) else []
-    answers = [ans for ans in answers_raw if isinstance(ans, dict)]
+    answers = []
     answer_counts: Counter[str] = Counter()
     unanswered: list[str] = []
-    for ans in answers:
+    for ans in answers_raw:
+        if not isinstance(ans, dict):
+            continue
         qid = question_id(ans.get("qid"))
         ans["qid"] = qid
         if qid in question_map:
+            supplied = ans.get("question")
+            if isinstance(supplied, str):
+                supplied = " ".join(supplied.split())
+                if supplied and supplied != question_text[qid]:
+                    matches = [other for other, wording in question_text.items() if wording == supplied]
+                    if matches:
+                        problems.append(f"answer:{qid} has a mismatched question: draft wording matches {matches}")
+                        continue
             ans["question"] = question_map[qid]
+        answers.append(ans)
         answer_counts[qid] += 1
         unresolved = ans.get("status") in ("not_reported", "cannot_determine", "uncertain", "conflicting")
         ans["evidence"] = check_evidence(ans.get("evidence"), f"answer:{qid}", not unresolved)
@@ -575,6 +657,37 @@ def main(argv: list[str] | None = None) -> int:
         if len({e.get("anchor") for e in discrepancy["evidence"] if e.get("quote_matched")}) < 2:
             problems.append(f"source_discrepancy:{index} needs two distinct matched source blocks")
     problems.extend(review_checks(draft, blocks, has_quote, quote_text))
+    claim_reviews = draft.get("claim_reviews", [])
+    if not isinstance(claim_reviews, list):
+        problems.append("claim_reviews must be a list")
+        claim_reviews = []
+    draft["claim_reviews"] = claim_reviews
+    for index, review in enumerate(claim_reviews, 1):
+        label = f"claim_review:{index}"
+        if not isinstance(review, dict):
+            problems.append(f"{label} must be an object")
+            continue
+        if not all(isinstance(review.get(key), str) and review[key].strip() for key in ("claim", "basis")):
+            problems.append(f"{label} needs the reviewed claim and a source-based explanation")
+        review["evidence"] = check_evidence(review.get("evidence"), label)
+        if "measurement_binding" in review:
+            binding = review["measurement_binding"]
+            if not isinstance(binding, dict) or not all(
+                isinstance(binding.get(key), str) and binding[key].strip()
+                for key in ("source_condition", "source_measurement")
+            ):
+                problems.append(f"{label} measurement_binding needs source_condition and source_measurement")
+            elif not any(
+                ev["quote_matched"]
+                and has_quote(ev["quote"], binding["source_condition"])
+                and has_quote(ev["quote"], binding["source_measurement"])
+                for ev in review["evidence"]
+            ):
+                message = "source condition and measurement must occur together in one matched quote"
+                problems.append(f"{label} {message}")
+                fidelity_issues.append({"where": label, "issue": message, "value": binding["source_measurement"]})
+        if review.get("review") != "confirmed":
+            problems.append(f"{label} has an unresolved source interpretation")
     for ans in answers:
         if re.search(r"公式|equation|formula", str(ans.get("question", "")), re.I):
             records = [c for c in draft.get("formula_checks", []) if isinstance(c, dict) and c.get("qid") == ans["qid"]]
@@ -596,8 +709,8 @@ def main(argv: list[str] | None = None) -> int:
     q_order = {qid: i for i, qid in enumerate(question_map)}
     answers.sort(key=lambda ans: q_order.get(ans["qid"], len(q_order)))
 
-    if skel.get("heading_method") == "none" and requested == "success":
-        problems.append("no headings detected (heading_method=none); section alignment is unverified")
+    if alignment_issue and requested != "refused":
+        problems.append(alignment_issue)
     if not section_notes:
         problems.append("no section notes")
     if not kps:
@@ -635,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
 
     required_fields, field_specs = contract_field_specs(case)
     field_reasons = draft.get("case_output_reasons") if isinstance(draft.get("case_output_reasons"), dict) else {}
-    case_id = case.get("case_id") or case.get("id") or os.path.basename(os.path.dirname(os.path.abspath(a.out)))
+    case_id = case_id_from(case, task_md) or os.path.basename(os.path.dirname(os.path.abspath(a.out)))
     skel_meta = skel.get("metadata") if isinstance(skel.get("metadata"), dict) else {}
     inferred_title = skel_meta.get("title") or skel_meta.get("detected_title")
 
@@ -645,6 +758,7 @@ def main(argv: list[str] | None = None) -> int:
         "excluded_sections": [s["sid"] for s in sections.values() if s["sid"] not in body_sids],
         "body_sections_total": len(body_sids),
         "body_sections_covered": len(set(body_sids) & covered),
+        "section_alignment_issue": alignment_issue,
         "sections_missing": missing_sections,
         "unknown_section_ids": bad_sids,
         "card_fields_filled": len(filled),
@@ -655,6 +769,10 @@ def main(argv: list[str] | None = None) -> int:
         "required_question_ids": list(question_map),
         "questions_missing": missing_questions,
         "answers_incomplete": unanswered,
+        "questions_unresolved": [
+            ans["qid"] for ans in answers if ans["qid"] in question_map
+            and ans.get("status") in ("not_reported", "cannot_determine", "uncertain", "conflicting")
+        ],
         "required_output_fields": required_fields,
     }
     result: dict[str, Any] = {
@@ -683,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
             "answers": answers,
             "findings": findings,
             "formula_checks": draft.get("formula_checks", []),
+            **({"claim_reviews": claim_reviews} if claim_reviews else {}),
             "source_discrepancies": draft.get("source_discrepancies", []),
             "paper_type": draft.get("paper_type"),
             "figures_in_paper": list(figures.values()),
@@ -1058,6 +1177,12 @@ def render_md(result: dict, skel: dict, lang: str = "en", draft: dict | None = N
         lines.append(f"- {'来源文件' if zh else 'Source file'} · {filename}")
     for problem in status["problems"]:
         lines.append(f"- {problem}")
+    for review in (draft or {}).get("claim_reviews", []):
+        if not isinstance(review, dict) or review.get("review") == "confirmed":
+            continue
+        detail = evidence_label(review["evidence"])
+        label = "待核对的主张" if zh else "Claim pending source review"
+        lines.append(f"- **{label}** · {review.get('claim', '')} · {review.get('basis', '')} {detail}".rstrip())
     uncertainty = result["uncertainty"]
     for key, zh_u in (
         ("not_reported_fields", "未报告字段"),

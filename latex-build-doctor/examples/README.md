@@ -26,9 +26,11 @@ output/   用 `--no-build`（静态模式）跑出来的示意输出
 
 ## 怎么跑出来的
 
+令 `SKILL_DIR` 指向技能根目录，`RUN_DIR` 指向本轮可写的独立目录。
+
 ```bash
-python3 "$SKILL_DIR/scripts/doctor.py" --input examples/input --out examples/output \
-    --work /tmp/lbd-example-work --no-build
+python3 -B "$SKILL_DIR/scripts/doctor.py" --input "$SKILL_DIR/examples/input" \
+    --out "$RUN_DIR/output" --work "$RUN_DIR/work" --no-build
 ```
 
 `--no-build` 是因为**编写这个 Skill 的机器没有 TeX 发行版**（`probe_engines()` 报
@@ -50,3 +52,24 @@ python3 "$SKILL_DIR/scripts/doctor.py" --input examples/input --out examples/out
 2. `result.json` → `contract.satisfied` 全为 `native`，说明 6 个声明字段都被原生满足。
 3. `fixes/patches.json` → `applied` 为空、`unresolved` 非空：静态模式下循环不跑，
    脚本没有假装修了什么。这是刻意的诚实默认值。
+
+## 日志回归样例
+
+`scripts/selftest.py` uses the hand-written UTF-8 transcripts of TeX, BibTeX and Biber logs in [tests/fixtures/](../tests/fixtures/).
+The submitted fixtures use `.txt` because the platform preflight rejected `.log` resources.
+
+That distinction matters and is not hidden anywhere:
+
+- What the fixtures **do** prove: the parser is driven by the documented line grammar —
+  `! <message>` blocks, `<file>:<line>: <message>` blocks produced by `-file-line-error`,
+  the parenthesis file stack, `Runaway argument?`, `l.<n>` position lines, `Overfull \hbox`
+  records, `Missing character`, `Output written on ...`, `\citation`/`\bibcite` in `.aux`,
+  and the `WARN -` / `ERROR -` prefixes in Biber output.
+- What they **cannot** prove: that the messages appear in exactly this order for a specific
+  real document. That is a property of the document, not of the parser.
+
+The first time the skill runs inside an image with `pdflatex` present, the compile loop reads
+real logs and `build/pass-*.log` keeps them, so any parser gap shows up as a diagnostic that
+says `E-OTHER` instead of one of the specific rules. `references/error-catalog.md` lists every
+rule with the log signature it is keyed on, so a gap is diagnosable from the output alone.
+

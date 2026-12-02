@@ -3,6 +3,7 @@
 
     python scripts/run.py prepare  [--case /input/case.json] [--work /app/work] [--checkpoint /app/output]
     python scripts/run.py extract  paper.pdf WORK_DIR [--force-ocr] [--ocr-lang eng]
+    python scripts/run.py render   paper.pdf OUT_DIR --pages 3,4
     python scripts/run.py inspect  WORK_DIR [--overview] [--section SID] [--page N] [--block BID] [--tables] [--figures] [--search Q]
     python scripts/run.py locate   WORK_DIR "QUOTE" [--page N] [--top K]
     python scripts/run.py validate WORK_DIR OUT_DIR [case.json] [task.md]

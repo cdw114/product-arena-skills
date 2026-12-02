@@ -88,6 +88,15 @@ class CasePipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["nanopub"]["assertions"][0]["evidence"]["locator"]["page"], 2)
 
+    def test_pdf_page_outside_scope_reports_the_actual_page_count(self):
+        self.fixture_pdf()
+        extracted = self.extract("mixed.pdf", "--pages", "3")
+        self.assertEqual(extracted.returncode, 2)
+        meta = json.loads(extracted.stdout)
+        self.assertEqual(meta["reason"], "invalid_extraction_scope")
+        self.assertEqual(meta["pages"], 2)
+        self.assertEqual((self.work / "text.txt").read_text(), "")
+
     def test_missing_input_leaves_a_failed_bundle_with_source_diagnostic(self):
         self.write("text.txt", "Old evidence from a different run.")
         extracted = self.extract("missing.pdf")

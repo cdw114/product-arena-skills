@@ -83,6 +83,40 @@ CASE_KEYS_KNOWN = {
 }
 
 
+def _task_statement(input_dir):
+    for name in ("task.md", "TASK.md", "task.txt"):
+        path = os.path.join(input_dir, name)
+        if os.path.isfile(path):
+            return path, L.read_text(path)
+    return None, ""
+
+
+def _case_id_from_task(text):
+    # Examples and quoted text may contain IDs that belong to a different case.
+    text = re.sub(r"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[ \t]*$|\Z)",
+                  "", text)
+    text = re.sub(r"(?m)^[ \t]{0,3}>[^\n]*", "", text)
+    token = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+    fields = re.findall(
+        rf"(?:\bcase[ _-]?(?:id\b|number\b)|案例\s*(?:编号|号))[`*]*"
+        rf"[ \t]*[:：=][ \t]*[`\"]?({token})",
+        text, re.I,
+    )
+    ids = {value.rstrip(".") for value in fields}
+    if ids:
+        return next(iter(ids)) if len(ids) == 1 else None
+    # An unpunctuated label in prose and an unlabeled heading both need a code-like value.
+    mentions = re.findall(rf"案例\s*(?:编号|号)[ \t]*`?({token})", text)
+    ids = {value.rstrip(".") for value in mentions if re.search(r"\d", value)}
+    heading = re.match(rf"\s*(?:#{{1,6}}[ \t]+)?`?({token})`?"
+                       r"(?:[ \t]*[|｜:：]|[ \t]+[–—-][ \t]+)", text)
+    if not heading:
+        heading = re.match(rf"\s*(?:#{{1,6}}[ \t]+)?案例[ \t]+`?({token})`?(?=[ \t]*(?:[。！：:｜|]|$))", text)
+    if heading and re.search(r"[A-Za-z]", heading[1]) and re.search(r"\d", heading[1]):
+        ids.add(heading[1])
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
 def load_case(input_dir):
     """Read case.json with field-name tolerance. Never raises."""
     path = None
@@ -111,17 +145,21 @@ def load_case(input_dir):
                 return case[n]
         return default
 
-    case_id = first("case_id", "id", "caseId", "slug", default=None)
-    if not case_id:
-        case_id = re.sub(r"[^A-Za-z0-9_.-]", "-", os.path.basename(input_dir.rstrip("/\\"))) or "unknown"
-        problems.append("case_id absent; derived from directory name")
     task = first("task", "instruction", "prompt", "question", "request", "description", default="")
     if not isinstance(task, str):
         task = json.dumps(task, ensure_ascii=False)
+    task_path, task_text = _task_statement(input_dir)
+    case_id = (first("case_id", "id", "caseId", "slug", default=None)
+               or _case_id_from_task(task_text or task))
+    if not case_id:
+        case_id = re.sub(r"[^A-Za-z0-9_.-]", "-", os.path.basename(input_dir.rstrip("/\\"))) or "unknown"
+        problems.append("case_id absent; derived from directory name")
     contract = case.get("output_contract")
     return {
         "case_id": str(case_id),
         "task": task,
+        "task_path": task_path,
+        "task_text": task_text,
         "output_contract": contract,
         "target_genre": first("target_genre", "genre", "audience", default=""),
         "target_lang": first("target_lang", "language", "lang", default=""),
@@ -287,14 +325,34 @@ def _load_declared_material(input_dir, item, kind_hint=""):
             "size": len(text.encode("utf-8")), "text": text, "note": note or "declared in case.json"}
 
 
+def _parse_document(material):
+    path = material["path"]
+    if material["ext"] != ".pdf":
+        return L.parse_manuscript(material["text"], path)
+    from pdf_index import index_pdf, pdf_title
+
+    try:
+        return index_pdf(path)
+    except (ImportError, OSError, ValueError) as exc:
+        document = L.parse_manuscript(material["text"], path)
+        document["extraction"] = {"warnings": [str(exc)]}
+        try:
+            title = pdf_title(path)
+        except (OSError, RuntimeError, ValueError):
+            title = ""
+        if title:
+            document["title"] = title
+        return document
+
+
 def stage_plan(case, input_dir, work, out, required_parts=None):
     os.makedirs(work, exist_ok=True)
     os.makedirs(out, exist_ok=True)
     snaps = os.path.join(work, "snapshots")
     os.makedirs(snaps, exist_ok=True)
 
-    materials = L.discover_materials(input_dir,
-                                     exclude=[case.get("path"), os.path.join(input_dir, "task.md")])
+    task_path, task_md = case["task_path"], case["task_text"]
+    materials = L.discover_materials(input_dir, exclude=[case.get("path"), task_path])
     seen_paths = {os.path.abspath(m["path"]): m for m in materials if m.get("path")}
 
     def register_declared(item, hint=""):
@@ -330,15 +388,10 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
             if isinstance(item, (str, dict)):
                 register_declared(item, "library")
 
-    task_md = ""
-    for n in ("task.md", "TASK.md", "task.txt"):
-        p = os.path.join(input_dir, n)
-        if os.path.isfile(p):
-            task_md = L.read_text(p)
-            break
     if task_md:
-        materials.append({"path": os.path.join(input_dir, "task.md"), "name": "task.md",
-                          "ext": ".md", "kind": "task", "size": len(task_md), "text": task_md,
+        materials.append({"path": task_path, "name": os.path.basename(task_path),
+                          "ext": os.path.splitext(task_path)[1], "kind": "task",
+                          "size": len(task_md), "text": task_md,
                           "note": "task statement"})
 
     manus = [m for m in materials if m["kind"] == "manuscript"]
@@ -359,27 +412,15 @@ def stage_plan(case, input_dir, work, out, required_parts=None):
         selected = os.path.normcase(os.path.abspath(os.path.join(input_dir, primary)))
         manus.sort(key=lambda m: os.path.normcase(os.path.abspath(m["path"])) != selected)
     if manus:
-        manuscript = L.parse_manuscript(manus[0]["text"], manus[0]["path"])
-        if manus[0]["ext"] == ".pdf":
-            try:
-                from pdf_index import index_pdf
-                manuscript = index_pdf(manus[0]["path"])
-            except (ImportError, OSError, ValueError) as exc:
-                manuscript["extraction"] = {"warnings": [str(exc)]}
+        manuscript = _parse_document(manus[0])
         manuscript["all_materials"] = [manus[0]["path"]]
-        manuscript["other_documents"] = [L.parse_manuscript(m["text"], m["path"]) for m in manus[1:]]
+        manuscript["other_documents"] = [_parse_document(m) for m in manus[1:]]
         for material in materials:
             if material["kind"] not in ("notes", "supplement", "correction", "supplementary"):
                 continue
             if material["kind"] == "notes" and material["ext"] != ".pdf":
                 continue
-            document = L.parse_manuscript(material["text"], material["path"])
-            if material["ext"] == ".pdf":
-                try:
-                    from pdf_index import index_pdf
-                    document = index_pdf(material["path"])
-                except (ImportError, OSError, ValueError):
-                    pass
+            document = _parse_document(material)
             document["material_role"] = (
                 "correction" if material["kind"] == "correction"
                 or re.search(r"更正|correction|amendment", material["name"], re.I) else "supplement"
@@ -1312,7 +1353,7 @@ def stage_finalize(case, ctx, work, out, audit):
         p = os.path.join(work, "ledgers", spec["file"])
         if os.path.isfile(p):
             shutil.copy2(p, os.path.join(out, spec["file"]))
-    source_map = Q.delivery_sources(ctx, clean)
+    source_map = Q.delivery_sources(ctx, clean, numbered)
     if source_map["unmapped_claims"]:
         res["status"]["state"] = "partial"
         res["status"]["limits"].append("部分复核论断无法对应最终正文，请更新复核后重新交付。")
@@ -1453,8 +1494,7 @@ def _rebuild_ctx(case, input_dir, work, required_parts=None):
     style = state.get("style") or "numeric"
     render_style = state.get("render_style") or ""
     effective_task = state.get("effective_task") or case.get("task") or ""
-    task_path = os.path.join(input_dir, "task.md")
-    case["requirements"] = Q.requirements(case, L.read_text(task_path) if os.path.isfile(task_path) else "")
+    case["requirements"] = Q.requirements(case, case["task_text"])
     req_parts = required_parts or state.get("required_parts") or L.PART_ORDER
     intent = state.get("intent") or {"intents": ["draft"], "mode": "draft"}
     return _build_ctx(case, work, manuscript, library, lang, style, intent,

@@ -65,6 +65,18 @@
         "statistic": {"type": "string"},
         "version": {"type": "string"},
         "source_role": {"type": "string"},
+        "measurement_roles": {
+          "type": "object",
+          "description": "Optional source-checked notes for a human review of measurement roles.",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "component": {"type": "string", "minLength": 1},
+            "joint_inputs": {"type": "string", "minLength": 1},
+            "sensitivity": {"type": "string", "minLength": 1},
+            "exclusive_constraint": {"type": "string", "minLength": 1}
+          }
+        },
         "benchmark": {"enum": ["best", "median"]},
         "scope_terms": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "forbidden_scope_terms": {"type": "array", "items": {"type": "string", "minLength": 1}},

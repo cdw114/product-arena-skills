@@ -15,6 +15,70 @@ import mew_lib as L
 import scan_case as S
 
 
+def delivery_files(result, external, out):
+    """Get declared final artifacts without interpreting them as working drafts."""
+    if external:
+        return result["deliverables"]
+    paths = {os.path.join(out, path) for path in result.get("artifacts", {}).values()}
+    paths.update(entry["path"] for entry in result.get("target_artifacts", {}).values())
+    paths.update(entry["path"] for entry in result.get("field_manifest", {}).values() if entry.get("path"))
+    return [{"file": path} for path in sorted(paths)]
+
+
+def review_delivery(result, contract, args, external):
+    from attribution import audit_attributions
+
+    issues = []
+    manifest_path = os.path.join(args.out, "result.json")
+    files = delivery_files(result, external, args.out)
+    if external and (not files or (contract.get("case_id") and result.get("case_id") != contract["case_id"])):
+        issues.append({"stage": "validate", "kind": "invalid_manifest", "file": "result.json",
+                       "message": "include the requested case_id and declare the primary deliverables"})
+    paths = {manifest_path: "result.json"}
+    for entry in files:
+        file = entry.get("file") if isinstance(entry, dict) else None
+        if not isinstance(file, str) or not file.strip():
+            issues.append({"stage": "validate", "kind": "invalid_manifest", "file": "result.json",
+                           "message": "every deliverable must name its file"})
+            continue
+        path = os.path.join(args.out, file)
+        if external:
+            try:
+                root = os.path.realpath(args.out)
+                in_output = os.path.normcase(os.path.commonpath([root, os.path.realpath(path)])) == os.path.normcase(root)
+            except ValueError:
+                in_output = False
+            if not in_output or not os.path.isfile(path):
+                issues.append({"stage": "validate", "kind": "missing_artifact", "file": file,
+                               "message": "a declared deliverable must exist in the output directory"})
+                continue
+            if ("sha256" in entry and entry["sha256"] != L.sha256_file(path)
+                    or "bytes" in entry and entry["bytes"] != os.path.getsize(path)):
+                issues.append({"stage": "validate", "kind": "changed_artifact", "file": file,
+                               "message": "deliverable differs from the recorded hash or size"})
+        paths[os.path.abspath(path)] = os.path.relpath(path, args.out).replace(os.sep, "/")
+    companion_paths = {os.path.abspath(path) for path in args.companion}
+    for path in companion_paths:
+        paths.setdefault(path, os.path.basename(path))
+    documents = []
+    for path, name in paths.items():
+        if path not in companion_paths and (
+                name in {"audit.md", "audit.json", "evidence.json", "manifest.json"}
+                or not name.lower().endswith((".md", ".txt", ".rst", ".tex", ".csv", ".tsv", ".json"))):
+            continue
+        text = L.read_text(path)
+        if text is not None:
+            documents.append((name, text))
+        elif os.path.isfile(path) or path in companion_paths:
+            issues.append({"stage": "validate", "kind": "unreadable_deliverable", "file": name,
+                           "message": "could not read the declared text deliverable"})
+    inventory = L.load_json(os.path.join(args.work, "inventory.json")) or {}
+    rows = (L.load_json(os.path.join(args.work, "evidence.json")) or {}).get("rows", [])
+    materials = inventory.get("files") or S.discover(args.input, args.work)
+    issues.extend({"stage": "audit", **item} for item in audit_attributions(documents, rows, args.input, materials, args.work))
+    return issues
+
+
 def record_stage(out, stage, completed, issues=None):
     path = os.path.join(out, "result.json")
     result = L.load_json(path) or {
@@ -24,7 +88,7 @@ def record_stage(out, stage, completed, issues=None):
     result["generated_at"] = E.utcnow()
     result["status"] = "partial"
     result["status_detail"] = "%s %s" % (stage, "failed" if issues else "in progress")
-    if "status" in result["outputs"]:
+    if "status" in result.get("outputs", {}):
         result["outputs"]["status"] = "partial"
     result["execution"] = {
         "stage": stage, "state": "failed" if issues else "running",
@@ -43,9 +107,12 @@ def main(argv=None):
     ap.add_argument("--extra-text")
     ap.add_argument("--docx", choices=("auto", "none"), default="auto")
     ap.add_argument("--only-contract", action="store_true")
+    ap.add_argument("--companion", action="append", default=[],
+                    help="review this separately authored table, appendix, or summary")
     args = ap.parse_args(argv)
     args.input, args.work, args.out = map(os.path.abspath, (args.input, args.work, args.out))
     completed = []
+    external = False
     stage = "initialize"
     try:
         L.ensure_dir(args.out)
@@ -88,7 +155,10 @@ def main(argv=None):
             draft, _ = E.read_draft(args.work, L.load_json(os.path.join(args.work, "output_plan.json")) or {})
             if not draft:
                 raise FileNotFoundError("no draft found in " + args.work)
-            audit_rc = A.main(["--draft", draft, "--work", args.work, "--input", args.input, "--strict"])
+            audit_args = ["--draft", draft, "--work", args.work, "--input", args.input, "--strict"]
+            for path in args.companion:
+                audit_args.extend(["--companion", path])
+            audit_rc = A.main(audit_args)
             if audit_rc not in (0, 1):
                 raise RuntimeError("audit_draft.py could not read the draft")
             completed.append("audit")
@@ -104,7 +174,14 @@ def main(argv=None):
             completed = result.get("execution", {}).get("completed_stages", completed)
         _, task = S.pick_task_text(args.input)
         contract, _ = S.read_case(S.pick_case_file(args.input), task)
-        issues = E.validate_delivery(result, contract, args.out)
+        external = (args.stage == "validate" and contract.get("output_contract_source") == "default"
+                    and "outputs" not in result and isinstance(result.get("deliverables"), list))
+        issues = [] if external else E.validate_delivery(result, contract, args.out)
+        issues.extend(review_delivery(result, contract, args, external))
+        if external:
+            status = "partial" if issues else result.get("status", "success")
+            print(json.dumps({"case_id": result.get("case_id"), "status": status, "issues": issues}, ensure_ascii=False))
+            return 0 if status == "success" else 1
         if args.stage == "validate" and result.get("version_and_boundaries", {}).get("audit_verdict") in (
             "ready", "needs_revision", "blocked",
         ):
@@ -116,7 +193,7 @@ def main(argv=None):
             draft, _ = E.read_draft(args.work, plan)
             if E.audit_inputs_changed(audit, draft, args.work, args.input):
                 issues.append({"stage": "audit", "kind": "stale_audit",
-                               "message": "draft, evidence or cited PDF changed after the delivered audit"})
+                               "message": "draft, companion, evidence or cited PDF changed after the delivered audit"})
             from pdf_sources import audit_pdf
             rows = (L.load_json(os.path.join(args.work, "evidence.json")) or {}).get("rows", [])
             cited = {r["eid"] for r in rows if r.get("cited_in_draft")}
@@ -137,10 +214,11 @@ def main(argv=None):
             "file": getattr(error, "filename", None),
             "traceback": traceback.format_exc(limit=8),
         }
-        try:
-            record_stage(args.out, stage, completed, [issue])
-        except OSError as write_error:
-            print("could not write result.json: " + str(write_error), file=sys.stderr)
+        if not external:
+            try:
+                record_stage(args.out, stage, completed, [issue])
+            except OSError as write_error:
+                print("could not write result.json: " + str(write_error), file=sys.stderr)
         print(json.dumps({"status": "partial", "stage": stage, "error": str(error)}, ensure_ascii=False),
               file=sys.stderr)
         return 2

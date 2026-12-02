@@ -52,6 +52,41 @@ class BaseCase(unittest.TestCase):
 
 
 class DeliveryTests(BaseCase):
+    def test_task_heading_case_id_survives_fresh_finalize(self):
+        (self.input / "case.json").unlink()
+        (self.input / "task.md").write_text(
+            "# R42-COAST｜Research introduction\n\nWrite an English research introduction.\n"
+            "\n```yaml\ncase_id: SAMPLE-1\n```\n\n> Case ID: EXAMPLE-2\n",
+            encoding="utf-8",
+        )
+        ctx = self.plan()
+        intake = json.loads((self.work / "intake.json").read_text(encoding="utf-8"))
+        planned = json.loads((self.out / "result.json").read_text(encoding="utf-8"))
+        state = json.loads((self.work / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual("R42-COAST", intake["case_id"])
+        self.assertEqual("R42-COAST", planned["case_id"])
+        self.assertEqual("R42-COAST", state["case_id"])
+        self.assertEqual(L.parse_manuscript(L.read_text(str(self.input / "manuscript.md")))["title"],
+                         ctx["manuscript"]["title"])
+        case = C.load_case(str(self.input))
+        fresh = C._rebuild_ctx(case, str(self.input), str(self.work))
+        audit = C.stage_audit(case, fresh, str(self.work), str(self.out))
+        result = C.stage_finalize(case, fresh, str(self.work), str(self.out), audit)
+        self.assertEqual("R42-COAST", result["case_id"])
+
+    def test_case_id_uses_explicit_json_then_label_then_directory(self):
+        task_path = self.input / "task.md"
+        task_path.unlink()
+        task_path = self.input / "task.txt"
+        task_path.write_text("Case ID: coastal-sands\nWrite the introduction.", encoding="utf-8")
+        case_path = self.input / "case.json"
+        case_path.write_text('{"case_id": "explicit-case"}', encoding="utf-8")
+        self.assertEqual("explicit-case", C.load_case(str(self.input))["case_id"])
+        case_path.unlink()
+        self.assertEqual("coastal-sands", C.load_case(str(self.input))["case_id"])
+        task_path.write_text("Write the case_id field in the result.", encoding="utf-8")
+        self.assertEqual(self.input.name, C.load_case(str(self.input))["case_id"])
+
     def test_fresh_finalize_rebuilds_citations_and_replaces_manual_appendix(self):
         self.plan()
         draft_path = self.work / "draft.md"

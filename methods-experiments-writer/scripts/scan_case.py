@@ -33,6 +33,7 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mew_lib as L  # noqa: E402
+from parameter_schedule import source_schedules  # noqa: E402
 
 DEFAULT_CONTRACT = {
     "methods_section": "markdown text of the Methods and Experiments section",
@@ -276,6 +277,15 @@ def read_case(path, task_text):
             str(case.get(k)) for k in ("task", "prompt", "instruction", "description")
             if isinstance(case.get(k), str)
         )
+    if not out["case_id"]:
+        heading = re.match(
+            r"^(?:#{1,6}[ \t]+)?(?:案例(?:编号|号)?|case(?:[ \t]+(?:id|number))?)"
+            r"(?:[ \t]*[:：][ \t]*|[ \t]+)"
+            r"([A-Za-z0-9][A-Za-z0-9_-]*)(?=[ \t]*(?:[。.!！](?![A-Za-z0-9])|\r?\n|$))",
+            fallback_text.lstrip("\ufeff \t\r\n"), re.I,
+        )
+        if heading and any(char.isdigit() or char in "_-" for char in heading[1]):
+            out["case_id"] = heading[1]
     if lang_explicit:
         out["deliverable_language"] = lang_explicit
     else:
@@ -987,7 +997,7 @@ def _extract_pdf_pages(path):
         return [], None
 
 
-def add_pdf_rows(ledger, path, roots, gaps, work_dir=None):
+def add_pdf_rows(ledger, path, roots, gaps, work_dir=None, schedules=None):
     """Best-effort PDF text with page-preserving locators. No silent success."""
     rel = L.norm_path_for_report(path, roots)
     if work_dir:
@@ -1033,6 +1043,8 @@ def add_pdf_rows(ledger, path, roots, gaps, work_dir=None):
                 cleaned.append(ln)
             seen_lines += 1
         body_page = "\n".join(cleaned)
+        if schedules is not None:
+            schedules.extend(source_schedules(body_page, rel, page_num))
         emitted += add_dataset_rows(ledger, path, body_page, roots, page_num=page_num)
         emitted += add_raw_line_rows(ledger, path, body_page, roots, kind="paper_statement", method=tool, page_num=page_num)
         emitted += add_measurement_rows(ledger, path, body_page, roots, kind="paper_statement", page_num=page_num)
@@ -1292,7 +1304,8 @@ def build_gaps(conflicts, overrides, coverage, extra_gaps, contract):
 # report
 # ---------------------------------------------------------------------------
 
-def render_report(contract, inventory, ledger, conflicts, overrides, coverage, gaps, input_dir, work_dir, same_file_variants=None):
+def render_report(contract, inventory, ledger, conflicts, overrides, coverage, gaps, input_dir, work_dir,
+                  same_file_variants=None, schedules=()):
     zh = contract.get("deliverable_language") == "zh"
     T = (lambda a, b: ("%s / %s" % (a, b)) if zh else b)
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1319,6 +1332,14 @@ def render_report(contract, inventory, ledger, conflicts, overrides, coverage, g
     for it in inventory:
         out.append("| `%s` | %s | %d |" % (it["relpath"], it["class"], it["bytes"]))
     out.append("")
+    if schedules:
+        out.append("## " + T("阈值乘数与条件端点", "Threshold multipliers and condition endpoints"))
+        out.append("")
+        labels = "乘数 %s，条件变量 %s" if zh else "multiplier %s, driving variable %s"
+        for s in schedules[:8]:
+            endpoints = labels % (" → ".join(s["multiplier"]), " → ".join(s["driver"]))
+            out.append("- `%s` — %s. %s" % (s["locator"], endpoints, s["quote"]))
+        out.append("")
     out.append("## " + T("证据台账", "Evidence ledger"))
     out.append("")
     out.append(T("共 %d 条，按类别：" % len(ledger.rows), "%d rows by kind:" % len(ledger.rows)))
@@ -1421,6 +1442,7 @@ def main(argv=None):
 
     inventory = discover(args.input, args.work)[:args.max_files]
     ledger = L.Ledger()
+    schedules = []
     extra_gaps = []
 
     for item in inventory:
@@ -1435,7 +1457,7 @@ def main(argv=None):
             pass
         low_p = p.lower()
         if cls == "paper" and low_p.endswith(".pdf"):
-            add_pdf_rows(ledger, p, roots, extra_gaps, work_dir=args.work)
+            add_pdf_rows(ledger, p, roots, extra_gaps, work_dir=args.work, schedules=schedules)
             continue
         if low_p.endswith(".docx"):
             add_docx_rows(ledger, p, roots, extra_gaps, work_dir=args.work)
@@ -1471,6 +1493,7 @@ def main(argv=None):
             add_prose_rows(ledger, p, text, roots, kind="dataset_fact")
         elif cls in ("doc", "paper"):
             body_text = _body_without_references(text)
+            schedules.extend(source_schedules(body_text, L.norm_path_for_report(p, roots)))
             add_dataset_rows(ledger, p, body_text, roots)
             add_raw_line_rows(ledger, p, body_text, roots, kind="paper_statement", method="raw_line")
             add_measurement_rows(ledger, p, body_text, roots, kind="paper_statement")
@@ -1501,7 +1524,10 @@ def main(argv=None):
     L.write_json(os.path.join(args.work, "inventory.json"), {
         "input": args.input, "files": inventory, "count": len(inventory),
     })
-    L.write_json(os.path.join(args.work, "evidence.json"), ledger.to_dict())
+    evidence = ledger.to_dict()
+    if schedules:
+        evidence["parameter_schedules"] = schedules
+    L.write_json(os.path.join(args.work, "evidence.json"), evidence)
     L.write_json(os.path.join(args.work, "conflicts.json"), {
         "count": len(conflicts), "conflicts": conflicts, "overrides": overrides,
         "same_file_variants": ledger.same_file_variants,
@@ -1511,7 +1537,8 @@ def main(argv=None):
     })
     L.write_text(os.path.join(args.work, "scan_report.md"),
                  render_report(contract, inventory, ledger, conflicts, overrides, coverage, gaps,
-                               args.input, args.work, same_file_variants=ledger.same_file_variants))
+                               args.input, args.work, same_file_variants=ledger.same_file_variants,
+                               schedules=schedules))
 
     summary = {
         "status": "ok",

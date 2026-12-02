@@ -8,6 +8,12 @@ BENCHMARKS = {
     "median": r"中位数|median",
     "best": r"最佳|最好|best|longest[- ]lived",
 }
+MEASUREMENT_ROLES = {
+    "component": "measurement component",
+    "joint_inputs": "inputs used jointly for this result",
+    "sensitivity": "documented sensitivity",
+    "exclusive_constraint": "explicitly established exclusive constraint",
+}
 
 
 def required_evidence(rows, cited):
@@ -37,12 +43,18 @@ def validate_context(context):
     if not isinstance(context, dict):
         raise ValueError("evidence context must be an object")
     allowed = {"subject", "population", "statistic", "metric", "version", "source_role", "benchmark",
-               "scope_terms", "forbidden_scope_terms", "supersedes", "ratio", "uncertainty_eid"}
+               "scope_terms", "forbidden_scope_terms", "supersedes", "ratio", "uncertainty_eid",
+               "measurement_roles"}
     if set(context) - allowed:
         raise ValueError("unknown context fields: " + ", ".join(sorted(set(context) - allowed)))
     for key in ("subject", "population", "statistic", "metric", "version", "source_role", "benchmark"):
         if key in context and not isinstance(context[key], str):
             raise ValueError("context.%s must be text" % key)
+    if "measurement_roles" in context:
+        roles = context["measurement_roles"]
+        if (not isinstance(roles, dict) or not roles or roles.keys() - MEASUREMENT_ROLES.keys()
+                or any(not isinstance(value, str) or not value.strip() for value in roles.values())):
+            raise ValueError("context.measurement_roles must map known roles to nonempty source notes")
     if context.get("benchmark") not in (None, "best", "median"):
         raise ValueError("context.benchmark must be best or median")
     for key in ("scope_terms", "forbidden_scope_terms", "supersedes"):
@@ -80,6 +92,33 @@ def source_excerpt(row, input_dir, work):
     return ""
 
 
+def measurement_role_review(block, row, roles):
+    notes = "; ".join(f"{label}: {roles[key]}" for key, label in MEASUREMENT_ROLES.items() if key in roles)
+    claim = block.strip()
+    component = re.escape(roles.get("component", "").strip())
+    concerns = []
+    if component:
+        subject = rf"^(?:the\s+)?{component}\s+"
+        estimate = r"(?:estimate[ds]?|fit(?:s|ted)?|derive[ds]?|infer(?:s|red)?)\b"
+        if roles.get("joint_inputs") and re.match(subject + r"alone\s+" + estimate, claim, re.I):
+            concerns.append("Check attribution of the estimate to the component alone against the joint inputs.")
+        target = re.search(r"\b(?:sensitive|responsive)\s+to\s+([^.;!?]+)$", roles.get("sensitivity", "").strip().rstrip("."), re.I)
+        if target and "exclusive_constraint" not in roles:
+            # Narrow clause forms with an explicit subject or a shared subject
+            # after the estimate. Leave looser phrasing to source review.
+            exclusive = r"constrain(?:s|ed)?\s+only\s+" + re.escape(target[1].strip()) + r"(?=\s*(?:\[E\d{4}\]|[.!?]|$))"
+            coordinated = r"(?:alone\s+)?" + estimate + r"[^,;.!?]*(?:\.\d[^,;.!?]*)*?\s+and\s+"
+            if re.match(subject + rf"(?:{coordinated})?{exclusive}", claim, re.I):
+                concerns.append("Check whether the source establishes an exclusive constraint on the stated sensitivity target.")
+    message = "Compare this claim with the source roles: " + notes
+    if concerns:
+        message = " ".join(concerns) + " " + message
+    elif "exclusive_constraint" not in roles:
+        message += "; confirm any exclusivity against the source"
+    return {"eid": row["eid"], "kind": "measurement_exclusivity_review" if concerns else "measurement_role_review",
+            "message": message, "source_locator": row["source_locator"], "claim": claim}
+
+
 def audit_comparisons(draft, rows, input_dir, work):
     issues, review = [], []
     by_id = {r["eid"]: r for r in rows}
@@ -101,6 +140,9 @@ def audit_comparisons(draft, rows, input_dir, work):
             except ValueError as error:
                 issues.append({"eid": row["eid"], "kind": "invalid_context", "message": str(error)})
                 continue
+            roles = context.get("measurement_roles")
+            if roles:
+                review.append(measurement_role_review(block, row, roles))
             for newer in replacements.get(row["eid"], []):
                 newer_context = newer.get("context") or {}
                 required_scope = ("subject", "population", "metric")

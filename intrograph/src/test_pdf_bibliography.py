@@ -3,10 +3,52 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+import pdf_index as P
 from pdf_index import _headed_bibliography, _reference_rows
+import run_case as C
+import scratch
+
+
+class PdfTitleTests(unittest.TestCase):
+    def test_wrapped_title_uses_page_layout_and_index_preserves_page_references(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("PyMuPDF is required for the generated PDF fixture")
+        directory = scratch.make_scratch("intrograph_pdf_title_")
+        self.addCleanup(scratch.cleanup, directory)
+        path = str(Path(directory) / "article.pdf")
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            # A figure label occurs first in the content stream, below the visual title.
+            page.insert_text((80, 480), "Reorder the tiles", fontsize=9)
+            page.insert_text((80, 90), "A General Method for Reconstructing", fontsize=18)
+            page.insert_text((80, 113), "Coastal Sediment Paths", fontsize=18)
+            page.insert_text((80, 155), "A. Researcher and B. Author", fontsize=12)
+            page.insert_text((80, 210), "Abstract", fontsize=11)
+            page.insert_text((80, 233), "We compare sediment pathways under two conditions.", fontsize=10)
+            page = doc.new_page()
+            page.insert_text((80, 100), "References", fontsize=12)
+            page.insert_text((80, 120), "1. Weyn, J. A. An earlier study. Journal 8, 1-9 (2020).")
+            doc.set_metadata({"title": "Reorder the tiles"})
+            doc.save(path)
+        title = "A General Method for Reconstructing Coastal Sediment Paths"
+        with pymupdf.open(path) as doc:
+            material = {"path": path, "ext": ".pdf", "text": "\n".join(p.get_text() for p in doc)}
+        with patch("pdf_index.index_pdf", side_effect=ImportError("simulated missing pypdf")):
+            self.assertEqual(title, C._parse_document(material)["title"])
+        try:
+            import pypdf
+        except ImportError:
+            return
+        result = P.index_pdf(path)
+        self.assertEqual(title, result["title"])
+        self.assertEqual(2, result["extraction"]["page_count"])
+        self.assertEqual((1, 2), (result["reflist"][0]["reflist_number"], result["reflist"][0]["page"]))
 
 
 class PrintedBibliographyTests(unittest.TestCase):

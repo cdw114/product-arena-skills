@@ -3,6 +3,7 @@ import hashlib
 import re
 from collections import defaultdict
 from contextlib import nullcontext
+from statistics import median
 
 import introlib as L
 
@@ -146,6 +147,41 @@ def _reference_text(segment):
     return L.norm_ws(segment)
 
 
+def _ieee_page_rows(text, location):
+    """Recover complete journal rows without borrowing text beyond the next number."""
+    text = re.sub(r"\n[ \t]*\d+[ \t]*\Z", "", text.rstrip())
+    starts = list(REF_ROW.finditer(text))
+    for i, marker in enumerate(starts):
+        stop = starts[i + 1].start() if i + 1 < len(starts) else len(text)
+        raw = _reference_text(text[marker.end():stop])
+        match = re.fullmatch(
+            r'(?P<authors>[^“"]+),\s*[“"](?P<title>[^”"]+)[”"]\s*,?\s*'
+            r'(?P<venue>[^,;]+),\s*vol\.\s*(?P<volume>\d+),\s*'
+            r'(?:no\.\s*(?P<issue>[\w–-]+),\s*)?'
+            r'(?:pp?\.\s*(?P<pages>[\w.–—-]+),\s*)?'
+            r'(?P<year>(?:19|20)\d{2})\.', raw, re.I)
+        if not match or not re.match(INITIALS_FIRST, match["authors"] + ","):
+            continue
+        ref = L.parse_ref_string(raw)
+        ref.update(location, raw=raw, type="journal", reflist_number=int(marker[1]),
+                   title=match["title"].rstrip(", "), venue=match["venue"],
+                   volume=match["volume"], issue=match["issue"] or "", pages=match["pages"] or "",
+                   year=int(match["year"]), unverified_metadata=True)
+        yield ref
+
+
+def _merge_ieee_reference(ref, verified):
+    merged = dict(ref)
+    for field in ("title", "venue", "volume", "issue", "pages", "year", "type", "raw", "page", "source_file"):
+        if verified.get(field):
+            merged[field] = verified[field]
+    if ref.get("page") != merged.get("page") or (
+            ref.get("source_file") and ref["source_file"] != merged.get("source_file")):
+        merged.pop("column", None)
+        merged.pop("locator", None)
+    return merged
+
+
 def _headed_bibliography(text, location):
     """Recover a headed list from reading-order text, keeping printed numbering."""
     heading = REF_HEADING.search(text)
@@ -176,6 +212,75 @@ def _reading_order_document(path):
         return pymupdf.open(path)
     except (ImportError, OSError, RuntimeError, ValueError):
         return nullcontext(None)
+
+
+def _layout_title(lines, height):
+    """Read a distinct title and its wrapped lines in visual order."""
+    lines = sorted((y, size, L.norm_ws(text)) for y, size, text in lines
+                   if 0 < y < height * 0.5 and size > 0)
+    lines = [(y, size, text) for y, size, text in lines
+             if sum(c.isalpha() for c in text) >= 3
+             and not re.match(r"^(?:arXiv\s*:|https?://)", text, re.I)]
+    front = []
+    for y, size, text in lines:
+        if y >= height * 0.35 or L.is_heading_line(text) or CAPTION.match(text):
+            break
+        front.append((y, size, text))
+    if not front:
+        return ""
+    body_size = median(size for _, size, _ in lines)
+    title_size = max(size for _, size, _ in front)
+    if title_size < body_size * 1.1:
+        return ""
+    title = []
+    last_y = 0
+    for y, size, text in front:
+        if size < title_size * 0.9:
+            if title and y - last_y > title_size * 0.4:
+                break
+            continue
+        if title and y - last_y > title_size * 1.8:
+            break
+        title.append(text)
+        last_y = y
+    return " ".join(title)
+
+
+def _verified_metadata_title(title, first_page_text):
+    title = L.norm_ws(title or "")
+    if len(title) < 4 or not any(c.isalpha() for c in title):
+        return ""
+    key = L.norm_cmp(title)
+    if key and key in L.norm_cmp(first_page_text):
+        return title
+    return ""
+
+
+def _reading_order_title(document):
+    import pymupdf
+
+    try:
+        page = document[0]
+        lines = []
+        for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+            for line in block.get("lines", []):
+                if line["dir"][0] < 0.99:
+                    continue
+                spans = line["spans"]
+                if spans:
+                    lines.append((line["bbox"][1], max(span["size"] for span in spans),
+                                  "".join(span["text"] for span in spans)))
+        front_text = " ".join(text for y, _, text in sorted(lines) if y < page.rect.height * 0.35)
+        return (_layout_title(lines, page.rect.height)
+                or _verified_metadata_title((document.metadata or {}).get("title"), front_text))
+    except (RuntimeError, ValueError):
+        return ""
+
+
+def pdf_title(path):
+    """Recover a visually supported title when the page index is unavailable."""
+    with _reading_order_document(path) as document:
+        return _reading_order_title(document) if document and len(document) else ""
 
 
 def _reference_rows(column, location):
@@ -224,7 +329,10 @@ def index_pdf(path):
     reader = PdfReader(path)
     pages, sections = [], []
     refs_by_number = defaultdict(list)
+    ieee_by_number = defaultdict(list)
     numbered_notes = set()
+    title_lines = []
+    title = ""
     with _reading_order_document(path) as reading_order:
         for page_number, page in enumerate(reader.pages, 1):
             columns = [[], []]
@@ -233,10 +341,23 @@ def index_pdf(path):
             def collect(text, cm, tm, font, size):
                 if text.strip():
                     columns[int(float(tm[4]) >= midpoint)].append(text.rstrip("\r\n"))
+                    if page_number == 1 and tm[0] * cm[0] + tm[1] * cm[2] > 0 and abs(
+                            tm[0] * cm[1] + tm[1] * cm[3]) < 0.01:
+                        y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+                        title_lines.append((float(page.mediabox.top) - y, size * abs(cm[3]), text))
 
             plain = page.extract_text(visitor_text=collect)
+            if page_number == 1:
+                height = float(page.mediabox.height)
+                front_text = " ".join(text for y, _, text in sorted(title_lines) if 0 < y < height * 0.35)
+                title = ((_reading_order_title(reading_order) if reading_order else "")
+                         or _layout_title(title_lines, height)
+                         or _verified_metadata_title(getattr(reader.metadata, "title", None), front_text))
             found_on_page = []
             location = {"page": page_number, "source_file": path}
+            if reading_order:
+                for ref in _ieee_page_rows(reading_order[page_number - 1].get_text(), location):
+                    ieee_by_number[ref["reflist_number"]].append(ref)
             for column, fragments in enumerate(columns, 1):
                 column_location = dict(location, column=column)
                 found, text = _reference_rows("\n".join(fragments).strip(), column_location)
@@ -269,6 +390,8 @@ def index_pdf(path):
     doc = L.parse_manuscript(text, path)
     if not text.strip():
         raise ValueError("PDF has no readable text layer")
+    if title:
+        doc["title"] = title
     doc["sections"].extend(sections)
     duplicates = []
     recovered = []
@@ -280,6 +403,18 @@ def index_pdf(path):
     if recovered:
         doc["reflist"] = recovered
         doc["reflist_n"] = len(refs_by_number)
+    # Enrich only an already identified work. Keep ambiguous or unmatched page
+    # evidence out of the fallback bibliography.
+    for index, ref in enumerate(doc["reflist"]):
+        number = ref.get("reflist_number")
+        matches = ieee_by_number.get(number, [])
+        title = L.norm_cmp(ref.get("title") or "")
+        if len(matches) != 1 or not title or number in duplicates:
+            continue
+        match = matches[0]
+        first = lambda row: L.surname_of((row.get("authors") or [""])[0]).casefold()
+        if title == L.norm_cmp(match["title"]) and first(ref) and first(ref) == first(match):
+            doc["reflist"][index] = _merge_ieee_reference(ref, match)
     missing = sorted(set(range(1, max(refs_by_number, default=0) + 1)) - refs_by_number.keys() - numbered_notes)
     warnings = []
     if not doc["reflist_n"]:

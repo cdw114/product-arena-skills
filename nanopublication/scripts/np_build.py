@@ -19,6 +19,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import np_validate  # noqa: E402
@@ -27,6 +29,7 @@ from np_validate import page_para_sent  # noqa: E402
 
 MARK_RE = re.compile(r"^=== page (\d+) ===$", re.M)
 SCHEMA_VER = "nanopub-skill/1.0"
+SKILL_VERSION = "12"
 
 
 # ----------------------------------------------------------------- parsing
@@ -96,7 +99,7 @@ def normalise_assertion(x):
     ev = x.get("evidence")
     if not isinstance(ev, dict):
         ev = {}
-    for k in ("quote", "relation", "quote_verbatim", "locator", "normalization_note"):
+    for k in ("quote", "relation", "quote_verbatim", "locator", "normalization_note", "normalization_edits"):
         if k in x and x[k] not in (None, "", {}):
             ev.setdefault(k, x.pop(k))
         elif k in x:
@@ -183,10 +186,12 @@ def locate(text, quote, hints=None):
     hints = hints or {}
     offsets = np_validate.page_offsets(text)
     candidates, matches = [], []
-    seen = set()
+    seen, matched = set(), set()
     for joined in (False, True):
         view, mapping = search_view(text, joined)
         needle = search_view(quote.strip(), joined)[0]
+        if not needle:
+            continue
         pattern = re.escape(needle)
         if re.match(r"[A-Za-z0-9_]", needle):
             pattern = r"(?<![A-Za-z0-9_])" + pattern
@@ -195,13 +200,15 @@ def locate(text, quote, hints=None):
         for match in re.finditer(rf"(?=({pattern}))", view):
             left, right = match.span(1)
             start, end = mapping[left][0], mapping[right - 1][1]
-            if (start, end) in seen or MARK_RE.search(text, start, end):
+            span = (start, end)
+            if span in matched or MARK_RE.search(text, start, end):
                 continue
-            seen.add((start, end))
             page, paragraph, sentence = page_para_sent(text, start, offsets)
             candidate = {"page": page, "paragraph": paragraph, "sentence": sentence,
                          "char_offset": [start, end]}
-            candidates.append(candidate)
+            if span not in seen:
+                candidates.append(candidate)
+                seen.add(span)
             if any(hints.get(key) not in (None, value) for key, value in candidate.items()):
                 continue
             prefix = search_view(str(hints.get("prefix") or ""), joined)[0].strip()
@@ -211,6 +218,7 @@ def locate(text, quote, hints=None):
             if suffix and not view[right:].lstrip().startswith(suffix):
                 continue
             matches.append(candidate)
+            matched.add(span)
     return candidates, matches
 
 
@@ -358,13 +366,15 @@ def to_markdown(np_):
         if a.get("inference_chain"):
             lines.append(f"- inference: {json.dumps(a.get('inference_chain'), ensure_ascii=False)}")
         for se in a.get("supporting_evidence") or []:
-            lines.append(f"- supporting: \"{se.get('quote')}\"")
+            label = "context only" if se.get("context_only") else "supporting"
+            lines.append(f"- {label}: \"{se.get('quote')}\"")
         lines.append("")
     if np_.get("relations"):
         lines += [f"# Relations ({len(np_['relations'])})", ""]
         for r in np_["relations"]:
-            lines.append(f"- {r.get('subject')} **{r.get('predicate')}** {r.get('object')} ({r.get('confidence')})")
-            lines.append(f"  - quote: \"{(r.get('evidence') or {}).get('quote')}\"")
+            lines.append(f"- {r['id']} · {r['subject']} **{r['predicate']}** {r['object']} ({r['confidence']})")
+            for span in r["evidence"].get("fragments", [r["evidence"]]):
+                lines.append(f"  - {format_span(span['locator'])} · {evidence_text(span)}")
     if np_.get("unresolved"):
         lines += ["", f"# Unresolved ({len(np_['unresolved'])})", ""]
         for u in np_["unresolved"]:
@@ -372,15 +382,28 @@ def to_markdown(np_):
     return "\n".join(lines) + "\n"
 
 
-def to_report(np_, case, checks, stats, text_meta, status):
+def format_span(locator):
+    page, offsets = locator.get("page"), locator.get("char_offset")
+    parts = [f"p. {page}"] if page is not None else []
+    if offsets:
+        parts.append(f"chars [{offsets[0]}, {offsets[1]})")
+    return " / ".join(parts)
+
+
+def to_report(np_, case, checks, stats, text_meta, status, answers=None):
     lines = ["# Reading report", ""]
     lines.append(f"- case_id: {case.get('case_id')}")
     lines.append(f"- status: {status}")
+    lines.append(f"- skill version: {SKILL_VERSION}")
     lines.append(f"- schema: {np_.get('schema_version')}")
     if text_meta:
         lines.append(f"- source: {text_meta.get('path')} (backend {text_meta.get('backend')}, pages {text_meta.get('pages')})")
     doc = np_.get("document") or {}
-    lines.append(f"- document: {doc.get('title')}  ({doc.get('year')})  doi:{doc.get('doi')}")
+    document = [str(value) for value in (doc.get("title"), doc.get("year"), doc.get("doi")) if value]
+    if document:
+        lines.append("- document: " + " · ".join(document))
+    if doc.get("authors"):
+        lines.append("- source authors: " + ", ".join(str(author) for author in doc["authors"]))
     lines.append("")
     lines.append("## Coverage")
     lines.append(f"- extracted text blocks containing a claim: {np_['quality']['coverage']['paragraphs_with_assertion']} / {np_['quality']['coverage']['paragraphs_total']}")
@@ -408,9 +431,27 @@ def to_report(np_, case, checks, stats, text_meta, status):
                 lines.append(f"  - Candidate: page {candidate['page']}, paragraph {candidate['paragraph']},"
                              f" sentence {candidate['sentence']}, chars {candidate['char_offset']}")
         lines.append("")
+    if answers:
+        lines += ["## Answers" if not re.search(r"[\u4e00-\u9fff]", str(answers)) else "## 作答", ""]
+        questions = dict(case["question_text"]) if isinstance(case.get("question_text"), dict) else {}
+        for question in case.get("questions") or []:
+            if isinstance(question, dict) and question.get("text"):
+                questions[question.get("id", question.get("question_id"))] = question["text"]
+        for entry in answers if isinstance(answers, list) else [answers]:
+            if isinstance(entry, dict):
+                response = entry.get("response", entry.get("answer", ""))
+                if entry.get("question_id"):
+                    qid = entry["question_id"]
+                    lines += [f"### {qid} {questions.get(qid, '')}".rstrip(), ""]
+                if response:
+                    lines += [str(response), ""]
+                if entry.get("notes"):
+                    lines += [str(entry["notes"]), ""]
+            elif isinstance(entry, str):
+                lines += [entry, ""]
     lines += ["## Claim and evidence review", "",
               "Check which subject each value describes, what was measured and under which conditions.",
-              "", "| Claim | Text | Evidence |", "|---|---|---|"]
+              "", "| Claim | Type and attribution | Text | Source location | Evidence | Recorded scope |", "|---|---|---|---|---|---|"]
     for assertion in np_["assertions"]:
         quote = evidence_text(assertion["evidence"])
         if assertion["evidence"].get("fragments"):
@@ -424,8 +465,31 @@ def to_report(np_, case, checks, stats, text_meta, status):
                     quote += f" [Page-image transcription, p. {visual.get('page')}, PDF box {visual.get('bbox')}] {visual.get('transcription')}"
             statement, quote = (" ".join(value.split()).replace("|", "\\|")
                                 for value in (str(assertion.get("text") or ""), quote))
-            lines.append(f"| {assertion['id']} | {statement} | {quote} |")
+            qualifiers = assertion.get("qualifiers") or {}
+            scope = "; ".join(f"{key}: {qualifiers[key]}" for key in ("population", "condition", "timeframe", "comparator")
+                              if key in qualifiers and qualifiers[key] is not None)
+            scope = " ".join(scope.split()).replace("|", "\\|")
+            locator = assertion["evidence"].get("locator") or {}
+            location = [format_span(locator)]
+            table = locator.get("table") or {}
+            if table:
+                location.extend(filter(None, (table.get("id"), table.get("row"), table.get("column"))))
+            if locator.get("figure"):
+                location.append(locator["figure"])
+            position = " / ".join(" ".join(str(part).split()).replace("|", "\\|") for part in location)
+            attribution = assertion.get("claimed_by") or ("inference" if assertion["evidence"].get("relation") == "inferred" else "source authors")
+            credit = " ".join(str(attribution).split()).replace("|", "\\|")
+            lines.append(f"| {assertion['id']} | {assertion.get('claim_type', '—')} · {credit} | {statement} | {position} | {quote} | {scope or '—'} |")
     lines.append("")
+    if np_.get("relations"):
+        lines += ["## Relations", ""]
+        for edge in np_["relations"]:
+            ev = edge["evidence"]
+            lines.append(f"- {edge['id']} · {edge['subject']} **{edge['predicate']}** {edge['object']}")
+            for span in ev.get("fragments", [ev]):
+                quote = " ".join(span["quote"].split())
+                lines.append(f"  - {format_span(span['locator'])} · {quote}")
+        lines.append("")
     lines.append("## Limitations")
     lines.append("- Only the material provided for this case was read; no external sources were used.")
     lines.append("- Inferred claims use only source facts plus arithmetic/logic; see each inference_chain.")
@@ -493,11 +557,12 @@ def cmd_finalise(a):
     if not isinstance(reviewed, list) or any(type(page) is not int or page < 1 for page in reviewed):
         raise ValueError("pages_read must list reviewed physical page numbers")
     page_keys = ("pages_requested", "pages_without_text", "pages_with_native_text", "ocr_pages", "page_diagnostics", "text_sha256", "offset_basis")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     sources = [{"path": meta.get("path") or a.text, "kind": meta.get("backend") or "text",
                 "pages_read": sorted(set(reviewed) | cited_pages),
                 "pages_reviewed": sorted(set(reviewed)), "pages_cited": sorted(cited_pages),
                 "pages_with_text": meta.get("pages_with_text") or [], "sha256": meta.get("sha256"), "out": a.text,
-                **{key: meta[key] for key in page_keys if key in meta}}]
+                "text_sha256": digest, **{key: meta[key] for key in page_keys if key in meta}}]
     result = dict.fromkeys(np_validate.contract_fields(case))
     if a.fields:
         with open(a.fields, encoding="utf-8-sig") as f:
@@ -509,8 +574,9 @@ def cmd_finalise(a):
     result["status"] = "failed" if extraction_failed else a.status
     result["sources"] = sources
     result["nanopub"] = np_
+    np_["quality"]["skill_version"] = SKILL_VERSION
     checks.append(np_validate.schema_check(result))
-    checks.append(np_validate.contract_check(result, case))
+    checks.append(np_validate.contract_check(result, case, text))
     if case.get("questions") and isinstance(result.get("answer"), list):
         expected = [q if isinstance(q, str) else q.get("id", q.get("question_id"))
                     for q in case["questions"] if isinstance(q, (str, dict))]
@@ -532,15 +598,70 @@ def cmd_finalise(a):
     with open(os.path.join(a.out, "assertions.md"), "w", encoding="utf-8") as f:
         f.write(to_markdown(np_))
     with open(os.path.join(a.out, "report.md"), "w", encoding="utf-8") as f:
-        f.write(to_report(np_, case, checks, stats, meta, status))
-    print(json.dumps({"unresolved_summary": stats["unresolved_summary"], "unresolved_count": len(unresolved), "status": status, "checks": [(c["id"], c["passed"]) for c in checks],
-                      "issues": [c["detail"] for c in checks if not c["passed"]], "out": a.out}, indent=2))
+        f.write(to_report(np_, case, checks, stats, meta, status, result.get("answer", result.get("answers"))))
+    receipt = {"unresolved_summary": stats["unresolved_summary"], "unresolved_count": len(unresolved),
+               "status": status, "checks": [(c["id"], c["passed"]) for c in checks],
+               "issues": [c["detail"] for c in checks if not c["passed"]], "out": a.out}
+    record_attempt(a, receipt, source={"input_sha256": meta.get("sha256"), "text_sha256": digest,
+                                      "pages_requested": meta.get("pages_requested"), "pages_reviewed": reviewed,
+                                      "pages_cited": sorted(cited_pages), "backend": meta.get("backend")})
+    print(json.dumps(receipt, indent=2))
     return 0 if passed and status != "failed" else 1
+
+
+def record_attempt(args, receipt, source=None):
+    log = getattr(args, "log", None)
+    if not log:
+        return
+    log = Path(log)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    record = {**receipt, "source": source or {}, "skill_version": SKILL_VERSION,
+              "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    fd, temporary = tempfile.mkstemp(prefix=f".{log.name}.", dir=log.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
+            json.dump(record, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+        os.replace(temporary, log)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 # ----------------------------------------------------------------- trig
 def rdf_literal(value):
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False)
     return json.dumps(str(value), ensure_ascii=False)
+
+
+def rdf_evidence(node, evidence, field):
+    locator = evidence["locator"]
+    yield f"  {node} dc:description {rdf_literal(evidence['quote'])} ."
+    yield f"  {node} {field('locator')} {rdf_literal(locator)} ."
+    for key in ("page", "paragraph", "sentence"):
+        if type(locator.get(key)) is int:
+            yield f"  {node} {field(key)} {locator[key]} ."
+    if locator.get("char_offset"):
+        start, end = locator["char_offset"]
+        yield f"  {node} {field('charStart')} {start} ; {field('charEnd')} {end} ."
+    for key in ("fragments", "continuation_note", "normalization_note", "normalization_edits"):
+        if evidence.get(key):
+            yield f"  {node} {field(key)} {rdf_literal(evidence[key])} ."
+
+
+def parse_trig_if_available(serialized):
+    try:
+        from rdflib import Dataset
+    except ModuleNotFoundError as exc:
+        return {"status": "not_run", "reason": f"RDFLib unavailable (missing {exc.name})"}
+    dataset = Dataset()
+    try:
+        dataset.parse(data=serialized, format="trig")
+    except Exception as exc:
+        raise ValueError(f"RDFLib rejected the TriG serialization: {exc}") from exc
+    quad_count = sum(1 for _ in dataset.quads((None, None, None, None)))
+    return {"status": "passed", "parser": "rdflib", "quads": quad_count}
 
 
 def cmd_trig(a):
@@ -557,7 +678,7 @@ def cmd_trig(a):
     ]} if isinstance(data, dict) else graph, text)
     if isinstance(data, dict) and "nanopub" in data:
         checks.append(np_validate.schema_check(data))
-        checks.append(np_validate.contract_check(data, load_case(getattr(a, "case", None))))
+        checks.append(np_validate.contract_check(data, load_case(getattr(a, "case", None)), text))
     failures = [entry["id"] for entry in checks if not entry["passed"]]
     if failures:
         raise ValueError(f"TriG export blocked by failed checks: {', '.join(failures)}")
@@ -569,6 +690,8 @@ def cmd_trig(a):
             raise ValueError("RDF identifiers require an absolute IRI without unsafe delimiters")
     def resource(kind, value):
         return "<" + base + kind + uri_quote(str(value), safe="") + ">"
+    def field(key):
+        return resource("field/", key)
     lines = ["@prefix np: <http://www.nanopub.org/nschema#> .",
              "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .",
              "@prefix dc: <http://purl.org/dc/terms/> .",
@@ -588,23 +711,19 @@ def cmd_trig(a):
                       f"{ag} {{ {statement} a rdf:Statement ;",
                       f"  rdf:subject {resource('entity/', x['subject'])} ;",
                       f"  rdf:predicate {resource('predicate/', x['predicate'])} ;",
-                      f"  rdf:object {rdf_literal(x['object'])} ; dc:description {rdf_literal(x['text'])} ."])
+                      f"  rdf:object {rdf_literal(x['object'])} ; dc:identifier {rdf_literal(aid)} ;",
+                      f"  dc:description {rdf_literal(x['text'])} ."])
         for key in ("qualifiers", "hedge", "claimed_by", "confidence", "inference_chain"):
             if x.get(key):
-                value = json.dumps(x[key], ensure_ascii=False) if isinstance(x[key], (dict, list)) else x[key]
-                lines.append(f"  {statement} {resource('field/', key)} {rdf_literal(value)} .")
-        lines.extend(["}", f"{pg} {{ {ag} dc:description {rdf_literal(ev['quote'])} ;",
-                      f"  {resource('field/', 'locator')} {rdf_literal(json.dumps(ev['locator']))} ;",
-                      f"  {resource('field/', 'evidenceRelation')} {rdf_literal(ev['relation'])} ."])
-        for key in ("fragments", "continuation_note", "normalization_note"):
-            if ev.get(key):
-                lines.append(f"  {ag} {resource('field/', key)} {rdf_literal(json.dumps(ev[key], ensure_ascii=False))} .")
+                lines.append(f"  {statement} {resource('field/', key)} {rdf_literal(x[key])} .")
+        lines.extend(["}", f"{pg} {{"])
+        lines.extend(rdf_evidence(ag, ev, field))
+        lines.append(f"  {ag} {field('evidenceRelation')} {rdf_literal(ev['relation'])} .")
         for key in ("result_binding", "supporting_evidence", "controlling_quote", "controlling_quote_locator"):
             if x.get(key):
-                lines.append(f"  {ag} {resource('field/', key)} {rdf_literal(json.dumps(x[key], ensure_ascii=False))} .")
+                lines.append(f"  {ag} {resource('field/', key)} {rdf_literal(x[key])} .")
         if x.get("formula_evidence"):
-            visual = json.dumps(x["formula_evidence"], ensure_ascii=False)
-            lines.append(f"  {ag} {resource('field/', 'formulaEvidence')} {rdf_literal(visual)} .")
+            lines.append(f"  {ag} {resource('field/', 'formulaEvidence')} {rdf_literal(x['formula_evidence'])} .")
         if doc.get("doi"):
             doi = re.sub(r"^https://doi\.org/", "", str(doc["doi"]))
             lines.append(f"  {ag} prov:wasDerivedFrom <https://doi.org/{uri_quote(doi, safe='/')}> .")
@@ -615,18 +734,30 @@ def cmd_trig(a):
             lines.append(f"  {pub} dc:creator <{a.orcid}> .")
         lines.append("}")
     for edge in graph.get("relations", []):
-        if edge["subject"] in published and edge["object"] in published:
-            lines.append(f"{resource('assertion-', edge['subject'])} {resource('relation/', edge['predicate'])} "
-                         f"{resource('assertion-', edge['object'])} .")
-    with open(a.out, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    print(json.dumps({"status": "ok", "n": len(published), "out": str(a.out)}))
+        if edge["subject"] not in published or edge["object"] not in published:
+            continue
+        subject = resource("assertion-", edge["subject"])
+        predicate = resource("relation/", edge["predicate"])
+        obj = resource("assertion-", edge["object"])
+        lines.append(f"{subject} {predicate} {obj} .")
+        statement = resource("relation-statement-", edge["id"])
+        lines.extend([f"{statement} a rdf:Statement ; dc:identifier {rdf_literal(edge['id'])} ;",
+                      f"  rdf:subject {subject} ; rdf:predicate {predicate} ; rdf:object {obj} ."])
+        if edge.get("confidence"):
+            lines.append(f"  {statement} {field('confidence')} {rdf_literal(edge['confidence'])} .")
+        lines.extend(rdf_evidence(statement, edge["evidence"], field))
+    serialized = "\n".join(lines) + "\n"
+    rdf_parse = parse_trig_if_available(serialized)
+    Path(a.out).write_text(serialized, encoding="utf-8")
+    print(json.dumps({"status": "ok", "n": len(published), "out": str(a.out), "rdf_parse": rdf_parse}))
     return 0
 
 
 def cmd_preflight(a):
     schema = json.loads(np_validate.SCHEMA.read_text(encoding="utf-8"))
     errors, ids = [], []
+    if issue := np_validate.question_source_issue(load_case(getattr(a, "case", None))):
+        errors.append(issue)
     for kind, path in (("assertion", a.assertions), ("relation", a.relations)):
         if not path:
             continue
@@ -676,9 +807,13 @@ def main():
     p = sub.add_parser("preflight")
     p.add_argument("--assertions", required=True)
     p.add_argument("--relations")
+    p.add_argument("--case")
     p = sub.add_parser("locate")
     p.add_argument("--text", required=True)
-    p.add_argument("--quote", required=True)
+    locate_input = p.add_mutually_exclusive_group(required=True)
+    locate_input.add_argument("--quote")
+    locate_input.add_argument("--fragments", metavar="EVIDENCE_JSON",
+                              help="JSON evidence object with ordered fragments and a continuation note")
     p.add_argument("--page", type=int)
     p.add_argument("--paragraph", type=int)
     p.add_argument("--sentence", type=int)
@@ -693,6 +828,7 @@ def main():
     p.add_argument("--relations")
     p.add_argument("--unresolved")
     p.add_argument("--text-meta")
+    p.add_argument("--log", help="write a complete JSON record of this build attempt")
     p.add_argument("--fields", help="JSON object with answers and other output_contract fields")
     p.add_argument("--status", choices=("partial", "success", "failed"), default="partial")
     p = sub.add_parser("trig")
@@ -711,7 +847,19 @@ def main():
             print(str(exc), file=sys.stderr)
             return 2
     if a.cmd == "locate":
-        text = open(a.text, "r", encoding="utf-8").read()
+        try:
+            text = Path(a.text).read_text(encoding="utf-8")
+            if a.fragments:
+                evidence = load_case(a.fragments)
+                if "fragments" not in evidence:
+                    raise ValueError("fragment evidence must contain fragments")
+                issues = []
+                found = bind_evidence(evidence, text, "fragments", "locate source spans", issues)
+                print(json.dumps({"found": found, "evidence": evidence if found else None, "issues": issues}))
+                return 0 if found else 1
+        except (OSError, ValueError) as exc:
+            print(f"cannot locate evidence: {exc}", file=sys.stderr)
+            return 2
         hints = {key: getattr(a, key) for key in ("page", "paragraph", "sentence", "prefix", "suffix")}
         candidates, matches = locate(text, a.quote, hints)
         if len(matches) != 1:
@@ -724,6 +872,10 @@ def main():
         try:
             return cmd_finalise(a)
         except (OSError, ValueError) as exc:
+            try:
+                record_attempt(a, {"status": "failed", "issues": [str(exc)]})
+            except OSError as log_error:
+                print(f"cannot write attempt log: {log_error}", file=sys.stderr)
             print(f"cannot finalise: {exc}", file=sys.stderr)
             return 2
     if a.cmd == "trig":

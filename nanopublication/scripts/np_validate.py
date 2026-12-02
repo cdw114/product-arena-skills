@@ -11,10 +11,14 @@ import argparse
 import json
 import re
 import sys
+from fractions import Fraction
 from pathlib import Path
 
-from np_text import evidence_text
-from np_fidelity import claim_differences, compact, numeric_tokens, table_context
+from np_text import evidence_text, normalized_quote, date_mentions
+from np_paired import paired_derived_spans, paired_scope_issues, prepare_paired_context
+from np_fidelity import (DECIMAL, claim_differences, claim_support, compact, count_deadlines, deadline_mentions, deadlines,
+                         event_counts, hedge_kinds, independent_counts, measurements_in, numeric_tokens,
+                         table_context)
 
 CLAIM_TYPES = {"observation", "definition", "method", "result", "interpretation", "limitation",
                "hypothesis", "question", "other"}
@@ -23,7 +27,8 @@ RELATION_TYPES = {"supports", "contradicts", "refines", "qualifies", "depends_on
 EVIDENCE_RELATIONS = {"direct", "inferred", "not_reported"}
 CONFIDENCE = {"high", "medium", "low"}
 UNRESOLVED_REASONS = {"not_reported", "ambiguous", "out_of_scope", "conflicting_evidence",
-                      "source_unavailable", "quote_not_found", "unsupported_inference", "not_extracted", "not_verified", "text_quality"}
+                      "source_unavailable", "quote_not_found", "unsupported_inference", "not_extracted",
+                      "not_verified", "text_quality", "supplement_unavailable"}
 NARRATIVE_ROLES = {"background", "gap", "objective", "method", "result", "conclusion",
                    "limitation", "future_work", "other"}
 MARK_RE = re.compile(r"^=== page (\d+) ===$", re.M)
@@ -33,7 +38,39 @@ COORD_RE = re.compile(
     r"induced|caused|inhibited|promoted)\b[^.;]{0,80}?\b(and|but|while|whereas|which)\b"
     r"[^.;]{0,80}?\b(was|were|is|are|has|have|had|increased|decreased|reduced|showed|show|"
     r"induced|caused|inhibited|promoted)\b", re.I)
+RANK_ASIDE = re.compile(
+    r"\b(?:is|are|was|were|remains?|appears?|seems?)\b[^,.;]+,\s*with\s+"
+    r"(?:(?:the\s+)?(?:best|worst|highest|lowest|strongest|weakest)\s+[^,.;]+?\s+(?:for|among|in|by)\s+\S"
+    r"|[^,.;]+?\s+rank(?:ed|ing)\s+(?:first|last|highest|lowest)\b)"
+    r"|[，；](?:而|其中)?[^，；。]{1,30}(?:表现|排名)(?:最[好佳优差高低]|第一|居首)", re.I)
 SCHEMA = Path(__file__).resolve().parent.parent / "schemas" / "nanopub.schema.json"
+
+# Independently negated clauses may have no second auxiliary verb ("the
+# study specified neither ...") or no conjunction at all. Only inspect
+# assertion text: its supporting excerpts can legitimately span many facts.
+NEGATIVE_FACT = re.compile(
+    r"\b(?:not(?!\s+only\b)|never|neither|cannot|no(?=\s+[a-z]))\b"
+    r"|\b(?:absent|unavailable|unrecorded|unreported|unmeasured|unlinked|omitted|lacked)\b"
+    r"|未(?:曾|能|有|予)?[\u3400-\u9fff]|没有|缺少|缺失|无法", re.I)
+FACT_BREAK = re.compile(r"(?:[.;。；，,]\s*|\s+\b(?:and|but|while|whereas)\b\s+|(?:而且|并且|也(?=未|没有)))", re.I)
+RECORD_ACTION = (r"(?:record|measur|defin|report|collect|monitor|archiv|link|"
+                 r"track|specif|follow|publish|document|assess|store)\w*")
+DISTINCT_ACTIONS = re.compile(rf"\b({RECORD_ACTION})\s+[^.;,]{{2,85}}?\s+(?:and|nor|or)\s+"
+                              rf"(?:did\s+not\s+)?({RECORD_ACTION})\s+\w", re.I)
+
+
+def independent_absences(text):
+    for sentence in re.split(r"(?<=[.!?。！？])\s*", text):
+        # Two requirements may jointly define a single exclusion or endpoint.
+        if re.search(r"\b(?:requires?|defined as|joint criteri(?:on|a) of|unless|if|when)\b|仅当|只有|定义为|须同时|需同时", sentence, re.I):
+            continue
+        parts = [part for part in FACT_BREAK.split(sentence) if part.strip()]
+        if sum(bool(NEGATIVE_FACT.search(part)) for part in parts) >= 2:
+            return True
+        if NEGATIVE_FACT.search(sentence) and DISTINCT_ACTIONS.search(sentence):
+            return True
+    sentences = [p for p in re.split(r"[。！？]|(?<=[.!?])\s+(?=[A-Z])", text) if p.strip()]
+    return sum(bool(NEGATIVE_FACT.search(p)) for p in sentences) >= 2
 
 
 def load(path):
@@ -74,6 +111,8 @@ def page_para_sent(text, pos, offsets=None):
 
 
 def bound_quote(text, evidence, offsets=None):
+    if normalized_quote(evidence) is None:
+        return False
     if "fragments" in evidence:
         fragments = evidence["fragments"]
         if (not isinstance(fragments, list) or len(fragments) < 2
@@ -143,6 +182,15 @@ def check(name, passed, detail):
     return {"id": name, "passed": bool(passed), "detail": detail}
 
 
+def pending_evidence(item):
+    reason = item.get("reason")
+    if item.get("review_required") or reason in {"quote_not_found", "unsupported_inference", "source_unavailable", "not_extracted"}:
+        return True
+    if reason in {"not_verified", "text_quality"}:
+        return item.get("review_required") is not False or not str(item.get("detail") or "").strip()
+    return reason == "supplement_unavailable" and not str(item.get("detail") or "").strip()
+
+
 def validate(data, text):
     A = data.get("assertions", [])
     R = data.get("relations", [])
@@ -164,9 +212,31 @@ def validate(data, text):
     for a in A:
         t = str(a.get("text") or "")
         atomic_text = re.sub(r";\s*p\s*[=<>]\s*[0-9.·]+", "", t, flags=re.I)
-        if COORD_RE.search(atomic_text) or atomic_text.count("; ") >= 1:
-            bad.append(a.get("id"))
-    results.append(check("Q2_atomic", not bad, f"{len(bad)} compound texts" + (f": {bad[:10]}" if bad else "")))
+        if independent_counts(a, text):
+            reason = "cite each setting's count with its own ID and cell"
+        elif independent_absences(atomic_text):
+            reason = "give independently verifiable omissions separate IDs, or keep only the needed fact"
+        elif (COORD_RE.search(re.sub(r"\b(between\s+[^,.;]{1,60}?)\s+and\s+", r"\1 / ", atomic_text, flags=re.I))
+              or RANK_ASIDE.search(atomic_text) or "; " in atomic_text):
+            reason = "separate propositions that can differ in truth"
+        else:
+            continue
+        bad.append(f"{a.get('id')}: {reason}")
+    results.append(check("Q2_atomic", not bad, f"{len(bad)} possible compound claims" +
+                         (": " + " | ".join(bad[:10]) if bad else "")))
+
+    claim_map = {a.get("id"): a for a in A if a.get("id")}
+    paired = prepare_paired_context(claim_map, text)
+    paired_issues = []
+    passages = [(a.get("id"), a.get("id"), a.get("text")) for a in A]
+    passages.extend((f"unresolved[{index}]", u.get("evidence_id"), u.get("detail")) for index, u in enumerate(U))
+    for label, ref, passage in passages:
+        if isinstance(passage, str):
+            cited = f"{passage} [{ref}]" if ref else passage
+            paired_issues.extend(f"{label}: {issue}" for issue in
+                                 paired_scope_issues(cited, claim_map, text, context=paired))
+    results.append(check("Q23_paired_margins", not paired_issues,
+                         " | ".join(dict.fromkeys(paired_issues)) or "no conflicting paired-margin claims found"))
 
     # Q3 quote found + Q4 offset matches + Q5 minimal + Q6 no ellipsis
     nf, off_bad, long_q, ell, blob_words = [], [], [], [], []
@@ -228,12 +298,15 @@ def validate(data, text):
         ev = a.get("evidence") or {}
         if ev.get("relation") != "direct":
             continue
-        q = (table_context(ev.get("quote") or "", ev, text, a.get("supporting_evidence"))
-             or compact(evidence_text(ev))).lower()
+        support = claim_support(a)
+        q = (table_context(ev.get("quote") or "", ev, text, support)
+             or compact(normalized_quote(ev) or evidence_text(ev))).lower()
         q += " " + compact(a.get("controlling_quote") or "").lower()
-        q += " " + " ".join(compact(evidence_text(e)).lower() for e in a.get("supporting_evidence") or [])
+        q += " " + " ".join(compact(evidence_text(e)).lower() for e in support)
+        visual = a.get("formula_evidence") or {}
         spo = [a.get("subject", ""), a.get("object", "")]
-        missing = [w for w in spo if w and not _words_in(w, q)]
+        missing = [w for w, context in zip(spo, (q, q + " " + str(visual.get("transcription") or "")))
+                   if w and not _words_in(w, context)]
         if missing:
             bad8.append(a.get("id"))
     results.append(check("Q8_direct_has_spo", not bad8, f"{len(bad8)} direct claims lack S/O words in quote" + (f": {bad8[:10]}" if bad8 else "")))
@@ -296,8 +369,7 @@ def validate(data, text):
     bad_r_ev = [r.get("id") for r in R if not ((r.get("evidence") or {}).get("quote"))]
     results.append(check("Q15_relation_evidence", not bad_r_ev, f"{len(bad_r_ev)} relations without evidence" + (f": {bad_r_ev[:10]}" if bad_r_ev else "")))
 
-    pending = [u for u in U if u.get("review_required")
-               or u.get("reason") in {"quote_not_found", "unsupported_inference", "source_unavailable", "not_extracted", "not_verified", "text_quality"}]
+    pending = [u for u in U if pending_evidence(u)]
     results.append(check("Q17_pending_evidence", not pending,
                          " | ".join(str(u.get("detail") or u["item"]) for u in pending)
                          or "no pending evidence issues"))
@@ -377,7 +449,7 @@ def schema_errors(data, schema, root=None):
                 errors.append(f"{path}: expected {t}, got {type(node).__name__}")
                 return
         if "enum" in sch and node not in sch["enum"]:
-            errors.append(f"{path}: {node!r} not in enum")
+            errors.append(f"{path}: {node!r} not in enum, expected one of {sch['enum']}")
         if "const" in sch and node != sch["const"]:
             errors.append(f"{path}: {node!r} != {sch['const']!r}")
         if "pattern" in sch and isinstance(node, str) and not re.search(sch["pattern"], node):
@@ -446,9 +518,214 @@ def answer_references(value):
                 yield from answer_references(item)
 
 
-def contract_check(result, case):
+CITATION = re.compile(r"\[\s*A\d+(?:\s*[,，;；]\s*A\d+)*\s*\]")
+CLAIM_REFERENCE = re.compile(r"(?<![A-Za-z0-9_])A\d+(?![A-Za-z0-9_])")
+ANSWER_SENTENCE = re.compile(r"[。！？；;]|(?<=[.!?])\s+(?=[A-Z])")
+LOWER = r"(?:\b(?:over|more than|greater than|at least|above|exceed(?:s|ed|ing)?)\s+|[>≥]\s*=?\s*|(?:超过|超出|大于|至少|不低于)\s*)"
+APPROX = r"(?:\b(?:about|around|roughly|approximately|nearly|circa)\s+|[≈~]\s*|(?:大约|约为|约|接近)\s*)"
+LOWER_VALUE = re.compile(rf"{LOWER}(?P<number>{DECIMAL})(?![\d.])", re.I)
+LOWER_SUFFIX = re.compile(rf"(?P<number>{DECIMAL})\s*(?:[a-zA-Zµμ%]+\s*)?以上")
+APPROX_VALUE = re.compile(rf"{APPROX}(?P<number>{DECIMAL})(?![\d.])", re.I)
+FOLD_WORDS = {"double": "2", "twice": "2", "two": "2", "triple": "3", "thrice": "3", "three": "3",
+              "一": "1", "两": "2", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6",
+              "七": "7", "八": "8", "九": "9", "十": "10"}
+FOLD = re.compile(
+    rf"(?P<lower>{LOWER})?(?P<approx>{APPROX})?(?:\b(?:a\s+)?factor\s+of\s+(?P<factor>{DECIMAL})|"
+    rf"(?P<value>{DECIMAL}|\btwo|\bthree|[一两二三四五六七八九十])\s*"
+    r"(?:[-–]?\s*fold\b|times\s+(?:as|the|that|higher|lower|greater|less|larger|smaller)\b|[×倍]|x\b)"
+    r"|\b(?P<word>twice|thrice|double|triple)\b(?(approx)|\s+(?:as|the|that|higher|lower|greater|less|larger|smaller)\b))",
+    re.I)
+CERTAIN_NO_EFFECT = re.compile(
+    r"(?:不受|不会(?:受到|受|影响)|不影响|没有(?:任何)?影响|无影响|"
+    r"\b(?:unaffected|(?:does|did|will) not affect|was not affected)\b)", re.I)
+LOW_LIKELIHOOD = re.compile(r"不太可能|不大可能|可能性(?:较|很)?(?:低|小)|不易受|难以受到|unlikely", re.I)
+LABEL_REFERENCE = re.compile(
+    r"(?P<scope>(?:\b(?:Supplementary|Extended\s+Data)\s+|补充|扩展数据)?)"
+    r"(?P<kind>\b(?:fig(?:ure)?\.?|table)|(?<![子热意])图|(?<![列时仪])表)\s*"
+    r"(?P<id>S?\d+)(?!\d|\.\d)", re.I)
+
+
+def reference_key(match):
+    scope = re.sub(r"\s+", " ", match["scope"].strip().lower())
+    number = match["id"].upper()
+    if number.startswith("S") or scope in {"supplementary", "补充"}:
+        scope, number = "supplementary", number.removeprefix("S")
+    elif scope == "扩展数据":
+        scope = "extended data"
+    kind = "figure" if match["kind"].lower().startswith("fig") or match["kind"] == "图" else "table"
+    return scope, kind, number
+
+
+def located_references(evidence, source_text):
+    """Use a stated locator label only if it appears on the anchored physical page."""
+    if not source_text or not bound_quote(source_text, evidence):
+        return set()
+    found = set()
+    for span in evidence.get("fragments", [evidence]):
+        loc = span.get("locator") or {}
+        figure = loc.get("figure")
+        table = (loc.get("table") or {}).get("id")
+        labels = [figure, table]
+        if isinstance(figure, str) and re.fullmatch(r"S?\d+[A-Za-z]?", figure):
+            labels[0] = "Figure " + figure
+        declared = {reference_key(m) for value in labels if isinstance(value, str)
+                    for m in LABEL_REFERENCE.finditer(value)}
+        if declared:
+            start = loc["char_offset"][0]
+            offsets = page_offsets(source_text)
+            before = max((p for _, p in offsets if p <= start), default=0)
+            after = min((p for _, p in offsets if p > start), default=len(source_text))
+            page_refs = {reference_key(m) for m in LABEL_REFERENCE.finditer(source_text[before:after])}
+            found.update(declared & page_refs)
+    return found
+
+
+def point_ratios(text):
+    for match in FOLD.finditer(text):
+        if not match["lower"] and not text[match.end():].lstrip().startswith("以上"):
+            value = (match["value"] or match["word"] or match["factor"]).lower()
+            yield FOLD_WORDS.get(value, value)
+
+
+def lower_values(text):
+    return {m["number"] for pattern in (LOWER_VALUE, LOWER_SUFFIX) for m in pattern.finditer(text)}
+
+
+def bound_precision_issues(response, cited_sources):
+    """Flag overt point estimates in the presence of one-sided evidence."""
+    source = " ".join(quote for _, excerpts in cited_sources for quote in excerpts)
+    bounds = lower_values(source)
+    if not bounds:
+        return []
+    issues = []
+    # Only a bound carried by a cited result can limit its ratio. A bound on a
+    # sampling condition in the quote does not constrain the result's value.
+    result_bounds = {value for obj, excerpts in cited_sources
+                     for value in lower_values(str(obj)) & lower_values(" ".join(excerpts))}
+    if (result_bounds & lower_values(response)) and set(point_ratios(response)) - set(point_ratios(source)):
+        issues.append("answer states a point ratio absent from cited evidence with a lower bound")
+    explicit_values = numeric_tokens(LOWER_SUFFIX.sub(" ", LOWER_VALUE.sub(" ", source)))
+    approx_values = {m["number"] for m in APPROX_VALUE.finditer(response)}
+    if (approx_values & bounds) - explicit_values:
+        issues.append("answer turns a cited lower bound into an approximate value")
+    return issues
+
+
+def answer_count_windows(passage, refs, assertions, source_text):
+    """Check an explicit fraction and deadline stated together in a clause."""
+    windows = {}
+    for ref in sorted(refs & assertions.keys()):
+        pairs, window = count_deadlines(assertions[ref], source_text, allow_contextual_target=True)
+        for count, total in pairs:
+            if 0 <= count <= total and total:
+                for ratio in {Fraction(count, total), Fraction(total - count, total)}:
+                    windows.setdefault(ratio, set()).add(window)
+    for clause in re.split(r"[,，;；。！？\n]|(?<=[.!?])\s+|\b(?:but|whereas|while)\b|而(?=\S)", CITATION.sub("", passage)):
+        declared = deadlines(clause)
+        if len(declared) != 1:
+            continue
+        for count, total in event_counts(clause):
+            expected = windows.get(Fraction(count, total), set()) if total else set()
+            if len(expected) == 1 and declared != expected:
+                yield f"answer ties {count}/{total} to a deadline different from the cited group count"
+
+
+def brief_scope_check(brief, assertions, source_text):
+    claims = {claim["id"]: claim for claim in assertions}
+    paired = prepare_paired_context(claims, source_text)
+    issues = []
+    for number, line in enumerate(brief.splitlines(), 1):
+        refs = set(CLAIM_REFERENCE.findall(line))
+        problems = list(answer_count_windows(line, refs, claims, source_text))
+        problems.extend(paired_scope_issues(line, claims, source_text, context=paired))
+        issues.extend(f"line {number}: {issue}" for issue in problems)
+    return check("Q22_brief_scope", not issues, " | ".join(issues) or "no count, deadline or paired-margin conflicts found")
+
+
+def answer_fidelity(response, refs, assertions, source_text=None, notes=None, paired=()):
+    """Compare recognised dates, quantities and explicit certainty shifts with cited evidence."""
+    evidence, located, source_by_claim = [], set(), {}
+    for ref in sorted(refs & assertions.keys()):
+        claim = assertions[ref]
+        ev = claim.get("evidence") or {}
+        support = claim_support(claim)
+        located.update(located_references(ev, source_text))
+        quote = normalized_quote(ev) or evidence_text(ev)
+        cell = table_context(quote, ev, source_text, support) if source_text is not None else None
+        source_by_claim[ref] = [quote if cell is None else cell, claim.get("controlling_quote") or "",
+                                *((normalized_quote(e) or evidence_text(e)) for e in support),
+                                (claim.get("formula_evidence") or {}).get("transcription", "")]
+        evidence.extend([claim.get("text", ""), json.dumps(claim.get("qualifiers"), ensure_ascii=False),
+                         *source_by_claim[ref]])
+    source = " ".join(evidence)
+    # Exempt only the calculated occurrence. The same numeral elsewhere in
+    # the answer must still have evidence, including when it has another unit.
+    spans = paired_derived_spans(response, assertions, source_text, context=paired)
+    checked_response = response
+    for start, end, _ in sorted(spans, reverse=True):
+        checked_response = checked_response[:start] + " " * (end - start) + checked_response[end:]
+    answer = CITATION.sub("", checked_response)
+    known_refs = located | {reference_key(m) for m in LABEL_REFERENCE.finditer(source)}
+    unknown_refs = {reference_key(m) for m in LABEL_REFERENCE.finditer(answer)} - known_refs
+    answer_dates, answer_body = date_mentions(LABEL_REFERENCE.sub(" ", answer))
+    source_dates, source_body = date_mentions(LABEL_REFERENCE.sub(" ", source))
+    source_months = {(year, month, 0) for year, month, _ in source_dates}
+    missing_dates = answer_dates - source_dates - source_months
+    issues = []
+    if unknown_refs:
+        issues.append(f"answer references figures or tables absent from cited evidence: {sorted(unknown_refs)}")
+    if missing_dates:
+        issues.append(f"answer has dates absent from cited claims: {sorted(missing_dates)}")
+    source_numbers = numeric_tokens(source_body)
+    source_numbers.update(str(year) for year, _, _ in source_dates)
+    source_windows = deadlines(source_body)
+    for label, window in deadline_mentions(answer_body):
+        if window in source_windows:
+            source_numbers.update(numeric_tokens(label))
+    unsupported = numeric_tokens(answer_body) - source_numbers
+    if unsupported:
+        issues.append(f"answer has numbers absent from cited claims: {sorted(unsupported)}")
+    # Restrict the bilingual unit check to explicit unit words shared by both forms.
+    units = {"μas", "mm", "mpc", "ghz", "day", "mg", "mg/kg", "%"}
+    source_pairs = measurements_in(source_body)
+    checked = {pair for pair in measurements_in(answer_body) if pair[1] in units}
+    mismatched_units = {pair for pair in checked - source_pairs
+                        if any(value == pair[0] and unit != pair[1] for value, unit in source_pairs)}
+    if mismatched_units:
+        issues.append(f"answer unit differs from cited claims: {sorted(mismatched_units)}")
+
+    for sentence in ANSWER_SENTENCE.split(response):
+        local = set(answer_references(sentence)) or (refs if not CITATION.search(response) else set())
+        for ref in sorted(local & assertions.keys()):
+            claim = assertions[ref]
+            raw = normalized_quote(claim.get("evidence") or {}) or ""
+            hedge = hedge_kinds(claim.get("text") or "") | hedge_kinds(raw)
+            if ("unlikely" in hedge and CERTAIN_NO_EFFECT.search(sentence)
+                    and not LOW_LIKELIHOOD.search(sentence)):
+                issues.append(f"answer overstates certainty of {ref}: preserve unlikely")
+    for passage in (response, notes):
+        if isinstance(passage, str):
+            for sentence in ANSWER_SENTENCE.split(passage):
+                local = set(answer_references(sentence)) or refs
+                localized = [(assertions[ref].get("object"), source_by_claim[ref])
+                             for ref in sorted(local & source_by_claim.keys())]
+                issues.extend(bound_precision_issues(CITATION.sub("", sentence), localized))
+                if source_text is not None:
+                    issues.extend(answer_count_windows(sentence, local, assertions, source_text))
+    return list(dict.fromkeys(issues))
+
+
+def question_source_issue(case):
+    if case.get("question_text_source") == "reconstructed":
+        return "the supplied questions must be restored before certifying this case"
+    return None
+
+
+def contract_check(result, case, source_text=None):
     types = {"string", "array", "object", "number", "integer", "boolean", "null"}
     issues = []
+    if issue := question_source_issue(case):
+        issues.append(issue)
     root = case.get("output_contract") or case.get("outputContract") or {}
     for name, spec in contract_fields(case).items():
         value = result.get(name)
@@ -475,6 +752,7 @@ def contract_check(result, case):
         if unknown:
             issues.append(f"{field} cites unavailable claims: {', '.join(unknown)}")
     assertions = {a["id"]: a for a in result.get("nanopub", {}).get("assertions", [])}
+    paired = prepare_paired_context(assertions, source_text) if source_text else ()
     answers = result.get("answer", result.get("answers"))
     entries = answers if isinstance(answers, list) else [answers]
     for entry in entries:
@@ -485,18 +763,12 @@ def contract_check(result, case):
             response, refs = entry, set(answer_references(entry))
         else:
             continue
-        if not refs:
-            continue
-        response = re.sub(r"\[[^\]]*\]", "", response)
-        evidence = []
-        for ref in refs & assertions.keys():
-            claim = assertions[ref]
-            evidence.extend([claim.get("text", ""), json.dumps(claim.get("qualifiers"), ensure_ascii=False),
-                             (claim.get("evidence") or {}).get("quote", ""),
-                             json.dumps(((claim.get("evidence") or {}).get("locator") or {}).get("table"), ensure_ascii=False)])
-        unsupported = numeric_tokens(response) - numeric_tokens(" ".join(evidence))
-        if unsupported:
-            issues.append(f"answer has numbers absent from cited claims: {sorted(unsupported)}")
+        notes = entry.get("notes") if isinstance(entry, dict) else None
+        for passage in (response, notes):
+            if isinstance(passage, str):
+                issues.extend(paired_scope_issues(passage, assertions, source_text, context=paired))
+        if refs:
+            issues.extend(answer_fidelity(response, refs, assertions, source_text, notes=notes, paired=paired))
     questions = case.get("questions", [])
     expected = [q if isinstance(q, str) else q.get("id", q.get("question_id"))
                 for q in questions if isinstance(q, (str, dict))]
@@ -525,9 +797,23 @@ def _count_by(items, key):
     return out
 
 
+COMPOUND_TERMS = re.compile(
+    r"\b(?:[a-z]{2,6}(?:[-–]\d+[a-z]*)?\s*\+\s*)+[a-z]{2,6}(?:[-–]\d+[a-z]*)?\b")
+HYPHENATED_ID = re.compile(r"\b[a-z]+\d*(?:\s*[-–]\s*\d+[a-z]*)+\b")
+
+
 def _words_in(phrase, text):
-    """All content words of phrase appear in text (stem-ish: prefix match)."""
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]+", compact(phrase)) if len(w) > 2]
+    """Match compound identifiers intact and stem other content words."""
+    phrase, text = (compact(s).lower() for s in (phrase, text))
+    for pattern in (COMPOUND_TERMS, HYPHENATED_ID):
+        needed, present = ({re.sub(r"\s+", "", match.replace("–", "-"))
+                            for match in pattern.findall(s)} for s in (phrase, text))
+        if needed - present:
+            return False
+    grammar = {"the", "and", "for", "with", "from", "was", "were", "are", "has", "had"}
+    residual = HYPHENATED_ID.sub(" ", COMPOUND_TERMS.sub(" ", phrase))
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]+", residual)
+             if len(w) > 2 and w.lower() not in grammar]
     if not words:
         return True
     tl = re.sub(r"(?<=[a-z])-(?=[a-z])", "", compact(text).lower())
@@ -547,11 +833,17 @@ def main():
     ap.add_argument("--out", help="write check results json here")
     ap.add_argument("--schema", help="JSON schema file; when given, validates result.json against it (Q16)")
     ap.add_argument("--case", help="case descriptor for validating output_contract (Q18)")
+    ap.add_argument("--brief", action="append", default=[], help="additional Markdown brief (a report.md beside result.json is checked automatically)")
     a = ap.parse_args()
     try:
         data = load(a.path)
         with open(a.text, "r", encoding="utf-8") as f:
             text = f.read()
+        brief_paths = [Path(path).resolve() for path in a.brief]
+        report = Path(a.path).resolve().with_name("report.md")
+        if Path(a.path).name == "result.json" and report.is_file():
+            brief_paths.append(report)
+        briefs = [(path, path.read_text(encoding="utf-8-sig")) for path in dict.fromkeys(brief_paths)]
     except Exception as e:
         print(f"cannot read input: {e}", file=sys.stderr)
         return 2
@@ -562,7 +854,11 @@ def main():
         results.append(schema_check(full, a.schema or SCHEMA))
         if a.case:
             with open(a.case, encoding="utf-8-sig") as f:
-                results.append(contract_check(full, json.load(f)))
+                results.append(contract_check(full, json.load(f), text))
+    for path, brief in briefs:
+        brief_check = brief_scope_check(brief, data["assertions"], text)
+        brief_check["detail"] = f"{Path(path).name}: {brief_check['detail']}"
+        results.append(brief_check)
     if a.json:
         print(json.dumps({"checks": results, "stats": stats}, indent=2))
     else:

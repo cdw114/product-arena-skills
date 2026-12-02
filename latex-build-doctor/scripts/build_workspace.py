@@ -1,19 +1,39 @@
 """Prepare a clean TeX working copy and rebuild an exported source package."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import re
 import subprocess
 import tempfile
+import uuid
 
 
 AUX_SUFFIXES = {
     ".aux", ".blg", ".out", ".toc", ".lof", ".lot", ".fls", ".fdb_latexmk",
     ".nav", ".snm", ".bcf", ".run.xml", ".synctex.gz",
 }
+
+
+@contextmanager
+def build_scratch(parent, prefix):
+    """Allocate one fresh directory under the job and clean it up on exit."""
+    if os.name != "nt":
+        with tempfile.TemporaryDirectory(dir=parent, prefix=prefix) as directory:
+            yield Path(directory)
+        return
+    # Python's 0700 temp directory ACL can exclude the restricted TeX subprocess.
+    # Inherit the designated workspace permissions, as for the rest of the job.
+    directory = Path(parent) / (prefix + uuid.uuid4().hex[:16])
+    directory.mkdir()
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
 
 
 def stage_sources(source, destination, job, backend, has_bib_sources=True):
@@ -34,7 +54,6 @@ def stage_sources(source, destination, job, backend, has_bib_sources=True):
 
 def build_env(directory, main_tex):
     """Add project root and main file's directory to TeX search paths when main is nested."""
-    import os
     parent = Path(main_tex).parent if main_tex else Path("")
     if not str(parent) or str(parent) == ".":
         return None
@@ -73,7 +92,8 @@ def main():
     output = (args.out or repro.parent / "rebuilt.pdf").resolve()
     if source in output.parents:
         parser.error("choose an output outside fixed/ to keep the delivered sources intact")
-    with tempfile.TemporaryDirectory(prefix="latex-rebuild-") as temporary:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with build_scratch(output.parent, "latex-rebuild-") as temporary:
         directory = Path(temporary) / "sources"
         stage_sources(source, directory, job, record["bib_backend"]["backend"], has_bib_sources=has_bib_sources)
         env = build_env(directory, main_tex)
@@ -93,7 +113,6 @@ def main():
         page_match = re.search(r"Output written on .+? \((\d+) pages?", log.read_text(encoding="utf-8", errors="replace"))
         facts = {"pages": int(page_match.group(1)) if page_match else None,
                  "pdf_sha256": hashlib.sha256(generated_pdf.read_bytes()).hexdigest()}
-        output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(generated_pdf, output)
     if args.check_report:
         args.check_report.parent.mkdir(parents=True, exist_ok=True)

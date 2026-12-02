@@ -185,9 +185,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Recompute source checks when the retained skeleton is available.
     from build_notes import check_numeric_grounding, validate_anchor, has_quote, quote_text
-    from quality import asset_index, review_checks
+    from quality import asset_index, expected_sections, review_checks, section_alignment_issue, table_quantity_issues
     import hashlib
     skeleton_path = (r.get("input") or {}).get("skeleton_path")
+    skeleton = {}
     source_blocks = {}
     if skeleton_path and os.path.isfile(skeleton_path):
         raw = open(skeleton_path, "rb").read()
@@ -197,6 +198,16 @@ def main(argv: list[str] | None = None) -> int:
         source_blocks = {b["bid"]: b for b in skeleton.get("blocks", [])}
         sections = {sec["sid"]: sec for sec in skeleton.get("sections", [])}
         assets = asset_index(skeleton)
+        if st == "success":
+            body_ids = {sec["sid"] for sec in expected_sections(skeleton)}
+            alignment_issue = section_alignment_issue(skeleton, body_ids)
+            if alignment_issue:
+                problems.append(alignment_issue)
+            note_ids = {sec.get("sid") for sec in res.get("sections") or []}
+            if body_ids - note_ids:
+                problems.append(f"body sections missing from notes: {sorted(body_ids - note_ids)}")
+            if cov.get("body_sections_total") != len(body_ids) or cov.get("body_sections_covered") != len(body_ids & note_ids):
+                problems.append("reported body coverage disagrees with the retained skeleton and notes")
 
         def recheck(value):
             if isinstance(value, dict):
@@ -222,7 +233,10 @@ def main(argv: list[str] | None = None) -> int:
     for finding in checked_claims:
         quantities = finding.get("quantities") or [finding]
         for quantity in quantities:
-            errors, _ = check_numeric_grounding({**quantity, "review":"supported"}, quantity.get("evidence") or [], source_blocks)
+            quantity_evidence = quantity.get("evidence") or []
+            errors, _ = check_numeric_grounding({**quantity, "review":"supported"}, quantity_evidence, source_blocks)
+            if quantity.get("value") is not None:
+                errors.extend(table_quantity_issues(quantity, skeleton, quantity_evidence, quote_text, check_numeric_grounding))
             problems.extend(errors)
 
     # Independent output_contract validation
@@ -270,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if not (u.get("not_reported_fields") or u.get("uncertain_fields") or u.get("agent_declared")):
         warnings.append("uncertainty block is empty — confirm nothing was genuinely uncertain")
+    if cov.get("questions_unresolved"):
+        warnings.append(f"questions recorded with unresolved source evidence: {cov['questions_unresolved']}")
 
     for w in warnings:
         print(f"WARN {w}")

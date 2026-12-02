@@ -23,7 +23,7 @@ def main():
     data = {'cases': rows, 'success': all(r['status'] == 'success' and not r['failed_checks'] for r in rows)}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    print(json.dumps(data, ensure_ascii=True, indent=2))
     return 0 if data['success'] else 1
 
 

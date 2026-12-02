@@ -85,7 +85,7 @@ python3 scripts/run.py check /app/output --case /input/case.json
 |---|---|
 | 加密 PDF | `refused`，原因写明需要密码 |
 | 扫描件 + 无 OCR / 缺 tesseract | `refused`，原因写明；有 OCR 则 `--force-ocr` |
-| 无法识别标题 | `heading_method: none`，若声称 `success` 会被降级为 `partial` |
+| 无法识别正文分节 | 记录 `section_alignment_issue`，`success` 会降级为 `partial`。将 `inspect --overview` 与 PDF 原页对照，检查标题顺序、层级和出版附页 |
 | 图表仅图片不可机读 | 锚点退到图注或最近段落，数值标 `uncertain`，写入 `uncertainty` |
 | 预算紧张 | `prepare --checkpoint` 开局即落盘有效 `partial` 产物，分批补全重跑 `validate` |
 | 锚点/数值校验失败 | 根据 `validation.json` 中的 `suggested_anchor` 或 `locate` 修正后重跑 |

@@ -316,9 +316,31 @@ def r02_uncited_claim(ctx):
 
 def r03_citation_anchor(ctx):
     r = Rule("R03")
+    entries = entry_by_id(ctx)
+    primary_title = L.norm_cmp(ctx["manuscript"].get("title") or "")
+    primary_ids = {rid for rid, entry in entries.items()
+                   if primary_title and L.norm_cmp(entry.get("title") or "") == primary_title}
     for p in ctx["draft"]["paragraphs"]:
         r.checked += 1
         sents = p["sentences"]
+        for sentence in sents:
+            text = sentence["text"]
+            if not sentence.get("ref_ids"):
+                continue
+            # A marker before the local-work clause can legitimately refer to
+            # the architecture or prior method. Check the marker on this clause.
+            for cite in sentence["citations"]:
+                if (not re.fullmatch(r"[\s.。]*", text[cite["end"]:]) or
+                        not Q.local_evidence_at_marker(text, cite["start"])):
+                    continue
+                resolved = L.resolve_citation(cite, ctx["lib_index"], ctx["reflist"])
+                ids = resolved["ref_ids"]
+                if ids and not primary_ids.intersection(ids):
+                    known = primary_title and all(entries.get(rid, {}).get("title") for rid in ids)
+                    report = r.error if known and not (resolved["unresolved"] or resolved["ambiguous"]) else r.warn
+                    report("local_claim_external_citation",
+                            "末尾引用未指向主稿。请将架构或前人结果的引文落在相应分句，并为本文版本或读数定位主稿证据。",
+                            part=p["part"], para=p["index"], sentence=text, ref_ids=ids)
         if len(sents) < 2:
             continue
         last_cited = max([i for i, s in enumerate(sents) if s.get("ref_ids")] or [-1])
@@ -372,6 +394,15 @@ def r04_metadata(ctx):
                    "%s 缺少字段 %s，请核对原始书目。" % (rid, ",".join(missing)),
                    ref_id=rid, fields=missing, title=e.get("title", "")[:120])
         y = e.get("year")
+        source_years = {L.quoted_reference_year(ref.get("raw") or "")
+                        for ref in ctx.get("reflist", [])
+                        if ref.get("ref_id") == rid and
+                        (ref.get("raw") == e.get("raw") or ref.get("link_method") == "exact_raw")}
+        source_years.discard(None)
+        if y and len(source_years) == 1 and y not in source_years:
+            r.error("metadata_year_source_conflict",
+                    "%s 的年份 %s 与所绑定的原始书目年份 %s 不符。" % (rid, y, next(iter(source_years))),
+                    ref_id=rid, year=y, source_year=next(iter(source_years)))
         if y and (not isinstance(y, int) or y < MIN_YEAR or y > now_year + 1):
             r.warn("metadata_year_range", "%s 的年份 %s 越界或不可信。" % (rid, y), ref_id=rid, year=y)
         if e.get("doi") and not _valid_doi(e["doi"]):
@@ -1076,6 +1107,10 @@ def r15_novelty_bounded(ctx):
                    for c in contribs if isinstance(c, dict)}
     for p, s in all_sentences(ctx):
         r.checked += 1
+        if Q.STRENGTH_CUES["prior_work_absence"].search(s["text"]):
+            r.warn("prior_work_absence_needs_evidence",
+                   "既往研究未开展某项验证的断言需有明确检索范围和原文依据，或改写为本文要验证的问题。",
+                   sentence=s["text"], part=p["part"])
         if not SUPERLATIVE_RE.search(s["text"]):
             continue
         if p["part"] == "contributions" and contribs:

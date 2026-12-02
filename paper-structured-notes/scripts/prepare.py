@@ -84,6 +84,46 @@ def find_task_file(case_path: str | None) -> str | None:
     return None
 
 
+def case_id_from(case: dict | None, task_md: str | None) -> str | None:
+    """Read the structured ID or an explicit identifier in the task header."""
+    if case:
+        declared = case.get("case_id") or case.get("id")
+        if declared:
+            return declared
+
+    token = r"[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?"
+    metadata = re.compile(r"(?:案例(?:编号|号)?|case[_ ]id)\s*[:：]\s*(`?)(" + token + r")\1", re.I)
+    title_id = re.compile(r"(?:^|\s)(?:案例(?:编号|号)?|case(?:[_ ]id)?)"
+                          r"(?:\s+|\s*[:：]\s*)((?=[A-Za-z0-9_.-]*[0-9])" + token + r")$", re.I)
+    lead_id = re.compile(r"^(?:案例(?:编号|号)?|case(?:[_ ]id)?)"
+                         r"(?:\s+|\s*[:：]\s*)((?=[A-Za-z0-9_.-]*[0-9])" + token + r")"
+                         r"(?=\s*[。；;]|\.(?:\s|$)|$)", re.I)
+    seen_title = False
+    for raw_line in (task_md or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        heading = re.fullmatch(r"#\s+(.+?)(?:\s+#+)?", line)
+        if heading and seen_title:
+            break
+        title = heading.group(1) if heading else line
+        match = metadata.fullmatch(title)
+        if match:
+            return match.group(2)
+        if not heading:
+            match = lead_id.match(line)
+            if match and not seen_title:
+                return match.group(1)
+            break
+        seen_title = True
+        match = title_id.search(title)
+        if re.search(r"示例|举例|样例|\b(?:examples?|samples?)\b", title, re.I):
+            continue
+        if match:
+            return match.group(1)
+    return None
+
+
 def is_pdf(path: str) -> bool:
     try:
         with open(path, "rb") as f:
@@ -238,6 +278,99 @@ def question_id(value: Any) -> str:
     return value.upper() if re.fullmatch(r"q\d+", value, re.I) else value
 
 
+QUESTION_HEADING = re.compile(
+    r"(?:required |task |key |answer (?:the )?following )?questions?(?: to answer)?|"
+    r"问题|必答题|任务问题|待回答的问题|需要回答的问题|具体问题|核心问题|问题清单"
+)
+QUESTION_LIST_INTRO = re.compile(
+    r"回答\s*(?:(?:以下|下列|如下|下面的?)(?:[一二两三四五六七八九十\d]+[个道]?)?"
+    r"(?:问题|问|题)?|[一二两三四五六七八九十\d]+[个道]?(?:问题|问|题))\s*[。.!！:：]?$|"
+    r"\banswer\s+(?:the\s+)?(?:following(?:\s+questions?)?|"
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+questions?)\s*[.:]?$",
+    re.I,
+)
+LIST_ITEM = re.compile(r"^(?:[-*+]\s+|(\d+)(?:\.(?!\d)|[、)．）])\s*)")
+DELIVERY_LABEL = re.compile(r"^(?:交付(?:要求|步骤|物|到)?|输出(?:要求|格式|文件)|"
+                            r"deliverables?|delivery(?: steps| requirements)?|output(?: files| format| requirements)?)"
+                            r"\s*[:：]?$", re.I)
+
+
+def _task_questions(task_md: str, has_case_questions: bool) -> list[dict]:
+    """Read declared question lists, retaining the legacy unscoped question fallback."""
+    entries: list[tuple[str, dict]] = []
+    in_questions = False
+    in_code = False
+    blank = False
+    current: dict | None = None
+    item_indent = 0
+    content_indent = 0
+
+    for raw_line in task_md.splitlines():
+        expanded = raw_line.expandtabs(4)
+        line = expanded.strip()
+        indent = len(expanded) - len(expanded.lstrip())
+        if line.startswith(("```", "~~~")):
+            in_code = not in_code
+            blank = True
+            continue
+        if in_code or not line:
+            blank = True
+            continue
+        if line.startswith("#"):
+            title = line.lstrip("# ").strip("#*:： ").casefold()
+            title = re.sub(r"^(?:\d+(?:\.\d+)*[.、)\s]+|[一二三四五六七八九十]+[、.．)\s]+)", "", title).strip()
+            in_questions = bool(QUESTION_HEADING.fullmatch(title))
+            current = None
+            blank = False
+            continue
+        if DELIVERY_LABEL.fullmatch(line):
+            in_questions = False
+            current = None
+            blank = False
+            continue
+
+        bullet = LIST_ITEM.match(line)
+        qtext = line[bullet.end():].strip() if bullet else line
+        explicit = (
+            re.match(r"^\*{0,2}(?:\[(Q[\w.-]*\d[\w.-]*)\]|\((Q[\w.-]*\d[\w.-]*)\)|(Q[\w.-]*\d[\w.-]*))\*{0,2}\s*[:：.、)]\s*\*{0,2}\s*(.+)$", qtext, re.I)
+            or re.match(r"^\*{0,2}(?:\[(Q[\w.-]*\d[\w.-]*)\]|\((Q[\w.-]*\d[\w.-]*)\)|(Q[\w.-]*\d[\w.-]*))\*{0,2}\s+(.+)$", qtext, re.I)
+            or re.match(r"^\*{0,2}(问题\s*\d+)\*{0,2}\s*[:：.、)]\s*\*{0,2}\s*(.+)$", qtext)
+        )
+        intro = not bullet and not explicit and QUESTION_LIST_INTRO.search(line)
+        if current is not None and not intro and (
+            (indent > item_indent and indent >= content_indent)
+            or (not blank and not bullet and not explicit)
+        ):
+            current["question"] += " " + line
+            blank = False
+            continue
+        if not bullet and current is not None:
+            in_questions = False
+        current = None
+        blank = False
+
+        if intro:
+            in_questions = True
+        elif explicit:
+            qid, wording = (g for g in explicit.groups() if g is not None)
+            entry = {"qid": qid, "question": wording.strip()}
+            entries.append(("list" if in_questions and bullet else "explicit", entry))
+            if bullet:
+                current = entry
+        elif bullet and in_questions:
+            current = {"qid": None, "number": bullet.group(1), "question": qtext}
+            entries.append(("list", current))
+        elif qtext.endswith(("?", "？")) and (bullet or not has_case_questions):
+            entries.append(("fallback", {"qid": None, "question": qtext}))
+
+        if current is not None:
+            item_indent = indent
+            content_indent = indent + bullet.end()
+
+    has_question_list = any(kind == "list" for kind, _ in entries)
+    return [q for kind, q in entries if kind != "fallback" or not has_question_list]
+
+
 def questions_from(case: dict | None, task_md: str | None) -> list[dict]:
     """Extract questions from case.json and task.md across common schema and Markdown variants."""
     qs: list[dict] = []
@@ -274,46 +407,12 @@ def questions_from(case: dict | None, task_md: str | None) -> list[dict]:
             elif isinstance(v, str) and (key != "task" or v.rstrip().endswith(("?", "？"))):
                 qs.append({"qid": None, "question": v})
 
-    has_case_questions = bool(qs)
-    in_questions = False
-    in_code = False
-    for raw_line in (task_md or "").splitlines():
-        line = raw_line.strip()
-        if line.startswith(("```", "~~~")):
-            in_code = not in_code
-            continue
-        if in_code or not line:
-            continue
-        if line.startswith("#"):
-            title = line.lstrip("# ").strip("*:： ").casefold()
-            title = re.sub(r"^(?:\d+(?:\.\d+)*[.、)\s]+|[一二三四五六七八九十]+[、.．)\s]+)", "", title).strip()
-            if re.search(r"\b(open questions|faq|frequently asked)\b|开放问题|常见问题", title):
-                in_questions = False
-            else:
-                in_questions = bool(re.fullmatch(
-                    r"(?:required |task |key |answer (?:the )?following )?questions?(?: to answer)?|"
-                    r"问题|必答题|任务问题|待回答的问题|需要回答的问题|具体问题|核心问题|问题清单",
-                    title,
-                ))
-            continue
-
-        bullet = re.match(r"^(?:[-*+]\s+|\d+[.、)]\s*)", line)
-        line = line[bullet.end():].strip() if bullet else line
-
-        explicit = (
-            re.match(r"^\*{0,2}(?:\[(Q[\w.-]*\d[\w.-]*)\]|\((Q[\w.-]*\d[\w.-]*)\)|(Q[\w.-]*\d[\w.-]*))\*{0,2}\s*[:：.、)]\s*\*{0,2}\s*(.+)$", line, re.I)
-            or re.match(r"^\*{0,2}(?:\[(Q[\w.-]*\d[\w.-]*)\]|\((Q[\w.-]*\d[\w.-]*)\)|(Q[\w.-]*\d[\w.-]*))\*{0,2}\s+(.+)$", line, re.I)
-            or re.match(r"^\*{0,2}(问题\s*\d+)\*{0,2}\s*[:：.、)]\s*\*{0,2}\s*(.+)$", line)
-        )
-        if explicit:
-            groups = [g for g in explicit.groups() if g is not None]
-            qid_raw, qtext = groups[0], groups[1].strip()
-            qs.append({"qid": qid_raw, "question": qtext})
-        elif (in_questions and bullet) or (line.endswith(("?", "？")) and (bullet or not has_case_questions)):
-            qs.append({"qid": None, "question": line})
+    case_count = len(qs)
+    qs.extend(_task_questions(task_md or "", bool(qs)))
 
     unique: dict[str, dict] = {}
     ids = {question_id(q["qid"]) for q in qs if q["qid"] is not None}
+    list_ids = {question_id(q["number"]) for q in qs if q.get("number")}
     next_id = 1
 
     def question_key(wording: str) -> str:
@@ -321,14 +420,18 @@ def questions_from(case: dict | None, task_md: str | None) -> list[dict]:
 
     explicit_text = {question_key(q["question"]) for q in qs if q["qid"] is not None}
     seen_text: set[str] = set()
-    for q in qs:
+    for i, q in enumerate(qs):
         wording = q["question"].strip()
         key = question_key(wording)
-        if not wording or (q["qid"] is None and (key in explicit_text or key in seen_text)):
+        number = q.get("number")
+        if not wording or (number and question_id(number) in ids):
             continue
-        qid = question_id(q["qid"])
+        if q["qid"] is None and not number and (key in explicit_text or key in seen_text):
+            continue
+        qid = question_id(q["qid"] or number)
         if not qid:
-            while f"Q{next_id}" in ids:
+            reserved = ids if i < case_count else ids | list_ids
+            while f"Q{next_id}" in reserved:
                 next_id += 1
             qid = f"Q{next_id}"
             ids.add(qid)
@@ -354,8 +457,6 @@ def build_draft_template(skeleton: dict | None, summary: dict, case: dict | None
     figs = (skeleton or {}).get("figures", [])
     for s in expected_sections(skeleton or {}):
         sid = s.get("sid", "")
-        if sid == "s0" or s.get("is_container") or re.match(r"^(?:references|bibliography|参考文献)\b", s.get("title", ""), re.I):
-            continue
         sec_figs = [
             f["fid"] for f in figs
             if f.get("section_sid") == sid or sid in (f.get("mentioned_in_sids") or [])
@@ -419,6 +520,7 @@ def build_draft_template(skeleton: dict | None, summary: dict, case: dict | None
         "answers": answers_tpl,
         "required_questions": summary.get("questions", []),
         "formula_checks": [],
+        "claim_reviews": [],
         "source_discrepancies": [],
         "case_outputs": custom_outputs,
         "case_output_reasons": {},
@@ -484,6 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     req_fields, _ = contract_field_specs(case or {})
     pdf_only = [p for p in sources["all"] if p.lower().endswith(".pdf")]
     summary = {
+        "case_id": case_id_from(case, task_md),
         "case_path": case_path,
         "case": case,
         "task_path": task_path,

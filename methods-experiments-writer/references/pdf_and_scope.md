@@ -37,6 +37,24 @@ Before drafting an important numerical comparison, establish:
 - Uncertainty, unit and conditions: retain the stated interval/error, its definition and the aggregation protocol. Do not infer an averaging rule from a scalar alone.
 - Version and attribution: distinguish author measurements, cited prior results, original wording and a supplied correction.
 
+### Check measurement roles
+
+Open the component definition and the paragraph, table header or protocol for the reported estimate. Confirm whether an input is defined on its own, included in one joint analysis, or documented as carrying sensitivity to a target. Describe a constraint as exclusive only if the source establishes that scope. Check the full set of fitted terms before attributing a reported estimate to one input or saying that a measurement constrains only one quantity.
+
+For a claim where this distinction matters, annotate the cited evidence with source-checked `context.measurement_roles` in `add_evidence.py`. For example, a structural monitoring study might record:
+
+```json
+{
+  "measurement_roles": {
+    "component": "strain gauges",
+    "joint_inputs": "strain gauges and laser displacement",
+    "sensitivity": "strain gauges are most sensitive to local bending"
+  }
+}
+```
+
+Include `exclusive_constraint` only when the source explicitly supports it. Omit unknown fields and cite an additional evidence row if the source of the input definition differs from the source of the value. During finalize, the audit displays the cited claim, source locator and annotated roles together for human comparison. It gives a more specific review item for direct English assertions that the named component alone produced a joint estimate, or that it constrained only its documented sensitivity target. Other phrasings still receive source review. These items are nonblocking.
+
 Pass these reader-verified annotations with `--context` (JSON object) or a batch fact's `context`:
 
 ```json

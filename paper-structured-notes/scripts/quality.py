@@ -5,14 +5,47 @@ import re
 def expected_sections(skeleton):
     metadata = skeleton.get("metadata") or {}
     paper_title = re.sub(r"\W+", "", str(metadata.get("title") or metadata.get("detected_title") or "")).casefold()
+    sections = skeleton.get("sections", [])
+    parent_ids = {section.get("parent") for section in sections if section.get("parent")}
+    blocks = {block["bid"]: block for block in skeleton.get("blocks", [])}
 
     def is_title(section):
         title = re.sub(r"\W+", "", section.get("title", "")).casefold()
-        return len(title) > 30 and title in paper_title and section.get("page_start", 1) <= 2
+        return len(title) > 30 and (
+            title == paper_title or (title in paper_title and section.get("page_start", 1) <= 2)
+        )
 
-    return [s for s in skeleton.get("sections", [])
-            if s.get("sid") != "s0" and not s.get("is_container") and not is_title(s)
-            and not re.match(r"^(references|bibliography|参考文献|acknowledg|致谢)", s.get("title", ""), re.I)]
+    def is_container(section):
+        if section.get("is_container"):
+            return True
+        if section.get("sid") not in parent_ids:
+            return False
+        text_chars = sum(
+            len(blocks[bid].get("text", "")) for bid in section.get("block_ids", [])
+            if bid in blocks and blocks[bid].get("kind") not in ("heading", "artifact", "figure_text", "footnote")
+        )
+        return text_chars < 25
+
+    expected = []
+    after_back_matter = False
+    for section in sections:
+        title = section.get("title", "").strip()
+        if re.match(r"^(references|bibliography|参考文献|acknowledg|致谢)", title, re.I):
+            after_back_matter = True
+            continue
+        if after_back_matter and re.fullmatch(r"supplementary materials?", title, re.I):
+            continue
+        if section.get("sid") != "s0" and not is_container(section) and not is_title(section):
+            expected.append(section)
+    return expected
+
+
+def section_alignment_issue(skeleton, body_sections):
+    if skeleton.get("heading_method") == "none":
+        return "no headings detected (heading_method=none); section alignment is unverified"
+    if not body_sections:
+        return "no content-bearing body sections detected; section alignment is unverified"
+    return None
 
 
 def decimal_text(text):
@@ -46,15 +79,33 @@ def table_quantity_issues(quantity, skeleton, evidence, normalize, numeric_check
     column_label = quantity.get("source_column")
     if not row_label or not column_label:
         return ["table quantity needs source_row and source_column"]
+    wanted_row = normalize(str(row_label)).casefold()
+    wanted_column = normalize(str(column_label))
+    label_pattern = "(?i:" + r"[ \0]+".join(re.escape(word) for word in wanted_column.split()) + ")"
+    unit = normalize(str(quantity.get("unit") or ""))
+    if unit:
+        # A shorter column label can omit an explicit, matching unit suffix.
+        label_pattern += r"(?: \(" + re.escape(unit) + r"\))?"
+    header_pattern = re.compile(r"(?:^|\0)" + label_pattern + r"(?:\0|$)")
     for table in tables:
         rows = table.get("rows") or []
-        matching_rows = [row for row in rows if row and normalize(str(row_label)).casefold() == normalize(str(row[0])).casefold()]
-        for row in matching_rows:
+        width = max(map(len, rows), default=0)
+        for row_index, row in enumerate(rows):
+            if len(row) != width:
+                continue
             for column, cell in enumerate(row):
+                # Grouped tables can have a category before the row's actual label.
+                if not any(normalize(str(label)).casefold() == wanted_row for label in row[:column]):
+                    continue
                 # The header may span several rows. Use text above the selected row.
-                row_index = rows.index(row)
-                header = " ".join(str(r[column]) for r in rows[:row_index] if len(r) > column and r is not row)
-                if normalize(str(column_label)).casefold() not in normalize(header).casefold():
+                header_cells = (
+                    normalize(str(r[column]))
+                    for r in rows[:row_index] if len(r) == width
+                )
+                # A complete header cell or a concatenated multi-row label
+                # matches. Prefixes can identify a different model column.
+                header = "\0".join(filter(None, header_cells))
+                if not header_pattern.search(header):
                     continue
                 errors, _ = numeric_check({**quantity, "review": "supported"},
                                           [{"quote_matched": True, "quote": str(cell)}], {})

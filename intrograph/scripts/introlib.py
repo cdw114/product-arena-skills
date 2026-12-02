@@ -2047,15 +2047,30 @@ def _split_ref_segments(s: str) -> list:
     return [p.replace("\x00", ".").strip() for p in parts if p.strip()]
 
 
+def quoted_reference_year(raw: str):
+    """Read an explicit publication year immediately before or after a quoted title."""
+    title = re.search(r'[“"]([^”"]{6,220})[”"]', norm_ws(raw))
+    if not title:
+        return None
+    text = title.string
+    before = re.search(r"\(((?:19|20)\d{2})[a-z]?\)\.?\s*$", text[:title.start()])
+    tail = re.split(r"https?://|\bdoi\s*:|\b(?:accessed|retrieved|visited|consulted)\b",
+                    text[title.end():], maxsplit=1, flags=re.I)[0]
+    after = re.search(r"(?:,\s*|\()(?:[A-Z][a-z]{2,8}\s+)?((?:19|20)\d{2})[a-z]?(?=\s*(?:\.|\)|$))"
+                      r"|(?<![\w/.])((?:19|20)\d{2})(?=\s*;\s*\d+\s*(?:\([^)]*\)\s*)?:)",
+                      tail)
+    if not before and after:
+        return int(after[1] or after[2])
+    return int(before[1]) if before else None
+
+
 def parse_ref_string(s: str) -> dict:
     """Parse one formatted reference string into fields (GB/T, APA, Vancouver, IEEE)."""
     e = {"title": "", "authors": [], "year": None, "venue": "", "doi": "", "type": "",
          "volume": "", "issue": "", "pages": "", "publisher": "", "arxiv": "", "url": "",
          "abstract": "", "keywords": [], "note": "", "key": "", "source": "manuscript_reflist"}
     s = norm_ws(s)
-    ym = re.findall(r"(?:19|20)\d{2}", s)
-    if ym:
-        e["year"] = int(ym[-1] if len(ym) > 1 else ym[0])
+    e["year"] = quoted_reference_year(s)
     dm = re.search(r"(?:doi[:\s]*)?(10\.\d{4,9}/[^\s,;\]\)]+)", s, re.I)
     if dm:
         e["doi"] = dm.group(1).rstrip(".")
@@ -2072,7 +2087,14 @@ def parse_ref_string(s: str) -> dict:
         e["title"] = norm_ws(quote.group(1))
         head = s[:quote.start()]
         tail = s[quote.end():]
+        if e["year"] is None:
+            bare_year = re.match(r"\s*,?\s*((?:19|20)\d{2})[a-z]?\.?\s*$", tail)
+            if bare_year:
+                e["year"] = int(bare_year[1])
     else:
+        ym = re.findall(r"(?:19|20)\d{2}", s)
+        if ym:
+            e["year"] = int(ym[-1])
         parts = _split_ref_segments(s)
         head = parts[0] if parts else ""
         rest = parts[1:]

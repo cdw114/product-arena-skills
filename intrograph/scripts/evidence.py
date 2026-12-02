@@ -10,6 +10,7 @@ import introlib as L
 def quote_key(text):
     # Retain punctuation, including decimal points and percent signs; collapse PDF wrap-hyphen spaces.
     s = unicodedata.normalize("NFKC", L.strip_md(text)).casefold()
+    s = s.translate(str.maketrans("“”‘’", "\"\"''"))
     s = re.sub(r"(?<=[a-z])-\s+(?=[a-z])", "-", s)
     return L.norm_ws(s)
 
@@ -40,10 +41,37 @@ def manuscript_blocks(manuscript):
     return body
 
 
+def bibliography_metadata(manuscript, number, indexed):
+    matches = [ref for ref in manuscript.get("reflist", []) if str(ref.get("reflist_number")) == number]
+    ambiguous = (manuscript.get("extraction") or {}).get("ambiguous_reference_numbers", [])
+    if len(matches) != 1 or number in map(str, ambiguous):
+        return {}
+    ref = matches[0]
+    raw = ref.get("raw") or ""
+    if not raw.strip():
+        return {}
+    if ref.get("page"):
+        return dict(ref, text=raw)
+    # Some PDF bibliography layouts fall back to the plain-text parser.
+    # Recover location only when the whole entry is found on one physical page.
+    key = quote_key(raw)
+    if not key:
+        return {}
+    hits = [block for block in indexed if key in quote_key(block["text"])]
+    pages = {block["page"] for block in hits}
+    if len(pages) != 1:
+        return {}
+    columns = {block.get("column") for block in hits}
+    return dict(ref, text=raw, page=next(iter(pages)),
+                column=next(iter(columns)) if len(columns) == 1 else None)
+
+
 def locator_metadata(manuscript, kind, locator):
     """Return the precisely indexed block for an unambiguous PDF locator."""
     indexed = [section for section in manuscript.get("sections", []) if section.get("page")]
     key = quote_key(locator)
+    if kind == "bibliography":
+        return bibliography_metadata(manuscript, key, indexed)
     direct = [section for section in indexed if quote_key(section["number"]) == key]
     if direct:
         return direct[0]
@@ -66,6 +94,8 @@ def locator_sources(manuscript, blocks, kind, locator):
     anchored = locator_metadata(manuscript, kind, locator)
     if anchored:
         return [anchored["text"]]
+    if kind == "bibliography":
+        return []
     if key.startswith("pdf-p"):
         # Older saved indexes may contain synthetic column blocks without page metadata.
         return [s["text"] for s in manuscript.get("sections", []) if quote_key(s.get("number", "")) == key]
@@ -114,6 +144,36 @@ def locator_sources(manuscript, blocks, kind, locator):
             if active:
                 excerpts.append(sentence)
     return excerpts
+
+
+def excerpt_location(manuscript, kind, locator, excerpt, page=None):
+    """Return verified location metadata, or None if locator/excerpt/page disagree."""
+    key = quote_key_loose(excerpt)
+    if not key:
+        return None
+    location = locator_metadata(manuscript, kind, locator)
+    if location:
+        if (page is None or str(location["page"]) == str(page)) and key in quote_key_loose(location["text"]):
+            return location
+        return None
+    if kind == "bibliography":
+        return None
+    sources = locator_sources(manuscript, manuscript_blocks(manuscript), kind, locator)
+    if not any(key in quote_key_loose(passage) for passage in sources):
+        return None
+    # A section label can match text outside its claimed physical page. Check
+    # the excerpt against the page-bearing blocks as well as the section text.
+    hits = [block for block in manuscript.get("sections", []) if block.get("page")
+            and key in quote_key_loose(block["text"])]
+    if page is not None:
+        hits = [block for block in hits if str(block["page"]) == str(page)]
+        if not hits:
+            return None
+    pages = {block["page"] for block in hits}
+    if len(pages) == 1:
+        columns = {block.get("column") for block in hits}
+        return {"page": next(iter(pages)), "column": next(iter(columns)) if len(columns) == 1 else None}
+    return {}
 
 
 METRICS = {

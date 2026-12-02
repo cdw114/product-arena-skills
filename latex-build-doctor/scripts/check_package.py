@@ -139,7 +139,7 @@ def main(argv):
                   "scripts/build_workspace.py", "scripts/delivery.py", "scripts/selftest.py", "scripts/manuscript.py",
                   "references/error-catalog.md", "references/repair-policy.md",
                   "references/build-recipes.md", "references/result-contract.md",
-                  "references/checklist.md", "references/writing-workflow.md", "references/manuscript-workflow.md",
+                  "AGENTS.md", "docs/state/HANDOFF.md", "references/writing-workflow.md", "references/manuscript-workflow.md",
                   "README.md", "examples/README.md"]
     for rel in advertised:
         if not os.path.isfile(os.path.join(root, rel.replace("/", os.sep))):

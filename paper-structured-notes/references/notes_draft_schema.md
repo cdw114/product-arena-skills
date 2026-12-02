@@ -109,7 +109,8 @@ matched quote. Unrelated values elsewhere in a source block do not support it.
 Save original task questions in case.json before preparation. The generated work
 questions.json is a retained task manifest. Preserve it while repairing drafts.
 
-Formula questions use top-level `formula_checks` as documented in SKILL.md.
+Formula questions use top-level `formula_checks` as documented in
+[source review](source_review.md).
 A confirmed record includes qid, anchor, equation_id, source_transcription,
 used_transcription and the absolute image_path of the inspected page.
 Record every used equation and footnote condition separately. Matching records
@@ -118,3 +119,33 @@ support traceability; mathematical interpretation still requires visual review.
 Top-level `source_discrepancies` contains objects with `description` and
 `evidence` from at least two distinct source blocks. Both descriptions stay
 visible in notes.md and result.json.
+
+## Claim readback
+
+For difficult or unresolved interpretations, add a top-level `claim_reviews`
+entry with `claim` (the specific claim under review), `basis` (what connects
+the source to the claim, or the missing link), `review` (`confirmed` or
+`unresolved`), and `evidence` (decisive block quotes). For example:
+
+```json
+{
+  "claim": "The coated specimen was compared with the polished reference.",
+  "basis": "The results paragraph identifies the polished reference as the comparator for the coating test.",
+  "review": "confirmed",
+  "evidence": [{"anchor": "p4:b2", "quote": "We compared the coated specimen with the polished reference"}]
+}
+```
+
+Existing drafts may omit the array. Validation verifies the quotes, retains
+the records in `result.json`, and sends unresolved interpretations to the
+partial result and the notes. The reviewer supplies the source reasoning.
+
+For easily confused prose estimates, add a `measurement_binding` object to
+the review. Its `source_condition` is the original condition label for the
+claim, and `source_measurement` is the original estimate with its uncertainty
+and unit as a single literal fragment, for example `2.4 ± 0.1 s`. Supply one
+matched excerpt that contains both fragments and describes that result alone.
+Use one such record per estimate. The validator checks the fragments within
+each quote. Interpret ranges, compare multi-result passages and review
+conversions against the full source yourself. For tables, continue using the
+structured row and column binding on quantities.

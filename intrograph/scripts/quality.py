@@ -8,6 +8,25 @@ import re
 import evidence as E
 import introlib as L
 
+# Explicit local version/measurement clauses where a trailing work marker is
+# read as evidence. Scientific implications still require review of the passage.
+LOCAL_EVIDENCE = re.compile(
+    r"\b(?:used|run|evaluated)\s+(?:here|in this (?:study|work|paper))\s+"
+    r"(?:in|with|using|on)\b[^.;!?]{0,100}\b(?:release|version|checkpoint)\b"
+    r"|\b(?:measured|observed)\s+(?:here|in this (?:study|work|paper))\b"
+    r"|本文[^，。；]{0,14}(?:采用|使用)[^，。；]{0,26}(?:版本|检查点)", re.I)
+
+
+def local_evidence_at_marker(text, marker_start=None):
+    """Return whether the marker attaches to an explicit local-work claim."""
+    before = text[:marker_start] if marker_start is not None else text
+    scope = LOCAL_EVIDENCE.search(before)
+    if not scope:
+        return False
+    return not re.search(
+        r"[;,；，]|\b(?:and|while|whereas|but|using|following|according to|based on|as described by)\b"
+        r"|依据|参照", before[scope.end():], re.I)
+
 
 def requirements(case, task_md):
     sources = [("case.json", case.get("task") or ""), ("task.md", task_md)]
@@ -86,6 +105,11 @@ def review_template(ctx):
                                  "difference": "", "condition": "", "context_reason": ""}
         paragraphs.append(row)
     return {"draft_sha256": L.sha256_text(ctx["draft"]["text"]), "reviewer": "",
+            "review_focus": [
+                "逐路线核对条件所约束的结论，区分测量或推断的假设与额外一致性检验的条件。",
+                "对附件转述核对谁提出了什么，保留推测或质疑的强度，并定位到正文讨论处。",
+                "逐句核对作品身份与数值条件。本文版本和读数定位主稿；前作预测、架构与优先权另核原作或转述。",
+            ],
             "paragraphs": paragraphs,
             "coverage_checks": [], "direct_comparisons": [],
             "gap_assessments": [{"gap_id": g.get("gap_id"), "scope": "", "missing_evidence": "",
@@ -116,7 +140,8 @@ def source_excerpt(ctx, item):
     if not excerpt.strip():
         return False
     ref = item.get("ref_id")
-    if ref:
+    kind = item.get("locator_type") or "section"
+    if ref and not item.get("locator"):
         entry = next((e for e in ctx["library"]["entries"] if e["ref_id"] == ref), {})
         return any(E.quote_key(excerpt) in E.quote_key(entry.get(field) or "")
                    for field in ("abstract", "note", "notes") if entry.get(field))
@@ -129,18 +154,34 @@ def source_excerpt(ctx, item):
     locator = item.get("locator") or ""
     if not locator:
         return False
-    kind = item.get("locator_type") or "section"
-    location = E.locator_metadata(ms, kind, locator)
-    if item.get("page") is not None and location and str(item["page"]) != str(location["page"]):
-        return False
-    excerpts = E.locator_sources(ms, E.manuscript_blocks(ms), kind, locator)
-    return any(E.quote_key_loose(excerpt) in E.quote_key_loose(value) for value in excerpts)
+    location = E.excerpt_location(ms, kind, locator, excerpt, item.get("page"))
+    if ref:
+        # A bibliographic row verifies the work's identity. For a scientific
+        # assertion relayed by the manuscript, use attributed_ref_id instead.
+        return kind == "bibliography" and location is not None and location.get("ref_id") == ref
+    attributed = item.get("attributed_ref_id")
+    if attributed:
+        numbers = {r.get("reflist_number") for r in ms.get("reflist", []) if r.get("ref_id") == attributed}
+        if kind == "bibliography" or not numbers:
+            return False
+        # Accept the citation in the located passage even if it falls just
+        # outside the excerpt. The reviewer still checks the specific wording.
+        passage = (location or {}).get("text") or source_text(ctx, item)
+        loc_numbers = {n for marker in L.parse_citations(passage) for n in marker.get("nums", [])}
+        # Some PDFs print bibliography markers as (4, 6–8). Interpret the
+        # notation here against this document's own recovered bibliography.
+        if doc_numbers := {r.get("reflist_number") for r in ms.get("reflist", [])}:
+            for marker in re.finditer(r"(?<!\w)[(（](\d{1,3}(?:\s*[,，–—-]\s*\d{1,3})*)[)）]", passage):
+                loc_numbers.update(doc_numbers.intersection(L.expand_num_spec(marker[1])))
+        if not numbers & loc_numbers:
+            return False
+    return location is not None
 
 
 def source_text(ctx, item):
     """The source passages a review item points at (empty when the locator is wrong)."""
     ref = item.get("ref_id")
-    if ref:
+    if ref and not item.get("locator"):
         entry = next((e for e in ctx["library"]["entries"] if e["ref_id"] == ref), {})
         return "\n".join(entry.get(field) or "" for field in ("abstract", "note", "notes", "title")
                          if entry.get(field))
@@ -188,6 +229,15 @@ STRENGTH_CUES = {
     "negative_capability": re.compile(r"\b(?:cannot|can not|(?:do|does|did) not)\s+"
                                      r"(?:select|identify|support|detect|use|infer|recover|perform|handle|learn|measure|predict)\b"
                                      r"|无法|不能", re.I),
+    "prior_work_absence": re.compile(
+        r"\b(?:neither|no (?:prior |previous )?(?:work|stud(?:y|ies)|papers?))\b[^.;!?]{0,65}"
+        r"\b(?:tested|retested|examined|investigated|reported|evaluated|demonstrated)\b"
+        r"|\b(?:has|have|had)\s+(?:not|never)\s+(?:previously\s+)?been\s+"
+        r"(?:tested|retested|examined|investigated|reported|evaluated)\b"
+        r"|尚无(?:研究|工作)[^。；]{0,18}(?:验证|报道|检验|评估)|未有(?:研究|工作)", re.I),
+    "priority": re.compile(
+        r"\b(?:first to (?:show|demonstrate|report|predict|test|study)|first ever|"
+        r"first (?:prediction|demonstration|study|report) of)\b|首次(?:预测|发现|验证|报告|证明)", re.I),
 }
 
 
@@ -240,10 +290,10 @@ def fact_check(ctx, row, paragraph):
         (clause, cue, pattern) for clause in re.split(r"[;；]\s*", text)
         for cue, pattern in STRENGTH_CUES.items() if pattern.search(clause)
     ]
-    if not needed and not strong_clauses:
-        return True, []
     facts = [f for f in (row.get("facts") or [])
              if isinstance(f, dict) and str(f.get("claim") or "").strip()]
+    if not needed and not strong_clauses and not facts:
+        return True, []
     if not facts:
         return False, ["第 %d 段含 %s 类事实，但没有逐条列出事实核对（facts）。"
                        % (paragraph["index"] + 1, "/".join(needed) or "强断言")]
@@ -274,6 +324,16 @@ def fact_check(ctx, row, paragraph):
             issues.append("第 %d 段的事实 %r 出处定位无法核对（locator/摘录对不上）。"
                           % (paragraph["index"] + 1, claim[:80]))
             continue
+        markers = L.parse_citations(claim)
+        if local_evidence_at_marker(claim, markers[-1]["start"] if markers else None) and (
+                source.get("ref_id") or source.get("attributed_ref_id") or source.get("locator_type") == "bibliography"):
+            issues.append("本文实际版本或读数需要主稿方法、结果或对应附件作为依据。")
+        rid = source.get("attributed_ref_id") or source.get("ref_id")
+        if rid and ctx.get("lib_index") is not None:
+            cited = {identity for cite in markers for identity in
+                     L.resolve_citation(cite, ctx["lib_index"], ctx.get("reflist", []))["ref_ids"]}
+            if cited and rid not in cited:
+                issues.append("事实来源的作品身份与该原句的引文不一致：%s。" % rid)
         # The substantive check: does the source really mention what the claim says?
         haystack = E.quote_key(source_text(ctx, source))
         excerpt = E.quote_key(source.get("excerpt") or "")
@@ -473,7 +533,7 @@ def renumber(ctx):
     ctx["output_numbers_by_ref"] = mapping
 
 
-def delivery_sources(ctx, body):
+def delivery_sources(ctx, body, reference_numbers=None):
     """Build source mappings from reviewed facts and bind to the delivered body."""
     path = os.path.join(ctx["work"], "review.json")
     try:
@@ -502,24 +562,35 @@ def delivery_sources(ctx, body):
             if not original.strip():
                 continue
             claim = original
-            for cite in reversed(L.parse_citations(claim)):
+            cited_ids = set()
+            markers = L.parse_citations(original)
+            for cite in reversed(markers):
+                ids = L.resolve_citation(cite, ctx["lib_index"], ctx["reflist"])["ref_ids"]
+                cited_ids.update(ids)
                 if ctx.get("output_numbers_by_ref") and cite["kind"] in (L.CITE_KIND_NUMERIC, L.CITE_KIND_KEY):
-                    ids = L.resolve_citation(cite, ctx["lib_index"], ctx["reflist"])["ref_ids"]
                     nums = [ctx["output_numbers_by_ref"][rid] for rid in ids if rid in ctx["output_numbers_by_ref"]]
                     if not nums:
                         continue
                     marker = L.format_numeric_citation(nums, ctx.get("render_style"))
                     claim = claim[:cite["start"]] + marker + claim[cite["end"]:]
             source = dict(fact.get("source") or {})
+            rid = source.get("attributed_ref_id") or source.get("ref_id")
+            local_claim = local_evidence_at_marker(original, markers[-1]["start"] if markers else None)
             if (not current_row or E.quote_key_loose(original) not in E.quote_key_loose(paragraph["text"])
-                    or E.quote_key_loose(claim) not in normalized_body or not source_excerpt(ctx, source)):
+                    or E.quote_key_loose(claim) not in normalized_body or not source_excerpt(ctx, source)
+                    or (rid and cited_ids and rid not in cited_ids)
+                    or (local_claim and (rid or source.get("locator_type") == "bibliography"))):
                 unmapped.append(claim)
                 continue
-            doc = source_document(ctx, source.get("source_file") or "") if not source.get("ref_id") else None
-            block = E.locator_metadata(doc or {}, source.get("locator_type", "section"), source.get("locator", ""))
+            doc = source_document(ctx, source.get("source_file") or "") if source.get("locator") else None
+            block = E.excerpt_location(doc, source.get("locator_type", "section"), source.get("locator", ""),
+                                       source.get("excerpt", ""), source.get("page")) if doc else {}
             if doc:
                 source["source_file"] = doc.get("path")
                 source["material_role"] = doc.get("material_role", "manuscript")
+            final_number = (reference_numbers or ctx.get("output_numbers_by_ref", {})).get(rid)
+            if final_number is not None:
+                source["reference_number"] = final_number
             claims.append({"claim": claim, "dimension": fact.get("dimension"), "source": source,
                            "part": row["part"], "paragraph": row["index"],
                            "page": block.get("page"), "column": block.get("column")})

@@ -92,6 +92,37 @@ class PublicationIntegrity(unittest.TestCase):
             self.assertNotIn(2, source["pages_read"])
             self.assertEqual(source["pages_with_text"], [1, 2])
 
+    def test_offline_trig_literals_round_trip(self):
+        q = "Product yield increased."
+        limit = 'Measured for "β" only.\nInstrument A\\B.'
+        source = q + "\n" + limit
+        locator = {"char_offset": [len(q) + 1, len(source)]}
+        support = [{"quote": q, "locator": {"char_offset": [0, len(q)]}}]
+        claim = direct(q, controlling_quote=limit, controlling_quote_locator=locator,
+                       supporting_evidence=support)
+        claim["evidence"]["normalization_note"] = 'Checked the printed "β".'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "claims.json").write_text(json.dumps([claim]), encoding="utf-8")
+            (root / "text.txt").write_text(source, encoding="utf-8")
+            args = argparse.Namespace(assertions=root / "claims.json", text=root / "text.txt",
+                                      out=root / "out.trig", base="urn:test:", orcid=None, doc=None)
+            receipt = io.StringIO()
+            with patch.dict(sys.modules, {"rdflib": None}), redirect_stdout(receipt):
+                self.assertEqual(build.cmd_trig(args), 0)
+            self.assertEqual(json.loads(receipt.getvalue())["rdf_parse"]["status"], "not_run")
+            serialized = args.out.read_text(encoding="utf-8")
+            for key, expected in (("controlling_quote", limit),
+                                  ("normalization_note", claim["evidence"]["normalization_note"]),
+                                  ("supporting_evidence", support), ("controlling_quote_locator", locator)):
+                marker = f"<urn:test:field/{key}> "
+                line = next(line for line in serialized.splitlines() if marker in line)
+                self.assertTrue(line.endswith(" ."))
+                lexical_value = json.loads(line.split(marker, 1)[1][:-2])
+                if isinstance(expected, (dict, list)):
+                    lexical_value = json.loads(lexical_value)
+                self.assertEqual(lexical_value, expected)
+
     def test_trig(self):
         try:
             from rdflib import Dataset, Namespace
@@ -105,10 +136,16 @@ class PublicationIntegrity(unittest.TestCase):
             (root/"text.txt").write_text(q, encoding="utf-8")
             args = argparse.Namespace(assertions=str(root/"claims.json"), out=str(root/"out.trig"), orcid=None,
                                       base="https://example.org/test/", doc=None, text=str(root/"text.txt"))
-            with redirect_stdout(io.StringIO()):
+            receipt = io.StringIO()
+            with redirect_stdout(receipt):
                 build.cmd_trig(args)
             ds = Dataset()
             ds.parse(args.out, format="trig")
+            self.assertEqual(json.loads(receipt.getvalue())["rdf_parse"],
+                             {"status": "passed", "parser": "rdflib",
+                              "quads": len(list(ds.quads((None, None, None, None))))})
+            with self.assertRaisesRegex(ValueError, "RDFLib rejected"):
+                build.parse_trig_if_available('<urn:graph> { <urn:s> <urn:p> "unfinished')
             np = Namespace("http://www.nanopub.org/nschema#")
             graphs = [g for g in ds.graphs() if list(g.triples((None, np.hasAssertion, None)))]
             self.assertEqual(len(graphs), 1)

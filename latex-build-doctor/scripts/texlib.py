@@ -741,8 +741,9 @@ LATEX_WARN_RE = re.compile(r"^LaTeX Warning: (.*)$")
 PKG_WARN_RE = re.compile(r"^(?:Package|Class) (\S+) Warning: (.*)$")
 OUTPUT_RE = re.compile(r"^Output written on .*?\((\d+) pages?, (\d+) bytes\)")
 NO_OUTPUT_RE = re.compile(r"Fatal error occurred, no output PDF file produced")
-UNDEF_REF_RE = re.compile(r"Reference [`']([^']+)' on page (\d+) undefined")
-UNDEF_CITE_RE = re.compile(r"Citation [`']([^']+)' (?:on page \d+ )?undefined")
+UNDEF_REF_RE = re.compile(r"Reference [`'](.+?)' on page .+? undefined")
+UNDEF_CITE_RE = re.compile(r"Citation [`'](.+?)' (?:on page .+? )?undefined")
+UNDEF_SUMMARY = "LaTeX Warning: There were undefined references."
 FILE_NOT_FOUND_RE = re.compile(r"File [`']([^']+)' not found")
 MULTI_DEF_RE = re.compile(r"(?:Command|control sequence) \\([A-Za-z@]+) already defined")
 # With -file-line-error (which this skill always passes) pdflatex prints
@@ -911,6 +912,7 @@ def parse_log(text, proj_root=None, source="log"):
     i = 0
     n = len(lines)
     pending_runaway = None
+    unresolved_summary = None
 
     def cur_file(idx):
         return _map_log_path(current_file[idx] if idx < len(current_file) else None, proj_root)
@@ -1025,10 +1027,12 @@ def parse_log(text, proj_root=None, source="log"):
             continue
 
         # ---- warnings ------------------------------------------------------------
+        if stripped == UNDEF_SUMMARY:
+            unresolved_summary = line
         mw = UNDEF_REF_RE.search(line)
         if mw:
-            d = Diag("warning", "undefined reference %s" % mw.group(1), cur_file(i), _line_from_warn(line))
-            d.message = "Reference `%s' undefined" % mw.group(1)
+            d = Diag("warning", "Reference `%s' undefined" % mw.group(1),
+                     cur_file(i), _line_from_warn(line), [line], source=source)
             d.rule = "W-UNDEF-REF"
             d.context = {"key": mw.group(1)}
             diags.append(d)
@@ -1036,8 +1040,8 @@ def parse_log(text, proj_root=None, source="log"):
             continue
         mc = UNDEF_CITE_RE.search(line)
         if mc:
-            d = Diag("warning", "undefined citation %s" % mc.group(1), cur_file(i), _line_from_warn(line))
-            d.message = "Citation `%s' undefined" % mc.group(1)
+            d = Diag("warning", "Citation `%s' undefined" % mc.group(1),
+                     cur_file(i), _line_from_warn(line), [line], source=source)
             d.rule = "W-UNDEF-CITE"
             d.context = {"key": mc.group(1)}
             diags.append(d)
@@ -1084,6 +1088,11 @@ def parse_log(text, proj_root=None, source="log"):
             continue
         i += 1
 
+    if unresolved_summary and not any(d.rule in ("W-UNDEF-REF", "W-UNDEF-CITE") for d in diags):
+        d = Diag("warning", "There were undefined references.",
+                 None, None, [unresolved_summary], source=source)
+        d.rule = "W-UNDEF-REF"
+        diags.append(d)
     return diags
 
 

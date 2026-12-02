@@ -25,6 +25,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import asdict, dataclass, field
@@ -127,7 +128,7 @@ def _match_caption(text: str) -> re.Match | None:
 ABSTRACT_RE = re.compile(r"^\s*(abstract|summary|摘\s*要|提要)\b", re.I)
 REFERENCES_RE = re.compile(r"^\s*(references|bibliography|参考文献|literature cited|works cited)\b", re.I)
 ACK_RE = re.compile(r"^\s*(acknowledg(e)?ments?|致\s*谢|acknowledgements?)\b", re.I)
-APPENDIX_RE = re.compile(r"^\s*(appendix|supplementary (material|information)|附录|补充材料)\b", re.I)
+APPENDIX_RE = re.compile(r"^\s*(appendix|supplementary (materials?|information)|附录|补充材料)\b", re.I)
 UNIT_RE = re.compile(
     r"^\s*\d+\.\d+\s*(?:GHz|MHz|kHz|Hz|nm|mm|cm|m|km|kg|g|mg|ug|µg|L|mL|dl|kV|V|mV|A|mA|W|kW|MeV|keV|eV|ns|ms|us|s|min|hr|h|ppm|ppb|wt|vol|%|°C|K|Pa|kPa|MPa|GPa|mol|mM|µM|M)\b"
 )
@@ -291,20 +292,46 @@ def _reading_order(blocks: list[Block], ncols: int) -> list[Block]:
     return out
 
 
+def _three_column_order(blocks: list[Block], page_width: float) -> list[Block]:
+    for b in blocks:
+        x0, _y0, x1, _y1 = b.bbox
+        span = x1 - x0
+        # Start a partial span in its leftmost column. Only a full span
+        # separates reading bands, not a regular middle-column paragraph.
+        start = x0 + page_width * 0.03 if span > page_width * 0.34 else (x0 + x1) / 2
+        b.column = -1 if span >= page_width * 0.78 else min(2, max(0, int(start // (page_width / 3))))
+    return _reading_order(blocks, 3)
+
+
 # --------------------------------------------------------------------------- #
 # Structured table extraction
 # --------------------------------------------------------------------------- #
+
+def _has_table_title(rows: list[list[str]], width: int) -> bool:
+    """Recognize a single-cell title above a complete set of column headers."""
+    if width < 3 or len(rows) < 2 or len(rows[0]) != 1 or len(rows[1]) != width:
+        return False
+    title = rows[0][0]
+    headings = rows[1][1:]
+    return (any(c.isalpha() for c in title) and not any(c.isdigit() for c in title)
+            and all(headings)
+            and not any(re.fullmatch(r"[+−-]?[.\d]+%?", cell) for cell in headings))
+
 
 def _format_markdown_table(rows: list[list[str]]) -> str:
     if not rows:
         return ""
     ncols = max(len(r) for r in rows)
+    title = []
+    if _has_table_title(rows, ncols):
+        title = [rows[0][0], ""]
+        rows = rows[1:]
     norm_rows = [r + [""] * (ncols - len(r)) for r in rows]
     esc = lambda c: c.replace("|", r"\|")
     header = "| " + " | ".join(esc(c) for c in norm_rows[0]) + " |"
     sep = "| " + " | ".join("---" for _ in range(ncols)) + " |"
     body = ["| " + " | ".join(esc(c) for c in r) + " |" for r in norm_rows[1:]]
-    return "\n".join([header, sep, *body])
+    return "\n".join([*title, header, sep, *body])
 
 
 def _is_table_candidate_valid(
@@ -445,7 +472,7 @@ def _bbox_inside(inner: list[float], outer: list[float], tol: float = 3.0) -> bo
     return (outer[0] - tol) <= cx <= (outer[2] + tol) and (outer[1] - tol) <= cy <= (outer[3] + tol)
 
 
-def _rows_from_raw_lines(raw_lines: list[dict]) -> list[list[str]]:
+def _rows_from_raw_lines(raw_lines: list[dict], *, align_short_rows: bool = False) -> list[list[str]]:
     """Reconstruct borderless table rows using horizontal gaps between spans."""
     rows: list[list[str]] = []
     sorted_lines = sorted(raw_lines, key=lambda l: (round(l["bbox"][1], 1), l["bbox"][0]))
@@ -455,6 +482,7 @@ def _rows_from_raw_lines(raw_lines: list[dict]) -> list[list[str]]:
             y_groups.append([l])
         else:
             y_groups[-1].append(l)
+    bounds: list[list[tuple[float, float]]] = []
     for grp in y_groups:
         spans = []
         for l in grp:
@@ -465,15 +493,92 @@ def _rows_from_raw_lines(raw_lines: list[dict]) -> list[list[str]]:
         if not spans:
             continue
         cells: list[str] = [spans[0]["text"].strip()]
+        row_bounds = [(spans[0]["bbox"][0], spans[0]["bbox"][2])]
         prev_x1 = spans[0]["bbox"][2]
         for s in spans[1:]:
             if s["bbox"][0] - prev_x1 > 8.0:
                 cells.append(s["text"].strip())
+                row_bounds.append((s["bbox"][0], s["bbox"][2]))
             else:
                 cells[-1] = _norm(cells[-1] + " " + s["text"].strip())
+                row_bounds[-1] = (row_bounds[-1][0], max(row_bounds[-1][1], s["bbox"][2]))
             prev_x1 = max(prev_x1, s["bbox"][2])
         if any(cells):
             rows.append([_norm_table_cell(c) for c in cells])
+            bounds.append(row_bounds)
+    if align_short_rows and rows:
+        width = max(len(row) for row in rows)
+        full_bounds = [row for row in bounds if len(row) == width]
+        if width >= 2 and len(full_bounds) >= 3:
+            def horizontal_refs(left: float, right: float) -> tuple[float, float, float]:
+                return left, (left + right) / 2, right
+
+            tolerance = 3.0
+            # A column can be left-, center- or right-aligned. Use only edges
+            # consistently aligned by the full-width rows as reference points.
+            columns = []
+            for column in zip(*full_bounds):
+                refs = zip(*(horizontal_refs(*cell) for cell in column))
+                columns.append([
+                    statistics.median(values) if max(values) - min(values) <= tolerance else None
+                    for values in refs
+                ])
+            # Resolve later rows first, so an unlabeled stub in the column
+            # header can be restored before recognizing the leading title.
+            for i in reversed(range(len(rows))):
+                row, row_bounds = rows[i], bounds[i]
+                if len(row) == width:
+                    continue
+                if i == 0 and _has_table_title(rows, width):
+                    continue
+                hits = [
+                    [j for j, column in enumerate(columns)
+                     if any(ref is not None and abs(point - ref) <= tolerance
+                            for point, ref in zip(horizontal_refs(*cell), column))]
+                    for cell in row_bounds
+                ]
+                if any(len(match) != 1 for match in hits):
+                    continue
+                slots = [match[0] for match in hits]
+                if slots != sorted(set(slots)):
+                    continue
+                aligned = [""] * width
+                for j, cell in zip(slots, row):
+                    aligned[j] = cell
+                rows[i] = aligned
+    return rows
+
+
+def _rows_from_aligned_blocks(line_blocks: list[list[dict]]) -> list[list[str]] | None:
+    """Read a logical row from each text block when recurring column starts support it."""
+    if len(line_blocks) < 3:
+        return None
+    starts = sorted((line["bbox"][0], i) for i, lines in enumerate(line_blocks) for line in lines)
+    groups: list[list[tuple[float, int]]] = []
+    for x, i in starts:
+        if not groups or x - groups[-1][0][0] > 3:
+            groups.append([])
+        groups[-1].append((x, i))
+    if len(groups) < 2 or any(len({i for _, i in g}) < 2 for g in groups):
+        return None
+
+    columns = [g[0][0] for g in groups]
+    rows: list[list[str]] = []
+    for lines in line_blocks:
+        cells: list[list[dict]] = [[] for _ in columns]
+        for line in sorted(lines, key=lambda l: l["bbox"][1]):
+            column = next(i for i, x in enumerate(columns) if 0 <= line["bbox"][0] - x <= 3)
+            cells[column].append(line)
+        occupied = [cell for cell in cells if cell]
+        if len(occupied) < 2 or sum(len(cell) > 1 for cell in occupied) > 1:
+            return None
+        baselines = [cell[0]["bbox"][1] for cell in occupied]
+        if max(baselines) - min(baselines) > 4:
+            return None
+        rows.append([
+            _norm_table_cell(" ".join("".join(s["text"] for s in line["spans"]) for line in cell))
+            for cell in cells
+        ])
     return rows
 
 
@@ -530,10 +635,10 @@ def _reconstruct_borderless_tables(
     def eval_cands(cands: list[Block]) -> list[list[str]] | None:
         if not cands:
             return None
-        lines: list[dict] = []
-        for c in cands:
-            lines.extend((item_lookup.get(id(c)) or {}).get("raw_lines") or [])
-        rows = _rows_from_raw_lines(lines)
+        line_blocks = [(item_lookup.get(id(c)) or {}).get("raw_lines") or [] for c in cands]
+        rows = _rows_from_aligned_blocks(line_blocks) or _rows_from_raw_lines(
+            [line for lines in line_blocks for line in lines], align_short_rows=True
+        )
         if len(rows) < 2:
             return None
         max_cols = max((len(r) for r in rows), default=0)
@@ -727,8 +832,12 @@ def _extract_page_items(doc, pno: int) -> dict[str, Any]:
             spans = [s for s in l["spans"] if s["text"].strip()]
             if not spans:
                 continue
-            kept_lines.append(l)
             txt = "".join(s["text"] for s in l["spans"])
+            if re.fullmatch(r"[.\s·]{12,}", txt.strip()):
+                # Some journals draw a dotted rule as text in an adjacent
+                # cell. It is neither a row nor a sentence-ending period.
+                continue
+            kept_lines.append(l)
             lines_out.append((txt, l["bbox"]))
             for s in spans:
                 sizes.append(s["size"])
@@ -737,6 +846,13 @@ def _extract_page_items(doc, pno: int) -> dict[str, Any]:
                     bold = True
         if not lines_out:
             continue
+        if len(kept_lines) != len(b["lines"]):
+            bb = [
+                min(l["bbox"][0] for l in kept_lines),
+                min(l["bbox"][1] for l in kept_lines),
+                max(l["bbox"][2] for l in kept_lines),
+                max(l["bbox"][3] for l in kept_lines),
+            ]
         text = _join_lines(lines_out)
         items.append({
             "bbox": bb,
@@ -833,6 +949,12 @@ def _finalize_page_blocks(page_info: dict[str, Any], ncols: int) -> tuple[list[B
                 "markdown": t["markdown"],
                 "caption": t.get("caption", ""),
             })
+    if ncols == 3:
+        # Keep existing table groupings and block IDs. Only change the order
+        # in which section assembly visits these already extracted blocks.
+        ordered = _three_column_order(ordered, pw)
+        for i, b in enumerate(ordered):
+            b.idx = i
     return ordered, page_tables
 
 
@@ -854,6 +976,74 @@ def _outline_sections(doc) -> list[dict]:
 def _body_font_size(blocks: list[Block]) -> float:
     sizes = [b.font_size for b in blocks if b.kind not in (K_NOISE, K_FIGTEXT, K_FOOTNOTE) and len(b.text) > 60]
     return statistics.median(sizes) if sizes else 10.0
+
+
+_FACE_STYLE_RE = re.compile(r"(?:[.-](?:b|i|bi)$|bold|italic|oblique)", re.I)
+_ITALIC_FACE_RE = re.compile(r"(?:[.-]i$|italic|oblique)", re.I)
+_BACK_MATTER_RE = re.compile(
+    r"^(?:author contributions?|competing interests?|additional information|"
+    r"funding|conflicts? of interest|ethics (?:approval|declarations?))\b",
+    re.I,
+)
+
+
+def _is_back_matter_heading(title: str) -> bool:
+    return bool(
+        REFERENCES_RE.match(title) or ACK_RE.match(title)
+        or APPENDIX_RE.match(title) or _BACK_MATTER_RE.match(title)
+    )
+
+
+def _typographic_headings(blocks_by_page: dict[int, list[Block]]) -> list[tuple[Block, str, str, int]]:
+    """Find recurring standalone heading faces at the neighboring prose size."""
+    candidates: list[Block] = []
+    for page_blocks in blocks_by_page.values():
+        columns: dict[int, list[Block]] = {}
+        for b in page_blocks:
+            if b.bbox and b.kind in (K_PARA, K_LIST):
+                columns.setdefault(b.column, []).append(b)
+        for column in columns.values():
+            column.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+            for b, next_block in zip(column, column[1:]):
+                title = b.text.strip()
+                gap = next_block.bbox[1] - b.bbox[3]
+                if (
+                    3 <= len(title) <= 80 and title[:1].isupper()
+                    and not title.endswith((".", ";", ":", ",", "?", "!"))
+                    and (b.bold or _FACE_STYLE_RE.search(b.font))
+                    and b.font != next_block.font
+                    and len(next_block.text) >= 65
+                    and 0 < next_block.font_size * 0.87 <= b.font_size <= next_block.font_size * 1.3
+                    and b.bbox[3] - b.bbox[1] <= b.font_size * 1.6
+                    and abs(b.bbox[0] - next_block.bbox[0]) <= b.font_size
+                    and 0 <= gap <= next_block.font_size * 1.9
+                ):
+                    candidates.append(b)
+    faces: dict[str, set[str]] = {}
+    for b in candidates:
+        faces.setdefault(b.font, set()).add(b.text.casefold())
+    return [
+        (b, "", b.text, 2 if _ITALIC_FACE_RE.search(b.font) else 1)
+        for b in sorted(candidates, key=lambda b: (b.page, b.idx))
+        if len(faces[b.font]) >= 2 or _is_back_matter_heading(b.text)
+    ]
+
+
+def _publisher_trailer_pages(blocks_by_page: dict[int, list[Block]], title: str) -> list[int]:
+    """Recognize an appended publisher landing page without discarding its source blocks."""
+    title = _norm(title).casefold()
+    if not title or len(blocks_by_page) < 2:
+        return []
+    pages = []
+    for page, blocks in sorted(blocks_by_page.items(), reverse=True):
+        text = " ".join(b.text.casefold() for b in blocks)
+        has_title = any(_norm(b.text).casefold() == title for b in blocks[:3])
+        has_publisher_link = bool(re.search(r"view the article online|reprints.and.permissions", text))
+        has_notice = bool(re.search(r"editor[’']s summary|terms of (?:service|use)", text))
+        if page <= 1 or not (has_title and has_publisher_link and has_notice):
+            break
+        pages.append(page)
+    return sorted(pages)
 
 
 def _heuristic_headings(blocks: list[Block], body: float) -> list[tuple[Block, str, str, int]]:
@@ -938,42 +1128,40 @@ def _find_number_prefix(target: Block, cands: list[Block]) -> str:
 
 
 def _map_outline_to_blocks(outline: list[dict], blocks_by_page: dict[int, list[Block]]) -> list[tuple[Block, str, str, int]]:
+    def heading_key(text: str) -> str:
+        normalized = unicodedata.normalize("NFKC", text).replace("\u00ad", "")
+        normalized = re.sub(r"^\s*\d{1,2}(?:\.\d{1,2}){0,3}\.?\s+", "", normalized)
+        return re.sub(r"[\W_]+", " ", normalized.casefold()).strip()
+
     out = []
-    used: set[str] = set()
+    used: dict[str, tuple[int, str]] = {}
     counters: dict[int, int] = {}
     for e in outline:
-        raw_cands = blocks_by_page.get(e["page"], []) + blocks_by_page.get(e["page"] + 1, [])
-        raw_cands = [b for b in raw_cands if b.kind not in (K_NOISE, K_FIGTEXT)]
-        cands = [b for b in raw_cands if b.bid not in used] or raw_cands
-        if not cands:
+        if re.match(r"^\W*(?:extended data\s+)?(?:fig(?:ure)?\.?|tab(?:le)?\.?|eq(?:uation)?\.)\s+[A-Z]?\d", e["title"], re.I):
             continue
-        key = re.sub(r"^\s*[\d.]+\s*", "", e["title"].lower()).strip()
-        best, best_score = None, 0.0
+        key = heading_key(e["title"])
+        if not key:
+            continue
+        cands = blocks_by_page.get(e["page"], []) + blocks_by_page.get(e["page"] + 1, [])
+        cands = [b for b in cands if b.kind not in (K_NOISE, K_FIGTEXT, K_CAPTION, K_TABLE, K_EQ, K_FOOTNOTE)]
+        best, best_score, best_tail = None, (), ""
         for b in cands:
-            t = re.sub(r"^\s*\d{1,2}(?:\.\d{1,2}){0,3}\s+", "", b.text.lower()).strip()
-            if not t:
+            previous = used.get(b.bid)
+            if previous and e["level"] != previous[0] + 1:
                 continue
-            if key and (key in t or t in key):
-                numbered = 0.15 if re.match(r"^\s*\d{1,2}(?:\.\d{1,2}){0,3}\s+", b.text) else 0.0
-                short = 0.1 if len(t) <= len(key) + 8 else 0.0
-                sc = len(key) / max(len(t), len(key)) + (0.25 if b.bold or b.font_size >= 11 else 0) + numbered + short
-                if sc > best_score:
-                    best, best_score = b, sc
-        if best is None:
-            k2 = key[:25]
-            for b in cands:
-                if k2 and k2 in b.text.lower():
-                    best = b
-                    break
+            text = previous[1] if previous else heading_key(b.text)
+            if text != key and not text.startswith(key + " "):
+                continue
+            score = (text == key, b.page == e["page"], b.bold)
+            if score > best_score:
+                best, best_score, best_tail = b, score, text[len(key):].strip()
         if best is None:
             continue
-        used.add(best.bid)
-        m = _is_numbered_title(best.text)
-        if m:
-            num, title = m[0], m[1]
-        else:
-            num = _find_number_prefix(best, cands)
-            title = re.sub(r"^\s*\d{1,2}(?:\.\d{1,2}){1,3}\s+", "", best.text.strip())
+        nested = best.bid in used
+        used[best.bid] = (e["level"], best_tail)
+        numbered = _is_numbered_title(best.text) if not nested else None
+        num = numbered[0] if numbered else (_find_number_prefix(best, cands) if not nested else "")
+        title = re.sub(r"^\s*\d{1,2}(?:\.\d{1,2}){0,3}\.?\s+", "", e["title"])
 
         is_front_or_back = bool(
             ABSTRACT_RE.match(e["title"])
@@ -993,8 +1181,6 @@ def _map_outline_to_blocks(outline: list[dict], blocks_by_page: dict[int, list[B
         elif num and "." not in num and num.isdigit():
             counters[1] = max(counters.get(1, 0), int(num))
 
-        if not title or len(title) > 100:
-            title = e["title"]
         out.append((best, num, title, e["level"]))
     return out
 
@@ -1044,7 +1230,10 @@ def _tag_noise_and_figtext(
 
     repeated_edges = {
         k for k, pages_set in edge_counts.items()
-        if n_pages >= 3 and len(pages_set) >= max(3, (n_pages + 1) // 2)
+        if n_pages >= 3 and (
+            len(pages_set) >= max(3, (n_pages + 1) // 2)
+            or (len(pages_set) >= 3 and k in {"article", "research article", "research | research article"})
+        )
     }
 
     for pno, bls in blocks_by_page.items():
@@ -1158,6 +1347,13 @@ def _build_skeleton_from_blocks(
         })
         return {"status": "refused", "reason": "insufficient text extracted", "skeleton": None, "report": report}
 
+    trailer_pages = _publisher_trailer_pages(blocks_by_page, (report.get("metadata") or {}).get("title") or "")
+    if trailer_pages:
+        report["publisher_trailer_pages"] = trailer_pages
+        for page in trailer_pages:
+            for b in blocks_by_page[page]:
+                b.kind = K_NOISE
+
     body = _body_font_size(all_blocks)
     report["body_font_size"] = round(body, 2)
 
@@ -1218,6 +1414,18 @@ def _build_skeleton_from_blocks(
             heads = heuristic
             if heads:
                 method = "font-size+pattern"
+            if not ocr_used and not any(
+                not (ABSTRACT_RE.match(title) or _is_back_matter_heading(title))
+                for _b, _num, title, _level in heads
+            ):
+                typographic = _typographic_headings(blocks_by_page)
+                if typographic:
+                    found_ids = {b.bid for b, *_rest in heads}
+                    heads = sorted(
+                        heads + [h for h in typographic if h[0].bid not in found_ids],
+                        key=lambda h: (h[0].page, h[0].idx),
+                    )
+                    method = "font-size+pattern"
 
     if heads:
         # Keep all source blocks; rejected headings become continuation text.
@@ -1243,7 +1451,7 @@ def _build_skeleton_from_blocks(
             formula_like = not words or (not any(len(w) >= 4 for w in words) and bool(re.search(r"\d", title))) or (len(words) < 3 and bool(re.search(r"[=∑∫∂√±×÷≈≤≥^{}]", title)))
             bibliographic = bool(re.search(r"Phys\.|Lett\.|hep-th/|\bvol\.|\bpp\.|\b(?:19|20)\d{2}\b.*\d", title))
             running_header = bool(re.search(r"^[A-Z .]+\s+\d{2,4}$", raw))
-            if b.kind in (K_TABLE, K_EQ) or formula_like or bibliographic or running_header or (in_references and not REFERENCES_RE.match(title)):
+            if b.kind in (K_TABLE, K_EQ) or formula_like or bibliographic or running_header or (in_references and not _is_back_matter_heading(title)):
                 rejected.append({"anchor": b.bid, "text": raw, "reason": "equation, running header, or back-matter continuation"})
                 if b.kind == K_HEAD:
                     b.kind = K_PARA
@@ -1251,6 +1459,8 @@ def _build_skeleton_from_blocks(
             filtered.append(h)
         heads = filtered
         report["rejected_headings"] = rejected
+    if not heads:
+        method = "none"
     if heads:
         for b, _num, _title, _lvl in heads:
             b.kind = K_HEAD
@@ -1307,6 +1517,8 @@ def _build_skeleton_from_blocks(
     cur_sec = sections[0]
     block_to_sid: dict[str, str] = {}
     for b in all_blocks:
+        if b.page in trailer_pages:
+            continue
         if b.bid in head_to_sec:
             cur_sec = head_to_sec[b.bid]
         cur_sec.block_ids.append(b.bid)
@@ -1314,7 +1526,10 @@ def _build_skeleton_from_blocks(
         b.section_path = ([cur_sec.number] if cur_sec.number else []) if cur_sec.sid != "s0" else []
         block_to_sid[b.bid] = cur_sec.sid
 
+    hierarchy = [sections[0]]
     for s in sections[1:]:
+        while hierarchy[-1].level >= s.level and len(hierarchy) > 1:
+            hierarchy.pop()
         if s.number and "." in s.number:
             parent_num = s.number.rsplit(".", 1)[0]
             for p in sections:
@@ -1322,7 +1537,8 @@ def _build_skeleton_from_blocks(
                     s.parent = p.sid
                     break
         else:
-            s.parent = "s0"
+            s.parent = hierarchy[-1].sid
+        hierarchy.append(s)
     report["sections"] = len(sections) - 1
 
     # figures & tables from captions

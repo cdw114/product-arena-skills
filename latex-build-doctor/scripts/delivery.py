@@ -4,6 +4,8 @@ import hashlib
 import math
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import texlib as T
 
 
@@ -103,11 +105,12 @@ def contract_errors(result, fields, specs, directory=None):
     return errors
 
 
-def check_evidence(evidence, directory):
+def check_evidence(evidence, directory, report_name="report.md"):
     if not isinstance(evidence, dict):
         raise ValueError("each evidence item must be an object")
     path = artifact_path(evidence.get("file"), directory)
-    if path.parent == Path(directory).resolve() and path.name in {"result.json", "report.md", "acceptance.json"}:
+    if path.parent == Path(directory).resolve() and path.name.casefold() in {
+            "result.json", "report.md", "acceptance.json", report_name.casefold()}:
         raise ValueError("cite stable source or log evidence, since summary files are refreshed during acceptance")
     if not path.is_file() or not path.stat().st_size:
         raise ValueError("evidence file is empty")
@@ -133,7 +136,109 @@ def check_evidence(evidence, directory):
             "contains": evidence["contains"]}
 
 
-def task_checks(plan, directory, pdf_sha256, page_count):
+ARXIV_ID = re.compile(
+    r"\barxiv(?:\s*:\s*|\.org/(?:abs|pdf)/\s*)"
+    r"(?P<series>[0-9]{4}\s*\.\s*|[a-z][a-z.-]*\s*/\s*)"
+    r"(?P<number>[0-9]{1,6}[^\S\r\n]*\r?\n[^\S\r\n]*[0-9]{1,6}(?=\s*v\s*[0-9])"
+    r"|[0-9]{4,7})(?:\s*v\s*(?P<version>[0-9]+))?(?![0-9]|v[0-9])",
+    re.IGNORECASE,
+)
+ARXIV_LINE_WRAP = re.compile(
+    r"(\barxiv(?:\s*:\s*|\.org/(?:abs|pdf)/\s*)[0-9]{4}\s*\.\s*[0-9]{1,4})"
+    r"[^\S\r\n]*\r?\n[^\S\r\n]*([0-9]{1,4})(?![0-9])",
+    re.IGNORECASE,
+)
+HISTORY = re.compile(r"原稿|旧稿|原先|修复前|更正前|\boriginal(?:ly| draft| version)\b"
+                     r"|\bprevious(?:ly| draft| version)\b|\bbefore (?:the )?(?:fix|correction)\b",
+                     re.IGNORECASE)
+CORRECTION = re.compile(r"更正为|更正成|修正为|改正为|修复为|改为|"
+                        r"\b(?:corrected|changed|fixed|updated) to\b|\breplaced with\b",
+                        re.IGNORECASE)
+
+
+def arxiv_ids(text):
+    return {("".join(m["series"].lower().split()), "".join(m["number"].split()), m["version"] or "")
+            for m in ARXIV_ID.finditer(text) if 4 <= len("".join(m["number"].split())) <= 7}
+
+
+def wrapped_arxiv_ids(text):
+    # A bare numeral on the next line could belong to another item or a footer.
+    # Use the joined form to avoid a false mismatch, never as grounds to reject.
+    return {identifier for m in ARXIV_LINE_WRAP.finditer(text)
+            for identifier in arxiv_ids(m[1] + m[2]) if 4 <= len(identifier[1]) <= 5}
+
+
+def historical_arxiv_ids(check, observed):
+    matches = list(ARXIV_ID.finditer(check))
+    historical = set()
+    start = 0
+    for earlier, later in zip(matches, matches[1:]):
+        history = check[start:earlier.start()]
+        correction = check[earlier.end():later.start()]
+        if (HISTORY.search(history) and CORRECTION.search(correction)
+                and arxiv_ids(later[0]) & observed):
+            historical.update(arxiv_ids(earlier[0]))
+        start = earlier.end()
+    return historical
+
+
+def pdf_page_text(path, page):
+    if shutil.which("pdftotext"):
+        try:
+            result = subprocess.run(
+                ["pdftotext", "-f", str(page), "-l", str(page), "-enc", "UTF-8", str(path), "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.decode("utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        import pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf
+        except ImportError:
+            return ""
+    try:
+        with pymupdf.open(path) as document:
+            return document[page - 1].get_text()
+    except (AttributeError, OSError, RuntimeError, ValueError, IndexError):
+        return ""
+
+
+def one_digit_edit(left, right):
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) == 1
+    if len(left) > len(right):
+        left, right = right, left
+    return len(right) == len(left) + 1 and any(
+        left == right[:i] + right[i + 1:] for i in range(len(right))
+    )
+
+
+def arxiv_conflict(claim, observed):
+    series, number, version = claim
+    if any(s == series and n == number and (not version or v == version)
+           for s, n, v in observed):
+        return None
+    # A single close match on this page is evidence of a transcription error.
+    # Keep unrelated IDs and ambiguous matches available for manual review.
+    candidates = {
+        actual for actual in observed
+        if actual[0] == series
+        and (((not version or version == actual[2]) and one_digit_edit(number, actual[1]))
+             or (number == actual[1] and version and actual[2] and version != actual[2]))
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def format_arxiv(identifier):
+    series, number, version = identifier
+    return "arXiv:" + series + number + ("v" + version if version else "")
+
+
+def task_checks(plan, directory, pdf_sha256, page_count, report_name="report.md", pdf_path=None):
     """Evidence checks support an Agent's checklist, while preserving pending human judgments."""
     requirements = plan.get("requirements", [])
     reviews = plan.get("page_reviews", [])
@@ -156,11 +261,12 @@ def task_checks(plan, directory, pdf_sha256, page_count):
             evidence = item.get("evidence")
             if not isinstance(evidence, list) or not evidence:
                 raise ValueError("completed requirement has no evidence")
-            verified = [check_evidence(entry, directory) for entry in evidence]
+            verified = [check_evidence(entry, directory, report_name) for entry in evidence]
             checked.append({**item, "evidence": verified, "evidence_checked": True})
         except (ValueError, UnicodeError, OSError, TypeError) as exc:
             errors.append({"field": field, "message": str(exc)})
             checked.append({"request": item, "evidence_checked": False})
+    page_ids = {}
     for index, review in enumerate(reviews):
         field = "page_reviews[%d]" % index
         if (not isinstance(review, dict) or review.get("pdf_sha256") != pdf_sha256
@@ -170,7 +276,30 @@ def task_checks(plan, directory, pdf_sha256, page_count):
                 or not isinstance(review.get("checks"), list) or not review["checks"]
                 or any(not isinstance(c, str) or not c.strip() for c in review["checks"])):
             errors.append({"field": field, "message": "page review needs current PDF hash, valid page and explicit passed checks"})
-        else:
+            continue
+        page = review["page"]
+        count = len(errors)
+        for check_index, check in enumerate(review["checks"]):
+            claims = arxiv_ids(check)
+            if not claims or pdf_path is None:
+                continue
+            if page not in page_ids:
+                text = pdf_page_text(pdf_path, page)
+                page_ids[page] = arxiv_ids(text), wrapped_arxiv_ids(text)
+            observed, wrapped = page_ids[page]
+            visible = observed | {(*actual[:2], "") for actual in observed} | wrapped
+            historical = historical_arxiv_ids(check, visible)
+            for claim in sorted(claims - historical):
+                if claim in wrapped:
+                    continue
+                actual = arxiv_conflict(claim, observed)
+                if actual:
+                    errors.append({
+                        "field": "%s.checks[%d]" % (field, check_index),
+                        "message": "page %d shows %s, review records %s"
+                                   % (page, format_arxiv(actual), format_arxiv(claim)),
+                    })
+        if len(errors) == count:
             pages.append(review)
     for index, item in enumerate(requirements):
         if isinstance(item, dict) and item.get("pages"):
@@ -182,7 +311,7 @@ def task_checks(plan, directory, pdf_sha256, page_count):
                                "message": "affected pages have no current PDF review"})
     return {"state": "incomplete" if errors else "evidence_checked" if checked else "not_recorded",
             "items": checked, "page_reviews": pages, "errors": errors,
-            "note": "Request coverage and page judgments are recorded by the Agent. File excerpts and PDF identity are checked by the script."}
+            "note": "The Agent records coverage and page judgments. The script checks file excerpts, PDF identity and arXiv IDs that can be compared with page text."}
 
 
 def main():

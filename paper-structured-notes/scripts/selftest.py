@@ -262,6 +262,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     checks.append(("outline Abstract keeps empty number (no s1 collision)", len(mapped) == 2 and mapped[0][1] == "" and mapped[1][1] == "1", str([(m[1], m[2]) for m in mapped])))
 
+    axis_label = pdf_extract.Block("p2:b0", 2, 0, "paragraph", "Proof length", bold=True)
+    run_in = pdf_extract.Block("p2:b1", 2, 1, "paragraph", "Evaluation Hard problems and proof length We compared long proofs.")
+    mapped = pdf_extract._map_outline_to_blocks(
+        [{"level": 1, "title": "Evaluation", "page": 2},
+         {"level": 2, "title": "Hard problems and proof length", "page": 2},
+         {"level": 2, "title": "Extended Data Fig. 1 Proof length", "page": 2}],
+        {2: [axis_label, run_in]},
+    )
+    checks.append(("outline uses full run-in title and keeps its parent", [(b.bid, t, n) for b, n, t, _ in mapped] ==
+                   [("p2:b1", "Evaluation", "1"), ("p2:b1", "Hard problems and proof length", "1.1")], str(mapped)))
+
     # Noise & figure_text filtering
     nb1 = pdf_extract.Block(bid="p1:b0", page=1, idx=0, kind="other", text="Journal of Demo Vol 1", bbox=[40, 10, 200, 22], font_size=8.0)
     nb2 = pdf_extract.Block(bid="p1:b1", page=1, idx=1, kind="other", text="0.5", bbox=[40, 100, 60, 110], font_size=7.0)
@@ -273,11 +284,99 @@ def main(argv: list[str] | None = None) -> int:
     pdf_extract._tag_noise_and_figtext(bmap_noise, {1: {"n_drawings": 25}, 2: {}, 3: {}}, 10.0, {1: 800.0, 2: 800.0, 3: 800.0})
     checks.append(("noise & figure_text separated", nb1.kind == "artifact" and nb4.kind == "artifact" and nb2.kind == "figure_text", f"{nb1.kind}/{nb2.kind}/{nb4.kind}"))
 
+    # Three-column body text with embedded font names and a publisher trailer.
+    sample_title = "An example paper with small section headings"
+    paragraph = "An independently extracted paragraph provides enough model detail to identify it as body text."
+    small_blocks = [
+        pdf_extract.Block(f"p1:b{i}", 1, i, "other", text, [x, y, x + w, y + 9], size, face)
+        for i, (text, x, y, w, size, face) in enumerate([
+            ("Second subtopic", 405, 55, 80, 8.5, "Font.I"),
+            (paragraph, 405, 69, 155, 9.0, "Body"),
+            ("Application results", 220, 60, 95, 8.5, "Font.B"),
+            (paragraph, 220, 74, 155, 9.0, "Body"),
+            ("First subtopic", 220, 145, 75, 8.5, "Font.I"),
+            (paragraph, 220, 159, 155, 9.0, "Body"),
+            ("Model evaluation", 35, 180, 85, 8.5, "Font.B"),
+            (paragraph, 35, 194, 155, 9.0, "Body"),
+        ])
+    ]
+    ordered_small_blocks = pdf_extract._three_column_order(small_blocks, 600)
+    for order_index, block in enumerate(ordered_small_blocks):
+        block.idx = order_index
+    trailer_blocks = [
+        pdf_extract.Block(f"p2:b{i}", 2, i, "other", text, [30, 70 + 70*i, 490, 88 + 70*i], size, "Font.B")
+        for i, (text, size) in enumerate([
+            (sample_title, 18.0),
+            ("Editor's summary: publisher description", 9.0),
+            ("View the article online", 9.0),
+        ])
+    ]
+    small_skeleton = pdf_extract._build_skeleton_from_blocks(
+        "small-headings-test.pdf", 2, {1: ordered_small_blocks, 2: trailer_blocks}, {},
+        {"metadata": {"title": sample_title}, "anomalies": [], "warnings": []},
+    )
+    small_sections = small_skeleton["skeleton"]["sections"][1:]
+    small_titles = [(sec["title"], sec["anchor"], sec["parent"]) for sec in small_sections]
+    checks.append(("PDF sub-body-size headings follow three-column order",
+                   small_titles == [
+                       ("Model evaluation", "p1:b6", "s0"),
+                       ("Application results", "p1:b2", "s0"),
+                       ("First subtopic", "p1:b4", "h2"),
+                       ("Second subtopic", "p1:b0", "h2"),
+                   ], str(small_titles)))
+    checks.append(("PDF trailer blocks remain addressable outside of article sections",
+                   small_skeleton["report"].get("publisher_trailer_pages") == [2]
+                   and all(b.kind == "artifact" for b in trailer_blocks)
+                   and all(all(bid.startswith("p1:") for bid in sec["block_ids"]) for sec in small_sections),
+                   str(small_skeleton["report"])))
+
     # heading_method == "none" enforces partial
     no_head_skel = make_skeleton()
     no_head_skel["heading_method"] = "none"
     _, nh_sum = run_validate(tmp, draft, skeleton=no_head_skel)
     checks.append(("heading_method=none downgrades success to partial", nh_sum.get("status") == "partial", str(nh_sum.get("problems"))))
+
+    # A repeated paper title on the last page cannot be the entire body.
+    trailer_skel = make_skeleton()
+    paper_title = "An attention model for example sequence tasks"
+    trailer_skel["metadata"]["title"] = paper_title
+    trailer_skel["sections"] = [trailer_skel["sections"][0], trailer_skel["sections"][2]]
+    trailer_skel["sections"][1]["title"] = paper_title
+    trailer_draft = deepcopy(draft)
+    trailer_draft["sections"] = trailer_draft["sections"][1:]
+    _, trailer_summary = run_validate(tmp, trailer_draft, skeleton=trailer_skel)
+    checks.append(("a publisher title page cannot count as the body",
+                   trailer_summary.get("status") == "partial"
+                   and trailer_summary.get("coverage", {}).get("body_sections_total") == 0
+                   and bool(trailer_summary.get("coverage", {}).get("section_alignment_issue")),
+                   str(trailer_summary.get("problems"))))
+
+    # Replay a legacy successful result with 1/1 coverage of the publisher title page.
+    trailer_out = os.path.join(tmp, "out")
+    for filename in ("result.json", "validation.json"):
+        path = os.path.join(trailer_out, filename)
+        with open(path, encoding="utf-8") as stream:
+            report = json.load(stream)
+        if filename == "result.json":
+            report["run_status"].update(status="success", reason=None, problems=[])
+            coverage = report["evidence"]["coverage"]
+        else:
+            report.update(status="success", problems=[])
+            coverage = report["coverage"]
+        coverage.update(body_sections_total=1, body_sections_covered=1, section_alignment_issue=None)
+        with open(path, "w", encoding="utf-8") as stream:
+            json.dump(report, stream)
+    trailer_check = subprocess.run([sys.executable, "-B", os.path.join(HERE, "audit.py"), trailer_out],
+                                   capture_output=True, text=True, encoding="utf-8")
+    checks.append(("audit rejects legacy publisher-only success",
+                   trailer_check.returncode == 1 and "no content-bearing body sections" in trailer_check.stdout,
+                   trailer_check.stdout))
+
+    grouped_quote = [{"quote_matched": True, "quote": "The experiment sample size was 10,000."}]
+    whole_value, _ = build_notes.check_numeric_grounding({"value": 10000, "review": "supported"}, grouped_quote, {})
+    prefix_value, _ = build_notes.check_numeric_grounding({"value": 10, "review": "supported"}, grouped_quote, {})
+    checks.append(("numeric grounding treats comma-separated thousands as one number",
+                   not whole_value and bool(prefix_value), str((whole_value, prefix_value))))
 
     # ---- 8. Quote normalization, CJK quote length, suggested_anchor, numeric grounding, resilience
     norm_match = build_notes.has_quote("Author’s “micro” 5 µg/mL in 中国 科学", "Author's \"micro\" 5 μg/mL in 中国科学")
@@ -409,6 +508,108 @@ def main(argv: list[str] | None = None) -> int:
     checks.append(("prepare writes scaffold template and early partial checkpoint",
                    p_prep.returncode == 0 and tpl_exists and chk_res.get("status") == "partial",
                    f"rc={p_prep.returncode} tpl={tpl_exists} st={chk_res.get('status')}"))
+
+    numbered_task = (
+        "# 阅读任务 10　案例 READ-10B\n\n"
+        "## 验收步骤\n\n"
+        "1. 文件名称是否正确？\n"
+        "2. 打开清单。\n\n"
+        "阅读论文，然后依次回答三问。\n\n"
+        "3. 说明实验目标。它针对哪个问题？补充适用范围。\n"
+        "   用表中一项数据作为例子。\n"
+        "5. 哪种模型的准确率更高？\n"
+        "7. 交代对照条件。\n"
+        "补充评价指标。\n\n"
+        "交付要求：\n"
+        "1. 提交说明。\n"
+        "2. JSON 是否可解析？\n"
+    )
+    expected_questions = [
+        {"qid": "Q3", "question": "说明实验目标。它针对哪个问题？补充适用范围。 用表中一项数据作为例子。"},
+        {"qid": "Q5", "question": "哪种模型的准确率更高？"},
+        {"qid": "Q7", "question": "交代对照条件。 补充评价指标。"},
+    ]
+    authoritative = {"questions": [{"qid": "Q3", "question": "使用案例清单的题意。"}]}
+    checks.append(("case.json wording takes precedence over an inferred list ID",
+                   prepare.questions_from(authoritative, numbered_task)
+                   == [authoritative["questions"][0], *expected_questions[1:]], ""))
+    checks.append(("unscoped question fallback remains available",
+                   prepare.questions_from(None, "# Task title?\n\nWhat changed?\n")
+                   == [{"qid": "Q1", "question": "What changed?"}], ""))
+    checks.append(("explicit QID takes precedence over the inferred list ID",
+                   prepare.questions_from(None, "## 必答题\n\n3. 说明方法。\n5. **Q3**：说明实验。\n")
+                   == [{"qid": "Q3", "question": "说明实验。"}], ""))
+    checks.append(("structured case ID takes precedence over the task header",
+                   prepare.case_id_from({"id": "SET-12"}, numbered_task) == "SET-12", ""))
+    checks.append(("explicit case metadata accepts an ID without digits",
+                   prepare.case_id_from(None, "# Reading notes\n\ncase_id: `coastal-sands`\n\nRead the paper.") == "coastal-sands", ""))
+    checks.append(("task case ID ignores a paper number, quote and example",
+                   prepare.case_id_from(None, "# 阅读论文 10\n\n> 案例编号：S-91\n案例编号：S-92\n") is None
+                   and prepare.case_id_from(None, "# 示例 案例 S-93\n\n# Case S-94\n") is None, ""))
+
+    numbered_case_path = os.path.join(case_dir, "numbered_case.json")
+    with open(numbered_case_path, "w", encoding="utf-8") as f:
+        json.dump({"materials": case_mf["materials"]}, f)
+    with open(task_mf_path, "w", encoding="utf-8") as f:
+        f.write(numbered_task)
+    numbered_work, numbered_out = os.path.join(tmp, "numbered-work"), os.path.join(tmp, "numbered-out")
+    runner = [sys.executable, "-B", os.path.join(HERE, "run.py")]
+    p_numbered = subprocess.run(
+        [*runner, "prepare", "--case", numbered_case_path, "--work", numbered_work, "--checkpoint", numbered_out],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    with open(os.path.join(numbered_work, "questions.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    with open(os.path.join(numbered_work, "notes_draft.template.json"), encoding="utf-8") as f:
+        numbered_draft = json.load(f)
+    with open(os.path.join(numbered_work, "case_summary.json"), encoding="utf-8") as f:
+        numbered_summary = json.load(f)
+    with open(os.path.join(numbered_out, "result.json"), encoding="utf-8") as f:
+        numbered_checkpoint = json.load(f)
+    checks.append(("prepare and checkpoint retain a case ID declared in the task title",
+                   numbered_summary["case_id"] == numbered_checkpoint["case_id"] == "READ-10B",
+                   str(numbered_summary["case_id"])))
+    checks.append(("prepare retains scoped numbers, complete wording and continuation lines",
+                   p_numbered.returncode == 0 and manifest == expected_questions
+                   and numbered_draft["required_questions"] == expected_questions
+                   and [{k: a[k] for k in ("qid", "question")} for a in numbered_draft["answers"]] == expected_questions,
+                   str(manifest)))
+
+    stale_answer = {"qid": "Q3", "question": expected_questions[1]["question"], "answer": "A stale answer."}
+    numbered_draft["answers"][1]["question"] = "比较模型准确率。"
+    numbered_draft["answers"][2].pop("question")
+    numbered_draft["answers"] = [*reversed(numbered_draft["answers"][1:]), stale_answer]
+    with open(os.path.join(numbered_work, "notes_draft.json"), "w", encoding="utf-8") as f:
+        json.dump(numbered_draft, f, ensure_ascii=False)
+    p_numbered = subprocess.run(
+        [*runner, "validate", numbered_work, numbered_out, numbered_case_path, task_mf_path],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    with open(os.path.join(numbered_out, "result.json"), encoding="utf-8") as f:
+        numbered_result = json.load(f)
+    with open(os.path.join(numbered_out, "notes.md"), encoding="utf-8") as f:
+        numbered_notes = f.read()
+    numbered_validation = json.loads(p_numbered.stdout)
+    coverage = numbered_validation.get("coverage") or {}
+    delivered_questions = [{k: a[k] for k in ("qid", "question")} for a in numbered_result["result"]["answers"]]
+    note_labels = [f"- **{q['qid']} · {q['question']}**" for q in expected_questions]
+    checks.append(("validation enforces required IDs and delivers complete prompts in list order",
+                   p_numbered.returncode == 0 and coverage.get("questions_missing") == ["Q3"]
+                   and numbered_result["case_id"] == "READ-10B"
+                   and delivered_questions == expected_questions
+                   and all(label in numbered_notes for label in note_labels)
+                   and [numbered_notes.index(label) for label in note_labels]
+                   == sorted(numbered_notes.index(label) for label in note_labels),
+                   str(coverage)))
+    checks.append(("a stale draft answer matching another question is left unassigned",
+                   numbered_validation["status"] == "partial"
+                   and any("answer:Q3 has a mismatched question" in p and "Q5" in p
+                           for p in numbered_validation["problems"])
+                   and numbered_result["result"]["answers"][0]["status"] == "missing"
+                   and "A stale answer." not in numbered_notes,
+                   str(numbered_validation["problems"])))
+    with open(task_mf_path, "w", encoding="utf-8") as f:
+        f.write(task_mf)
 
     # inspect & locate on extracted Markdown skeleton
     mf_skel = json.load(open(os.path.join(work_dir, "skeleton.json"), encoding="utf-8"))
@@ -728,6 +929,26 @@ def main(argv: list[str] | None = None) -> int:
     checks.append(("table value stays in the correct group column",
                    not table_quantity_issues(table_good, table_source, table_evidence, build_notes.quote_text, build_notes.check_numeric_grounding)
                    and bool(table_quantity_issues(table_bad, table_source, table_evidence, build_notes.quote_text, build_notes.check_numeric_grounding)), ""))
+
+    def positioned_line(x, y, text):
+        return {"bbox": (x, y, x + len(text), y + 8), "spans": [{"text": text}]}
+
+    grouped_rows = pdf_extract._rows_from_aligned_blocks([
+        [positioned_line(0, 0, "Method"), positioned_line(80, 0, "Solved"), positioned_line(80, 9, "(out of 30)")],
+        [positioned_line(0, 24, "Category A"), positioned_line(30, 24, "Wrapped method"),
+         positioned_line(30, 32, "with description"), positioned_line(80, 24, "10")],
+        [positioned_line(30, 45, "Another method"), positioned_line(80, 45, "4")],
+    ])
+    grouped_source = {"tables": [{"tid": "T1", "anchor": "p5:b2", "rows": grouped_rows}]}
+    grouped_evidence = [{"anchor": "p5:b2", "quote_matched": True, "quote": "Another method | 4"}]
+    grouped_value = {"value": 4, "source_row": "Another method", "source_column": "Solved (out of 30)"}
+    checks.append(("borderless table preserves wrapped labels and grouped row binding",
+                   grouped_rows == [["Method", "", "Solved (out of 30)"],
+                                    ["Category A", "Wrapped method with description", "10"],
+                                    ["", "Another method", "4"]]
+                   and not table_quantity_issues(grouped_value, grouped_source, grouped_evidence, build_notes.quote_text, build_notes.check_numeric_grounding)
+                   and bool(table_quantity_issues({**grouped_value, "source_row": "Wrapped method with description"}, grouped_source,
+                                                    grouped_evidence, build_notes.quote_text, build_notes.check_numeric_grounding)), ""))
 
     checks.append(("scientific notation equals ordinary numeric value",
                    not build_notes.check_numeric_grounding({"review":"supported","value":160000000},

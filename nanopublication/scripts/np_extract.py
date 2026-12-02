@@ -26,6 +26,12 @@ from pathlib import Path
 MARK = "=== page {n} ==="
 
 
+class InvalidPageScope(ValueError):
+    def __init__(self, message, total):
+        super().__init__(message)
+        self.total = total
+
+
 def sha256_of(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -41,7 +47,7 @@ def pages_pdf_fitz(path, spec=None):
         return [page.get_text("text") if index in selected else "" for index, page in enumerate(doc, 1)]
 
 
-def pages_pdf_pdftotext(path):
+def pages_pdf_pdftotext(path, spec=None):
     out = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, check=True)
     text = out.stdout.decode("utf-8", "replace")
     if text.endswith("\f"):
@@ -77,10 +83,10 @@ def select_pages(spec, total):
     for part in spec.split(","):
         match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part.strip())
         if not match:
-            raise ValueError(f"invalid page or range: {part!r}")
+            raise InvalidPageScope(f"invalid page or range: {part!r}", total)
         first, last = int(match[1]), int(match[2] or match[1])
         if not 1 <= first <= last <= total:
-            raise ValueError(f"page range {part!r} is outside 1–{total}")
+            raise InvalidPageScope(f"page range {part!r} is outside 1–{total}", total)
         selected.update(range(first, last + 1))
     return sorted(selected)
 
@@ -162,31 +168,30 @@ def main():
     if not os.path.isfile(a.input):
         return write_result(a, "", status="failed", reason="source_unavailable")
 
+    sha256 = sha256_of(a.input)
     ext = os.path.splitext(a.input)[1].lower()
     backend, pages, note = None, [], None
     if ext == ".pdf":
-        try:
-            pages = pages_pdf_fitz(a.input, a.pages)
-            backend = "pymupdf"
-        except Exception:
+        for backend, extract in (
+            ("pymupdf", pages_pdf_fitz),
+            ("pdftotext", pages_pdf_pdftotext),
+            ("pypdf", pages_pdf_pypdf),
+            ("pdfplumber", pages_pdf_pdfplumber),
+        ):
             try:
-                pages = pages_pdf_pdftotext(a.input)
-                backend = "pdftotext"
+                pages = extract(a.input, a.pages)
+            except InvalidPageScope as exc:
+                return write_result(a, "", status="failed", reason="invalid_extraction_scope",
+                                    note=str(exc), sha256=sha256, backend=backend, pages=exc.total)
             except Exception:
-                try:
-                    pages = pages_pdf_pypdf(a.input, a.pages)
-                    backend = "pypdf"
-                except Exception:
-                    try:
-                        pages = pages_pdf_pdfplumber(a.input, a.pages)
-                        backend = "pdfplumber"
-                    except Exception:
-                        backend, note = "none", "no PDF text backend available"
+                continue
+            break
+        else:
+            backend, note = "none", "no PDF text backend available"
     else:
         pages = pages_text(a.input)
         backend = "text"
 
-    sha256 = sha256_of(a.input)
     if backend == "none":
         return write_result(a, "", status="failed", reason="no_text_layer", backend=backend,
                             note=note, sha256=sha256, pages=len(pages))

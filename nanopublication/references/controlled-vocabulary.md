@@ -20,6 +20,8 @@ Every enum field must use exactly one value from this file. Unknown values fail 
 
 `background`, `gap`, `objective`, `method`, `result`, `conclusion`, `limitation`, `future_work`, `other`
 
+When a claim interprets a result, use `claim_type: interpretation`. Assign its actual role in the argument to `narrative_role`, such as `conclusion`, or omit that optional field.
+
 ## evidence.relation
 
 | Value | Meaning |
@@ -34,7 +36,7 @@ Every enum field must use exactly one value from this file. Unknown values fail 
 |---|---|---|
 | `supports` | subject is evidence for object | A3 (dose-response) supports A1 (efficacy) |
 | `contradicts` | subject and object cannot both hold as stated | abstract vs body numbers |
-| `refines` | subject narrows object | A5 (subtype-specific effect) refines A2 (general effect) |
+| `refines` | subject narrows object in scope or precision | If the source says adding observations tightens an estimate of the same parameter, the updated estimate refines the baseline. |
 | `qualifies` | subject states a condition under which object holds | A4 (only in p53-WT) qualifies A1 |
 | `depends_on` | subject depends on the method, input or result in object | A7 (IC50) depends_on A6 (assay) |
 | `same_as` | identical S-P-O and qualifiers | abstract vs body restatement |
@@ -53,7 +55,9 @@ Every enum field must use exactly one value from this file. Unknown values fail 
 
 ## hedge words
 
-`may`, `might`, `could`, `can`, `suggest`, `suggests`, `suggested`, `associated with`, `likely`, `possibly`, `appear`, `appears`, `tends`, `relatively`, `somewhat`, `putative`, `potentially`, `reportedly`, `whether`, `remains unclear`
+`may`, `might`, `could`, `can`, `suggest`, `suggests`, `suggested`, `likely`, `unlikely`, `possible`, `possibly`, `appear`, `appears`, `tends`, `relatively`, `somewhat`, `putative`, `potentially`, `reportedly`, `whether`, `remains unclear`
+
+Read `can` in context. A method capability retains the stated scope. A possible effect or source of error retains the author’s uncertainty.
 
 ## unresolved.reason
 
@@ -66,6 +70,10 @@ Every enum field must use exactly one value from this file. Unknown values fail 
 | `source_unavailable` | Material missing or unreadable |
 | `quote_not_found` | A submitted quote could not be located in the extracted text |
 | `unsupported_inference` | A deduction lacks an acyclic chain of claims grounded in source evidence |
+| `supplement_unavailable` | A cited supplement is absent from the supplied files. Record which evidence this prevents checking. |
+| `not_extracted` | Requested material is available and its evidence extraction remains incomplete. |
+| `not_verified` | An item was not verified. Use a detail and `review_required: false` only for a documented optional limitation. |
+| `text_quality` | The text layer prevents reliable verification. Use a detail and `review_required: false` only for a documented optional limitation. |
 
 ## Split triggers (when a sentence must be split)
 
@@ -76,4 +84,4 @@ Every enum field must use exactly one value from this file. Unknown values fail 
 | causal chain | "A causes B causes C" | A->B, B->C |
 | coordinated clauses | "assays ran at pH 7.4, and cells grew at 37 C" | 2 claims |
 | condition as finding | "only when p53 is intact" | own claim + `qualifies` |
-| contrast with values | "48% vs 12% reduction" | 1 claim per value + `compared_to`; the comparison itself kept as `qualifiers.comparator` when only one side has a value |
+| contrast with values | "48% vs 12% reduction" | one bound comparison if the figures describe a single contrast. Split independent propositions and retain the relevant comparator. |

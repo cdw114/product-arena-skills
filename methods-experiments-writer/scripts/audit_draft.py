@@ -959,6 +959,8 @@ def render_md(report):
     for kind in ("issues", "review"):
         for item in report.get("claim_scope", {}).get(kind, []):
             o.append("- %s %s [%s]: %s" % (kind, item["eid"], item.get("kind", "scope_review"), item["message"]))
+            if item.get("claim"):
+                o.append("  - %s: %s" % (item["source_locator"], item["claim"]))
     o.append(T("口径注释由读文者核对原文后提供；自动检查不能代替语义审阅。", "Scope annotations require source review; automated checks do not establish semantic correctness."))
     o.append("")
     o.append("## " + T("参数表对齐", "Parameter table alignment"))
@@ -1026,8 +1028,10 @@ def main(argv=None):
     ap.add_argument("--draft", required=True)
     ap.add_argument("--input", help="source directory (defaults to the scan inventory)")
     ap.add_argument("--work", default="/app/work")
-    ap.add_argument("--strict", action="store_true", help="exit 1 on a blocking citation or table issue")
+    ap.add_argument("--strict", action="store_true", help="exit 1 on a blocking audit issue")
     ap.add_argument("--language", default=None, choices=["zh", "en"])
+    ap.add_argument("--companion", action="append", default=[],
+                    help="also audit a separately authored table, appendix, or summary")
     args = ap.parse_args(argv)
 
     if not os.path.isfile(args.draft):
@@ -1067,6 +1071,21 @@ def main(argv=None):
     checked_set = required_evidence(rows, cited_set)
     provenance_issues = audit_pdf(rows, checked_set, source_dir, args.work)
     scope_issues, scope_review = audit_comparisons(claims, rows, source_dir, args.work)
+    from parameter_schedule import audit_schedules
+    documents = [(os.path.basename(args.draft), draft)]
+    schedules = [(os.path.basename(args.draft), claims)]
+    companion_hashes = {}
+    for path in args.companion:
+        companion = L.read_text(path)
+        if companion is None:
+            print(json.dumps({"status": "failed", "error": "companion is not readable text: " + path}), file=sys.stderr)
+            return 2
+        documents.append((os.path.basename(path), companion))
+        schedules.append(documents[-1])
+        companion_hashes[os.path.abspath(path)] = L.sha256_file(path)
+    scope_review += audit_schedules(schedules, rows, ledger.get("parameter_schedules") or [])
+    from attribution import audit_attributions
+    attribution_issues = audit_attributions(documents, rows, source_dir, inventory.get("files", []), args.work)
     if os.path.isfile(ledger_path) and rows:
         for r in rows:
             r["cited_in_draft"] = r["eid"] in cited_set
@@ -1092,6 +1111,7 @@ def main(argv=None):
         must_fix.append("remove eids that are not in the ledger: " + ", ".join(citations["unknown_eids"][:8]))
     must_fix.extend("repair source %s: %s" % (i["eid"], i["message"]) for i in provenance_issues)
     must_fix.extend("repair comparison %s: %s" % (i["eid"], i["message"]) for i in scope_issues)
+    must_fix.extend(item["message"] for item in attribution_issues)
     blocking_issues = list(must_fix)
     must_fix.extend("review scope %s: %s" % (i["eid"], i["message"]) for i in scope_review)
     for key, val in coverage.items():
@@ -1110,6 +1130,7 @@ def main(argv=None):
         "draft_sha256": L.sha256_file(args.draft),
         "evidence_sha256": L.sha256_file(ledger_path) if os.path.isfile(ledger_path) else None,
         "pdf_source_sha256": source_hashes(rows, checked_set, source_dir),
+        "companion_sha256": companion_hashes,
         "language": lang,
         "verdict": verdict,
         "numbers": findings,
@@ -1122,6 +1143,7 @@ def main(argv=None):
         "blocking_issues": blocking_issues,
         "provenance": provenance_issues,
         "claim_scope": {"issues": scope_issues, "review": scope_review},
+        "attribution_issues": attribution_issues,
         "counts": {
             "unsourced_numbers": len(unsourced),
             "parameter_citation_mismatches": len(misbound),
@@ -1132,6 +1154,7 @@ def main(argv=None):
             "pdf_provenance_issues": len(provenance_issues),
             "claim_scope_issues": len(scope_issues),
             "claim_scope_reviews": len(scope_review),
+            "attribution_issues": len(attribution_issues),
             "elements_complete": sum(1 for v in coverage.values() if v["status"] == "complete"),
             "elements_total": len(coverage),
         },

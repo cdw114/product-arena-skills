@@ -172,6 +172,9 @@ def audit_inputs_changed(audit, draft_path, work, input_dir=None):
     for file, key in ((draft_path, "draft_sha256"), (ledger_path, "evidence_sha256")):
         if not file or not os.path.isfile(file) or audit.get(key) != L.sha256_file(file):
             return True
+    for file, expected in (audit.get("companion_sha256") or {}).items():
+        if not os.path.isfile(file) or expected != L.sha256_file(file):
+            return True
     rows = (L.load_json(ledger_path) or {}).get("rows", [])
     from claim_scope import required_evidence
     checked = required_evidence(rows, {r["eid"] for r in rows if r.get("cited_in_draft")})
@@ -918,7 +921,7 @@ def main(argv=None):
             len(contract_fields) - len(unresolved), len(contract_fields), ", ".join(unresolved))
     elif audit_verdict == "blocked":
         status = "partial"
-        status_detail = "the draft has blocking citation or table issues; see audit.json must_fix"
+        status_detail = "the draft or companion has blocking audit issues; see audit.json must_fix"
     elif audit_verdict == "not_run":
         status = "partial"
         status_detail = "audit is stale; rerun it on the current draft and ledger" if stale_audit else (
@@ -947,7 +950,8 @@ def main(argv=None):
         "open_questions": len(gaps) + len(conflicts),
         "audit_verdict": audit_verdict,
         "audit_counts": audit.get("counts", {}),
-        "audit_inputs": {key: audit.get(key) for key in ("draft_sha256", "evidence_sha256", "pdf_source_sha256")} if audit else None,
+        "audit_inputs": {key: audit[key] for key in (
+            "draft_sha256", "evidence_sha256", "pdf_source_sha256", "companion_sha256") if key in audit} if audit else None,
         "claim_scope": audit.get("claim_scope", {}),
         "gaps_open": len(open_gaps),
         "gaps_closed_by_draft": [str(g.get("id")) for g in resolved_gaps],
@@ -1012,7 +1016,7 @@ def main(argv=None):
     issues = validate_delivery(result, contract, args.out)
     if stale_audit:
         issues.append({"stage": "audit", "kind": "stale_audit",
-                       "message": "draft, evidence or cited PDF changed after the last audit"})
+                       "message": "draft, companion, evidence or cited PDF changed after the last audit"})
     if audit_verdict == "blocked":
         issues.extend({"stage": "audit", "kind": "audit_blocked", "file": "audit.json", "message": item}
                       for item in audit.get("blocking_issues", audit.get("must_fix", [])))

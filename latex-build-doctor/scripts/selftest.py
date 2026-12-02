@@ -969,6 +969,35 @@ def test_table_math_ref_graphics_fixes():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_brace_argument_end():
+    root = Path(tmpdir())
+    try:
+        T.write_text(root / "main.tex", "\\documentclass{article}\n\\begin{document}\n"
+                     "\\input{details}\n\\input{later}\n\\end{document}\n")
+        T.write_text(root / "later.tex", "\\section{Independent heading\n")
+        child = root / "details.tex"
+        line = r"  \caption[Short]{Share is 20\%."
+        suffix = "  % author note }\n\n% another comment\n\\label{tab:share}\n\\end{table}\n"
+        source = "\\begin{table}\n" + line + suffix
+        T.write_text(child, source)
+        proj = T.discover(root)
+        diag = T.Diag("error", "File ended while scanning", "main.tex", 3)
+        diag.context = {"source_line": r"\input{details}"}
+        candidate, _ = D.plan_brace_repair(proj, diag, root)
+        if check("brace: simple caption produces a patch", candidate is not None):
+            eq("brace: only one byte added before space and comment",
+               T.apply_patch_text(source, candidate), source.replace(line, line + "}"))
+        for continuation in ("More measurements.", r"\emph{Second condition.}"):
+            source = ("\\begin{table}\n" + line + "\n% note\n\n" + continuation +
+                      "\n\\label{tab:share}\n\\end{table}\n")
+            T.write_text(child, source)
+            candidate, note = D.plan_brace_repair(proj, diag, root)
+            eq("brace: defer a continued caption without patching another file", candidate, None)
+            check("brace: manual review points to the child source line", "details.tex:2" in (note or ""))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_repair_and_log_fixes():
     # 1. E-UNDEFINED-CS picks last macro on line, fontspec 'cannot be found' -> E-FONT-NOT-FOUND
     d1 = T.Diag("error", "Undefined control sequence.", "main.tex", 10, [], source="log")
@@ -1692,6 +1721,7 @@ TESTS = [
     ("verbatim masking and discovery", test_verbatim_and_discovery_edge_cases),
     ("table/math/ref/graphics fixes", test_table_math_ref_graphics_fixes),
     ("repair and log fixes", test_repair_and_log_fixes),
+    ("brace argument endpoints", test_brace_argument_end),
     ("contract schema and baseline diff", test_contract_and_baseline),
     ("live reproduction regressions", test_live_repro_regressions),
     ("delivery task evidence and schema", test_delivery_acceptance),

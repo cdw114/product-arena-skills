@@ -317,7 +317,17 @@ def parse_yaml(text):
     """
     try:  # prefer a real parser when the image ships one
         import yaml  # type: ignore
-        return yaml.safe_load(text)
+
+        class ScientificSafeLoader(yaml.SafeLoader):
+            pass
+
+        # PyYAML's YAML 1.1 resolver leaves bare values such as 3e-4 as strings.
+        ScientificSafeLoader.add_implicit_resolver(
+            "tag:yaml.org,2002:float",
+            re.compile(r"\A[-+]?(?:\d+(?:\.\d*)?|\.\d+)[eE][-+]?\d+\Z"),
+            "-+0123456789.",
+        )
+        return yaml.load(text, Loader=ScientificSafeLoader)
     except Exception:
         pass
 

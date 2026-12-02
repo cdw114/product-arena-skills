@@ -213,6 +213,12 @@
         "continuation_note": {
           "type": "string",
           "minLength": 1
+        },
+        "normalization_edits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/normalization_edit"
+          }
         }
       }
     },
@@ -223,6 +229,9 @@
         "locator"
       ],
       "properties": {
+        "context_only": {
+          "type": "boolean"
+        },
         "quote": {
           "type": "string"
         },
@@ -239,6 +248,12 @@
         "continuation_note": {
           "type": "string",
           "minLength": 1
+        },
+        "normalization_edits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/normalization_edit"
+          }
         }
       }
     },
@@ -358,6 +373,34 @@
             "transcription": {
               "type": "string",
               "minLength": 1
+            },
+            "source_edits": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "start",
+                  "end",
+                  "original",
+                  "replacement"
+                ],
+                "properties": {
+                  "start": {
+                    "type": "integer"
+                  },
+                  "end": {
+                    "type": "integer"
+                  },
+                  "original": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "replacement": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
             }
           }
         },
@@ -400,7 +443,6 @@
                 "required": [
                   "label",
                   "events",
-                  "total",
                   "percent",
                   "evidence"
                 ],
@@ -435,7 +477,6 @@
                 "level",
                 "lower",
                 "upper",
-                "p",
                 "evidence"
               ],
               "properties": {
@@ -570,7 +611,8 @@
             "unsupported_inference",
             "not_extracted",
             "not_verified",
-            "text_quality"
+            "text_quality",
+            "supplement_unavailable"
           ]
         },
         "detail": {
@@ -612,6 +654,44 @@
         },
         "locator": {
           "$ref": "#/definitions/locator"
+        },
+        "normalization_edits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/normalization_edit"
+          }
+        }
+      }
+    },
+    "normalization_edit": {
+      "type": "object",
+      "required": [
+        "start",
+        "end",
+        "original",
+        "replacement",
+        "reason"
+      ],
+      "properties": {
+        "start": {
+          "type": "integer"
+        },
+        "end": {
+          "type": "integer"
+        },
+        "original": {
+          "type": "string",
+          "minLength": 1
+        },
+        "replacement": {
+          "enum": [
+            "",
+            " "
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
         }
       }
     }

@@ -103,6 +103,8 @@ def main():
             cmd = [sys.executable, "-B", str(Path(__file__).with_name("run_case.py")),
                    "--stage", args.stage, "--input", case["input"], "--work", case["work"],
                    "--out", case["out"], "--docx", "none"]
+            record["argv"] = cmd
+            record["cwd"] = os.getcwd()
             record["log"] = str(logs / ("case-%d.log" % (index+1)))
             env = dict(os.environ, PYTHONIOENCODING="utf-8")
             with open(record["log"], "w", encoding="utf-8") as log:

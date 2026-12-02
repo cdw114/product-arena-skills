@@ -38,6 +38,8 @@ Agent 从实际任务中提取要求，再用证据核对。以下仅演示接�
 
 每项 `pages` 列出受影响页面。先编译、查看页面，再写 `page_reviews`，最后调用 `delivery.py` 核对。它检查当前源码与 PDF 的哈希、证据文本和页码，并写入验收结果。Agent 负责判断符号、内容含义和版式。PDF 哈希变化后，旧页面记录失效。
 
+页面检查写出 arXiv 编号时，脚本用可提取的该页文本核对可明确对应的编号。验收提示编号不符时，回看该页并更正检查记录。
+
 ## 公式
 
 读取公式附近的定义和正文引用，逐个记录标签及原本编号。将过长公式按语义断行，在关系符处对齐。单一编号用 `equation` 内的 `split` 或 `aligned`，逐行编号按模板用 `align`。单位按任务与模板处理。完成后比较每个符号、上下标、正负号、等式项与原稿，查看 PDF 编号位置及正文 `eqref` 的实际结果。
@@ -59,3 +61,75 @@ Agent 从实际任务中提取要求，再用证据核对。以下仅演示接�
 `contract.errors` 提供字段路径和错误原因。缺文件要生成相应文件，类型错误按题目 schema 调整 `fields`，缺自定义说明按实际修改补写。文件路径需落在交付目录内，PDF 需为实际构建结果。仍有占位的必需字段会使状态降为 `partial`。
 
 源码哈希改变意味着需重编。页面审阅版本过期时查看当前 PDF 再记录。任务证据文本不匹配时回看实际源码和任务要求，先修任务或证据引用。复编失败时查看 `build/rebuild-check.log`，修正资源、引擎或构建计划，重新导出并验证。
+
+## 交付清单
+
+依本次任务和契约核对适用项，并记录尚未满足的必要条件。
+
+### A. 契约
+
+- [ ] `result.json` 在本轮交付根目录
+- [ ] 含 `case_id`，值与 `case.json` 一致
+- [ ] 含 `output_contract` 里**全部**字段
+- [ ] `contract.missing` 为空，或每个缺口都在 `status_reason` / `uncertainties` 里解释过
+- [ ] `status` ∈ {`success`,`partial`,`failed`}，且与 `status_reason` 一致
+
+### B. 编译
+
+- [ ] `build.attempted` 真实：真跑了编译器才是 `true`
+- [ ] `build.engine.reason` 与 `evidence` 能站得住（不是「默认」两字了事）
+- [ ] `build.bib_backend.backend` 与工程里的宏包一致（biblatex→biber、natbib→bibtex）
+- [ ] `build.pass_commands` 与实际执行过的一致
+- [ ] `build.success=true` 时 `build.pages > 0`，且 `main.pdf` 存在
+- [ ] `build.success=false` 时 `status != success`
+- [ ] `build.spent_seconds <= build.budget_seconds`
+
+### C. 诊断
+
+- [ ] `diagnostics.items` 每条都有 `file`+`line`，或 `source: static` 且有 `rule`
+- [ ] `summary.live + summary.suppressed == summary.total`
+- [ ] `suppressed > 0` 时，报告里解释了「归并到哪个根因」
+- [ ] `fix_order` 有序，第一条是最该先修的
+- [ ] `root_cause.category` 不是 `unclassified`（是的话要说明为什么）
+
+### D. 补丁
+
+- [ ] `fixes.applied` 每条都有 `rule` / `file` / `line` / `reason` / `verified: true`
+- [ ] `fixes.rejected` 每条都有 `why`（=「没让诊断集变好」或具体原因）
+- [ ] `fixes.changes.diff` 与 `applied` 一致（能 `git apply` 复核）
+- [ ] `fixed/` 的文件名与目录结构与输入一致（没有偷偷重命名/合并文件）
+- [ ] 自动补丁只改声明、定界符、转义和加载顺序。人工写作或改稿按任务核对内容
+
+### E. 完整性
+
+- [ ] `integrity.clean == true`
+- [ ] `\cite` / `\ref` / `\label` / `\includegraphics` / `\begin{equation}` / `\caption` 数量未减少
+- [ ] 未引入 `\sloppy` / `\tolerance=9999` / `\hbadness` / `\iffalse` / `\nonstopmode`
+- [ ] `integrity.clean == false` 时 `status == partial`，且报告「完整性」一节列了每一项
+
+### F. 可复现
+
+- [ ] `repro/build.py`、`repro/build.sh` 与 `repro/versions.txt` 齐备，复编从 `fixed/` 开始
+- [ ] `versions.txt` 的版本号来自真实 `--version` 探测，不是猜的
+- [ ] `input_hashes` 覆盖所有 `.tex/.cls/.sty/.bib/.bst`
+- [ ] `reproducibility.note` 说明了「PDF 字节哈希不保证相同」
+
+### G. 人工项
+
+- [ ] 缺文献条目（`C-CITE-NO-ENTRY`）逐条列在 `human_review`
+- [ ] 缺图片/缺 `\input`/缺 `.cls`/缺字体逐条列出
+- [ ] `T-CELL-MISMATCH`、`M-LEFT-RIGHT` 这类要人决策的项逐条列出
+- [ ] 每条 `human_review` 都有 `file`+`line`+`why`（不写「请人工检查」这种空话）
+
+### H. 诚实性
+
+- [ ] 没有编造版本号、页数、耗时、评分
+- [ ] 没有把 `examples/` 的产物当正式结果
+- [ ] 没有在无引擎时声称编译通过
+- [ ] `uncertainties` 非空至少一条（除极端干净的 `success`）
+
+### I. 技能维护自测
+
+- [ ] `python3 scripts/selftest.py` 全通过，构建改动另用 `--real-tex` 核验
+- [ ] 同输入跑两次，`diagnostics` 与 `fixes` 一致（幂等）
+

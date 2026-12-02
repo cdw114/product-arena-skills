@@ -13,11 +13,8 @@
 
 ### `E-FILE-ENDED-SCANNING`
 日志签名：`! File ended while scanning use of \X.`（或 `<file>:N: File ended while scanning use of \X`）
-TeX 报的位置：文件末尾。
-根因：某个 `{`、`[` 或 `\begin{...}` 没闭合，TeX 一直读到 EOF 还在找参数结尾。
-本 Skill 的处理：对该文件做括号平衡，报**第一个未闭合 `{` 的行号**（`brace_balance()`），
-并允许 `R-CLOSE-BRACE` 在该行行尾补 `}`。
-**要点**：不要照着日志的「末尾」去改；那只是症状。
+TeX 在扫描宏参数时到达文件末尾。日志可能指向主文件的 `\input` 行。沿输入链找到正在读取的子文件，核对命令参数何处开始、何处应当结束。
+若唯一未闭合的组属于边界明确的单行文本，脚本尝试补 `}`。参数可能跨行时，按原文确定结束位置，并在成品上核对整段内容仍属于该命令。
 
 ### `E-EXTRA-CLOSE-BRACE`
 日志签名：`! Too many }'s.`、`! Argument of \@array has an extra }.`、

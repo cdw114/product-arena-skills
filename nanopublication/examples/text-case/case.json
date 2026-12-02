@@ -1,0 +1,8 @@
+{
+  "case_id": "synthetic-bleu",
+  "output_contract": {
+    "type": "object",
+    "required": ["answer"],
+    "properties": {"answer": {"type": "string"}}
+  }
+}
