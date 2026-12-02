@@ -57,13 +57,14 @@ NUM_UNIT_RE = re.compile(
     r"|(?:pH|pKa)\s*[=:]?\s*\d+(?:[.·]\d+)?",             # pH 7.4
     re.I)
 
-PCT_RE = re.compile(r"(?<![A-Za-z0-9.])[−\-+]?\d+(?:[.·]\d+)?(?:\s*[–\-~]\s*[−\-+]?\d+(?:[.·]\d+)?)?\s*[%‰]")
+PCT_RE = re.compile(r"(?<![A-Za-z0-9.])[−\-+]?\d+(?:[.·]\d+)?"
+                    r"(?:(?:[ \t]*[–−\-~±][ \t]*|[ \t]+to[ \t]+)[−\-+]?\d+(?:[.·]\d+)?)?[ \t]*[%％‰]")
 STAT_RE = re.compile(r"(?<![A-Za-z0-9])(?:[prR]|df|t|F|χ²|χ2|z|OR|HR|RR|CI|SE|SD)\s*(?:=|<|>|≤|≥)\s*[−\-+]?\d*\.?\d+(?:[eE][−\-+]?\d+)?")
 CITE_BRACKET_RE = re.compile(r"\[\d+(?:\s*[,;–\-]\s*\d+)*[a-z]?\](?:\s*[;,]\s*\[\d+(?:\s*[–\-]\s*\d+)*[a-z]?\])*")
 CITE_AUTHOR_YEAR_RE = re.compile(
     r"\(\s*[A-Z][^()]{1,80}?\d{4}[a-z]?(?:\s*[;,]\s*[A-Z]?[^()]{0,80}?\d{4}[a-z]?)*\s*\)")
 CITE_NUM_SUP_RE = re.compile(
-    r"(?<![0-9·×=+−\-*/^\]])"
+    r"(?<![·×=+−\-*/^\]])"
     r"(?:\^\s*\{\s*[1-9]\d*(?:\s*[,–-]\s*[1-9]\d*)+\s*\}"
     r"|(?<![\s(\d][A-Za-z])\^\s*\{\s*[1-9]\d*\s*\}"
     r"|(?<=[0-9][a-z])\^\s*\{\s*[1-9]\d*\s*\})"
@@ -76,9 +77,32 @@ XREF_RE = re.compile(
     r"(?:\s*(?:[–\-–]|and|to|,)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+\s*\)))*"
     r"|(?:§|§§)\s*\d+(?:\.\d+)+(?:\s*(?:[–\-–]|and|to)\s*\d+(?:\.\d+)*)*)",
     re.I)
+# Figure panels are subordinate to their figure number. Keep a panel group
+# ("Figure 2, A to C", "Fig. 2A–C", "Fig. 2 (A–C)") inside one REF mark.
+_FIGURE_LABEL = r"(?:\b(?:Extended\s+Data\s+|(?:Supplementary|SI)\s+)?Fig(?:ure)?s?\.?|扩展数据图|补充图|附图|图)"
+_PANEL_LETTER = r"[A-Z](?![A-Za-z0-9])"
+_PANEL_CONNECTOR = r"\s*(?:(?:[,，]\s*)?\b(?:and|to)\b|[–—−\-、，,和至与])\s*"
+_PANEL_NEXT = rf"{_PANEL_CONNECTOR}(?!(?-i:a|I)\b[ \t]+[A-Za-z]){_PANEL_LETTER}"
+_PANEL_TAIL = rf"(?:{_PANEL_NEXT})*"
+_FIGURE_NUMBER = r"S?\d+(?:\.\d+)*(?:\s*[–—−\-]\s*\d+)?"
+_FIGURE_PANELS = (
+    rf"{_PANEL_LETTER}{_PANEL_TAIL}"
+    rf"|\s*[（(]\s*{_PANEL_LETTER}{_PANEL_TAIL}\s*[）)]"
+    rf"|\s*[,，]\s*{_PANEL_LETTER}(?:(?:{_PANEL_NEXT})+|(?=\s*[,，.;:。；:]|\s*$))"
+)
+_FIGURE_ITEM_RE = re.compile(rf"(?P<figure_number>{_FIGURE_NUMBER})(?P<panels>{_FIGURE_PANELS})?", re.I)
+_FIGURE_ITEM_PATTERN = rf"{_FIGURE_NUMBER}(?:{_FIGURE_PANELS})?"
+_FIGURE_XREF_RE = re.compile(
+    rf"(?P<label>{_FIGURE_LABEL})(?![A-Za-z])\s*"
+    rf"(?P<items>{_FIGURE_ITEM_PATTERN}(?:{_PANEL_CONNECTOR}{_FIGURE_ITEM_PATTERN})*)", re.I,
+)
+_PANEL_TOKEN_RE = re.compile(r"(?<![A-Za-z])[A-Z](?![A-Za-z0-9])", re.I)
+_PANEL_RANGE_RE = re.compile(r"\s*(?:[–—−\-至]|to)\s*", re.I)
 MATH_SYM = "∫≈≤≥≠±×÷∂∇∞√∝∈ℝℕℤ⇌∑∏→←↔⋅∘≅≡≪≫∼~αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΦΨΩ"
 MATH_TOKEN_RE = re.compile(
     r"(?:"
+    r"(?:𝒩|\\mathcal\{N\})(?:\s*=\s*\d+)?"
+    r"|"
     r"(?<![A-Za-z0-9])(?!(?:a|an)\s+[∼~]\s*\d+[.·\d]*\s*(?:μas|µas|mm|cm|nm|kg|mg)\b)[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\})?\s*[=±<>≤≥≈∝∼]\s*"
     r"(?:[−\-+]?\d+(?:[.·]\d+)?(?:\^\{?[-−]?\d+\}?)?(?:[eE][−\-+]?\d+)?|[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\})?[A-Za-z0-9_]*|\()"  # H = 768, d_k = 64, x = 3 (not 0x = x)
     r"|(?<![A-Za-z])[A-Za-z](?:_[A-Za-z0-9]+|_\{[A-Za-z0-9,]+\}|\^\{?[-−]?\d+\}?)+"        # x_i, T_c, 0.044715x^{3}
@@ -140,6 +164,11 @@ def term_pattern(term: str) -> str:
 
 
 def _is_valid_sup_cite(text: str, start: int) -> bool:
+    if start and text[start-1].isdigit():
+        # A numeric base normally starts a power; an explicit version followed by
+        # a comma-separated superscript list identifies a distinct reference group.
+        return bool(re.search(r"\b(?:v\.?|version\s+)\s*\d+(?:\.\d+)+$",text[:start],re.I)
+                    and re.match(r"\^\s*\{\s*[1-9]\d*\s*,",text[start:]))
     left_long = text[max(0, start - 24):start].rstrip()
     if re.search(r"\b(?:Fig(?:ure)?s?|Tables?)\.?\s*S?\d+[a-z]$", left_long, re.I):
         return True
@@ -199,7 +228,11 @@ def localize_ref(original: str, lang: str = "zh") -> str:
     for pat, zh in _ZH_REF_PREFIXES:
         m = pat.match(s)
         if m:
-            rest = _connectors(s[m.end():])
+            rest = s[m.end():]
+            if _FIGURE_XREF_RE.fullmatch(s):
+                # "Figure 2, A to C" is a group of panels, not a comma between figures.
+                rest = re.sub(rf"(?<=\d)\s*[,，]\s*(?={_PANEL_LETTER}{_PANEL_NEXT})", "", rest, flags=re.I)
+            rest = _connectors(rest)
             return f"{zh}{rest}" if rest else original
     return original
 
@@ -207,9 +240,9 @@ def localize_ref(original: str, lang: str = "zh") -> str:
 _CANON_XREF_RE = re.compile(
     r"(?:"
     r"(?P<kind_en>\b(?:Extended\s+Data\s+(?:Fig(?:ure)?s?|Tables?)|(?:Supplementary|SI)\s+(?:Fig(?:ure)?s?|Tables?)|Fig(?:ure)?s?|Tables?|Eq(?:uation|n)?s?|Sections?|Sec\.|Algorithms?|Alg\.|Appendix|App\.|Schemes?|Chapters?|Chap\.)(?![A-Za-z])\s*\.?)"
-    r"\s*(?P<num_en>(?:(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[IVX]+|[A-Z](?![A-Za-z]))(?:\s*(?:[–\-–]|and|to|,)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[A-Z](?![A-Za-z])))*))"
+    r"\s*(?P<num_en>(?:(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|(?:[IVX]+|[A-Z])(?![A-Za-z]))(?:\s*(?:[–\-–]|and|to|,)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[A-Z](?![A-Za-z])))*))"
     r"|(?P<sec_sym>§§?\s*(?P<num_sym>\d+(?:\.\d+)*(?:\s*(?:[–\-–]|and|to)\s*\d+(?:\.\d+)*)*))"
-    r"|(?P<kind_zh>扩展数据图|扩展数据表|补充图|补充表|附图|附表|图|表|公式|方程|式|附录|算法|方案)\s*(?P<num_zh>(?:(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[IVX]+|[A-Z](?![A-Za-z]))(?:\s*(?:[–\-–]|和|至|与|,|、)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[A-Z](?![A-Za-z])))*))"
+    r"|(?P<kind_zh>扩展数据图|扩展数据表|补充图|补充表|附图|附表|图|表|公式|方程|式|附录|算法|方案)\s*(?P<num_zh>(?:(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|(?:[IVX]+|[A-Z])(?![A-Za-z]))(?:\s*(?:[–\-–]|和|至|与|,|、)\s*(?:S?\d+(?:\.\d+)*[a-zA-Z]?|\(\s*\d+(?:\.\d+)*\s*\)|[A-Z](?![A-Za-z])))*))"
     r"|第\s*(?P<num_zh_sec>\d+(?:\.\d+)*(?:\s*(?:[–\-–]|和|至|与)\s*\d+(?:\.\d+)*)*)\s*(?P<unit_zh>节|章)"
     r")",
     re.I,
@@ -254,7 +287,30 @@ def _split_xref_nums(num_expr: str) -> list[str]:
 def extract_canonical_xrefs(text: str) -> Counter:
     """Extract normalized (kind, identifier) pairs across English and Chinese cross-references."""
     counts: Counter = Counter()
+    figures = {m.start(): m for m in _FIGURE_XREF_RE.finditer(text)}
+    for figure in figures.values():
+        kind = _norm_xref_kind(figure["label"])
+        for item in _FIGURE_ITEM_RE.finditer(figure["items"]):
+            number = re.sub(r"\s+", "", item["figure_number"]).lower()
+            number = re.sub(r"[–—−]", "-", number)
+            panels = item["panels"] or ""
+            letters = list(_PANEL_TOKEN_RE.finditer(panels))
+            if not letters:
+                counts[(kind, number)] += 1
+                continue
+            prev = None
+            for letter in letters:
+                code = letter.group().lower()
+                if prev and _PANEL_RANGE_RE.fullmatch(panels[prev.end():letter.start()]):
+                    start, stop = ord(prev.group().lower()), ord(code)
+                    counts.update((kind, f"{number}{chr(value)}")
+                                  for value in range(start + (1 if start <= stop else -1), stop,
+                                                     1 if start <= stop else -1))
+                counts[(kind, number + code)] += 1
+                prev = letter
     for m in _CANON_XREF_RE.finditer(text):
+        if m.start() in figures:
+            continue
         if m.group("kind_en"):
             kind = _norm_xref_kind(m.group("kind_en"))
             nums = _split_xref_nums(m.group("num_en"))
@@ -270,6 +326,11 @@ def extract_canonical_xrefs(text: str) -> Counter:
         for n in nums:
             counts[(kind, n)] += 1
     return counts
+
+
+def without_figure_references(text: str) -> str:
+    """Drop identifiers that are already checked as complete figure references."""
+    return _FIGURE_XREF_RE.sub(" ", text)
 
 
 def _find_spans(text: str, glossary_terms: list[tuple[str, str]]) -> list[Mark]:
@@ -289,7 +350,12 @@ def _find_spans(text: str, glossary_terms: list[tuple[str, str]]) -> list[Mark]:
     for m in CITE_NUM_SUP_RE.finditer(text):
         if _is_valid_sup_cite(text, m.start()):
             spans.append((m.start(), m.end(), "CITE", m.group(0), "", ""))
+    figures = {m.start(): m for m in _FIGURE_XREF_RE.finditer(text)}
+    for m in figures.values():
+        spans.append((m.start(), m.end(), "REF", m.group(0), "", ""))
     for m in XREF_RE.finditer(text):
+        if m.start() in figures:
+            continue
         spans.append((m.start(), m.end(), "REF", m.group(0), "", ""))
     for m in STAT_RE.finditer(text):
         spans.append((m.start(), m.end(), "MATH", m.group(0), "", ""))
@@ -312,6 +378,8 @@ def _find_spans(text: str, glossary_terms: list[tuple[str, str]]) -> list[Mark]:
             continue
         spans.append((m.start(), m.end(), "NUM", s, "", ""))
     for m in PCT_RE.finditer(text):
+        spans.append((m.start(), m.end(), "NUM", m.group(0), "", ""))
+    for m in _TIME_QUANTITY_RE.finditer(text):
         spans.append((m.start(), m.end(), "NUM", m.group(0), "", ""))
     for m in MATH_TOKEN_RE.finditer(text):
         spans.append((m.start(), m.end(), "MATH", m.group(0), "", ""))
@@ -409,18 +477,36 @@ _MONTH_NAMES = "January February March April May June July August September Octo
 _DATE_RE = re.compile(r"\b(" + "|".join(_MONTH_NAMES) + r")\s+(\d{1,2}),?\s+(\d{4})\b")
 _TIME_UNITS = {"day": "天", "days": "天", "week": "周", "weeks": "周", "year": "年", "years": "年",
                "hour": "小时", "hours": "小时", "minute": "分钟", "minutes": "分钟"}
+_TIME_UNIT_PATTERN = "|".join(_TIME_UNITS)
+_TIME_QUANTITY_RE = re.compile(r"(?<![A-Za-z0-9.\-−])(?P<value>\d+(?:\.\d+)?)"
+                               rf"[ \t]*(?:[-–‐][ \t]*)?(?P<unit>{_TIME_UNIT_PATTERN})\b")
+_ZH_TIME_BOUNDARY = r"(?=$|[^\w]|[之以内外前后间的时中至到约左右])"
 
 def normalize_quantities(text: str) -> str:
     """Canonicalize dates and time units without changing numeric values."""
-    text = _DATE_RE.sub(lambda m: f"{m[3]}年{_MONTH_NAMES.index(m[1])+1}月{int(m[2])}日", text)
-    for source, target in _TIME_UNITS.items():
-        text = re.sub(r"(?<=\d)\s*" + source + r"\b", target, text)
-    return text.replace("·", ".")
+    return localize_quantity(text, "zh").replace("·", ".").replace("％", "%")
 
 def localize_quantity(text: str, lang: str) -> str:
     if lang != "zh":
         return text
     text = _DATE_RE.sub(lambda m: f"{m[3]}年{_MONTH_NAMES.index(m[1])+1}月{int(m[2])}日", text)
-    for source, target in _TIME_UNITS.items():
-        text = re.sub(r"(?<=\d)\s*" + source + r"\b", target, text)
-    return text
+    text = _TIME_QUANTITY_RE.sub(lambda m: m["value"] + _TIME_UNITS[m["unit"]], text)
+    return PCT_RE.sub(lambda m: re.sub(r"\s+to\s+", " 至 ", m[0]), text)
+
+
+def duplicated_quantity_suffix(original: str, rendered: str, suffix: str, lang: str) -> str:
+    """Get a redundant suffix immediately after a complete protected percentage or time quantity."""
+    if rendered.endswith(("%", "％")):
+        pattern = r"[ ]*[%％]+"
+    elif rendered.endswith("‰"):
+        pattern = r"[ ]*‰+"
+    else:
+        match = _TIME_QUANTITY_RE.search(original)
+        if not match or match.end() != len(original):
+            return ""
+        unit = _TIME_UNITS[match["unit"]] if lang == "zh" else match["unit"]
+        # Limit Chinese matches to unit boundaries: e.g. keep 天 in 天气.
+        boundary = _ZH_TIME_BOUNDARY if lang == "zh" else r"\b"
+        pattern = r"[ ]*" + re.escape(unit) + boundary
+    duplicated = re.match(pattern, suffix)
+    return duplicated[0] if duplicated else ""

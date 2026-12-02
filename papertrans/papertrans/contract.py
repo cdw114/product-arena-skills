@@ -40,7 +40,7 @@ def read_case(path: Path | None) -> dict[str, Any]:
         return {}
     data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if isinstance(data, dict) and isinstance(data.get("content"), dict):
-        return data["content"]
+        return {**data, **data["content"]}
     return data if isinstance(data, dict) else {}
 
 
@@ -116,11 +116,11 @@ def resolve_case_inputs(
             ordinary = [p for p, roles in materials.items() if not (roles & _SECONDARY_ROLES)]
             chosen_list = primary or ordinary
 
-        for raw_p in chosen_list:
-            loc = _locate(raw_p)
-            if loc:
-                pdf_resolved = loc
-                break
+        candidates = list(dict.fromkeys(_locate(p) or p for p in chosen_list))
+        if len(candidates) > 1:
+            raise ValueError(f"multiple candidate PDFs in case: {', '.join(map(str, candidates))}; pass the PDF path explicitly")
+        if candidates and isinstance(candidates[0], Path):
+            pdf_resolved = candidates[0]
         if pdf_resolved is None and not chosen_list:
             attachments = {_locate(p) for p in materials}
             found_pdfs = sorted({

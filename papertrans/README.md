@@ -5,10 +5,10 @@
 ## 安装
 
 ```bash
-pip install -r requirements.txt      # pymupdf 推荐；缺省自动回退 pypdf / pdftotext
+pip install -r requirements.txt      # 安装固定的 PyMuPDF 版本
 ```
 
-Python ≥ 3.9，无其他依赖。脚本在 `papertrans/`，入口 `python3 -m papertrans.cli`。
+标准环境使用 Python ≥ 3.10。脚本入口为 `python3 -m papertrans.cli`。缺少 PyMuPDF 时尝试 pypdf 或 pdftotext，具体解析器与版本写入运行记录。
 
 ## 三条命令
 
@@ -27,13 +27,13 @@ python3 -m papertrans.cli assemble out --case case.json --publish /app/output
 #    → out/bilingual.md  out/bilingual.json  out/glossary_used.json  out/verify.json  out/result.json
 ```
 
-完整操作步骤（含预算规划、异常处置）见 `SKILL.md`；规则细节见 `references/`。
+日常操作见 [SKILL.md](SKILL.md)。预算、异常处置和独立验收见 [按需操作](references/operations.md)。
 
 ## 输入
 
 - 论文 PDF（有文字层最佳；扫描页需外部 OCR，见 `references/segment-rules.md`）。
 - `--lang`：`zh`（默认）/ `en` / `ja` …（也可由 `case.json` 推断）。
-- 可选 `case.json`：提供 `case_id`、`task`、`translation_scope`、`glossary` 与 `output_contract`。局部翻译也可用 `--section 3 --table 2 --pages 2-4` 或 `--segments S003..S005`。
+- 可选 `case.json` 可提供 `case_id`、`task`、`translation_scope`、`glossary` 与 `output_contract`。局部翻译可按 `--section 3`、`--table 2`、`--figure 4` 或 `--pages 2-4` 选择对象。用 `scope_expectations` 独立核对指定页的对象，格式见 [按需操作](references/operations.md#选区pdf-校正与-ocr)。
 
 ## 输出
 
@@ -47,6 +47,7 @@ python3 -m papertrans.cli assemble out --case case.json --publish /app/output
 | `references.md` | 参考文献（原文，不翻译；局部范围不含参考文献时不生成，对应 `result.json.result.references` 为 `null`） |
 | `result.json` | `case_id, status, summary, evidence, uncertainty, change_records` |
 | `plan.json` | 段数/批数/占位符数/术语数/请求预算估计/解析警告 |
+| `run_events.jsonl` | 首次 prepare 起计的核验、合并和审核事件，主要指标见 `result.json.run` |
 | `segments.json` `doc.json` `batches/` | 中间产物（定位与复现用） |
 
 ## 方法
@@ -67,7 +68,7 @@ bash tests/run_tests.sh /path/to/paper.pdf
 
 ## 限制
 
-- 表格只翻译可抽取文本，不重建结构；公式块保留原文不生成 LaTeX。
+- 表格可从可抽取且有布局的文字重建行列。提取失败的表体会标在选区未解决项。扫描公式按页核对或校正后原样保留。
 - 无字体后端时标题/作者识别较弱（有警告）。
 - 否定/限制词检查是计数启发式，产生 warn 不产生 fail，需人工看一眼。
 - 中文单位译成汉字（"毫克"）时 `units_missing` 会误报 warn。

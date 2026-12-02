@@ -32,7 +32,7 @@ from contract_utils import (  # noqa: E402
     sync_status_fields,
 )
 from quality import (
-    asset_index, decimal_text, expected_sections, quantitative_tokens, review_checks,
+    answer_quantity_issues, asset_index, decimal_text, expected_sections, quantitative_tokens, review_checks,
     section_alignment_issue, table_quantity_issues,
 )
 from prepare import case_id_from, find_case_file, find_task_file, question_id, questions_from  # noqa: E402
@@ -110,6 +110,69 @@ def has_quote(text: str, quote: str) -> bool:
             if re.search(tb + re.escape(qt) + ta, tt, re.IGNORECASE):
                 return True
     return False
+
+
+def binding_fragment(text: str, fragment: str, *, measurement: bool = False) -> bool:
+    """Match the supplied source label or measurement as a complete literal fragment."""
+    needle = quote_text(fragment)
+    if not needle:
+        return False
+    # Keep Latin label boundaries without requiring whitespace inside CJK prose.
+    word = r"[A-Za-z0-9_µμ]"
+    before = rf"(?<!{word})" if re.match(word, needle[0]) else ""
+    after = rf"(?!{word})" if re.match(word, needle[-1]) else ""
+    if measurement:
+        if needle[0].isdigit():
+            before += r"(?<![+\-−.,<>≤≥=])"
+        if needle[-1].isdigit():
+            after += r"(?![%‰]|[.,]\d)"
+        elif needle[-1].isalpha():
+            after += r"(?![/^²³])"
+    return bool(re.search(before + re.escape(needle) + after, quote_text(text),
+                          0 if measurement else re.IGNORECASE))
+
+
+def measurement_pair_matches(quote: str, condition: str, measurement: str) -> bool:
+    """Reject a value assigned to a different group in parallel result statements."""
+    if not binding_fragment(quote, condition) or not binding_fragment(quote, measurement, measurement=True):
+        return False
+    clauses = re.split(r"(?<=[.!?])\s+(?=\D)|[。！？；;]", quote_text(quote))
+    labeled = [c.strip() for c in clauses if binding_fragment(c, condition)]
+    valued = [c.strip() for c in clauses if binding_fragment(c, measurement, measurement=True)]
+    if any(c in valued for c in labeled):
+        return True
+    for clause in labeled:
+        label = re.search(re.escape(quote_text(condition)), clause, re.IGNORECASE)
+        prefix = clause[:label.start()].strip()
+        # A shared metric prefix and copula identify two independent assignments.
+        # Other multi-sentence explanations still use the original quote-level check.
+        assignment = re.match(r"\s*(was|were|is|are|为|是|[:=：])\s*(?=[+−\-]?\d)",
+                              clause[label.end():], re.IGNORECASE)
+        if not prefix or not assignment:
+            continue
+        parallel = re.escape(prefix) + r"\s*.+?\s*" + re.escape(assignment[1]) + r"\s*$"
+        for other in valued:
+            start = other.find(quote_text(measurement))
+            if start >= 0 and re.fullmatch(parallel, other[:start], re.IGNORECASE):
+                return False
+    return True
+
+
+def distinct_discrepancy_evidence(evidence, blocks):
+    matched = [item for item in evidence if item.get("quote_matched")]
+    if len({item["anchor"] for item in matched}) >= 2:
+        return True
+    # Structured extraction can put two separately attributed sentences in one block.
+    sentences = set()
+    for item in matched:
+        text = quote_text(blocks.get(item["anchor"], {}).get("text", ""))
+        quote = quote_text(item.get("quote", ""))
+        if not quote:
+            continue
+        for sentence in re.split(r"(?<=[.!?。！？])\s+|(?<=[。！？])", text):
+            if quote == sentence.strip():
+                sentences.add(quote)
+    return len(sentences) >= 2
 
 
 def add_reported_model_default(card: dict, section_notes: list[dict], blocks: dict, zh: bool) -> None:
@@ -213,6 +276,31 @@ def _same_block_hint(block_text: str, quote: str) -> str | None:
 
 def _min_quote_len(q: str) -> int:
     return 6 if len(re.findall(r"[\u4e00-\u9fff]", q)) >= 4 else 12
+
+
+def unique_heading_repair(anchor, quote, blocks):
+    """Only replace a heading ID when the unchanged passage identifies one body block."""
+    if not isinstance(anchor, str) or not isinstance(quote, str):
+        return None
+    source = blocks.get(anchor, {})
+    if source.get("kind") != "heading" or not isinstance(source.get("page"), int):
+        return None
+    needle = " ".join(quote.split())
+    if not _min_quote_len(needle) <= len(needle) <= 300 or needle in " ".join(source["text"].split()):
+        return None
+    matches = []
+    for bid, block in blocks.items():
+        if block.get("page") != source["page"]:
+            continue
+        text = " ".join(block.get("text", "").split())
+        position = text.find(needle)
+        if position < 0:
+            continue
+        if text.find(needle, position + 1) >= 0 or block.get("kind") != "paragraph" or matches:
+            return None
+        if has_quote(text, needle):
+            matches.append(bid)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _load(path: str) -> Any:
@@ -339,6 +427,36 @@ def check_numeric_grounding(finding: dict, checked_ev: list[dict], blocks: dict[
     corpus_dec = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", corpus)
     corpus_dec = re.sub(r"(?<![\w.,])\d{1,3}(?:,\d{3})+(?!\d|,\d)",
                         lambda match: match.group().replace(",", ""), corpus_dec)
+    count_units = {"构型":"configuration", "结构":"structure", "configuration":"configuration",
+                   "configurations":"configuration", "structure":"structure", "structures":"structure"}
+    count_noun = count_units.get(str(finding.get("unit") or "").strip().lower())
+    if count_noun:
+        from decimal import Decimal
+        scales = {"k":1000, "K":1000, "M":1000000}
+        compact_count = re.compile(
+            r"(?<![\w.,+−-])(\d+(?:\.\d+)?)([kKM])\s+"
+            r"(?:(?:unique|training|atomic|MP)\s+){0,2}(configurations?|structures?)\b")
+        def expand_count(match):
+            if match[3].rstrip("s") != count_noun:
+                return " "
+            return format(Decimal(match[1]) * scales[match[2]], "f") + " " + match[3]
+        corpus_dec = compact_count.sub(expand_count, corpus_dec)
+
+    # A spelled-out count must name the object counted. A generic classifier
+    # such as 个 is informative only when the metric identifies DFT calculations.
+    raw_unit = re.split(r"[（(]", str(finding.get("unit") or ""), maxsplit=1)[0].strip()
+    metric = str(finding.get("metric") or "")
+    words = "zero one two three four five six seven eight nine ten".split()
+    if raw_unit in {"题", "题目", "problems", "problem"}:
+        phrasing = r"(?<!not )(?<!never )\b(?:solves|solved)\s+(?P<count>WORDS)\s+problems?\b"
+    elif (raw_unit in {"个", "次", "calculations", "calculation"} and "DFT" in metric
+            and re.search(r"计算|calculation", metric, re.I)):
+        phrasing = r"\bwith\s+(?:just\s+)?(?P<count>WORDS)\s+single[-‐]point\s+DFT\s+calculations?\b"
+    else:
+        phrasing = None
+    if phrasing:
+        pattern = phrasing.replace("WORDS", "|".join(words))
+        corpus_dec = re.sub(pattern, lambda m: str(words.index(m["count"].lower())), corpus_dec, flags=re.I)
 
     found = False
     for v in variants:
@@ -404,6 +522,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--case-json", default=None)
     ap.add_argument("--task-md", default=None)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--repair-heading-anchors", action="store_true",
+                    help="use a unique exact quotation on the same page to recover a heading-only block ID")
     ap.add_argument("--notes-md", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
 
@@ -412,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
         draft = {}
     run_status = draft.get("run_status") if isinstance(draft.get("run_status"), dict) else {}
     requested = run_status.get("status")
+    if requested == "complete":
+        requested = "success"
     skel = {} if requested == "refused" and not os.path.exists(a.skeleton) else _load(a.skeleton)
     case_path = a.case_json or find_case_file(None)
     task_path = a.task_md or find_task_file(case_path)
@@ -430,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     vreport: dict[str, Any] = {
         "anchors_checked": 0, "anchors_ok": 0, "anchors_coarse": 0, "anchors_failed": 0, "failures": []
     }
+    heading_repairs = []
 
     def check_evidence(evs: Any, where: str, required: bool = True) -> list[dict]:
         if isinstance(evs, (dict, str)):
@@ -441,6 +564,16 @@ def main(argv: list[str] | None = None) -> int:
             ev = {"anchor": raw_ev, "quote": None} if isinstance(raw_ev, str) else (raw_ev if isinstance(raw_ev, dict) else {})
             anchor, quote = ev.get("anchor"), ev.get("quote")
             r = validate_anchor(anchor, quote, blocks, pages, sections, figures)
+            if not r["quote_matched"]:
+                new_anchor = unique_heading_repair(anchor, quote, blocks)
+                if new_anchor:
+                    heading_repairs.append({"where": where, "submitted_anchor": anchor,
+                                            "source_anchor": new_anchor, "quote": quote,
+                                            "applied": a.repair_heading_anchors})
+                    if a.repair_heading_anchors:
+                        ev = {**ev, "submitted_anchor": anchor, "anchor": new_anchor}
+                        anchor = new_anchor
+                        r = validate_anchor(anchor, quote, blocks, pages, sections, figures)
             vreport["anchors_checked"] += 1
             verified = r["verified"]
             if verified == "ok":
@@ -635,6 +768,8 @@ def main(argv: list[str] | None = None) -> int:
         answer_counts[qid] += 1
         unresolved = ans.get("status") in ("not_reported", "cannot_determine", "uncertain", "conflicting")
         ans["evidence"] = check_evidence(ans.get("evidence"), f"answer:{qid}", not unresolved)
+        if not unresolved:
+            problems.extend(f"answer:{qid} {message}" for message in answer_quantity_issues(ans))
         if not unresolved and (ans.get("quantities") or quantitative_tokens(ans.get("answer", ""))):
             checked_answer = check_findings([{
                 "statement": ans.get("answer"), "review": "supported",
@@ -650,12 +785,16 @@ def main(argv: list[str] | None = None) -> int:
     if unexpected:
         problems.append(f"unexpected answer IDs: {unexpected}")
     for index, discrepancy in enumerate(draft.get("source_discrepancies") or [], 1):
+        if isinstance(discrepancy, dict) and not discrepancy.get("description"):
+            claim = discrepancy.get("claim")
+            if isinstance(claim, str) and claim.strip():
+                discrepancy["description"] = claim
         if not isinstance(discrepancy, dict) or not discrepancy.get("description"):
             problems.append(f"source_discrepancy:{index} needs a description")
             continue
         discrepancy["evidence"] = check_evidence(discrepancy.get("evidence"), f"source_discrepancy:{index}")
-        if len({e.get("anchor") for e in discrepancy["evidence"] if e.get("quote_matched")}) < 2:
-            problems.append(f"source_discrepancy:{index} needs two distinct matched source blocks")
+        if not distinct_discrepancy_evidence(discrepancy["evidence"], blocks):
+            problems.append(f"source_discrepancy:{index} needs two distinct matched blocks or separate complete source sentences")
     problems.extend(review_checks(draft, blocks, has_quote, quote_text))
     claim_reviews = draft.get("claim_reviews", [])
     if not isinstance(claim_reviews, list):
@@ -679,8 +818,8 @@ def main(argv: list[str] | None = None) -> int:
                 problems.append(f"{label} measurement_binding needs source_condition and source_measurement")
             elif not any(
                 ev["quote_matched"]
-                and has_quote(ev["quote"], binding["source_condition"])
-                and has_quote(ev["quote"], binding["source_measurement"])
+                and binding_fragment(blocks[ev["anchor"].strip()]["text"], ev["quote"], measurement=True)
+                and measurement_pair_matches(ev["quote"], binding["source_condition"], binding["source_measurement"])
                 for ev in review["evidence"]
             ):
                 message = "source condition and measurement must occur together in one matched quote"
@@ -876,6 +1015,9 @@ def main(argv: list[str] | None = None) -> int:
         "dup_kp_terms": dup_terms,
         "fidelity_issues": fidelity_issues,
     }
+    if heading_repairs:
+        summary["heading_anchor_repairs"] = heading_repairs
+        vreport["heading_anchor_repairs"] = heading_repairs
     lang = _detect_language(draft, task_md, card_out, section_notes, answers)
     md = render_md(result, skel, lang=lang, draft=draft)
     if draft.get("formula_checks") or draft.get("source_discrepancies"):

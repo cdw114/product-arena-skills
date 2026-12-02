@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 import hashlib
 import json
 from pathlib import Path
 
+from conditional_relations import bilingual_signature, relations
 from polish_audit import _protected_occurrences, detect_lang, strip_markup
 
 
@@ -69,26 +69,79 @@ def _significance(text: str) -> list[str]:
     return ["not_significant"] * len(negatives) + ["significant"] * len(_POSITIVE_SIGNIFICANCE.findall(remaining))
 
 
-def _pair_facts(text: str) -> dict:
-    spans, _ = _protected_occurrences(text, "md", detect_lang(text))
+_QUANTITY_ROLES = {
+    "reciprocal_lambda": re.compile(r"(?<![\d.])(?P<value>\d+)\s*/\s*Λ"),
+    "qubit_count": re.compile(r"(?P<value>\d+)(?:[-‑– ]qubits?\b|\s*(?:个\s*)?(?:量子比特|比特))", re.I),
+    "group": re.compile(
+        r"(?:(?:\bGroup[ \t]+(?P<en>[A-Z])\b[ \t]+(?:had|reached|yielded|was|measured|received)[ \t]+)"
+        r"|(?:(?P<zh>[A-Z])[ \t]*组[ \t]*(?:为|达到|测得|接受)))\s*(?P<value>[+\-−]?\d+)", re.I),
+}
+
+
+def _quantity_roles(text, hits):
+    """Associate only recognized values with a nearby, explicit object."""
+    by_start = {item["start"]: item for item in hits}
+    owners = {}
+    for role, pattern in _QUANTITY_ROLES.items():
+        for match in pattern.finditer(text):
+            start = match.start("value")
+            if start in by_start:
+                label = (match["en"] or match["zh"]).upper() if role == "group" else ""
+                owners[start] = (role, label, by_start[start]["value"])
+    return owners
+
+
+def _pair_facts(text: str, *, pdf_extracted=False) -> dict:
+    spans, _ = _protected_occurrences(text, "md", detect_lang(text), pdf_extracted=pdf_extracted)
     checks = ("numbers", "bracket_numbers", "citations", "formulas", "cross_refs", "claim_cues")
-    return {
-        **{check: [item["value"] for item in spans[check]] for check in checks},
-        "significance": _significance(text),
-    }
+    facts = {check: [item["value"] for item in spans[check]] for check in checks}
+    facts["significance"] = _significance(text)
+    numbers = _quantity_roles(text, spans["numbers"])
+    cues = {}
+    cue_offsets = {hit["start"] for hit in spans["claim_cues"]}
+    for relation in relations(text):
+        signature = bilingual_signature(relation)
+        if signature and set(relation["cues"]) <= cue_offsets:
+            cues[relation["cues"]] = signature
+    return facts, spans, numbers, cues
 
 
-def _conditional_directions(text: str):
-    """Compare driver/outcome order in explicit 'X increases as Y decreases' clauses."""
-    direction = r"(?P<outcome>increas(?:e[ds]?|ing)|decreas(?:e[ds]?|ing))"
-    en = re.search(direction + r"\s+as\s+[^.;]+?\b(?P<driver>increas(?:e[ds]?|ing)|decreas(?:e[ds]?|ing))", text, re.I)
-    zh = re.search(r"随[^。；]+?(?P<driver>降低|下降|减小|增加|上升|升高)而(?P<outcome>增加|上升|升高|降低|下降|减小)", text)
-    match = en or zh
-    if not match:
-        return None
-    def value(word):
-        return "decrease" if word.lower().startswith("decreas") or word in ("降低", "下降", "减小") else "increase"
-    return value(match['driver']), value(match['outcome'])
+def _unbound(hits, positions):
+    return [item["value"] for item in hits if item["start"] not in positions]
+
+
+def _unambiguous_quantities(items):
+    by_role = {}
+    for role, label, value in items:
+        by_role.setdefault((role, label), set()).add(value)
+    return all(len(values) == 1 for values in by_role.values())
+
+
+def _pair_disagreements(primary, translated, pdf_extracted):
+    left, source_hits, source_numbers, source_relations = _pair_facts(primary, pdf_extracted=pdf_extracted)
+    right, target_hits, target_numbers, target_relations = _pair_facts(translated, pdf_extracted=pdf_extracted)
+    errors = []
+    for check, source_items, target_items in (("quantity_binding", source_numbers, target_numbers),
+                                              ("conditional_direction", source_relations, target_relations)):
+        # Only align a recognized form when both languages expose the roles.
+        # Missing or unresolved mappings keep the original ordered check.
+        if not source_items or not target_items:
+            continue
+        source_values, target_values = sorted(source_items.values()), sorted(target_items.values())
+        if source_values != target_values:
+            errors.append({"check": check, "primary": source_values, "translation": target_values})
+            continue
+        if check == "quantity_binding":
+            if not _unambiguous_quantities(source_values):
+                continue
+            left["numbers"] = _unbound(source_hits["numbers"], source_numbers)
+            right["numbers"] = _unbound(target_hits["numbers"], target_numbers)
+        else:
+            left["claim_cues"] = _unbound(source_hits["claim_cues"], {p for pair in source_relations for p in pair})
+            right["claim_cues"] = _unbound(target_hits["claim_cues"], {p for pair in target_relations for p in pair})
+    errors.extend({"check": check, "primary": values, "translation": right[check]}
+                  for check, values in left.items() if values != right[check])
+    return errors
 
 
 def sync_bilingual(manuscript: str, pair_path: Path, output: Path):
@@ -134,7 +187,7 @@ def _check_translation_choices(choices, pairs: dict, result: dict) -> None:
     result["translation_choices_checked"] = checked
 
 
-def check_bilingual(manuscript: str, path: Path, *, translation_choices=None) -> dict:
+def check_bilingual(manuscript: str, path: Path, *, translation_choices=None, pdf_extracted=False) -> dict:
     result = {"status": "review", "checks": [], "errors": []}
     if path.suffix.lower() not in {".md", ".markdown"}:
         return {**result, "status": "manual", "note": "Automatic pairing covers numbered Markdown blocks."}
@@ -161,19 +214,9 @@ def check_bilingual(manuscript: str, path: Path, *, translation_choices=None) ->
         primary, translated = parts
         pairs[label] = primary, translated
         fragments.append(primary)
-        left, right = _pair_facts(primary), _pair_facts(translated)
         result["checks"].append(label)
-        for check, primary_values in left.items():
-            if check == 'claim_cues':
-                source_relation, target_relation = _conditional_directions(primary), _conditional_directions(translated)
-                if source_relation is not None and target_relation is not None:
-                    if source_relation != target_relation:
-                        result['errors'].append({'pair': label, 'check': 'conditional_direction', 'primary': source_relation, 'translation': target_relation})
-                    primary_values = Counter(primary_values)
-                    right[check] = Counter(right[check])
-            if primary_values != right[check]:
-                result["errors"].append({"pair": label, "check": check,
-                                         "primary": primary_values, "translation": right[check]})
+        result["errors"].extend({"pair": label, **error}
+                                for error in _pair_disagreements(primary, translated, pdf_extracted))
     if _compact("".join(fragments)) != _compact(manuscript):
         result["errors"].append({"check": "coverage", "detail": "The primary paragraphs differ from the final manuscript."})
     if translation_choices is not None:

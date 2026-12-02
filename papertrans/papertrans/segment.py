@@ -116,12 +116,18 @@ def _can_continue(prev: Segment, block: dict, page: dict, previous_page: dict,
     new_page = block["page"] == prev.pages[-1] + 1
     same_page = block["page"] == prev.pages[-1]
     mid = page["width"] / 2
-    new_column = same_page and page.get("two_column") and last[2] <= mid + 15 and box[0] >= mid - 15
+    starts = page.get("column_starts")
+    if starts:
+        current_column = min(range(len(starts)), key=lambda i: abs(starts[i] - box[0]))
+        previous_column = min(range(len(starts)), key=lambda i: abs(starts[i] - last[0]))
+        new_column = same_page and current_column == previous_column + 1 and box[1] < last[3]
+    else:
+        new_column = same_page and page.get("two_column") and last[2] <= mid + 15 and box[0] >= mid - 15
     dangling = bool(_DANGLING_END_RE.search(prev.text.rstrip()))
     min_y_frac = 0.55 if dangling else 0.70
     if not ((new_page and last[3] >= previous_page["height"] * min_y_frac) or new_column):
         return False
-    max_y0 = page["height"] * (0.65 if (new_page and first_body_on_page) else 0.25)
+    max_y0 = page["height"] * (0.65 if (new_page and first_body_on_page) or (starts and new_column) else 0.25)
     if box[1] > max_y0:
         return False
     if not new_column and not (page.get("two_column") or previous_page.get("two_column")):
@@ -132,11 +138,28 @@ def _can_continue(prev: Segment, block: dict, page: dict, previous_page: dict,
         # A closing delimiter or the right operand of an operator is stronger
         # evidence than the first letter of the next paragraph.
         return bool(re.match(r"(?:[\w.−+]+\s*[)\]}]|[)\]}]|[\d−+√])", text))
-    return bool(re.match(r"^[a-z(]", text)) or dangling
+    acronym_at_column_start = bool(starts and new_column and re.match(r"^[A-Z]{2,}\b", text))
+    return bool(re.match(r"^[a-z(]", text)) or dangling or acronym_at_column_start
 
 
 def _locator(block: dict) -> dict:
     return {"page": block["page"], "bbox": block["bbox"], "block": block["id"]}
+
+
+def _block_locators(block: dict) -> list[dict]:
+    locator = _locator(block)
+    return [{**locator, "bbox": box} for box in block.get("flags", {}).get("source_boxes", [locator["bbox"]])]
+
+
+def mark_source_boundary(segment: dict, next_page: int) -> None:
+    boundary: dict[str, Any] = {"continues_on_page": next_page}
+    # A lone start word is recorded as source evidence after the last complete
+    # sentence. Keep longer in-range fragments available for translation.
+    orphan = re.search(r"(?<=[.!?])\s+([A-Z][a-z]{0,8})$", segment["text"])
+    if orphan:
+        boundary["source_fragment"] = orphan[1]
+        segment["text"] = segment["text"][:orphan.start()].rstrip()
+    segment["flags"]["source_boundary"] = boundary
 
 
 def correct_source(seg: dict, corrections: dict) -> None:
@@ -150,6 +173,11 @@ def correct_source(seg: dict, corrections: dict) -> None:
         after, reason = correction.get("after"), correction.get("reason")
         if not all(isinstance(v, str) and v.strip() for v in (after, reason)) or not s["locators"]:
             raise ValueError(f"source correction {sid} requires a transcription, reason and source locator")
+        literal_source_verified = correction.get("literal_source_verified", False)
+        if literal_source_verified and (
+                literal_source_verified is not True or after != s["text"] or s["role"] != "equation"
+                or s["flags"].get("source_formula_annotation") != "unbalanced_formula_delimiters"):
+            raise ValueError(f"literal source confirmation for {sid} must preserve the recovered equation")
         changes.append({"step": "source_correction", "segments": [sid], "before": s["text"], "after": after,
                         "reason": reason, "locators": s["locators"]})
         old_locators = list(s["locators"])
@@ -196,14 +224,22 @@ def correct_source(seg: dict, corrections: dict) -> None:
         if after != s["text"] and len(s.get("pages", [])) > 1:
             s["flags"]["source_parts_stale"] = True
         s["text"] = after
+        following = [loc["page"] for loc in old_locators if loc["page"] > max(s["pages"])]
+        if following:
+            mark_source_boundary(s, min(following))
+        if s["flags"].pop("source_review_required", False):
+            s["flags"]["source_reviewed"] = True
+        if literal_source_verified:
+            changes[-1]["literal_source_verified"] = True
+            s["flags"]["literal_source_verified"] = True
         if s["role"] == "table" and "table_rows" not in correction:
             lines = [line for line in after.splitlines() if line.strip().startswith("|") or "\t" in line]
             s["flags"]["table_rows"] = [
                 {"cells": [{"text": cell.strip()} for cell in
                            (line.strip().strip("|").split("|") if "|" in line else line.split("\t"))]}
                 for line in lines if not re.fullmatch(r"[| :\-]+", line)]
-        fragment = source_fragment(after)
-        if fragment:
+        fragment = source_fragment(s["text"])
+        if fragment and not literal_source_verified:
             s["flags"]["source_formula_incomplete"] = fragment
         else:
             s["flags"].pop("source_formula_incomplete", None)
@@ -276,12 +312,13 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
             text = b["text"].strip("\r\n ") if b["role"] == "table" else b["text"].strip()
             if not text or _is_ghost(text):
                 continue
+            locators = _block_locators(b)
             first_body_on_page = b["page"] not in seen_body_pages
             if (prev_body is not None and b["role"] in ("body", "abstract")
                     and _can_continue(prev_body, b, page, pages_by_number[prev_body.pages[-1]], first_body_on_page)):
                 prev_body.flags.setdefault("source_parts", [{"page": prev_body.page, "text": prev_body.text,
                                                                "locators": list(prev_body.locators)}])
-                prev_body.flags["source_parts"].append({"page": b["page"], "text": text, "locators": [_locator(b)]})
+                prev_body.flags["source_parts"].append({"page": b["page"], "text": text, "locators": locators})
                 if prev_body.text.endswith("-") and not prev_body.text.endswith(" -"):
                     prev_body.text = prev_body.text[:-1] + text
                 else:
@@ -289,7 +326,7 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
                 if b["page"] != prev_body.pages[-1]:
                     prev_body.pages.append(b["page"])
                 prev_body.source_blocks.append(b["id"])
-                prev_body.locators.append(_locator(b))
+                prev_body.locators.extend(locators)
                 prev_body.flags["continued"] = True
                 seen_body_pages.add(b["page"])
                 continue
@@ -297,7 +334,7 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
             if b["role"] == "list" and segs and segs[-1].role == "list" and segs[-1].pages[-1] == b["page"]:
                 segs[-1].text += "\n" + text
                 segs[-1].source_blocks.append(b["id"])
-                segs[-1].locators.append(_locator(b))
+                segs[-1].locators.extend(locators)
                 prev_body = segs[-1]
                 continue
             if b["role"] == "table" and segs and segs[-1].role == "table" and segs[-1].pages[-1] == b["page"] \
@@ -305,7 +342,7 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
                     and len(segs[-1].text) + len(text) < max_chars:
                 segs[-1].text += "\n" + text
                 segs[-1].source_blocks.append(b["id"])
-                segs[-1].locators.append(_locator(b))
+                segs[-1].locators.extend(locators)
                 segs[-1].flags.setdefault("table_cells", 1)
                 segs[-1].flags["table_cells"] += 1
                 continue
@@ -320,7 +357,7 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
                 seen_body_pages.add(b["page"])
             if len(pieces) == 1:
                 seg = Segment(id=base, page=b["page"], pages=[b["page"]], bbox=b["bbox"], role=b["role"],
-                              text=text, source_blocks=[b["id"]], locators=[_locator(b)], flags=flags)
+                              text=text, source_blocks=[b["id"]], locators=locators, flags=flags)
                 segs.append(seg)
                 if not is_float:
                     prev_body = seg if b["role"] in BODY_ROLES else None
@@ -328,7 +365,7 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
                 for i, piece in enumerate(pieces):
                     part = chr(ord("a") + i) if i < 26 else f"-{i + 1}"
                     seg = Segment(id=f"{base}{part}", page=b["page"], pages=[b["page"]], bbox=b["bbox"],
-                                  role=b["role"], text=piece, source_blocks=[b["id"]], locators=[_locator(b)],
+                                  role=b["role"], text=piece, source_blocks=[b["id"]], locators=locators,
                                   part=part, parent=base, flags=dict(flags, split=True))
                     segs.append(seg)
                 if not is_float:
@@ -343,6 +380,9 @@ def segment_document(doc: dict[str, Any], max_chars: int = 1400,
             fragment = source_fragment(s.text)
             if fragment:
                 s.flags["source_formula_incomplete"] = fragment
+        if set(s.pages).intersection(doc.get("scanned_pages", [])) and (
+                s.role == "equation" or re.search(r"(?:[=∼≡≫≪]|\^[>{]|\(\d+[-.]\d+\))", s.text)):
+            s.flags["source_review_required"] = True
         if i > 0 and s.role not in HEADING_ROLES and not s.flags.get("continued"):
             prev = segs[i - 1]
             tail = prev.text[-240:]

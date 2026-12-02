@@ -558,6 +558,22 @@ class NatureChemFixesTests(unittest.TestCase):
 
 
 class ChemBlindRound2FixesTests(unittest.TestCase):
+    def test_version_and_superscript_references_stay_separate(self):
+        src = "Compared with Example v.2.3^{7,8} and Example version 5.12^{10,11}."
+        protected = protect_text(src)
+        self.assertEqual(["^{7,8}", "^{10,11}"], [m.original for m in protected.marks if m.kind == "CITE"])
+        translated = protected.masked.replace("Compared with", "对照").replace("and", "以及")
+        marks = marks_to_json(protected.marks)
+        result = verify.check_segment("S1",src,translated,marks,{},lang="zh")
+        self.assertIn("v.2.3^{7,8}",result["target"])
+        missing = translated.replace(protected.marks[0].surface,"7,8")
+        rejected = verify.check_segment("S1",src,missing,marks,{},lang="zh")
+        self.assertEqual("fail",rejected["verdict"])
+
+    def test_numeric_bases_are_not_misclassified_as_version_references(self):
+        src = "For x = 2.3^{7,8}, 10^{3}, v.2.3^{2}, 5 cm^{2}, and matrix A^{i,j}."
+        self.assertFalse(any(m.kind=="CITE" for m in protect_text(src).marks))
+
     def test_chinese_unit_boundary_and_xref_supplementary_info_and_fig_panel_cite(self):
         src = "The Q band near 669 nm and 0.05 mM pyridine."
         pr = protect_text(src)

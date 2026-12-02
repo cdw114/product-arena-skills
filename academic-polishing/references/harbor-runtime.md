@@ -14,7 +14,7 @@
 1. 从技能目录运行 `python scripts/run_case.py init --case /input/case.json --task-md /input/task.md --work /app/work --out /app/output`。先确认正文、附属材料和 `output_contract`。材料列表有多个文本时，可用 `--source` 指定确认过的原文或从 PDF 提取的文本。重跑同一输入的 `init` 会保留工作稿和台账，输入有变化时使用新的工作目录。
 2. 按任务编辑 `revised.md`，校对术语表，并记录[修改台账](edit-ledger.md)。遇到拆句或并句时，一条记录可覆盖对应的多个句子。任务只要建议时，在台账记录建议，保留原稿。
 
-`init` 同时生成 `delivery_checklist.json` 和 `fields.json`。按清单填写任务特有字段，把辅助成品放到输出目录。`verify` 自动读取工作目录的 `fields.json`，显式 `--result-fields` 优先。可先用 `python scripts/run_case.py preflight --case /input/case.json --work /app/work --out /app/output` 核对字段及辅助文件。预检就绪后仍需正文审计。英文词数由程序计数，修改理由描述实质修改。纯空行分段无需作为文字改动登记。
+   `init` 生成 `delivery_checklist.json` 和 `fields.json`。清单包括原题交付行或交付章节中明确写出的文件名，以及案例契约中的字段和文件。按清单填写任务特有字段，把辅助成品放到输出目录。`verify` 自动读取工作目录的 `fields.json`，显式 `--result-fields` 优先。可先用 `python scripts/run_case.py preflight --case /input/case.json --work /app/work --out /app/output` 核对字段、辅助文件和更正对照。完整验收仍检查正文。`task.md` 中未写文件名的实质要求在编辑阶段读题确认。英文词数由程序计数，修改理由描述实质修改。纯空行分段无需作为文字改动登记。
 
 3. 运行 `python scripts/run_case.py verify --case /input/case.json --work /app/work --out /app/output`。只提建议加 `--suggestions-only`，仍按契约输出 `revised.md` 原文副本。任务明确允许调整主张强度且台账记有具体依据时，加 `--allow-hedge-adjust`。
 4. `verify` 返回 2 时，检查 `unexplained_changes`、`ledger_errors`、`glossary_errors`、`glossary_violations_in_revised`、`output_contract_check.errors` 和 `delivery_checks`。对照上下文修正后再运行。数值、引文归属、公式等未解决的变化应恢复，或按任务提供依据并报告待核对项。未处理完的章节与已知限制写入 `version_and_boundaries.limits`。

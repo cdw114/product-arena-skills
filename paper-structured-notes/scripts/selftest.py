@@ -93,7 +93,7 @@ GOOD_CARD = {
 }
 
 
-def run_validate(tmp: str, draft: dict, case: dict | None = None, task_md: str = "", skeleton: dict | None = None) -> tuple[int, dict]:
+def run_validate(tmp: str, draft: dict, case: dict | None = None, task_md: str = "", skeleton: dict | None = None, extra_args=()) -> tuple[int, dict]:
     sk = os.path.join(tmp, "skeleton.json")
     dp = os.path.join(tmp, "notes_draft.json")
     out = os.path.join(tmp, "out")
@@ -109,7 +109,7 @@ def run_validate(tmp: str, draft: dict, case: dict | None = None, task_md: str =
         f.write(task_md)
     p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "build_notes.py"),
                         "--skeleton", sk, "--draft", dp, "--out", out,
-                        "--case-json", case_path, "--task-md", task_path],
+                        "--case-json", case_path, "--task-md", task_path, *extra_args],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     try:
         txt = (p.stdout or "").strip()
@@ -953,6 +953,96 @@ def main(argv: list[str] | None = None) -> int:
     checks.append(("scientific notation equals ordinary numeric value",
                    not build_notes.check_numeric_grounding({"review":"supported","value":160000000},
                    [{"quote_matched":True,"quote":"brightness 1.6 × 10^8 K"}], {})[0], ""))
+    count_quote = "1.5M configurations covered 150k unique MP structures."
+    for label, value, unit, quote, expected in [
+        ("expanded count binds to configurations",1500000,"构型",count_quote,True),
+        ("expanded count binds to structures",150000,"structures",count_quote,True),
+        ("neighboring count uses another noun",150000,"构型",count_quote,False),
+        ("mantissa is not the count",1.5,"构型",count_quote,False),
+        ("molar concentration supplies no count",1500000,"构型","solution at 1.5 M",False),
+        ("model size identifier supplies no count",1500000,"构型","Model-1.5M generated configurations",False),
+    ]:
+        issues, _ = build_notes.check_numeric_grounding({"review":"supported","value":value,"unit":unit},
+                          [{"quote_matched":True,"quote":quote}], {})
+        checks.append((label, bool(issues) != expected, str(issues)))
+    for label, value, unit, metric, quote, expected in [
+        ("spelled solver count",10,"题（共30题）","解题数","Our previous method only solves ten problems.",True),
+        ("wrong spelled count",8,"题","解题数","Our previous method only solves ten problems.",False),
+        ("negated solved count",10,"题","解题数","The method never solved ten problems.",False),
+        ("spelled DFT count",5,"个","单点DFT计算数","Fine-tuning with just five single-point DFT calculation.",True),
+        ("classification count is not a DFT count",5,"个","分类模型数","With five single-point DFT calculations.",False),
+        ("bare one is not an observed problem count",1,"题","解题数","One method was considered.",False),
+    ]:
+        issues, _ = build_notes.check_numeric_grounding({"review":"supported","value":value,"unit":unit,"metric":metric},
+                          [{"quote_matched":True,"quote":quote}], {})
+        checks.append((label, bool(issues) != expected, str(issues)))
+
+    measurements = "Mean drift for glass was 0.8 mm. Mean drift for steel was 2.4 mm."
+    checks.append(("parallel group measurements retain their own values",
+                   build_notes.measurement_pair_matches(measurements, "glass", "0.8 mm")
+                   and build_notes.measurement_pair_matches(measurements, "steel", "2.4 mm")
+                   and not build_notes.measurement_pair_matches(measurements, "glass", "2.4 mm")
+                   and not build_notes.measurement_pair_matches(measurements, "steel", "0.8 mm"), ""))
+    checks.append(("a following explanatory sentence can carry the measurement",
+                   build_notes.measurement_pair_matches("The strip was tested at night. Its drift was 1.2 mm.",
+                                                        "strip", "1.2 mm"), ""))
+
+    heading_draft = deepcopy(draft)
+    heading_draft["answers"][0]["evidence"][0]["anchor"] = "p1:b0"
+    _, strict_heading = run_validate(tmp, heading_draft)
+    proposals = strict_heading.get("heading_anchor_repairs", [])
+    checks.append(("heading repair is only proposed on the strict path",
+                   strict_heading.get("anchors_failed") == 1 and proposals and not proposals[0]["applied"], ""))
+    _, repaired_heading = run_validate(tmp, heading_draft, extra_args=["--repair-heading-anchors"])
+    with open(os.path.join(tmp, "out", "result.json"), encoding="utf-8") as stream:
+        fixed_ev = json.load(stream)["result"]["answers"][0]["evidence"][0]
+    with open(os.path.join(tmp, "out", "notes.md"), encoding="utf-8") as stream:
+        rendered = stream.read()
+    checks.append(("explicit heading repair updates delivered answer and rendered citation",
+                   repaired_heading.get("anchors_failed") == 0 and fixed_ev["anchor"] == "p1:b2"
+                   and fixed_ev.get("submitted_anchor") == "p1:b0" and fixed_ev["quote"] == "attention mechanisms"
+                   and "`p1:b2`" in rendered and "`p1:b0`" not in rendered, ""))
+    body = {"page": 1, "kind": "paragraph", "text": "The effect was 12.5 units."}
+    heading = {"page": 1, "kind": "heading", "text": "Results"}
+    blocks = {"p1:b0": heading, "p1:b1": body}
+    repair = build_notes.unique_heading_repair
+    checks.append(("heading repair rejects ambiguous blocks and cross-page matches",
+                   repair("p1:b0", body["text"], {**blocks, "p1:b2": body}) is None
+                   and repair("p1:b0", body["text"], {"p1:b0": heading, "p2:b1": {**body, "page": 2}}) is None, ""))
+    checks.append(("heading repair rejects changed and truncated values",
+                   repair("p1:b0", "The effect was 12.7 units.", blocks) is None
+                   and repair("p1:b0", "The effect was 12", blocks) is None, ""))
+
+    from quality import answer_quantity_issues
+    def bound(value, unit, metric, quote):
+        return {"value":value,"unit":unit,"metric":metric,"evidence":[{"quote":quote,"quote_matched":True}]}
+    measures = [bound(12,"ms","latency","latency 12 ms"),bound(4,"%","accuracy","accuracy 4%")]
+    for title, sentence, rows, expected in [
+        ("complete independent measures", "Latency 12 ms; accuracy 4%.", measures, False),
+        ("unbound second measure", "Latency 12 ms; accuracy 7%.", measures, True),
+        ("percentage points differ from percent", "准确率提高4个百分点。", measures, True),
+        ("same value on wrong outcome", "死亡率4%。", [bound(4,"%","pneumonia","pneumonia 4%")], True),
+        ("CI endpoints in distinct outcomes", "死亡：95% CI 1.2–1.8；肺炎：95% CI 1.2–1.7。",
+         [bound(1.2,"","mortality","mortality CI 1.2–1.8"),bound(1.8,"","mortality","mortality CI 1.2–1.8"),
+          bound(1.7,"","pneumonia","pneumonia CI 1.2–1.7")], True),
+        ("mislabeled source unit", "Latency 12 ms.", [bound(12,"ms","latency","latency 12 s")], True),
+        ("range-valued record", "7 to 14%",[bound("7 to 14","%","gain","gain 7 to 14%")],False),
+        ("paper and model identifiers", "Fig. 3.2, MACE-MP-0b3, 2018, sequence length 2K.",[],False),
+    ]:
+        errors=answer_quantity_issues({"answer":sentence,"quantities":rows})
+        checks.append((title,bool(errors)==expected,str(errors)))
+    from inspect_skeleton import search_excerpt
+    import re as search_re
+    prefix = "Introductory text. " * 50
+    passage = prefix + "Straße sample (Source, 2015) reported a value of 12." + prefix
+    for title, query, pattern, expected in [
+        ("late literal search shows contiguous attributed source", "STRASSE SAMPLE", None, "Straße sample (Source, 2015)"),
+        ("late regex search shows the matched quantity", "", search_re.compile(r"value of \d+"), "value of 12"),
+        ("initial match retains the original leading context", "introductory", None, passage[:400]),
+    ]:
+        excerpt = search_excerpt(passage, query, pattern)
+        checks.append((title, bool(excerpt and expected in excerpt and excerpt in passage), ""))
+    checks.append(("missing term returns no search hit", search_excerpt(passage, "not present") is None, ""))
 
     # ---- report
     os.makedirs(out_dir, exist_ok=True)

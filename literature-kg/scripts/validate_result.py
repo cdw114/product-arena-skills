@@ -10,13 +10,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from inspect_inputs import doi_key, parse_manifest  # noqa: E402
+from inspect_inputs import doi_key, extract_case_questions, parse_manifest  # noqa: E402
 from kg_common import (  # noqa: E402
     ATTRIBUTIONS, EDGE_TYPES, NODE_TYPES, _normalize_math_text, evidence_anchor, evidence_sources,
     load_paragraphs, quote_in_text, read_json, value_grounded_in_quotes, write_json,
 )
 from query_kg import ARG_KEYS, Q, REQUIRED_ARGS  # noqa: E402
-from evidence_review import edge_conflict, limitation_errors, observation_errors, resolve_claims
+from evidence_review import (
+    claim_citation_matches, compound_cell_location, edge_conflict, limitation_errors, observation_errors, resolve_claims,
+)
 from pdf_region import sha256
 from result_contract import contract_fields, contract_optional_properties, field_errors  # noqa: E402
 
@@ -222,6 +224,13 @@ def validate(result, paragraphs, case, manifest, min_queries, evidence_audit=Fal
                 errors.append(f"E01 {identifier}: invalid edge type {etype!r}")
             if item["src"] not in nodes or item["dst"] not in nodes:
                 errors.append(f"E06 {identifier} references unknown endpoint(s)")
+            if (etype == "outperforms"
+                    and nodes.get(item["src"], {}).get("type") in {"method", "model"}
+                    and nodes.get(item["dst"], {}).get("type") == "conclusion"):
+                completion.append(
+                    f"E10 {identifier}: outperforms targets conclusion {item['dst']}; "
+                    "link to the evaluated comparator and keep the conclusion as a separate claim"
+                )
             if item["src"] == item["dst"]:
                 warnings.append(f"{identifier}: self-loop edge on {item['src']}")
             if item.get("cross_paper") and len(observed) < 2:
@@ -280,6 +289,13 @@ def validate(result, paragraphs, case, manifest, min_queries, evidence_audit=Fal
         if returned_nodes - nodes.keys() or returned_edges - edges.keys():
             errors.append(f"E06 {identifier} references missing graph items")
         status = query.get("status")
+        if status == "error" and result.get("status") == "partial":
+            if (set(query) != {"id", "status", "question", "message"}
+                    or not nonblank(query.get("message"))):
+                errors.append(f"E01 {identifier}: a failed replay may only report its question and error")
+            else:
+                warnings.append(f"{identifier}: replay failed: {query['message']}")
+            continue
         gaps = query.get("unresolvable", [])
         verified_empty = bool(query.get("verified_empty"))
         if status not in QUERY_STATUSES or not isinstance(gaps, list):
@@ -318,6 +334,8 @@ def validate(result, paragraphs, case, manifest, min_queries, evidence_audit=Fal
                     errors.append(f"E06 {identifier}: ordered path differs from graph replay")
                 elif operation == "paths" and query_result.get("paths") != expected.get("paths"):
                     errors.append(f"E06 {identifier}: ordered paths differ from graph replay")
+                elif operation == "compare" and query_result.get("direct_edges") != expected.get("direct_edges"):
+                    errors.append(f"E06 {identifier}: direct relations differ from graph replay")
                 elif operation == "conflicts" and query_result.get("merge_conflicts", []) != expected.get("merge_conflicts", []):
                     errors.append(f"E06 {identifier}: conflicts differ from graph replay")
                 elif verified_empty and (expected["nodes"] or expected["edges"] or status != "ok" or not nonblank(query.get("answer"))):
@@ -326,24 +344,17 @@ def validate(result, paragraphs, case, manifest, min_queries, evidence_audit=Fal
                     executed.add(identifier)
         selected = {i: graph_items[i] for i in returned_nodes | returned_edges if i in graph_items}
         anchored = set()
+        query_source = descriptor.get("args", {}).get("source") if operation in ("by_source", "reports") else None
         for citation in query.get("evidence", []):
             target = citation.get("attached_to")
-            if target is None:
-                matches = [
-                    i for i, item in selected.items()
-                    if any(evidence_anchor(ev) == evidence_anchor(citation) for ev in item.get("evidence", []))
-                ]
-            else:
-                matches = (
-                    [target]
-                    if target in selected and any(
-                        evidence_anchor(ev) == evidence_anchor(citation) for ev in selected[target].get("evidence", [])
-                    )
-                    else []
-                )
+            candidates = selected.items() if target is None else [(target, selected.get(target, {}))]
+            matches = [item_id for item_id, item in candidates if any(
+                evidence_anchor(ev) == evidence_anchor(citation) and ev.get("visual_id") == citation.get("visual_id")
+                for ev in item.get("evidence", [])
+            )]
             if not matches:
                 errors.append(f"E02 {identifier}: evidence was not copied from a returned graph item")
-            if operation == "by_source" and citation.get("source_id") != descriptor["args"].get("source"):
+            if query_source and citation.get("source_id") != query_source:
                 errors.append(f"E05 {identifier}: evidence outside queried source")
             check_evidence(citation, f"query {identifier}")
             anchored.update(matches)
@@ -376,6 +387,7 @@ def validate(result, paragraphs, case, manifest, min_queries, evidence_audit=Fal
     if success and any(source.get("status") in ("missing", "unreadable") for source in sources.values()):
         errors.append("Completion: declared corpus sources are missing or unreadable")
     planned = scope.get("questions", [])
+    declared_questions = {q["id"]: q for q in extract_case_questions(case or {})}
     planned_ids = set()
     for question in planned:
         identifier = question.get("id")
@@ -383,6 +395,9 @@ def validate(result, paragraphs, case, manifest, min_queries, evidence_audit=Fal
             errors.append("E01 scope.questions must contain distinct IDs and question text")
             continue
         planned_ids.add(identifier)
+        declared_question = declared_questions.get(identifier, {})
+        if declared_question and declared_question["question"] != question["question"]:
+            completion.append(f"E10 {identifier}: question text differs from the case specification")
         query = found.get(identifier, {})
         if identifier not in executed or query.get("question") != question["question"]:
             completion.append(f"{identifier}: planned question missing a matching executed query")
@@ -393,15 +408,51 @@ def validate(result, paragraphs, case, manifest, min_queries, evidence_audit=Fal
         if q_status in ("ok", "partial") and not query.get("verified_empty") and (not nonblank(query.get("answer")) or not query.get("support")):
             completion.append(f"{identifier}: planned question requires a direct answer and supporting graph IDs")
         claims = query.get("claims") or []
-        if question.get("requires_path") and not any(claim.get("kind") == "path" for claim in claims):
+        required_sources = set(question.get("required_sources", [])) | set(declared_question.get("required_sources", []))
+        if required_sources:
+            cited_sources = {
+                citation.get("source_id") for claim in claims for citation in claim.get("citations", [])
+                if isinstance(citation, dict)
+            }
+            missing_sources = required_sources - cited_sources
+            if missing_sources:
+                completion.append(f"E10 {identifier}: answer claims lack required source citations {sorted(missing_sources)}")
+        if (question.get("requires_path") or declared_question.get("requires_path")) and not any(
+            claim.get("kind") == "path" for claim in claims
+        ):
             completion.append(f"E10 {identifier}: planned question requires a replayed path claim")
-        required_fields = set(question.get("required_observation_fields", []))
-        actual_fields = {
-            field for claim in claims if claim.get("kind") == "observation"
-            for field in edges.get(claim.get("edge"), {}).get("observation", {})
-        }
+        required_fields = set(question.get("required_observation_fields", [])) | set(
+            declared_question.get("required_observation_fields", [])
+        )
+        observations = [edges.get(claim.get("edge"), {}).get("observation", {})
+                        for claim in claims if claim.get("kind") == "observation"]
+        actual_fields = {field for observation in observations for field in observation}
         if required_fields - actual_fields:
             completion.append(f"E10 {identifier}: missing observation fields {sorted(required_fields - actual_fields)}")
+        if question.get("requires_compound_cells") or declared_question.get("requires_compound_cells"):
+            with_dispersion = [obs for obs in observations if "dispersion" in obs]
+            if not with_dispersion or any(
+                not (location := compound_cell_location(obs.get("value", {})))
+                or location != compound_cell_location(obs["dispersion"]) for obs in with_dispersion
+            ):
+                completion.append(f"E10 {identifier}: cited values with dispersion require the same reviewed table cell")
+        minima = (question.get("min_visual_reviews", 0), declared_question.get("min_visual_reviews", 0))
+        if any(type(number) is not int or number < 0 for number in minima):
+            errors.append(f"E01 {identifier}: min_visual_reviews must be a nonnegative integer")
+        elif minimum_reviews := max(minima):
+            cited_reviews = set()
+            for claim in claims:
+                for cite in claim.get("citations", []):
+                    matches = claim_citation_matches(cite, query.get("evidence", []))
+                    if len(matches) == 1:
+                        ev = matches[0]
+                        key = (ev.get("source_id"), ev.get("page"), ev.get("visual_id"))
+                        if key in review_text:
+                            cited_reviews.add(key)
+            if len(cited_reviews) < minimum_reviews:
+                completion.append(f"E10 {identifier}: requires {minimum_reviews} cited PDF reviews, found {len(cited_reviews)}")
+    for missing_id in sorted(declared_questions.keys() - planned_ids):
+        completion.append(f"E10 {missing_id}: question from case specification is absent from scope")
     if len(executed) < min_queries:
         completion.append(f"Only {len(executed)} verified queries (minimum {min_queries})")
     for record in manifest:

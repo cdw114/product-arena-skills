@@ -22,6 +22,16 @@ MANUSCRIPT = EXAMPLE / "input" / "manuscript.md"
 
 
 class CitationWorkflowTests(unittest.TestCase):
+    def test_ris_folded_fields_and_alternative_export_tags(self):
+        record = R.parse_ris("TY  - JOUR\nA1  - van der\n      Maaten, Laurens\n"
+                             "AU  - Hinton, Geoffrey\nT1  - Visualizing Data\n"
+                             "      using t-SNE\nY1  - 2008/11/01\nKW  - visual\n"
+                             "      embedding\nKW  - mapping\nER  -\n")[0]
+        self.assertEqual(record.authors, ["van der Maaten, Laurens", "Hinton, Geoffrey"])
+        self.assertEqual(record.title, "Visualizing Data using t-SNE")
+        self.assertEqual(record.year, "2008")
+        self.assertEqual(record.keywords, ["visual embedding", "mapping"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -8,7 +8,7 @@
 | `placeholder_missing` | fail | 某个 `⟦K#nnnn⟧` 在译文中出现 0 次 | 模型把占位符"翻译"了、删了 |
 | `placeholder_unexpected` | fail | 译文出现不属于本段的占位符编号 | 段落错位、复制了别段 |
 | `placeholder_duplicated` | fail | 同一占位符出现 ≥2 次 | 模型重复 |
-| `placeholder_order_changed` | warn | NUM/CITE/REF/MATH 占位符在译文中的相对顺序与原文不同（给出互换对） | 多为合法语序调整（中文把年份/状语前移）；**也可能**是数值贴错位置。看 `pairs` 逐对确认 |
+| `placeholder_order_changed` | warn / info | NUM/CITE/REF/MATH 占位符的相对顺序有变化。与当前译文绑定的语义复核覆盖全部交换对时，记录为 `info` | 查看 `pairs`，逐对确认数字仍属于原对象 |
 | `placeholder_leftover` | fail | 装配后仍残留 `⟦..⟧`（编号不存在） | 模型编造了占位符 |
 | `numbers_missing` / `numbers_added` | fail / warn | 原文与译文的**数字多重集**比较（兼容 Unicode 上下标、排除嵌在原文标识符中的数字如 newstest2014） | 译错数值；`added` 常由"2 → 两个"之外的补充造成，人工看 |
 | `units_missing` | warn | 原文紧跟数字的单位在译文中找不到 | 单位被改写（mg → 毫克 允许：中文字"毫克"不在检查集，会误报 warn，可接受） |
@@ -18,6 +18,8 @@
 | `negation_possibly_dropped` | warn | 原文否定词数 > 回填后译文中目标语否定词数（自动过滤"非线性 / 不同 / 无监督"等固定构词） | 漏译 not/without/failed to |
 | `hedging_possibly_dropped` | warn | 原文 ≥1 个模糊限制词、译文 0 个 | may/suggest 被译成肯定句 |
 | `numeric_pair_mismatch` | fail | `respectively` 结构中 2–4 个实体与百分比/数值的配对顺序在译文中发生错换 | "A 和 B 分别…"译错对应数值 |
+| `numeric_pair_mismatch` / `significance_denominator_ambiguous` | fail / warn | 对共享评估总体的整体占优与显著占优比例，检查数字是否互换，或译文是否以「其中」引入不同的分母 | 显著占优的比例被误译为在整体占优的子集内计算 |
+| `quantity_unit_duplicated` | warn | 回填后的数值仍紧跟重复单位或百分号。与保护项完全相邻且可确定的重复后缀由回填去除并记录 | 数值保护项已经包含单位，译文又追加同一单位 |
 | `too_short_possible_omission` / `too_long_possible_padding` | warn | 译文/原文长度比超出语言带（zh: 0.22–1.3） | 漏句、加解释 |
 | `translator_unsure` | info | `[待确认: …]` / `[UNSURE: …]`（仅 info 级别，不单独使 `verdict` 变为 `warn`；检查数字/引用/单位/术语泄漏/长度比前会自动剥离该注释） | 译者显式标注，计入 `unsure_markers` 进人工清单 |
 

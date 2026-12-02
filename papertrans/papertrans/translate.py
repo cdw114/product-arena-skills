@@ -23,21 +23,26 @@ from pathlib import Path
 from typing import Any
 
 from .protect import protect_text, marks_to_json
+from .review import source_checks
 
 PROMPT_TEMPLATE = """You are translating a scientific paper into {lang_name}. The text has been pre-processed:
 every number+unit, citation, figure/table/equation reference, inline math expression and glossary-locked
 term is replaced by an opaque token like ⟦NUM#0012⟧. These tokens MUST be copied verbatim into the
 translation at the position where the original span belongs (respecting {lang_name} word order).
 Do NOT translate, transliterate, split, merge, renumber or delete any ⟦..⟧ token.
-Note: ⟦REF#..⟧ tokens are automatically localized during assembly (e.g. "参见 ⟦REF#0001⟧" → "参见 图 1");
-do NOT add a duplicate "图/表/第/节/公式" word right in front of ⟦REF#..⟧.
+REF tokens already include the reference label and any protected panel letters. NUM tokens already
+include all units or percentage signs shown in their original spans. Read the batch item's marks
+before adding words or symbols next to a token. For example, an original span of "95%" needs no "%"
+after its NUM token, and a span of "3.5 days" needs no extra duration unit in the translation.
 
 Glossary (locked; already masked as ⟦TERM#..⟧ — just copy the token):
 {glossary_block}
 
 Rules:
 1. Translate each segment separately. Output ONLY a JSON object {{"segment_id": "translation", ...}}
-   with one entry per input segment id. No commentary, no markdown fences.
+   with one entry per input segment id. No commentary, no markdown fences. Check that the whole
+   response parses as one JSON object, including the final closing brace. Remove dangling keys
+   or extra closing braces before returning it.
 2. Keep the register of scientific prose; do not add, omit, summarize or explain content.
 3. Translate what the text means, not word-for-word; keep negation, quantifiers, hedging
    (may, suggest, significantly) and logical connectives (however, therefore, whereas) exact.
@@ -46,12 +51,21 @@ Rules:
    the marker [待确认: 原因] / [UNSURE: reason] right after it. Never silently guess.
 6. Keep list-item line breaks (one line per bullet), table row breaks and tabs between cells,
    and heading brevity. In JSON, escape line breaks and tabs inside strings.
-7. Before writing each segment, re-check every ⟦NUM#..⟧/⟦MATH#..⟧: it must sit next to the same quantity or
-   predicate as in the source (e.g. "score of X after training for Y days" → X by "score", Y by "days").
+7. Before submitting, compare each segment against its own marks list. Every NUM, MATH, REF, CITE
+   and TERM token must appear exactly once, including years and terms at the start of captions.
+   Keep each token attached to the same quantity, entity or predicate as in the source.
 8. Pay particular attention to the entity paired with each value in respectively constructions, and to
-   the direction of comparisons and scope of negation or conditions.
+   the direction of comparisons and scope of negation or conditions. When a time window applies to
+   multiple coordinated outcomes, put the window before the outcomes or explicitly say it applies to
+   all of them. Read the sentence with the locked term inserted and avoid duplicating its suffix.
+   Preserve the difference between standalone and combined labels. Expand a label only when
+   the paper's definition supports it, and keep that definition tied to the exact label.
 9. When source_issue is present, translate only the visible text. Preserve the fragment, mark it as
    uncertain, and use the source locators to check the PDF before claiming that the formula is complete.
+10. Read the provided review_focus beside masked and marks. In process_linkage passages identify
+    which operation uses which intermediate result. Check the relevant source and target clauses
+    after restoring marks. Glossary entries may use a canonical term; verify that its sense and
+    actual target wording agree, including coordinated or inflected terms.
 """
 
 
@@ -86,8 +100,10 @@ def build_batches(seg: dict[str, Any], glossary: dict[str, Any], out_dir: Path, 
                 "context": s.get("context", "")[:240],
                 "locators": s.get("locators", []),
                 "source_issue": s.get("flags", {}).get("source_formula_incomplete"),
+                "source_boundary": s.get("flags", {}).get("source_boundary"),
                 "masked": res.masked,
                 "marks": [{"surface": m.surface, "kind": m.kind, "original": m.original} for m in res.marks],
+                "review_focus": source_checks(s),
             })
         gl_subset = {tid: {k: glossary[tid].get(k) for k in ("source", "target", "abbr", "status")}
                      for tid in sorted(gids_used)}

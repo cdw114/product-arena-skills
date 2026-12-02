@@ -514,6 +514,19 @@ def build_draft_template(skeleton: dict | None, summary: dict, case: dict | None
         "paper_card": {
             k: {"value": "", "source": "reported", "evidence": []} for k in card_fields
         },
+        "_draft_field_guide": {
+            "run_status": "Use success, partial, cannot_determine, or refused. Judge delivery against the requested task. A paper explicitly stating that it did not measure something is evidence for a complete limitation answer. Use partial for missing required material or unresolved deliverables.",
+            "paper_card_source": "Use reported, not_reported, uncertain, or conflicting. If the source does not state its research question, use not_reported and leave value null.",
+            "evidence": [{"anchor": "block ID", "quote": "exact excerpt from this block"}],
+            "findings": "Each item needs statement, review (supported when checked), and evidence.",
+            "quantities": "For each numeric finding AND each numeric answer, attach quantities directly to that item. Each quantity needs metric, value, unit and its own evidence. Use exact source row/column labels for tables. For a derived difference, enter the two source operands here and show the calculation only in prose, since a derived number is absent from the cited passage.",
+            "knowledge_points": "Use a unique id and a searchable term for every item.",
+        },
+        **({"_table_quantity_guide": {
+            "fields": {"source_row": "exact row label", "source_column": "exact column header"},
+            "instruction": "Copy both fields onto each individual table quantity, alongside metric, value, unit and evidence. For a repeated row label, quote the complete intended row.",
+            "headers": [table["rows"][0] for table in skeleton["tables"] if table.get("rows")],
+        }} if (skeleton or {}).get("tables") else {}),
         "findings": [],
         "sections": sections_tpl,
         "knowledge_points": [],

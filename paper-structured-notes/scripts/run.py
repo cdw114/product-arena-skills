@@ -74,6 +74,8 @@ def _build_validate_args(rest: list[str]) -> list[str] | None:
         args += ["--case-json", case]
     if task:
         args += ["--task-md", task]
+    if "--repair-heading-anchors" in rest:
+        args.append("--repair-heading-anchors")
     return args
 
 

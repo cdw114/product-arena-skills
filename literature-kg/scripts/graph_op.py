@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 sys.dont_write_bytecode = True
 from pathlib import Path
@@ -33,9 +34,10 @@ from kg_common import (  # noqa: E402
     ATTRIBUTIONS, ATTR_RANK, CONFIDENCES, CONF_RANK, EDGE_TYPES, EVIDENCE_STRENGTHS,
     NODE_TYPES, STRENGTH_RANK, WORK, edge_index, eprint, evidence_sources, load_graph,
     load_paragraphs, node_index, quote_in_text, read_json, resolve_quote_anchors,
-    snap_verbatim_quote, stable_token, suggest_quote_fix, value_grounded_in_quotes,
+    snap_verbatim_quote, stable_token, suggest_flattened_wrap, suggest_quote_fix, value_grounded_in_quotes,
     write_json,
 )
+from evidence_review import snap_observation_fields  # noqa: E402
 
 
 def default_confidence(attribution: str, strength: str) -> str:
@@ -50,6 +52,32 @@ def _append_unique(target, items):
     for item in items:
         if item not in target:
             target.append(item)
+
+
+def unique_other_passage(source, submitted, quote, paras):
+    """Suggest a location for a complete literal sentence, without admitting it as evidence."""
+    if not isinstance(quote, str) or len(quote.strip()) < 48 or not re.search(r"[.!?。！？][)\]”’\"']*\s*$", quote):
+        return None
+    words = re.findall(r"[^\W\d_]{2,}", quote)
+    if len(set(words)) < 6 and len(set(re.findall(r"[\u3400-\u9fff]", quote))) < 16:
+        return None
+    match = None
+    for (sid, pid), record in paras.items():
+        text = record.get("text", "")
+        pos = text.find(quote)
+        if pos < 0:
+            continue
+        if sid != source or pid == submitted or match is not None or text.find(quote, pos + 1) >= 0:
+            return None
+        if pos and quote[0].isalnum() and text[pos-1].isalnum():
+            return None
+        after = text[pos + len(quote):pos + len(quote) + 1]
+        if after.isdigit() and re.search(r"\d[.]$", quote):
+            return None
+        match = {"paragraph_id": pid}
+        if type(record.get("page")) is int:
+            match["page"] = record["page"]
+    return match
 
 
 def build_evidence(
@@ -75,20 +103,33 @@ def build_evidence(
     p = paras.get((source, paragraph))
     if p is None:
         return None, [f"{where}: paragraph {source}/{paragraph} not in store"]
+    pdf_wrap = snap_verbatim and paragraph.startswith("pdf:")
     if (not isinstance(quote, str) or not quote.strip()) and isinstance(quote_start, str) and quote_start.strip():
-        resolved, anchor_err = resolve_quote_anchors(p["text"], quote_start, quote_end)
+        resolved, anchor_err = resolve_quote_anchors(p["text"], quote_start, quote_end, pdf_wrap=pdf_wrap)
         if anchor_err:
             hint = suggest_quote_fix(quote_start, p["text"])
             return None, [f"{where}: {anchor_err} in {source}/{paragraph} | closest verbatim: {hint!r}"]
         quote = resolved
     if not quote_in_text(quote, p["text"]):
         if snap_verbatim:
-            snapped = snap_verbatim_quote(quote, p["text"])
+            snapped = snap_verbatim_quote(quote, p["text"], pdf_wrap=pdf_wrap)
             if snapped is not None:
                 quote = snapped
                 if stats is not None:
                     stats["snapped"] = stats.get("snapped", 0) + 1
         if not quote_in_text(quote, p["text"]):
+            candidate = suggest_flattened_wrap(quote, p["text"])
+            if candidate:
+                proposal = {"field": where, "source_id": source, "paragraph_id": paragraph,
+                            "submitted_quote": quote, "source_quote": candidate}
+                return None, [f"{where}: quote not found; verify the alphabetic split against the source "
+                              "before replacing the quote. REVIEW_QUOTE " + json.dumps(proposal, ensure_ascii=False)]
+            location = unique_other_passage(source, paragraph, quote, paras)
+            if location:
+                proposal = {"field": where, "source_id": source, "submitted_paragraph": paragraph,
+                            "candidate_location": location, "quote": quote}
+                return None, [f"{where}: quote is absent from its cited paragraph; review the literal passage "
+                              "and its context before changing a citation. REVIEW_LOCATION " + json.dumps(proposal, ensure_ascii=False)]
             hint = suggest_quote_fix(quote or "", p["text"])
             return None, [f"{where}: quote not found in {source}/{paragraph}: {str(quote)[:80]!r} | closest verbatim: {hint!r}"]
     ev_obj = {
@@ -173,6 +214,9 @@ def cmd_add_edge(a):
     ni = node_index(g)
     if a.src not in ni or a.dst not in ni:
         sys.exit(f"REFUSED: unknown node(s): {a.src not in ni and a.src} {a.dst not in ni and a.dst}")
+    if (a.type == "outperforms" and ni[a.src]["type"] in ("method", "model")
+            and ni[a.dst]["type"] == "conclusion"):
+        sys.exit("REFUSED: outperforms needs an evaluated comparator, not a conclusion")
     ev_obj, bad = build_evidence(
         a.source, a.paragraph, a.quote, paras, a.attribution, a.strength, "add-edge",
         snap_verbatim=getattr(a, "snap_verbatim", False),
@@ -183,7 +227,7 @@ def cmd_add_edge(a):
         if not (a.metric and a.metric.strip()) or a.value is None or str(a.value).strip() == "":
             sys.exit("REFUSED: reports_value requires --metric and --value")
         if not value_grounded_in_quotes(a.value, [ev_obj["quote"]], a.unit or ""):
-            eprint(f"WARNING: reports_value value {a.value!r} was not matched numerically in quote; verify unit/number")
+            sys.exit(f"REFUSED: reports_value value {a.value!r} was not matched numerically in quote")
     fact = [a.src, a.dst, a.source, a.conditions or "", a.metric, a.value, a.unit]
     eid = a.id or f"E:{a.type}:{stable_token(json.dumps(fact, ensure_ascii=False))}"
     if eid in edge_index(g):
@@ -357,6 +401,8 @@ def cmd_batch(a):
         prepared_nodes.append((ref or name, node_obj))
 
     all_node_ids = set(ni.keys()) | seen_new_nids
+    node_types = {nid: node.get("type") for nid, node in ni.items()}
+    node_types.update({node["id"]: node["type"] for _, node in prepared_nodes})
     prepared_edges = []
     seen_new_eids = set()
     ungrounded_warns = []
@@ -394,6 +440,8 @@ def cmd_batch(a):
         val = item.get("value")
         unit = item.get("unit") or ""
         unc = item.get("uncertainty")
+        if etype == "outperforms" and node_types.get(src_id) in ("model", "method") and node_types.get(dst_id) == "conclusion":
+            errors.append(f"{where}: outperforms needs an evaluated comparator, not a conclusion")
         if etype == "reports_value":
             if len(ev_srcs) != 1:
                 errors.append(f"{where}: reports_value edge must have evidence from exactly one source")
@@ -401,8 +449,11 @@ def cmd_batch(a):
                 errors.append(f"{where}: reports_value requires 'metric' and 'value'")
             elif not value_grounded_in_quotes(val, [e["quote"] for e in evs], unit):
                 wmsg = f"{where} reports_value value {val!r} was not matched numerically in quote"
-                ungrounded_warns.append(wmsg)
-                eprint(f"WARNING: {wmsg}")
+                if not item.get("observation"):
+                    errors.append(wmsg)
+                else:
+                    ungrounded_warns.append(wmsg)
+                    eprint(f"WARNING: {wmsg}")
         fact = [src_id, dst_id, ev_srcs[0], cond, metric, val, unit or None]
         if isinstance(item.get("observation"), dict):
             fact.append({name: specification.get("value") for name, specification in sorted(item["observation"].items())
@@ -434,6 +485,8 @@ def cmd_batch(a):
         for field in ("observation", "conflict", "claim_kind"):
             if field in item:
                 edge_obj[field] = item[field]
+        if snap and isinstance(edge_obj.get("observation"), dict):
+            edge_obj["observation"] = snap_observation_fields(edge_obj["observation"], evs)
         prepared_edges.append(edge_obj)
 
     if errors:
@@ -608,13 +661,21 @@ def cmd_check(a):
             errs.append(f"edge {e['id']} references unknown endpoint(s): {e['src']} -> {e['dst']}")
         if e["src"] == e["dst"]:
             errs.append(f"edge {e['id']} is a self-loop on {e['src']}")
+            if e.get("type") == "reports_value":
+                errs.append("reports_value should link the studied subject to a separate metric node")
         if e.get("attribution") not in ATTRIBUTIONS:
             errs.append(f"edge {e['id']}: invalid attribution {e.get('attribution')!r}")
+        if (e.get("type") == "outperforms" and ni.get(e["src"], {}).get("type") in ("model", "method")
+                and ni.get(e["dst"], {}).get("type") == "conclusion"):
+            errs.append(f"edge {e['id']}: outperforms requires a comparator, not a conclusion")
         if e.get("type") == "reports_value":
             if len(evidence_sources(e)) != 1:
                 errs.append(f"edge {e['id']}: reports_value must be paper-local")
             if not e.get("metric") or e.get("value") in (None, ""):
                 errs.append(f"edge {e['id']}: reports_value missing metric or value")
+            elif not e.get("observation") and not value_grounded_in_quotes(
+                    e["value"], [item.get("quote","") for item in e.get("evidence",[])], e.get("unit","")):
+                errs.append(f"edge {e['id']}: reports_value not grounded in cited evidence")
     nids = [n["id"] for n in g["nodes"]]
     dups = {i for i in nids if nids.count(i) > 1}
     if dups:

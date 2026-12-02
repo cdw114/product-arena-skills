@@ -2,7 +2,7 @@
 
 This is a **synthetic** two-paper example illustrating batch graph building, cross-paper alignment, paper-local `reports_value` preservation, replayable queries (including `--verified-empty`), report generation, and validation. It is not an official case input or result.
 
-Save these files under `demo-input/`:
+Create an independent demo directory outside the skill tree and use it as your current directory. Set `SKILL_DIR` to the absolute path of the directory containing `SKILL.md`. Save these files under `demo-input/`:
 
 `demo-input/case.json`:
 ```json
@@ -26,7 +26,7 @@ Save these files under `demo-input/`:
 {"source_id": "demo-b", "paragraphs": [{"paragraph_id": "p1", "text": "Using the Atlas v1 checkpoint on Set X, we measured 88% accuracy on split B."}]}
 ```
 
-Run from the directory containing `SKILL.md` (set `SKILL_DIR=.`):
+Run from your demo directory:
 
 ```bash
 python3 "$SKILL_DIR/scripts/inspect_inputs.py" --input demo-input --work demo-work

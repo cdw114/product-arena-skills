@@ -283,12 +283,18 @@ def _flush_md_buf(buf, out, sec, path, src_hint, n):
     n += 1
     structured = sum(1 for ln in buf if _STRUCTURED_LINE_RE.match(ln)) >= 2 or any(ln.startswith("|") for ln in buf)
     text = ("\n".join(buf) if structured else " ".join(buf)).strip()
+    page = None
+    for heading in reversed(sec):
+        match = re.fullmatch(r"physical PDF page ([1-9]\d*)(?:\s+[-–—:]\s+.+)?", heading.strip(), re.I)
+        if match:
+            page = int(match.group(1))
+            break
     out.append({
         "paragraph_id": f"md:{slug(path.stem)}-{n}",
         "source_id": src_hint,
         "section_path": " / ".join(sec),
         "text": text,
-        "page": None,
+        "page": page,
     })
     return n
 
@@ -329,22 +335,27 @@ def check_pdf_coverage(raw, paragraphs):
             and re.sub(r"\s+", " ", line).strip() not in stored]
 
 
-def extract_from_pdf(path: Path, src_hint, work: Path):
+def extract_from_pdf(path: Path, src_hint, work: Path, extractor="auto"):
     folder = work / "pdf-extraction" / stable_token(path.name)
     folder.mkdir(parents=True, exist_ok=True)
-    executable = shutil.which("pdftotext")
+    executable = None if extractor == "pypdf" else shutil.which("pdftotext")
+    if not executable and extractor.startswith("pdftotext-"):
+        raise ValueError(f"{extractor} requested but pdftotext is not on PATH")
     if executable:
-        extracted = subprocess.run([executable, "-raw", "-enc", "UTF-8", str(path), "-"],
+        mode = "-layout" if extractor == "pdftotext-layout" else "-raw"
+        extracted = subprocess.run([executable, mode, "-enc", "UTF-8", str(path), "-"],
                                    capture_output=True, encoding="utf-8", errors="strict", timeout=120)
         if extracted.returncode:
             raise ValueError(f"pdftotext failed: {extracted.stderr.strip()}")
         pages = extracted.stdout.split("\f")
-        engine = "pdftotext -raw"
+        engine = f"pdftotext {mode}"
     else:
         try:
             from pypdf import PdfReader
         except ImportError as exc:
-            raise ValueError("PDF extraction requires pdftotext or pypdf; supply page-labelled text/JSONL if unavailable") from exc
+            message = ("pypdf requested but not importable in this interpreter" if extractor == "pypdf"
+                       else "PDF extraction requires pdftotext or pypdf; supply page-labelled text/JSONL if unavailable")
+            raise ValueError(message) from exc
         diagnostics = io.StringIO()
         handler = logging.StreamHandler(diagnostics)
         logger = logging.getLogger("pypdf")
@@ -375,8 +386,8 @@ def extract_from_pdf(path: Path, src_hint, work: Path):
                     page_rows.append({"paragraph_id": f"pdf:{stable_token(path.name)}-p{page:02d}-b{len(page_rows) + 1:03d}",
                                       "source_id": src_hint, "section_path": "", "text": text, "page": page})
         missing = check_pdf_coverage(raw, page_rows)
-        table_labels = sorted(set(re.findall(r"\bTable\s+\d+", raw, re.I)))
-        figure_labels = sorted(set(re.findall(r"\bFigure\s+\d+", raw, re.I)))
+        table_labels = sorted(set(re.findall(r"\bTable\s+S?\d+", raw, re.I)))
+        figure_labels = sorted(set(re.findall(r"\b(?:Figure|Fig\.?)\s+S?\d+", raw, re.I)))
         damaged = sorted({f"U+{ord(ch):04X}" for ch in raw if "\ue000" <= ch <= "\uf8ff" or ch == "\ufffd"})
         reports.append({"page": page, "blocks": len(page_rows), "missing_numeric_lines": missing,
                         "table_labels": table_labels, "figure_labels": figure_labels,
@@ -388,7 +399,7 @@ def extract_from_pdf(path: Path, src_hint, work: Path):
                         ) if applies],
                         "isotope_rows": re.findall(r"\([HD]\)[^\n]*", raw)})
         rows.extend(page_rows)
-    write_json(folder / "coverage.json", {"engine": engine, "pages": reports,
+    write_json(folder / "coverage.json", {"engine": engine, "requested_extractor": extractor, "pages": reports,
                "extractor_warnings_file": "extractor-warnings.log" if engine == "pypdf" else None,
                "limits": "Coverage compares extracted text to stored blocks. Verify task-critical tables against PDF pages."})
     if not rows or any(not p["blocks"] or p["missing_numeric_lines"] for p in reports):
@@ -695,7 +706,9 @@ def extract_case_questions(case: dict) -> list[dict]:
                 qid = f"{qid}_{i}"
             seen_ids.add(qid)
             out.append({"id": qid, "question": qtext.strip(), **{
-                key: item[key] for key in ("requires_path", "required_observation_fields") if key in item
+                key: item[key] for key in ("requires_path", "required_observation_fields", "min_visual_reviews",
+                                           "requires_compound_cells", "required_sources")
+                if key in item
             }})
     return out
 
@@ -706,6 +719,8 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--work", default=os.environ.get("KG_WORK", "/app/work"))
     ap.add_argument("--profile", choices=("general", "competition"), default="general")
+    ap.add_argument("--pdf-extractor", choices=("auto", "pdftotext-raw", "pdftotext-layout", "pypdf"), default="auto",
+                    help="select the local PDF text extractor explicitly when layout or word spacing is damaged")
     args = ap.parse_args()
 
     inp = Path(args.input)
@@ -721,7 +736,8 @@ def main():
     expected = ("case.json", "task.md", "corpus-manifest.json", "material.json",
                 "primary-material.json", "secondary-material.json") if args.profile == "competition" else ()
     warnings = []
-    inventory = {"input_dir": str(inp), "exists": inp.exists(), "profile": args.profile, "files": [],
+    inventory = {"input_dir": str(inp), "exists": inp.exists(), "profile": args.profile,
+                 "pdf_extractor": args.pdf_extractor, "files": [],
                  "missing_expected": [name for name in expected if name not in names], "warnings": warnings}
 
     case = {}
@@ -804,7 +820,7 @@ def main():
                 if not paragraphs:
                     raise ValueError("no readable article paragraphs")
             elif role == "pdf":
-                paragraphs, rec["coverage_report"] = extract_from_pdf(path, hint, work)
+                paragraphs, rec["coverage_report"] = extract_from_pdf(path, hint, work, args.pdf_extractor)
                 warnings.append(f"{relative}: verify task-critical table row/column assignments and extractor diagnostics against PDF; see {rec['coverage_report']}")
             else:
                 continue

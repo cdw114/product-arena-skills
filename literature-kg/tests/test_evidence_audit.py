@@ -4,12 +4,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from evidence_review import edge_conflict, observation_errors
-from kg_common import value_grounded_in_quotes
+from evidence_review import edge_conflict, observation_errors, resolve_claims
+from kg_common import snap_verbatim_quote, value_grounded_in_quotes
+from query_kg import q_paths
 
 
 def field(value, raw, context=None, paragraph_id=None):
@@ -19,6 +21,21 @@ def field(value, raw, context=None, paragraph_id=None):
 
 
 class EvidenceAuditTest(unittest.TestCase):
+    def test_page_on_individual_citation_is_retained_and_checked(self):
+        evidence = [
+            {"attached_to":"N:one", "source_id":"paper", "paragraph_id":"p1", "quote":"First statement."},
+            {"attached_to":"N:two", "source_id":"paper", "paragraph_id":"p2", "quote":"Second statement.",
+             "page":4, "page_source":"input"}]
+        citations = [{"item":"N:one", "paragraph_id":"p1"},
+                     {"item":"N:two", "paragraph_id":"p2", "include_page":True}]
+        claims = [{"kind":"quote", "citations":citations}]
+        answer, support = resolve_claims(claims, {}, {}, evidence)
+        self.assertEqual(answer, "First statement.\nSecond statement. [paper, p. 4]")
+        self.assertEqual(support, ["N:one", "N:two"])
+        citations[0]["include_page"] = True
+        with self.assertRaisesRegex(ValueError, "input-supplied page"):
+            resolve_claims(claims, {}, {}, evidence)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -48,6 +65,8 @@ class EvidenceAuditTest(unittest.TestCase):
         self.assertTrue(value_grounded_in_quotes("<=20", ["⩽20 μas"]))
         self.assertFalse(value_grounded_in_quotes("≤20", ["20 μas"]))
         self.assertFalse(value_grounded_in_quotes("≥20", ["≤20 μas"]))
+        self.assertTrue(value_grounded_in_quotes(r"\lesssim 20", ["≲20 μas"]))
+        self.assertFalse(value_grounded_in_quotes("≤20", ["≲20 μas"]))
         text = "We estimated a ring width of 20 μas."
         edge = {"value": 20, "unit": "μas", "evidence": [{"source_id": "S", "page": 4, "paragraph_id": "p4", "quote": text}],
                 "observation": {"value": field(20, "20"), "unit": field("μas", "μas"),
@@ -58,6 +77,112 @@ class EvidenceAuditTest(unittest.TestCase):
         edge["observation"].pop("operator")
         edge["evidence"][0]["quote"] = "The width is ≤20 μas."
         self.assertIn("record its operator", "\n".join(observation_errors(edge)))
+
+    def test_table_cell_rejects_value_from_adjacent_pipeline(self):
+        row = "April 5 Fiducial χ²log CA"
+        reviewed = f"{row} | eht-imaging 0% | 1.02\n{row} | SMILI 0% | 1.10"
+        evidence = {"source_id": "S", "page": 20, "paragraph_id": "p20", "visual_id": "table5",
+                    "quote": "1.02 0.87 0.30 1.10 1.01 0.39"}
+        reading = {**field(1.10, "1.10", f"{row} | SMILI 0% | 1.10", "p20"),
+                   "visual_id": "table5", "table_cell": {"row": row, "column": "SMILI 0%"}}
+        edge = {"value": 1.10, "evidence": [evidence], "observation": {"value": reading}}
+        review = {("S", 20, "table5"): reviewed}
+        self.assertEqual(observation_errors(edge, review), [])
+        reading.update(value=1.02, raw="1.02", context=f"{row} | SMILI 0% | 1.02")
+        edge["value"] = 1.02
+        self.assertIn("context is not part", "\n".join(observation_errors(edge, review)))
+        reading["context"] = f"{row} | eht-imaging 0% | 1.02"
+        self.assertIn("exact row | column | value", "\n".join(observation_errors(edge, review)))
+
+    def test_mean_and_dispersion_must_share_reviewed_table_cell(self):
+        context = "Time window B | Cell voltage (V) | 2.95±0.06"
+        adjacent = "Time window C | Cell voltage (V) | 2.95±0.06"
+        review = {("S", 77, "table"): f"{context}\n{adjacent}"}
+        evidence = {"source_id": "S", "page": 77, "paragraph_id": "p77", "visual_id": "table",
+                    "quote": "Time window B: 2.95 ± 0.06. Time window C: 2.95 ± 0.06."}
+        cell = {"row": "Time window B", "column": "Cell voltage (V)", "cell_raw": "2.95±0.06"}
+        obs = {key: {**field(value, raw, context, "p77"), "visual_id": "table", "table_cell": dict(cell)}
+               for key, value, raw in (("value", 2.95, "2.95"), ("dispersion", 0.06, "0.06"))}
+        edge = {"value": 2.95, "observation": obs, "evidence": [evidence]}
+        self.assertEqual(observation_errors(edge, review), [])
+        obs["dispersion"]["table_cell"]["row"] = "Time window C"
+        obs["dispersion"]["context"] = adjacent
+        self.assertIn("same reviewed table cell", "\n".join(observation_errors(edge, review)))
+        obs["dispersion"]["table_cell"]["row"] = "Time window B"
+        obs["dispersion"].update(context=context, raw="2.95", value=2.95)
+        self.assertIn("original value or dispersion component", "\n".join(observation_errors(edge, review)))
+        del obs["dispersion"]
+        self.assertIn("same reviewed table cell", "\n".join(observation_errors(edge, review)))
+
+    def test_pdf_wrap_keeps_original_quote_and_numeric_field_context(self):
+        text = "The for-\nward efﬁciency was\n2.95 V."
+        pid = "pdf:fixture-p01-b001"
+        self.assertIsNone(snap_verbatim_quote("forward efficiency was 2.95 V.", text))
+        self.assertEqual(snap_verbatim_quote("forward efficiency was 2.95 V.", text, pdf_wrap=True),
+                         "for-\nward efﬁciency was\n2.95 V.")
+        self.assertIsNone(snap_verbatim_quote("forward", "for-\nward and for-\nward", pdf_wrap=True))
+        self.assertIsNone(snap_verbatim_quote("29", "2-\n9", pdf_wrap=True))
+        self.write(self.inputs / "paper.json", {"source_id": "S", "paragraphs": [
+            {"paragraph_id": pid, "text": text, "page": 1}]})
+        self.run_cli("inspect_inputs", "--input", self.inputs, "--work", self.work)
+        evidence = {"source_id": "S", "paragraph_id": pid, "quote": "forward efficiency was 2.95 V."}
+        self.write(self.work / "batch.json", {
+            "nodes": [{"id": node, "type": "metric", "name": node, "evidence": [evidence]} for node in ("N:a", "N:b")],
+            "edges": [{
+                "id": "E:a", "src": "N:a", "dst": "N:b", "type": "reports_value", "metric": "voltage",
+                "value": 2.95, "evidence": [evidence],
+                "observation": {
+                    "outcome": field("forward efficiency", "forward efficiency", paragraph_id=pid),
+                    "value": field(2.95, "2.95", "efficiency was 2.95 V", pid),
+                },
+            }],
+        })
+        self.run_cli("graph_op", "batch", "--graph", self.graph, "--para-dir", self.work / "paragraphs",
+                     "--spec", self.work / "batch.json", "--snap-verbatim")
+        edge = self.read(self.graph)["edges"][0]
+        self.assertEqual(edge["observation"]["outcome"]["raw"], "for-\nward efﬁciency")
+        self.assertEqual(edge["observation"]["value"]["context"], "efﬁciency was\n2.95 V")
+        self.assertEqual(observation_errors(edge), [])
+
+    def test_explicit_path_keeps_parallel_edge_and_adds_only_incident_observations(self):
+        graph = {
+            "nodes": [{"id": node} for node in "abcd"],
+            "edges": [
+                {"id": "alternate", "src": "a", "dst": "b", "type": "uses"},
+                {"id": "chosen", "src": "a", "dst": "b", "type": "supports"},
+                {"id": "next", "src": "b", "dst": "c", "type": "supports"},
+                {"id": "measured", "src": "b", "dst": "d", "type": "reports_value", "observation": {"value": 1}},
+            ],
+        }
+        route = {"src": "a", "dst": "c", "edge_ids": ["chosen", "next"], "observation_edges": ["measured"]}
+        result, gaps = q_paths(graph, SimpleNamespace(routes=[route]))
+        self.assertEqual(gaps, [])
+        self.assertEqual([step["edge"] for step in result["paths"][0]["path_steps"]], ["chosen", "next"])
+        self.assertEqual({edge["id"] for edge in result["edges"]}, {"chosen", "next", "measured"})
+        with self.assertRaisesRegex(ValueError, "cannot continue the directed route"):
+            q_paths(graph, SimpleNamespace(routes=[{**route, "edge_ids": ["next", "chosen"]}]))
+        graph["edges"][-1]["src"] = "d"
+        with self.assertRaisesRegex(ValueError, "attach to a node"):
+            q_paths(graph, SimpleNamespace(routes=[route]))
+
+    def test_comparator_denominator_cannot_come_from_other_arm(self):
+        treatment = "123 (19%) of 659 patients in higher dose group"
+        control = "75 (12%) of 613 patients in usual care group"
+        quote = f"{treatment} versus {control}."
+        obs = {
+            "group": field("higher dose group", "higher dose group"),
+            "comparator": field("usual care group", "usual care group"),
+            "numerator": field(123, "123", treatment),
+            "denominator": field(659, "659", treatment),
+            "comparator_numerator": field(75, "75", control),
+            "comparator_denominator": field(613, "613", control),
+        }
+        edge = {"value": 123, "evidence": [{"quote": quote}], "observation": obs}
+        self.assertEqual(observation_errors(edge), [])
+        obs["comparator_denominator"].update(value=659, raw="659", context=quote)
+        self.assertIn("comparator numerator and denominator must be paired", "\n".join(observation_errors(edge)))
+        del obs["comparator_denominator"]
+        self.assertIn("same count fields for each", "\n".join(observation_errors(edge)))
 
     def test_followup_denominator_across_passages(self):
         group, basis = "usual care", "completed follow-up form"
@@ -133,6 +258,15 @@ class EvidenceAuditTest(unittest.TestCase):
         self.run_cli("validate_result", *validate)
         result = self.read(self.output)
         self.assertEqual(len(result["merge_conflicts"]), 1)
+        declared_case = self.inputs / "case.json"
+        self.write(declared_case, {"questions": [
+            {"id": "Q1", "question": "Outcome?", "min_visual_reviews": 1, "requires_compound_cells": True},
+            {"id": "Q4", "question": "The missing required question?"},
+        ]})
+        failure = self.run_cli("validate_result", *validate, "--case", declared_case, expected=1)
+        self.assertIn("requires 1 cited PDF reviews, found 0", failure)
+        self.assertIn("cited values with dispersion require the same reviewed table cell", failure)
+        self.assertIn("Q4: question from case specification is absent from scope", failure)
         self.assertIsNone(edge_conflict({**result["edges"][-1], "evidence": [evidence("p4")]}))
         mismatched = copy.deepcopy(result["edges"][-1])
         wrong_row = {"source_id": "S", "paragraph_id": "adjacent-row", "quote": "Endpoint B, risk ratio 1·52."}

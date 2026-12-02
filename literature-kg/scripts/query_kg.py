@@ -13,7 +13,7 @@ Queries:
   compare     --a ID --b ID [--edge-type T]
   conflicts
   used_by     --node METHOD_ID
-  reports     --node ID
+  reports     --node ID [--source SOURCE_ID] [--report-condition TEXT] [--report-column LABEL]
   type        --type T
   search      --pattern REGEX [--type T] [--edge-type T]
 
@@ -24,6 +24,7 @@ Honest negative / zero-result flags:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -49,7 +50,7 @@ def collect_evidence(nodes, edges, source=None):
         for e in item.get("evidence", []):
             if source and e.get("source_id") != source:
                 continue
-            k = (item["id"], evidence_anchor(e), e.get("attribution"), e.get("evidence_strength"))
+            k = (item["id"], evidence_anchor(e), e.get("attribution"), e.get("evidence_strength"), e.get("visual_id"))
             if k in seen:
                 continue
             seen.add(k)
@@ -139,19 +140,64 @@ def q_path(g, a):
     return sg, []
 
 
+def _route_edge_ids(route, key):
+    ids = route[key]
+    if not isinstance(ids, list) or not ids or any(not isinstance(eid, str) or not eid for eid in ids):
+        raise ValueError(f"route {key} must be a nonempty list of edge IDs")
+    if len(ids) != len(set(ids)):
+        raise ValueError(f"route {key} must not repeat an edge")
+    return ids
+
+
+def _ordered_route(graph, route, indexed_edges):
+    src, dst = route["src"], route["dst"]
+    steps, visited = [], {src}
+    current = src
+    edge_ids = _route_edge_ids(route, "edge_ids")
+    for eid in edge_ids:
+        edge = indexed_edges.get(eid)
+        if not edge or edge["src"] != current or edge["dst"] in visited:
+            raise ValueError(f"edge {eid} cannot continue the directed route from {current}")
+        if route.get("edge_type") and edge["type"] != route["edge_type"]:
+            raise ValueError(f"edge {eid} does not match route edge_type")
+        steps.append({"from": current, "to": edge["dst"], "edge": eid, "type": edge["type"], "direction": "forward"})
+        current = edge["dst"]
+        visited.add(current)
+    if current != dst:
+        raise ValueError(f"directed route ends at {current}, expected {dst}")
+    return {**subgraph(graph, visited, set(edge_ids)), "path_steps": steps}
+
+
 def q_paths(g, a):
     if not isinstance(a.routes, list) or not a.routes:
         raise ValueError("paths requires a nonempty list of routes")
     nodes, edges, paths, gaps = set(), set(), [], []
+    indexed_edges = {edge["id"]: edge for edge in g["edges"]}
     for route in a.routes:
         if not isinstance(route, dict) or not route.get("src") or not route.get("dst") or route["src"] == route["dst"]:
             raise ValueError("each directed route requires distinct src and dst")
-        sg, missing = q_path(g, SimpleNamespace(src=route["src"], dst=route["dst"], edge_type=route.get("edge_type")))
+        if "edge_ids" in route:
+            sg, missing = _ordered_route(g, route, indexed_edges), []
+        else:
+            sg, missing = q_path(g, SimpleNamespace(src=route["src"], dst=route["dst"], edge_type=route.get("edge_type")))
         if sg:
             nodes.update(n["id"] for n in sg["nodes"])
             edges.update(e["id"] for e in sg["edges"])
         gaps.extend(missing)
-        paths.append({"src": route["src"], "dst": route["dst"], "path_steps": (sg or {}).get("path_steps", [])})
+        path = {"src": route["src"], "dst": route["dst"], "path_steps": (sg or {}).get("path_steps", [])}
+        if "observation_edges" in route:
+            observation_edges = _route_edge_ids(route, "observation_edges")
+            route_nodes = {step[key] for step in path["path_steps"] for key in ("from", "to")}
+            for eid in observation_edges:
+                edge = indexed_edges.get(eid)
+                if not edge or edge["type"] != "reports_value" or not edge.get("observation") or (
+                    route_nodes.isdisjoint((edge["src"], edge["dst"]))
+                ):
+                    raise ValueError(f"observation edge {eid} must attach to a node on the directed route")
+                nodes.update((edge["src"], edge["dst"]))
+                edges.add(eid)
+            path["observation_edges"] = observation_edges
+        paths.append(path)
     result = subgraph(g, nodes, edges)
     result["paths"] = paths
     return result, gaps
@@ -258,7 +304,20 @@ def q_reports(g, a):
     ni = {n["id"]: n for n in g["nodes"]}
     if a.node not in ni:
         return None, [f"node {a.node} not in graph"]
-    es = [e for e in g["edges"] if (e["src"] == a.node or e["dst"] == a.node) and e["type"] == "reports_value"]
+    conditions = getattr(a, "report_conditions", None)
+    columns = getattr(a, "report_columns", None)
+    source = getattr(a, "source", None)
+    for name, values in (("report_conditions", conditions), ("report_columns", columns)):
+        if values is not None and (not isinstance(values, list) or not values
+                                   or any(not isinstance(v, str) or not v.strip() for v in values)):
+            raise ValueError(f"{name} must be a nonempty list of exact labels")
+    es = [
+        e for e in g["edges"]
+        if a.node in (e["src"], e["dst"]) and e["type"] == "reports_value"
+        and (not source or source in evidence_sources(e))
+        and (conditions is None or e.get("conditions", "") in conditions)
+        and (columns is None or e.get("observation", {}).get("value", {}).get("table_cell", {}).get("column") in columns)
+    ]
     ids = {a.node} | {x for e in es for x in (e["src"], e["dst"])}
     sg = subgraph(g, ids, {e["id"] for e in es})
     sg["per_source_values"] = [
@@ -275,9 +334,10 @@ def q_reports(g, a):
             "conditions": e.get("conditions", ""),
             **({"observation": e["observation"]} if "observation" in e else {}),
         }
-        for e in es for s in evidence_sources(e)
+        for e in es for s in evidence_sources(e) if not source or s == source
     ]
-    return sg, [] if es else [f"no reports_value edge for {a.node}"]
+    suffix = " matching the requested filters" if source or conditions or columns else ""
+    return sg, [] if es else [f"no reports_value edge for {a.node}{suffix}"]
 
 
 def q_type(g, a):
@@ -319,6 +379,14 @@ Q = {
     "type": q_type,
     "search": q_search,
 }
+def batch_operation(item):
+    name = item.get("query")
+    if not isinstance(name, str) or name not in Q:
+        allowed = ", ".join(sorted(Q))
+        raise ValueError(f"query must be an operation name ({allowed}); put arguments such as node beside query")
+    return name
+
+
 REQUIRED_ARGS = {
     "neighbors": ("node",),
     "path": ("src", "dst"),
@@ -330,10 +398,22 @@ REQUIRED_ARGS = {
     "type": ("type",),
     "search": ("pattern",),
 }
-ARG_KEYS = ("node", "src", "dst", "source", "a", "b", "type", "edge_type", "hops", "pattern", "undirected", "routes")
+ARG_KEYS = ("node", "src", "dst", "source", "a", "b", "type", "edge_type", "hops", "pattern", "undirected", "routes",
+            "report_conditions", "report_columns")
 
 
 def execute_single(g, a, error_fn):
+    recovery = g.get("reviewed_partial")
+    if recovery:
+        citations = {cite.get("item") for claim in a.claims or [] if isinstance(claim, dict)
+                     for cite in claim.get("citations", []) if isinstance(cite, dict)}
+        missing = citations.intersection(recovery["rejected_ids"])
+        if missing:
+            error_fn("Required evidence was withheld: " + ", ".join(sorted(missing)))
+        signature = recovery["reviewed_queries"].get(getattr(a, "id", None))
+        if (not signature or signature != getattr(a, "review_signature", None)
+                or not citations or a.verified_empty):
+            error_fn("Insufficient reviewed support for this question on the partial graph")
     for key in REQUIRED_ARGS.get(a.query, ()):
         if not getattr(a, key, None):
             error_fn(f"{a.query} requires --{key}")
@@ -354,7 +434,7 @@ def execute_single(g, a, error_fn):
     gaps = unres + extra_unres
     r = None
     if sg is not None:
-        r = result(sg["nodes"], sg["edges"], gaps, a.source if a.query == "by_source" else None)
+        r = result(sg["nodes"], sg["edges"], gaps, a.source if a.query in {"by_source", "reports"} else None)
         r.update({k: v for k, v in sg.items() if k not in ("nodes", "edges")})
     evidence = r["evidence"] if r else []
     support = list(a.support or [])
@@ -449,6 +529,8 @@ def main():
     ap.add_argument("--node"); ap.add_argument("--src"); ap.add_argument("--dst"); ap.add_argument("--source")
     ap.add_argument("--a"); ap.add_argument("--b"); ap.add_argument("--type"); ap.add_argument("--edge-type")
     ap.add_argument("--pattern")
+    ap.add_argument("--report-condition", dest="report_conditions", action="append")
+    ap.add_argument("--report-column", dest="report_columns", action="append")
     ap.add_argument("--undirected", action="store_true")
     ap.add_argument("--hops", type=int, default=1)
     ap.add_argument("--probe", action="store_true", help="preview returned IDs and support_candidates without writing final files")
@@ -463,7 +545,7 @@ def main():
         if ns.hops < 1:
             raise ValueError("--hops must be positive")
         sg, unres = Q[ns.query](g, ns)
-        r = result(sg["nodes"], sg["edges"], unres, ns.source if ns.query == "by_source" else None) if sg is not None else {
+        r = result(sg["nodes"], sg["edges"], unres, ns.source if ns.query in {"by_source", "reports"} else None) if sg is not None else {
             "nodes": [], "edges": [], "evidence": [], "unresolvable": unres or [],
         }
         if sg is not None:
@@ -489,6 +571,13 @@ def main():
         items = spec if isinstance(spec, list) else spec.get("queries", [])
         if not isinstance(items, list) or not items:
             ap.error("--batch spec must contain a non-empty list of queries")
+        ids = [(item.get("id") if isinstance(item, dict) else None) or f"Q{i}"
+               for i, item in enumerate(items, 1)]
+        if any(not isinstance(qid, str) or Path(qid).name != qid
+               or any(ch in qid for ch in '/\\:\0') or qid in {".", ".."} for qid in ids):
+            ap.error("batch query IDs must be single filename components")
+        if len({qid.casefold() for qid in ids}) != len(ids):
+            ap.error("batch query IDs must be unique")
         if a.probe:
             probe_out = []
             err_cnt = 0
@@ -497,9 +586,7 @@ def main():
                 try:
                     if not isinstance(item, dict):
                         raise ValueError("batch query entry must be an object")
-                    qname = item.get("query")
-                    if qname not in Q:
-                        raise ValueError(f"unknown query {qname!r}")
+                    qname = batch_operation(item)
                     ns = argparse.Namespace(
                         query=qname,
                         id=qid,
@@ -513,6 +600,8 @@ def main():
                         edge_type=item.get("edge_type"),
                         pattern=item.get("pattern"),
                         routes=item.get("routes"),
+                        report_conditions=item.get("report_conditions"),
+                        report_columns=item.get("report_columns"),
                         undirected=bool(item.get("undirected", False)),
                         hops=int(item.get("hops", 1)),
                     )
@@ -537,9 +626,7 @@ def main():
             try:
                 if not isinstance(item, dict):
                     raise ValueError("batch query entry must be an object")
-                qname = item.get("query")
-                if qname not in Q:
-                    raise ValueError(f"unknown query {qname!r}")
+                qname = batch_operation(item)
                 raw_support = item.get("support", [])
                 if isinstance(raw_support, str):
                     support_list = [raw_support] if raw_support.strip() else []
@@ -568,9 +655,14 @@ def main():
                     edge_type=item.get("edge_type"),
                     pattern=item.get("pattern"),
                     routes=item.get("routes"),
+                    report_conditions=item.get("report_conditions"),
+                    report_columns=item.get("report_columns"),
                     undirected=bool(item.get("undirected", False)),
                     hops=int(item.get("hops", 1)),
                 )
+                if g.get("reviewed_partial"):
+                    ns.review_signature = hashlib.sha256(
+                        json.dumps(item, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                 out = execute_single(g, ns, batch_err)
                 write_json(out_dir / f"{qid}.json", out)
                 summary.append({

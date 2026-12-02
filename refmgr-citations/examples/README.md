@@ -1,10 +1,6 @@
 # 引用管理综合示例
 
-用原稿、七条 BibTeX 记录和逐句判定复现编号同步、版本保留和证据核验。
-
-```bash
-python scripts/run_case.py --input examples/input --out examples/output --work examples/output/work --task "renumber+dedup+convert:gbt7714+verify+consistency" --claim-matches examples/model/claim_matches.json
-```
+用 [原稿、BibTeX 库和任务文件](input/) 以及 [逐句判定](model/claim_matches.json) 复现编号同步、版本保留和证据核验。可在独立工作目录复制这些输入结构来编写新任务。
 
 | 输入情形 | 预期结果 |
 |---|---|
@@ -18,3 +14,13 @@ python scripts/run_case.py --input examples/input --out examples/output --work e
 示例用 [NeurIPS 2017 的论文条目](https://papers.nips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html) 和 [arXiv 预印本](https://arxiv.org/abs/1706.03762) 区分两份出版记录。会议版 BibTeX 的摘要字段保存了示例用到的一段摘录。
 
 使用同一份库可单独运行 `--task verify:doi`。在新输出目录运行时只生成 `result.json`。使用原稿运行 `--task renumber` 时生成改稿和同步文献表，证据待核对状态只在请求逐句检查时计算。
+
+## 离线验收
+
+在本次运行的独立工作目录执行下列命令。将绝对路径换成实际 Skill 位置，将 `./acceptance-01` 换成操作者指定的独立新目录（相对路径以当前目录为准）。
+
+```sh
+python -B "<Skill绝对路径>/scripts/check_example.py" "./acceptance-01"
+```
+
+该 [样例检查器](../scripts/check_example.py) 使用 Python 标准库运行主入口，写出 `commands.json`（命令、工作目录和退出状态）、`run.log`（主入口合并输出）、`check.log`（检查结果）、`work/` 与 `output/`。退出 0 表示样例重排、文末同步、去重、版本关联与复核状态符合预期。样例的 `output/result.json` 应为 `partial`。用户稿件按 [交付前自查](../SKILL.md#4-契约对齐与交付前自查) 核对。

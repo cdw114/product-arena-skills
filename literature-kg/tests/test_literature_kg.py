@@ -20,6 +20,160 @@ def get_json(path):
 
 
 class LiteratureKGTest(unittest.TestCase):
+    def test_partial_batch_keeps_supported_query_and_quarantines_dependencies(self):
+        quote = "The instrument measured the signal and recorded the result."
+        put_json(self.inputs/"paper.json", {"source_id":"s","paragraph_id":"p","text":quote})
+        self.inspect()
+        ev = {"source":"s","paragraph":"p","quote":quote}
+        nodes = [dict(ev,id="N:i",type="method",name="instrument"), dict(ev,id="N:s",type="metric",name="signal"),
+                 dict(ev,id="N:x",type="metric",name="unknown",quote="a nonexistent passage")]
+        edges = [dict(ev,id="E:good",type="measures",src="N:i",dst="N:s"),
+                 dict(ev,id="E:dependent",type="measures",src="N:i",dst="N:x"),
+                 dict(ev,id="E:wrong",type="measures",src="N:i",dst="N:s",quote="a different measurement")]
+        put_json(self.work/"batch.json", {"nodes":nodes,"edges":edges})
+        queries = [{"id":qid,"query":"by_source","source":"s","claims":[{"kind":"quote",
+                    "citations":[{"item":item,"source_id":"s","paragraph_id":"p"}]}],"limitations":[]}
+                   for qid,item in [("Q1","E:good"),("Q2","E:dependent"),("Q3","E:wrong"),("Q4","E:good")]]
+        put_json(self.work/"queries_spec.json", queries)
+        inspection = self.root/"inspect"
+        self.run_script("recover_partial","--work",self.work,"--out-dir",inspection)
+        self.assertFalse((inspection/"graph.json").exists())
+        receipt = get_json(inspection/"recovery.json")
+        review = {"fingerprints":receipt["fingerprints"],
+                  "items":{i["id"]:"checked against the original passage" for i in nodes+edges},
+                  "queries":{"Q1":"independently supported","Q2":"reviewed","Q3":"reviewed"}}
+        form = self.root/"review.json"
+        put_json(form,review)
+        out = self.root/"delivery"
+        self.run_script("recover_partial","--work",self.work,"--out-dir",out,"--review",form)
+        result = get_json(out/"result.json")
+        self.assertEqual(result["status"],"partial")
+        self.assertEqual([e["id"] for e in result["edges"]],["E:good"])
+        self.assertEqual([q["status"] for q in result["queries"]],["ok","error","error","error"])
+        self.assertIn("E:dependent", result["queries"][1]["message"])
+        self.assertEqual(set(get_json(out/"recovery.json")["rejected_items"]),{"N:x","E:dependent","E:wrong"})
+        other_query = self.root/"changed.json"
+        put_json(other_query,[{**queries[0],"question":"An unrelated question under the same ID"}])
+        self.run_script("query_kg","--graph",out/"graph.json","--batch",other_query,
+                        "--out-dir",self.root/"changed",succeeds=False)
+        self.assertEqual(get_json(self.root/"changed/Q1.json")["status"],"error")
+        put_json(self.work/"queries_spec.json",queries[:1])
+        invalid = self.root/"stale-review"
+        self.run_script("recover_partial","--work",self.work,"--out-dir",invalid,"--review",form,succeeds=False)
+        self.assertFalse(invalid.exists())
+
+    def test_single_edge_rejects_unquoted_value_and_invalid_comparator_before_write(self):
+        quote = "Method A scored 12 points and outperformed ConclusionNet in this trial."
+        put_json(self.inputs / "paper.json", {"source_id": "s", "paragraph_id": "p", "text": quote})
+        self.inspect()
+        base = {"source": "s", "paragraph": "p", "quote": quote}
+        nodes = [dict(base, id=identifier, type=kind, name=name) for identifier, kind, name in
+                 [("N:a","method","Method A"), ("N:b","model","ConclusionNet"), ("N:c","conclusion","Finding"),
+                  ("N:d","metric","score")]]
+        batch = self.work / "batch.json"
+        put_json(batch, {"nodes": nodes, "edges": []})
+        self.graph_op("batch", "--spec", batch)
+        evidence = ["--source","s","--paragraph","p","--quote",quote]
+        before = self.draft.read_bytes()
+        self.graph_op("add-edge","--type","reports_value","--src","N:a","--dst","N:d",
+                      "--metric","score","--unit","points","--value","999",*evidence,succeeds=False)
+        self.graph_op("add-edge","--type","outperforms","--src","N:a","--dst","N:c",*evidence,succeeds=False)
+        self.assertEqual(before, self.draft.read_bytes())
+        self.graph_op("add-edge","--type","reports_value","--src","N:a","--dst","N:d",
+                      "--metric","score","--unit","points","--value","12",*evidence)
+        self.graph_op("add-edge","--type","outperforms","--src","N:a","--dst","N:b",*evidence)
+        self.assertEqual(len(get_json(self.draft)["edges"]), 2)
+
+    def test_partial_query_replay_preserves_success_and_rejects_invented_measurement(self):
+        quote="Method A scored 12 points in this trial."
+        put_json(self.inputs/"paper.json",{"source_id":"s","paragraph_id":"p","text":quote})
+        self.inspect()
+        base={"source":"s","paragraph":"p","quote":quote}
+        nodes=[dict(base,id="N:a",type="method",name="Method A"),dict(base,id="N:b",type="metric",name="score")]
+        batch=self.work/"batch.json"
+        put_json(batch,{"nodes":nodes,"edges":[dict(base,id="E:test",src="N:a",dst="N:b",
+                 type="reports_value",metric="score",unit="points",value=999)]})
+        self.graph_op("batch","--spec",batch,succeeds=False)
+        self.assertFalse(self.draft.exists())
+        put_json(batch,{"nodes":nodes,"edges":[]})
+        self.graph_op("batch","--spec",batch)
+        self.run_script("export_graph","--graph",self.draft,"--format","json","--out-dir",self.root)
+        queries=self.work/"queries_spec.json"
+        put_json(queries,[
+            {"id":"Q1","query":"by_source","source":"s","claims":[{"kind":"quote",
+             "citations":[{"item":"N:a","source_id":"s","paragraph_id":"p"}]}],"limitations":[]},
+            {"id":"Q2","query":"invalid_operation"}])
+        result=self.assemble("success","--query-batch",queries,"--evidence-audit")
+        self.assertEqual(result["status"],"partial")
+        self.assertEqual([q["status"] for q in result["queries"]],["ok","error"])
+        self.assertEqual(get_json(self.root/"queries/Q1.json")["answer"],quote)
+        self.assertIn("Q2",result["status_reason"])
+        self.validate("--evidence-audit")
+
+    def test_wrong_location_rejects_original_and_proposes_literal_passage(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from graph_op import build_evidence
+        q = "The longest measurement interval showed a stable signal at 12.5 volts."
+        paras = {("S","a"): {"text": "Earlier work."}, ("S","b"): {"text": q, "page": 6}}
+        item, errors = build_evidence("S","a",q,paras,snap_verbatim=True)
+        self.assertIsNone(item)
+        proposal = json.loads(errors[0].split("REVIEW_LOCATION ",1)[1])
+        self.assertEqual(proposal["candidate_location"], {"paragraph_id":"b","page":6})
+        self.assertEqual(proposal["quote"],q)
+        del paras["S","b"]["page"]
+        item, errors = build_evidence("S","a",q,paras)
+        self.assertNotIn("page",json.loads(errors[0].split("REVIEW_LOCATION ",1)[1])["candidate_location"])
+
+    def test_wrong_location_rejects_duplicate_and_foreign_passages(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from graph_op import unique_other_passage
+        q = "The longest measurement interval showed a stable signal at 12.5 volts."
+        for extra in [{("S","b"): {"text": q+" "+q}}, {("T","b"): {"text": q}},
+                      {("S","b"): {"text": q}, ("S","c"): {"text": q}},
+                      {("S","b"): {"text": q}, ("T","c"): {"text": q}}]:
+            self.assertIsNone(unique_other_passage("S","a",q,extra))
+
+    def test_wrong_location_rejects_numeric_edits_short_and_partial_matches(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from graph_op import unique_other_passage
+        q = "The longest measurement interval showed a stable signal at 12.5 volts."
+        paras = {("S","b"): {"text": q}}
+        for bad in [q.replace("12.5","12.6"),"a stable signal",q[:48],q[1:]]:
+            self.assertIsNone(unique_other_passage("S","a",bad,paras))
+
+    def test_flattened_wrap_suggests_whole_source_quote_without_accepting_it(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from graph_op import build_evidence
+        text = "The approxi- mation yielded 0.12 s."
+        quote = "The approximation yielded 0.12 s."
+        paragraphs = {("paper", "p2"): {"text": text}}
+        item, errors = build_evidence("paper", "p2", quote, paragraphs, snap_verbatim=True)
+        self.assertIsNone(item)
+        proposal = json.loads(errors[0].split("REVIEW_QUOTE ", 1)[1])
+        self.assertEqual(proposal["source_quote"], text)
+        self.assertEqual(proposal["paragraph_id"], "p2")
+        item, errors = build_evidence("paper", "p2", proposal["source_quote"], paragraphs, snap_verbatim=True)
+        self.assertFalse(errors)
+        self.assertEqual(item["quote"], text)
+
+    def test_flattened_wrap_proposals_reject_changed_numbers_and_duplicates(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from kg_common import suggest_flattened_wrap
+        text = "The approxi- mation yielded 0.12 s."
+        quote = "The approximation yielded 0.12 s."
+        self.assertIsNone(suggest_flattened_wrap(quote.replace("0.12", "0.21"), text))
+        self.assertIsNone(suggest_flattened_wrap(quote.replace("0.12", "−0.12"), text))
+        self.assertIsNone(suggest_flattened_wrap(quote, text + " " + text))
+
+    def test_flattened_wrap_does_not_borrow_other_paragraphs(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from graph_op import build_evidence
+        text = "The approxi- mation yielded 0.12 s."
+        paragraphs = {("paper", "p1"): {"text": "A different passage."}, ("paper", "p2"): {"text": text}}
+        item, errors = build_evidence("paper", "p1", text.replace("- ", ""), paragraphs, snap_verbatim=True)
+        self.assertIsNone(item)
+        self.assertNotIn("REVIEW_QUOTE ", errors[0])
+
     def test_pdf_ingestion_preserves_short_rows_and_rejects_empty_page(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -37,6 +191,11 @@ class LiteratureKGTest(unittest.TestCase):
                 "inspect_inputs.subprocess.run", return_value=SimpleNamespace(stdout=raw + "\f", stderr="", returncode=0)):
             with self.assertRaisesRegex(ValueError, "empty pages"):
                 extract_from_pdf(pdf, "S1", self.work)
+        with patch("inspect_inputs.shutil.which", return_value="pdftotext"), patch(
+                "inspect_inputs.subprocess.run", return_value=SimpleNamespace(stdout=raw, stderr="", returncode=0)) as cli:
+            _, report = extract_from_pdf(pdf, "S1", self.work, "pdftotext-layout")
+            self.assertIn("-layout", cli.call_args.args[0])
+            self.assertEqual(get_json(Path(report))["engine"], "pdftotext -layout")
 
     def test_pdf_numeric_rows_and_complete_numeric_expressions(self):
         sys.path.insert(0, str(SCRIPTS))
@@ -495,8 +654,12 @@ class LiteratureKGTest(unittest.TestCase):
         self.graph_op("add-node", "--type", "metric", "--name", "score", "--source", "P1",
                       "--paragraph", "p1", "--quote", "scored 75.0%", "--id", "N:sc")
         self.graph_op("add-edge", "--type", "reports_value", "--src", "N:mz", "--dst", "N:sc",
-                      "--metric", "score", "--value", "99.9", "--unit", "%",
+                      "--metric", "score", "--value", "75.0", "--unit", "%",
                       "--source", "P1", "--paragraph", "p1", "--quote", "scored 75.0%", "--id", "E:badval")
+        # Imported legacy drafts may contain a value which current ingress refuses.
+        draft = get_json(self.draft)
+        draft["edges"][0]["value"] = "99.9"
+        put_json(self.draft, draft)
         self.assemble("success")
         err_out = self.validate(succeeds=False)
         self.assertIn("not grounded", err_out)

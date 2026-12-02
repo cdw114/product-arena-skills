@@ -9,7 +9,7 @@ Usage:
   python polish_audit.py extract  --text FILE [--lang zh|en|auto] [--json OUT]
   python polish_audit.py compare  --source FILE --revised FILE [--lang auto]
                                     [--glossary glossary.json] [--json OUT]
-                                    [--source-format md|tex|txt]
+                                    [--source-format md|tex|txt] [--verbatim-proof]
 
 Exit code (compare): 0 = no blocking findings, 2 = at least one finding.
 The JSON is the contract consumed by the edit ledger and by result.json.
@@ -35,6 +35,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from claim_alignment import aligned_occurrences
+from numeric_notation import numeric_citations, scientific_occurrences
 
 # --------------------------------------------------------------------------
 # Language detection (coarse, good enough to choose rule tables)
@@ -184,7 +185,7 @@ EN_FILLERS = [
 # Numbers with optional unit / percent / range. Units are deliberately loose;
 # the point is to catch 3.2 mg -> 3.2 g and 15% -> 15.
 _SUPERSCRIPT_POWER = r"[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+"
-_NUM = rf"[+−-]?\d+(?:[.,]\d+)*(?:\s*[×xX]\s*10(?:\^?[−+-]?\d+|{_SUPERSCRIPT_POWER})|\s*[eE][−+-]?\d+)?"
+_NUM = rf"[+−-]?(?:\d+(?:[.,]\d+)*|\.\d+)(?:\s*[×xX]\s*10(?:\^?[−+-]?\d+|{_SUPERSCRIPT_POWER})|\s*[eE][−+-]?\d+)?"
 _UNIT_ALTS = [
     # mass / volume / concentration
     r"mg", r"kg", r"μg|µg|ug", r"ng", r"pg", r"mL|ml", r"μL|µl|ul", r"mM", r"[μµu]mol|mmol|nmol|pmol|fmol",
@@ -376,14 +377,15 @@ def extract_terms(text: str, lang: str, top: int = 60) -> list[dict]:
         terms = [{"term": g, "count": c} for g, c in sorted(keep.items(), key=lambda kv: -kv[1])[:top]]
         return terms
     words = re.findall(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*\b", text)
-    stop = {"The", "This", "These", "We", "Our", "In", "On", "However", "Therefore", "Figure", "Table", "Section",
+    stop = {"The", "This", "These", "We", "Our", "In", "On", "However", "Therefore", "Fig", "Figure",
+            "Figs", "Figures", "Table", "Tables", "Section", "Extended", "Data", "Supplementary",
             "Here", "To", "For", "And", "But", "Moreover", "Furthermore", "While", "Although", "Since", "After",
             "Before", "Then", "Thus", "Hence", "Results", "Methods", "Discussion", "Introduction", "Conclusion",
             "Abstract", "References", "Acknowledgements"}
     technical = Counter(word for word in words if sum(letter.isupper() for letter in word) >= 2)
     names = Counter(word for word in words if word not in stop and word.istitle() and len(word) > 2)
     terms = [{"term": t, "count": c, "type": "acronym"} for t, c in technical.most_common(top)]
-    terms += [{"term": t, "count": c, "type": "name"} for t, c in names.most_common(top) if c > 1]
+    terms += [{"term": t, "count": c, "type": "name"} for t, c in names.most_common(top) if c > 1 and t not in technical]
     return terms[:top]
 
 
@@ -437,6 +439,7 @@ def _number_value(text: str) -> str:
         return f"{total}{written[2].lower()}"
     text = re.sub(rf"10({_SUPERSCRIPT_POWER})(?!\d)",
                   lambda m: "10^" + unicodedata.normalize("NFKC", m[1]), text)
+    text = re.sub(r"(?<![\w.])\.(?=\d)", "0.", text)
     return re.sub(r"\s+", "", text).replace("−", "-").replace("µ", "μ").replace("Ω", "Ω")
 
 
@@ -467,20 +470,29 @@ def _mask(text: str, spans: list[tuple[int, int]]) -> str:
     return "".join(chars)
 
 
-def _protected_occurrences(raw: str, fmt: str, lang: str) -> tuple[dict, list]:
+def _protected_occurrences(raw: str, fmt: str, lang: str, *, pdf_extracted=False) -> tuple[dict, list]:
     hits = {check: [] for check in PROTECTED_CHECKS}
 
     def add(check: str, start: int, end: int, value: str, **extra) -> None:
         hits[check].append({"text": raw[start:end], "start": start, "end": end, "value": value, **extra})
 
     base = _mask(raw, [m.span() for m in HTML_COMMENT_RE.finditer(raw)])
-    from numeric_notation import scientific_occurrences
-    for item in scientific_occurrences(base):
+    for item in scientific_occurrences(base, pdf_extracted=pdf_extracted):
         unit = re.match(rf"[^\S\n]*{_COMPOUND_UNIT}(?![A-Za-z])", base[item['end']:])
         end = item['end'] + unit.end() if unit else item['end']
         value = item['value'] + (_number_value(unit.group()) if unit else '')
         add("numbers", item["start"], end, value, normalization_rule=item["rule"])
     base = _mask(base, [(h["start"], h["end"]) for h in hits["numbers"]])
+    if fmt != "tex":
+        math_spans = [m.span() for m in MD_MATH_RE.finditer(base)] if fmt == "md" else []
+        for (start, end), value, rule in numeric_citations(base, pdf_extracted=pdf_extracted):
+            if any(start < right and left < end and (start, end) != (left, right)
+                   for left, right in math_spans):
+                continue
+            if base[start] == "^" and start and not base[start - 1].isspace():
+                continue
+            add("citations", start, end, "numeric:" + value, normalization_rule=rule)
+        base = _mask(base, [(h["start"], h["end"]) for h in hits["citations"]])
     if fmt in ("tex", "md"):
         math_pattern = TEX_MATH_RE if fmt == "tex" else MD_MATH_RE
         for m in math_pattern.finditer(base):
@@ -538,6 +550,8 @@ def _protected_occurrences(raw: str, fmt: str, lang: str) -> tuple[dict, list]:
             if re.match(r"\s+(?:the\s+)?(?:Extended Data\s+|Supplementary\s+)?(?:Fig(?:ure)?\.?|Table)\s*\d", following, re.I):
                 continue
         add("claim_cues", *m.span(), m.lastgroup)
+    for match in re.finditer(r"\b(?:noise|error) sources?\s+(from)\s+(?=\w)", prose, re.I):
+        add("claim_cues", *match.span(1), "cause")
     for h in _number_hits(prose):
         add("numbers", h["start"], h["end"], _number_value(h["text"]))
     for h in _hedge_hits(_mask(prose, presentation_verbs)):
@@ -545,7 +559,7 @@ def _protected_occurrences(raw: str, fmt: str, lang: str) -> tuple[dict, list]:
             continue
         add("hedge_words", h["start"], h["end"], _norm(h["text"]).replace("’", "'"), strength=h["strength"])
 
-    for match in re.finditer(r"\btrue\s+blind\b", prose, re.I):
+    for match in re.finditer(r"\btrue(?:\s+|[-‑])blind\b", prose, re.I):
         add("claim_cues", *match.span(), "input_condition:true_blind")
     for check in hits:
         hits[check].sort(key=lambda item: item["start"])
@@ -563,12 +577,12 @@ def _anchor_gaps(anchors: list, shared_indices: list[int], text_length: int) -> 
     return starts, list(zip([0, *starts], [*ends, text_length]))
 
 
-def _local_changes(source: str, revised: str, source_fmt: str, revised_fmt: str, lang: str) -> tuple[list, dict, dict]:
+def _local_changes(source: str, revised: str, source_fmt: str, revised_fmt: str, lang: str, *, pdf_extracted=False) -> tuple[list, dict, dict]:
     """Pair occurrences between shared prose anchors. Sentence punctuation can change."""
-    src, source_anchors = _protected_occurrences(source, source_fmt, lang)
+    src, source_anchors = _protected_occurrences(source, source_fmt, lang, pdf_extracted=pdf_extracted)
     if source == revised and source_fmt == revised_fmt:
         return [], src, src
-    rev, revised_anchors = _protected_occurrences(revised, revised_fmt, lang)
+    rev, revised_anchors = _protected_occurrences(revised, revised_fmt, lang, pdf_extracted=pdf_extracted)
     aligned = aligned_occurrences(source, revised, src, rev)
     matching = SequenceMatcher(None, [_norm(m.group()) for m in source_anchors],
                                [_norm(m.group()) for m in revised_anchors], autojunk=False)
@@ -739,7 +753,7 @@ def cmd_extract(a: argparse.Namespace) -> int:
     raw, plain, cites, fmt = load_text(a.text, a.source_format)
     lang = a.lang if a.lang != "auto" else detect_lang(plain)
     spans = extract_spans(plain, lang)
-    hits, _ = _protected_occurrences(raw, fmt, lang)
+    hits, _ = _protected_occurrences(raw, fmt, lang, pdf_extracted=a.pdf_extracted)
     result = {
         "tool": "polish_audit/extract", "lang": lang,
         "hedges": [{"text": h["text"], "strength": h["strength"]} for h in hits["hedge_words"]],
@@ -756,12 +770,27 @@ def cmd_extract(a: argparse.Namespace) -> int:
     return 0
 
 
+def _proof_text(raw: str) -> str:
+    # Expand printed Latin ligatures only. Keep scientific superscripts and unit symbols intact.
+    ligatures = str.maketrans({chr(i): unicodedata.normalize("NFKD", chr(i)) for i in range(0xFB00, 0xFB07)})
+    text = " ".join(raw.translate(ligatures).split())
+    return re.sub(r"(?<=-) (?=,)", "", text)
+
+
 def cmd_compare(a: argparse.Namespace) -> int:
     source, sp, _, sf = load_text(a.source, a.source_format)
     revised, rp, _, rf = load_text(a.revised, a.revised_format or a.source_format)
     lang = a.lang if a.lang != "auto" else detect_lang(sp)
     src, rev = extract_spans(sp, lang), extract_spans(rp, lang)
-    blocking, source_hits, revised_hits = _local_changes(source, revised, sf, rf, lang)
+    blocking, source_hits, revised_hits = _local_changes(source, revised, sf, rf, lang, pdf_extracted=a.pdf_extracted)
+    if a.verbatim_proof:
+        original, proof = _proof_text(source), _proof_text(revised)
+        if original != proof:
+            offset = next((i for i, (left, right) in enumerate(zip(original, proof)) if left != right),
+                          min(len(original), len(proof)))
+            context = slice(max(0, offset - 24), offset + 48)
+            blocking.append({"check": "verbatim_proof", "normalized_offset": offset,
+                             "source_context": original[context], "revised_context": proof[context]})
     glossary, glossary_errors = _load_glossary(a.glossary)
 
     report = {
@@ -812,6 +841,7 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--lang", default="auto", choices=["auto", "zh", "en"])
     e.add_argument("--source-format", default="auto", choices=["auto", "txt", "md", "tex"])
     e.add_argument("--json")
+    e.add_argument("--pdf-extracted", action="store_true", help="recognize known flattened PDF notation")
     e.set_defaults(fn=cmd_extract)
     c = sub.add_parser("compare", help="compare source vs revised")
     c.add_argument("--source", required=True)
@@ -821,8 +851,21 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--revised-format", choices=["auto", "txt", "md", "tex"])
     c.add_argument("--glossary")
     c.add_argument("--json")
+    c.add_argument("--pdf-extracted", action="store_true", help="recognize known flattened PDF notation")
+    c.add_argument("--verbatim-proof", action="store_true",
+                   help="compare the restored proof against an equal-scope authoritative text excerpt, including labels and punctuation")
     c.set_defaults(fn=cmd_compare)
+    v = sub.add_parser("proof-ledger", help="check strict proof excerpts against physical pages/XML units and the editor's draft")
+    v.add_argument("--pages", required=True, help="JSON array of ordered complete source units")
+    v.add_argument("--draft", required=True, help="JSON array of editor's original excerpts")
+    v.add_argument("--answer", required=True, help="JSON with revised strings and corresponding edits")
+    v.add_argument("--json")
     a = p.parse_args(argv)
+    if a.cmd == "proof-ledger":
+        from proof_ledger import audit
+        report = audit(a, _proof_text)
+        _emit(report, a.json)
+        return 0 if report["verdict"] == "clean" else 2
     return a.fn(a)
 
 

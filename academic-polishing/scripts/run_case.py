@@ -34,6 +34,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from delivery_checks import check_bilingual, check_length
+from evidence_checks import check_claims, check_evidence, supported_numeric_changes
+from task_contract import artifact_role, check_correction_table, task_artifacts
 
 HERE = Path(__file__).resolve().parent
 AUDIT = HERE / "polish_audit.py"
@@ -90,7 +92,7 @@ def _source_format(path: Path) -> str:
 
 
 def _audit(args: list[str]) -> dict:
-    cmd = [sys.executable, str(AUDIT), *args, "--json", "-"]
+    cmd = [sys.executable, "-B", str(AUDIT), *args, "--json", "-"]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if not r.stdout:
         raise RuntimeError(f"polish_audit failed (rc={r.returncode}): {r.stderr[-1200:]}")
@@ -169,6 +171,8 @@ def cmd_init(a: argparse.Namespace) -> int:
 
     case_id = _find_case_field(case, "case_id", "id", default=Path(a.case).parent.name)
     task_md = a.task_md or _find_case_field(case, "task_md", "task", "instructions", "instruction")
+    if not task_md and (base_dir / "task.md").is_file():
+        task_md = "task.md"
     task_text = ""
     task_path = _resolve_material(task_md, base_dir) if isinstance(task_md, str) and len(task_md) < 500 and "\n" not in task_md else None
     if task_path:
@@ -203,6 +207,7 @@ def cmd_init(a: argparse.Namespace) -> int:
     if format_hint in ("txt", "md", "tex"):
         fmt = format_hint
     task_sha = hashlib.sha256(task_text.encode("utf-8")).hexdigest()
+    pdf_extracted = a.pdf_extracted or _find_case_field(case, "pdf_extracted") is True
     case_sha = _sha(Path(a.case))
     state_path = work / "state.json"
     brief_path = work / "edit_brief.json"
@@ -211,6 +216,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         saved_source = Path(previous["source_path"])
         if (previous.get("case_id") == case_id and previous.get("case_sha256", case_sha) == case_sha
                 and previous.get("task_sha256", task_sha) == task_sha and previous.get("source_format") == fmt
+                and previous.get("pdf_extracted", False) == pdf_extracted
                 and saved_source.is_file() and previous.get("source_sha256") == _sha(saved_source)
                 and _read_text_any(saved_source) == src_text and brief_path.is_file()):
             print(brief_path.read_text(encoding="utf-8"))
@@ -221,12 +227,16 @@ def cmd_init(a: argparse.Namespace) -> int:
         src_copy.write_text(src_text, encoding="utf-8")
 
     # baseline audit
-    ex = _audit(["extract", "--text", str(src_copy), "--source-format", fmt])
-    from numeric_notation import scientific_occurrences
+    audit_args = ["extract", "--text", str(src_copy), "--source-format", fmt]
+    if pdf_extracted:
+        audit_args.append("--pdf-extracted")
+    ex = _audit(audit_args)
+    protected = ex["protected_occurrences"]
     _json_write(work / 'normalization_map.json', {
         'source_sha256': _sha(src_copy), 'original_source_path': str(source_path.resolve()) if source_path else None,
         'source_locations': case.get('source_locations'),
-        'notation_spans': list(scientific_occurrences(src_text)),
+        'notation_spans': [item for check in ("numbers", "citations") for item in protected[check]
+                           if item.get("normalization_rule")],
         'note': 'The baseline retains the original text. Canonical values are used only for comparison.'})
     contract = case.get('output_contract', {})
     field_specs = contract.get('fields', []) if isinstance(contract, dict) else contract or []
@@ -241,6 +251,7 @@ def cmd_init(a: argparse.Namespace) -> int:
     _json_write(work / 'fields.json', {name: None for name in field_names if isinstance(name, str) and name not in generated})
     _json_write(work / 'delivery_checklist.json', {'fields': field_names,
         'artifacts': contract.get('artifacts', []) if isinstance(contract, dict) else [],
+        'task_artifacts': task_artifacts(task_text),
         'fields_file': str((work / 'fields.json').resolve()),
         'note': 'Fill required fields with evidence and place auxiliary deliverables in the output directory before verify.'})
 
@@ -280,6 +291,8 @@ def cmd_init(a: argparse.Namespace) -> int:
         "schema": "polish-case-state/v1", "case_id": case_id, "created_at": _now(),
         "case_path": str(Path(a.case).resolve()), "source_path": str(src_copy.resolve()),
         "case_sha256": case_sha, "task_sha256": task_sha,
+        "task_path": str(task_path.resolve()) if task_path else None,
+        "task_artifacts": task_artifacts(task_text), "pdf_extracted": pdf_extracted,
         "original_source_path": str(source_path.resolve()) if source_path else None,
         "source_format": fmt, "lang": ex["lang"], "source_sha256": _sha(src_copy),
         "constraints": constraints,
@@ -300,6 +313,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         "task_excerpt": task_text[:1500] if task_text else "(task.md not found — read /input/task.md yourself)",
         "constraints": constraints,
         "output_contract": case.get("output_contract"),
+        "task_artifacts": state["task_artifacts"],
         "protected_spans_baseline": state["baseline"],
         "hedges_to_preserve": ex["hedges"],
         "numbers_to_preserve": ex["numbers"],
@@ -352,6 +366,41 @@ def _overlaps(excerpt: tuple[int, int], span: tuple[int, int]) -> bool:
     if span[0] == span[1]:
         return excerpt[0] <= span[0] <= excerpt[1]
     return max(excerpt[0], span[0]) < min(excerpt[1], span[1])
+
+
+def _source_checks(rows, source: str) -> tuple[dict, list[str]]:
+    groups = {"resolved": [], "author": []}
+    errors = []
+    if not isinstance(rows, list):
+        return groups, ["source_checks must be an array"]
+    checked = {}
+    for index, row in enumerate(rows):
+        label = f"source_checks[{index}]"
+        if not isinstance(row, dict) or row.get("status") not in ("resolved", "author"):
+            errors.append(f"{label} needs status resolved or author")
+            continue
+        if any(not isinstance(row.get(key), str) or not row[key].strip()
+               for key in ("source_excerpt", "location", "finding")):
+            errors.append(f"{label} needs source_excerpt, location, and finding")
+            continue
+        position = _locate_excerpt(source, row["source_excerpt"], row.get("source_start"))
+        if position is None:
+            errors.append(f"{label} source_excerpt does not identify a unique source position")
+            continue
+        issue_id = row.get("issue_id")
+        if "issue_id" in row and (not isinstance(issue_id, str) or not issue_id.strip()):
+            errors.append(f"{label} issue_id must be a nonempty string")
+            continue
+        key = issue_id.strip() if issue_id else (position, row["finding"].strip())
+        checked.setdefault(key, []).append((label, row))
+    for records in checked.values():
+        if len({row["status"] for _, row in records}) > 1:
+            labels = ", ".join(label for label, _ in records)
+            errors.append(f"{labels} mark the same issue as both resolved and author")
+            continue
+        for _, row in records:
+            groups[row["status"]].append(row)
+    return groups, errors
 
 
 def _changed_ranges(source: str, revised: str, *, include_layout: bool = False) -> list:
@@ -440,7 +489,8 @@ def _covers_finding(excerpt: tuple[int, int], finding: dict, side: str) -> bool:
     return all(excerpt[0] <= h["start"] and h["end"] <= excerpt[1] for h in spans)
 
 
-def _classify_blocking(report: dict, located: list, allow_hedge_adjust: bool) -> tuple[list[dict], list[dict]]:
+def _classify_blocking(report: dict, located: list, allow_hedge_adjust: bool,
+                       numeric_evidence: dict) -> tuple[list[dict], list[dict]]:
     explained, unexplained = [], []
     for finding in report["blocking"]:
         if allow_hedge_adjust and finding["check"] == "hedge_words":
@@ -449,6 +499,15 @@ def _classify_blocking(report: dict, located: list, allow_hedge_adjust: bool) ->
                           and _covers_finding(after, finding, "revised")), None)
             if entry:
                 explained.append({**finding, "edit_id": entry["edit_id"]})
+                continue
+        if finding["check"] == "numbers" and not (finding["source_spans"] and finding["revised_spans"]):
+            side = "source_spans" if finding["source_spans"] else "revised_spans"
+            records = [numeric_evidence.get(side, {}).get(span["start"]) for span in finding[side]]
+            if records and None not in records:
+                indices = sorted({index for index, _ in records})
+                resolutions = sorted({resolution for _, resolution in records})
+                explained.append({**finding, "evidence_record_indices": indices,
+                                  "resolution": ", ".join(resolutions)})
                 continue
         unexplained.append(finding)
     return explained, unexplained
@@ -562,6 +621,47 @@ def _check_contract(contract, result: dict, out: Path) -> list[str]:
     return errors
 
 
+def _instructions_artifacts(state, case, base):
+    if state.get("task_path"):
+        text = Path(state["task_path"]).read_text(encoding="utf-8-sig", errors="replace")
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() != state["task_sha256"]:
+            raise ValueError("Task instructions changed after init. Use a fresh work directory.")
+        return task_artifacts(text)
+    if "task_artifacts" in state:
+        return state["task_artifacts"]
+    task = _find_case_field(case, "task_md", "task", "instructions", "instruction")
+    if isinstance(task, str) and len(task) < 500 and "\n" not in task:
+        path = _resolve_material(task, base)
+        if path:
+            task = _read_text_any(path)
+    if not task and (base / "task.md").is_file():
+        task = _read_text_any(base / "task.md")
+    return task_artifacts(task) if isinstance(task, str) else []
+
+
+def _task_delivery(names, case, out, *, generated=()):
+    errors, correction = [], {}
+    for name in names:
+        if name in generated:
+            continue
+        if not _present_artifact(name, out.resolve()):
+            errors.append(f"task requires an output file: {name}")
+            continue
+        if artifact_role(name) == "correction":
+            expected = case.get("correction_items", [])
+            expected_ids = [entry["id"] if isinstance(entry, dict) else entry for entry in expected
+                            if isinstance(entry, (str, int)) or isinstance(entry, dict) and "id" in entry] if isinstance(expected, list) else []
+            minimum = case.get("min_correction_items", 1)
+            if type(minimum) is not int or minimum < 1:
+                minimum = 1
+            try:
+                correction[name] = check_correction_table((out / name).read_text(encoding="utf-8-sig"),
+                                                          expected_ids, minimum=minimum)
+            except (OSError, UnicodeError):
+                correction[name] = {"status": "review", "checked": 0, "errors": ["Cannot read the correction table as UTF-8."]}
+    return errors, correction
+
+
 def cmd_verify(a: argparse.Namespace) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     case = json.loads(Path(a.case).read_text(encoding="utf-8-sig"))
@@ -575,6 +675,11 @@ def cmd_verify(a: argparse.Namespace) -> int:
         return 1
     if state.get("case_sha256") and _sha(Path(a.case)) != state["case_sha256"]:
         print(json.dumps({"status": "error", "case_id": case_id, "reason": "case metadata changed after init"}))
+        return 1
+    try:
+        task_names = _instructions_artifacts(state, case, Path(a.case).resolve().parent)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"status": "error", "case_id": case_id, "reason": str(exc)}, ensure_ascii=False))
         return 1
 
     src = Path(state.get("source_path", "")) if state else None
@@ -594,6 +699,9 @@ def cmd_verify(a: argparse.Namespace) -> int:
     fmt = state.get("source_format") or _source_format(src)
     gl = work / "glossary.json"
     args = ["compare", "--source", str(src), "--revised", str(revised), "--lang", state.get("lang", "auto"), "--source-format", fmt]
+    pdf_extracted = state.get("pdf_extracted", _find_case_field(case, "pdf_extracted") is True)
+    if pdf_extracted:
+        args.append("--pdf-extracted")
     if gl.is_file():
         args += ["--glossary", str(gl)]
     report = _audit(args)
@@ -602,16 +710,32 @@ def cmd_verify(a: argparse.Namespace) -> int:
     source_text = _read_text_any(src)
     revised_text = _read_text_any(revised)
     ledger_errors, located = _validate_ledger(led, source_text, revised_text, a.suggestions_only)
-    ledger_errors = load_errors + ledger_errors
-    explained, unexplained = _classify_blocking(report, located, a.allow_hedge_adjust)
+    source_checks, source_check_errors = _source_checks(led.get("source_checks", []), source_text)
+    ledger_errors = load_errors + ledger_errors + source_check_errors
+    revised_text_clean = revised_text if a.suggestions_only else revised_text.replace(LEGACY_DRAFT_MARKER, "").rstrip() + "\n"
+    delivery, numeric_evidence = {}, {}
+    if not a.suggestions_only:
+        evidence_records = led.get('evidence_records', [])
+        allow_additions = case.get('allow_fact_additions') is True
+        delivery['evidence'] = check_evidence(evidence_records, Path(a.case).resolve().parent,
+                                               revised_text_clean, allow_additions, source=source_text)
+        if delivery['evidence']['status'] == 'pass':
+            case_path = Path(a.case).resolve()
+            generated = (case_path, revised.resolve(), ledger_path.resolve(), out.resolve())
+            numeric_evidence = supported_numeric_changes(report['blocking'], evidence_records, source_text,
+                                                         revised_text, report['lang'], case_dir=case_path.parent,
+                                                         generated=generated, pdf_extracted=pdf_extracted)
+    explained, unexplained = _classify_blocking(report, located, a.allow_hedge_adjust, numeric_evidence)
     terminology_review = bool(report["glossary_violations_revised"]) and not a.suggestions_only
     glossary_errors = report["glossary_errors"]
 
-    revised_text_clean = revised_text if a.suggestions_only else revised_text.replace(LEGACY_DRAFT_MARKER, "").rstrip() + "\n"
     draft_output = out / ("revised.tex" if fmt == "tex" else "revised.md")
     draft_output.write_text(revised_text_clean, encoding="utf-8")
-    (out / "edit_ledger.json").write_text(json.dumps(led, ensure_ascii=False, indent=2), encoding="utf-8")
-    (out / "edit_ledger.md").write_text(_ledger_md(led, case_id), encoding="utf-8")
+    published_ledger = led
+    if source_check_errors:
+        published_ledger = {**led, "source_checks": source_checks["resolved"] + source_checks["author"]}
+    _json_write(out / "edit_ledger.json", published_ledger)
+    (out / "edit_ledger.md").write_text(_ledger_md(led, case_id, source_checks), encoding="utf-8")
     (out / "audit_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     if gl.is_file() and not glossary_errors:
         (out / "glossary.json").write_text(gl.read_text(encoding="utf-8"), encoding="utf-8")
@@ -666,7 +790,9 @@ def cmd_verify(a: argparse.Namespace) -> int:
             "unexplained_changes": unexplained,
             "explained_changes": explained,
             "style_hints_remaining_in_revised": report["style_hints_revised"][:60],
-            "human_confirmation_needed": _human_flags(report, unexplained, terminology_review),
+            "human_confirmation_needed": _human_flags(report, unexplained, terminology_review) + [
+                f"{row['location']} — {row['finding']}" for row in source_checks["author"]
+            ],
             "limits": [
                 "Audit is lexical (regex + rule tables); it cannot judge whether a rewritten clause still carries the author's intended meaning.",
                 "Protected-span lists are the spans the audit could detect; a hedge phrased unusually may be missed.",
@@ -676,29 +802,33 @@ def cmd_verify(a: argparse.Namespace) -> int:
     }
     fields_path = a.result_fields or (str(work / 'fields.json') if (work / 'fields.json').is_file() else None)
     additions_errors = _include_result_fields(result, fields_path)
-    delivery = {}
     if not a.suggestions_only:
-        from evidence_checks import check_claims, check_evidence
         delivery['claims'] = check_claims(source_text, revised_text_clean, led.get('claim_checks', []))
-        delivery['evidence'] = check_evidence(led.get('evidence_records', []), Path(a.case).resolve().parent,
-                                               revised_text_clean, case.get('allow_fact_additions') is True)
         limit = a.length_limit or _find_case_field(case, "length_limit")
         default_unit = None
         if limit is None:
             limit = _find_case_field(case, "word_limit", "max_words")
             default_unit = "words"
         delivery["length"] = check_length(revised_text_clean, fmt, limit, default_unit=default_unit)
+        bilingual_paths = [name for name in task_names if artifact_role(name) == "bilingual"]
         bilingual = result.get("bilingual")
-        if isinstance(bilingual, str) and _present_artifact(bilingual, out.resolve()):
-            delivery["bilingual"] = check_bilingual(revised_text_clean, (out / bilingual).resolve(),
-                                                     translation_choices=led.get("translation_choices"))
-        elif led.get("translation_choices"):
+        if isinstance(bilingual, str) and bilingual not in bilingual_paths:
+            bilingual_paths.append(bilingual)
+        for index, name in enumerate(bilingual_paths):
+            if _present_artifact(name, out.resolve()):
+                delivery["bilingual" if index == 0 else f"bilingual:{name}"] = check_bilingual(
+                    revised_text_clean, (out / name).resolve(), translation_choices=led.get("translation_choices"),
+                    pdf_extracted=pdf_extracted)
+        if "bilingual" not in delivery and led.get("translation_choices"):
             delivery["bilingual"] = {"status": "review", "checks": [], "errors": [
                 {"check": "translation_choices", "detail": "No bilingual artifact is available to verify the choices."},
             ]}
+    task_errors, corrections = _task_delivery(task_names, case, out)
+    delivery.update({f"correction:{name}": check for name, check in corrections.items()})
     result["delivery_checks"] = delivery
     contract_errors = additions_errors + _check_contract(case.get("output_contract"), result, out)
-    result["output_contract_check"] = {"errors": contract_errors}
+    contract_errors += task_errors
+    result["output_contract_check"] = {"errors": contract_errors, "task_artifacts": task_names}
     if contract_errors:
         result["status"] = "partial"
         result["version_and_boundaries"]["limits"].extend(contract_errors)
@@ -743,7 +873,7 @@ def _human_flags(report: dict, unexplained: list[dict], terminology_review: bool
     return flags
 
 
-def _ledger_md(led: dict, case_id: str) -> str:
+def _ledger_md(led: dict, case_id: str, source_checks: dict) -> str:
     def cell(value):
         return value.replace("|", "\\|").replace("\n", " ") if isinstance(value, str) else ""
 
@@ -762,6 +892,12 @@ def _ledger_md(led: dict, case_id: str) -> str:
             if isinstance(row, dict):
                 values = [cell(row.get(key)) for key in ("pair_id", "source_excerpt", "translated_excerpt", "reason")]
                 lines.append("| " + " | ".join(values) + " |")
+    for status, title in (("resolved", "Resolved from sources"), ("author", "Author questions")):
+        if source_checks[status]:
+            lines.extend(["", f"## {title}", "", "| Draft excerpt | Location | Finding |", "|---|---|---|"])
+            for row in source_checks[status]:
+                values = [cell(row[key]) for key in ("source_excerpt", "location", "finding")]
+                lines.append("| " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -775,7 +911,7 @@ def cmd_preflight(a: argparse.Namespace) -> int:
     generated = {'schema': 'polish-result/v1', 'case_id': case.get('case_id', 'case'),
                  'status': 'complete', 'generated_at': _now(), 'input': {}, 'outputs': {},
                  'main_result': {}, 'fact_and_source_mapping': {}, 'version_and_boundaries': {}}
-    errors = _include_result_fields(generated, fields)
+    errors = _include_result_fields(generated, fields) if a.result_fields or Path(fields).is_file() else []
     contract = case.get('output_contract')
     produced = {'result.json', 'revised.md', 'revised.tex', 'edit_ledger.json',
                 'edit_ledger.md', 'audit_report.json', 'glossary.json'}
@@ -790,6 +926,15 @@ def cmd_preflight(a: argparse.Namespace) -> int:
         if error.endswith(': expected an existing file under output') and isinstance(value, str) and value in produced:
             continue
         errors.append(error)
+    try:
+        state_file = work / "state.json"
+        state = json.loads(state_file.read_text(encoding="utf-8-sig")) if state_file.is_file() else {}
+        task_names = _instructions_artifacts(state, case, Path(a.case).resolve().parent)
+        task_errors, corrections = _task_delivery(task_names, case, out, generated=produced)
+        errors.extend(task_errors)
+        errors.extend(f"{name}: {error}" for name, check in corrections.items() for error in check["errors"])
+    except (OSError, ValueError) as exc:
+        errors.append(str(exc))
     print(json.dumps({'status': 'review' if errors else 'ready', 'errors': errors,
                       'scope': 'Declared fields and auxiliary files only. Final manuscript audit runs in verify.'}, ensure_ascii=False))
     return 2 if errors else 0
@@ -802,6 +947,7 @@ def main(argv=None) -> int:
     i.add_argument("--case", required=True)
     i.add_argument("--task-md")
     i.add_argument("--source", help="confirmed source file or editable text extracted from the supplied manuscript")
+    i.add_argument("--pdf-extracted", action="store_true", help="opt in to known flattened PDF notation")
     i.add_argument("--out", help="write a partial result here if the source cannot be initialized")
     i.add_argument("--work", default=os.environ.get("WORK_DIR", "/app/work"))
     i.set_defaults(fn=cmd_init)

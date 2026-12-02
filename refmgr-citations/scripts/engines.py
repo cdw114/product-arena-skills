@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as _dt
 import re
 import unicodedata
+from decimal import Decimal
 from collections import Counter, OrderedDict
 from difflib import SequenceMatcher
 from typing import Dict, List, Optional, Tuple
@@ -24,7 +25,7 @@ from refmgr import (
     base_arxiv_id, base_preprint_doi, detect_language, entry_author_surnames,
     format_numeric_marker, has_cjk, is_preprint_doi, normalise_arxiv_id,
     normalise_doi, normalise_title, parse_manuscript, preprint_doi_version,
-    split_authors, surname_equiv, TYPE_MAP, _SURNAME_CJK_TO_PINYIN,
+    split_authors, surname_equiv, MARKERS, TYPE_MAP, _REF_HEADINGS, _SURNAME_CJK_TO_PINYIN,
 )
 
 # ============================================================================
@@ -344,10 +345,10 @@ def apa_sort_and_disambiguate(entries: List[Entry]) -> Tuple[List[Entry], Dict[s
     return ordered, year_map
 
 
-def citation_order(ms: Manuscript, lib: Library) -> dict:
+def citation_order(ms: Manuscript, lib: Library, *, cited_only: bool = False) -> dict:
     cited = dict.fromkeys(rid for c in sorted(ms.citations, key=lambda c: c.start) for rid in c.resolved)
     uncited = [e.ref_id for e in lib.entries if e.ref_id not in cited]
-    order = [*cited, *uncited]
+    order = list(cited) if cited_only else [*cited, *uncited]
     unresolved = [{"cid": c.cid, "keys": c.unresolved, "raw": c.raw} for c in ms.citations if c.unresolved]
     return {"numbering": {rid: i for i, rid in enumerate(order, 1)}, "order": order,
             "uncited": uncited, "unresolved": unresolved}
@@ -399,12 +400,18 @@ def renumber(
     style: str = "numeric",
     label_fmt: str = "bracket",
     preserve_format: bool = False,
+    *,
+    cited_only: bool = False,
 ) -> dict:
     """Render the bibliography once for both the manuscript and standalone export."""
-    result = citation_order(ms, lib)
+    result = citation_order(ms, lib, cited_only=cited_only)
     num = result["numbering"]
+    bibliography_library = lib
+    if cited_only or (style == "author-year" and not preserve_format):
+        uncited = set(result["uncited"])
+        bibliography_library = Library([entry for entry in lib.entries if entry.ref_id not in uncited])
     bibliography = convert(
-        lib,
+        bibliography_library,
         "apa7" if style == "author-year" else "gbt7714",
         numbering=num,
         preserve_raw=preserve_format,
@@ -435,28 +442,39 @@ def renumber(
             "full_text": "\n".join(it["text"] for it in preserved_items),
         }
     ref_text = bibliography["full_text"]
-    inline_ref_text = (
-        "\n\n".join(it["text"] for it in bibliography["items"])
-        if (ms.format == "md" and style == "author-year")
-        else ref_text
-    )
+    entry_separator = "\n\n" if ms.format == "md" and style == "author-year" else "\n"
+    inline_ref_text = entry_separator.join(it["text"] for it in bibliography["items"])
     bib_width = _extract_latex_bib_width(ms) if is_latex_bib else "99"
-    heading = ms.text[rs:re_].split("\n", 1)[0] if re_ and not re.match(r"\s*(?:\[|\d+\.)", ms.text[rs:re_]) else ""
-    if not heading.strip():
-        heading = "## References" if ms.format == "md" else "References"
-    replacements = [(a, b, "") for a, b in ms.extra_ref_ranges]
-    if re_:
-        trailing = "\n\n" if re_ < len(ms.text) else "\n"
-        if is_latex_bib:
-            after_starts_nl = re_ < len(ms.text) and ms.text[re_:].startswith("\n")
-            tex_trailing = "" if after_starts_nl or re_ >= len(ms.text) else "\n"
-            replacements.append((rs, re_, _render_latex_bib(bibliography, bib_width) + tex_trailing))
-        else:
-            replacements.append((rs, re_, heading + "\n\n" + inline_ref_text + trailing))
+    heading = "## References" if ms.format == "md" else "References"
+    replacements = []
+    if re_ and cited_only and not bibliography["items"]:
+        replacements.extend((start, end, "") for start, end in ms.ref_ranges)
+    elif re_ and is_latex_bib:
+        after_starts_nl = re_ < len(ms.text) and ms.text[re_:].startswith("\n")
+        tex_trailing = "" if after_starts_nl or re_ >= len(ms.text) else "\n"
+        replacements.append((rs, re_, _render_latex_bib(bibliography, bib_width) + tex_trailing))
+    elif re_:
+        # Keep the original locations of separated reference blocks, but number the
+        # references once across the full paper for both the revised manuscript and export.
+        ranges = ms.ref_ranges
+        remaining = bibliography["items"]
+        for idx, (start, end) in enumerate(ranges):
+            count = len(remaining)
+            if idx + 1 < len(ranges):
+                count = sum(start <= item["start"] < end for item in ms.ref_list_items)
+            entries, remaining = remaining[:count], remaining[count:]
+            original_heading = ms.text[start:end].split("\n", 1)[0]
+            block_heading = heading + (" (continued)" if idx else "")
+            if _REF_HEADINGS.match(original_heading):
+                block_heading = original_heading
+            trailing = "\n\n" if end < len(ms.text) else "\n"
+            lines = entry_separator.join(item["text"] for item in entries)
+            replacement = block_heading + "\n\n" + lines + trailing if entries or not idx else ""
+            replacements.append((start, end, replacement))
 
     year_map: Dict[str, str] = {}
     if style == "author-year":
-        _, year_map = apa_sort_and_disambiguate(lib.entries)
+        _, year_map = apa_sort_and_disambiguate(bibliography_library.entries)
 
     edits = []
     if style == "numeric":
@@ -473,6 +491,13 @@ def renumber(
             if len(grp) == 1 and c0.style == "author-year-narrative":
                 prefix = re.split(r"[\(（]", c0.raw, maxsplit=1)[0].rstrip()
                 new = prefix + format_numeric_marker(nums, fmt_kind)
+            elif c0.style == "numeric-ref":
+                original = MARKERS["numeric-ref"].fullmatch(c0.raw)
+                if original is None or [f"n:{n}" for n in nums] == c0.keys:
+                    new = c0.raw
+                else:
+                    start, end = original.span("body")
+                    new = c0.raw[:start] + format_numeric_marker(nums, fmt_kind)[1:-1] + c0.raw[end:]
             else:
                 marker = format_numeric_marker(nums, fmt_kind)
                 if len(grp) == 1 and (c0.pre or c0.post):
@@ -504,6 +529,10 @@ def renumber(
                     prefix = re.split(r"[\(（]", c.raw, maxsplit=1)[0].rstrip()
                     use_fw = "（" in c.raw and "）" in c.raw
                     new = f"{prefix}（{yr_str}）" if use_fw else f"{prefix} ({yr_str})"
+                elif c.style == "numeric-ref" and not c.raw.startswith("(") and len(c.resolved) == 1:
+                    rid = c.resolved[0]
+                    entry = lib.get(rid)
+                    new = f"{_ay_author_part(entry)} ({year_map.get(rid, entry.year or 'n.d.')})" if entry else c.raw
                 else:
                     labels = sorted(_ay_label(lib.get(r), year_map.get(r)) for r in c.resolved)
                     pre_str = (c.pre or "").strip()
@@ -521,7 +550,7 @@ def renumber(
     new_text = ms.text
     for start, end, value in sorted(replacements, reverse=True):
         new_text = new_text[:start] + value + new_text[end:]
-    if not re_:
+    if not re_ and (not cited_only or bibliography["items"]):
         if is_latex_bib:
             end_doc = new_text.rfind("\\end{document}")
             bib_block = _render_latex_bib(bibliography, bib_width)
@@ -538,7 +567,7 @@ def renumber(
 def fidelity_check(ms: Manuscript, revised_text: str) -> dict:
     revised = parse_manuscript(revised_text, ms.path)
     def content(doc):
-        spans = [doc.ref_section_range] + doc.extra_ref_ranges + [(c.start, c.end) for c in doc.citations]
+        spans = doc.ref_ranges + [(c.start, c.end) for c in doc.citations]
         value = doc.text
         for a, b in sorted(spans, reverse=True):
             value = value[:a] + value[b:]
@@ -587,7 +616,7 @@ def consistency_check(
     if nums_used and nums_used != expected[:len(nums_used)] and nums_used != list(range(1, max(nums_used) + 1)):
         missing = sorted(set(range(1, max(nums_used) + 1)) - set(nums_used))
         issues.append({"kind": "numbering_gap", "detail": f"numbers {missing} never cited in body", "severity": "warn"})
-    if not ms.citations and lib.entries:
+    if not ms.citations and lib.entries and (ms.ref_list_items or renum["order"]):
         issues.append({
             "kind": "no_citations_detected",
             "detail": f"0 in-text citations detected while reference list/library has {len(lib.entries)} entries",
@@ -603,6 +632,8 @@ def consistency_check(
         for c in ms.citations
         if not (c.style == "latex-cite" and c.raw in ins_ph)
     }
+    if styles & {"numeric-bracket", "numeric-cjk", "superscript", "latex-cite"}:
+        styles.discard("numeric-ref")
     if len(styles) > 1:
         issues.append({"kind": "mixed_marker_styles", "detail": sorted(styles), "severity": "warn"})
 
@@ -631,7 +662,7 @@ def consistency_check(
         if c.anchor_status in ("paragraph-end", "sentence-end", "after-punctuation") and 1 <= p_idx <= len(paragraphs):
             para = paragraphs[p_idx - 1]
             # count sentence endings outside common abbreviations
-            cleaned = re.sub(r"\b(?:et\s+al|fig|figs|tab|eq|sec|no|vol|pp?|e\.g|i\.e|vs|cf)\.", "ABBR", para, flags=re.I)
+            cleaned = re.sub(r"\b(?:et\s+al|fig|figs|tab|eq|sec|refs?|no|vol|pp?|e\.g|i\.e|vs|cf)\.", "ABBR", para, flags=re.I)
             n_sents = len(re.findall(r"[.。!！?？](?=\s|$|\[|\^|\(|（)", cleaned))
             para_pos = ms.text.find(para)
             if para_pos != -1:
@@ -641,8 +672,7 @@ def consistency_check(
                     issues.append({"kind": "citation_at_paragraph_end", "cid": c.cid, "detail": c.claim[-80:], "severity": "review"})
 
     rendered = parse_manuscript(renum["new_text"], ms.path) if "new_text" in renum and not renum["unresolved"] else ms
-    start, end = rendered.ref_section_range
-    body = rendered.text[:start] + "\n" + rendered.text[end:]
+    body = rendered.body_text
     cross = []
     for pat in CROSSREF_PATTERNS:
         for m in re.finditer(pat, body):
@@ -908,12 +938,66 @@ def _norm_excerpt(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
-def assess_claim(pair: dict, judgment: dict, entry: Optional[Entry]) -> dict:
+def _scope_text(value: str) -> str:
+    return _strip_cite_markers(value).rstrip("。.!！?？;；").strip()
+
+
+def page_text(text):
+    ligatures = {"ﬀ":"ff","ﬁ":"fi","ﬂ":"fl","ﬃ":"ffi","ﬄ":"ffl","ﬅ":"st","ﬆ":"st"}
+    return " ".join(unicodedata.normalize("NFC",text).translate(str.maketrans(ligatures)).split())
+
+
+def check_excerpt_page(normalized_pages, evidence, claimed):
+    result = {"submitted_page": claimed, "matching_pages": []}
+    if not normalized_pages:
+        return {**result, "status":"source_unavailable"}
+    excerpt=evidence.get("excerpt") if isinstance(evidence,dict) else None
+    if not isinstance(excerpt,str) or not excerpt.strip():
+        return {**result, "status":"excerpt_unavailable"}
+    literal=page_text(excerpt)
+    hits=[i for i,p in enumerate(normalized_pages,1) if literal in p]
+    if type(claimed) is not int or not 1<=claimed<=len(normalized_pages):
+        status="invalid_submitted_page"
+    elif claimed in hits:
+        status="matches_page"
+    else:
+        status="wrong_page" if hits else "excerpt_not_found"
+    return {"submitted_page":claimed,"matching_pages":hits,"status":status}
+
+
+def assess_source_conflict(raw, evidence):
+    """Validate editor-supplied, same-version readings. Relevance is adjudicated by the reader."""
+    if not isinstance(raw, dict):
+        return {"status": "incomplete", "reason": "冲突记录须为对象"}
+    source = (evidence or {}).get("source") if isinstance(evidence,dict) else None
+    readings = raw.get("readings")
+    purpose = raw.get("purpose")
+    report = {"status": "incomplete", "purpose": purpose, "source": raw.get("source"), "readings": readings}
+    if not source or raw.get("source") != source or purpose not in ("quotation","result") or not isinstance(readings,list) or len(readings)<2:
+        return {**report,"reason":"需与主证据同一来源、明确核验目的并提供至少两处读数"}
+    values, contexts, locations = set(), set(), set()
+    for entry in readings:
+        if not isinstance(entry,dict) or not all(isinstance(entry.get(k),str) and entry[k].strip() for k in ("context","value","locator","excerpt")):
+            return {**report,"reason":"读数需列明共同测量口径、数值、位置和原文片段"}
+        value = entry["value"].strip()
+        if (entry.get("source",source) != source or not re.fullmatch(r"[+-]?\d+(?:\.\d+)?",value)
+                or not re.search(r"(?<![\d.+−-])"+re.escape(value)+r"(?!\d|\.\d)",entry["excerpt"])):
+            return {**report,"reason":"来源或所报数值与录入片段不符"}
+        values.add(Decimal(value))
+        contexts.add(entry["context"].strip())
+        locations.add(entry["locator"].strip())
+    if len(contexts)!=1 or len(locations)!=len(readings) or len(values)<2:
+        return {**report,"reason":"未形成同一测量口径、不同位置的数值分歧"}
+    return {**report,"status":"unresolved","reason":"已登记同一口径的不同读数，实际结果待核。"}
+
+
+def assess_claim(pair: dict, judgment: dict, entry: Optional[Entry], *, insertion_target: Optional[str] = None) -> dict:
     """Check evidence structure and supplied abstract excerpts. The model evaluates relevance."""
     verdict = judgment.get("verdict", "pending")
     basis = judgment.get("basis", "")
     focus = judgment.get("claim_focus", "")
     evidence = judgment.get("evidence")
+    scope_gap = judgment.get("scope_gap")
     if pair.get("ref_id") is None or entry is None:
         return {**pair, "verdict": "not_in_library",
                 "basis": f"引用标记 {pair.get('unresolved_key', '')} 在文献库中无可确认的匹配。",
@@ -943,9 +1027,24 @@ def assess_claim(pair: dict, judgment: dict, entry: Optional[Entry]) -> dict:
             verdict, basis = "insufficient", "需明确证据来源角色并核对其是否覆盖该论断。"
         elif role == "citation_attribution":
             verdict, basis = "insufficient", "已确认主稿的引用归属，实质支持关系仍需被引文献证据。"
+    if scope_gap is not None and not isinstance(scope_gap, str) and verdict == "supports":
+        verdict, basis = "insufficient", "scope_gap 需写明来源缺少的适用范围；无缺口时可省略该字段。"
+    if isinstance(scope_gap, str) and scope_gap.strip() and verdict in ("supports", "insufficient"):
+        verdict = "insufficient"
+        if not isinstance(basis, str) or scope_gap.strip() not in basis:
+            basis = f"{basis or ''} {scope_gap.strip()}".strip()
+    if verdict == "supports" and insertion_target is not None and _scope_text(focus) != _scope_text(insertion_target):
+        verdict, basis = "insufficient", "补引位置覆盖的原文与 claim_focus 范围不同，需核对完整论断。"
     if verdict == "insufficient" and pair["evidence_needed"] == "figure_or_table_source":
         basis = "需核对原图或原表出处。" + (basis if isinstance(basis, str) else "")
-    return {**pair, "verdict": verdict, "basis": basis, "claim_focus": focus,
+    conflict = {}
+    if "source_conflict" in judgment:
+        ledger = assess_source_conflict(judgment["source_conflict"], evidence)
+        conflict["source_conflict"] = ledger
+        if ledger["status"] == "unresolved" and ledger.get("purpose") == "result" and verdict == "supports":
+            verdict = "insufficient"
+    return {**pair, **conflict, "verdict": verdict, "basis": basis, "claim_focus": focus,
+            **({"scope_gap": scope_gap.strip()} if isinstance(scope_gap, str) and scope_gap.strip() else {}),
             "evidence": evidence, "evidence_source_role": judgment.get("evidence_source_role", "unspecified"),
             "evidence_source_verified": bool(isinstance(evidence, dict) and evidence.get("kind") == "abstract"
                                              and entry and _norm_excerpt(evidence.get("excerpt", "")) in _norm_excerpt(entry.abstract)),

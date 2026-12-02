@@ -41,7 +41,7 @@ import unicodedata
 from dataclasses import dataclass, field, asdict
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-__version__ = "1.1.0"
+__version__ = "1.1.2"
 
 # --------------------------------------------------------------------------------------
 # Bibliographic types
@@ -423,7 +423,8 @@ class Entry:
             return (tail + ".") if tail else ""
 
         if self.type in ("conference-paper", "book-chapter"):
-            tail = f"//{self.journal}." if self.journal else "."
+            container = f"{self.journal}, {self.volume}" if self.journal and self.volume else self.journal
+            tail = f"//{container}." if container else "."
             segs.append(f"{self.title}[{code}]{tail}")
             pyp = _pub_year_pages(pub)
             if pyp:
@@ -525,7 +526,7 @@ class Entry:
         return j or self.publisher or "Preprint"
 
     def to_apa(self, year_override: Optional[str] = None, preserve_raw: bool = False) -> str:
-        if self.extra.get("reflist_n") and self.extra.get("raw_ref_text") and (preserve_raw or not self.authors):
+        if self.extra.get("reflist_n") and self.extra.get("raw_ref_text") and (preserve_raw or not self.authors or not self.title):
             return self.extra["raw_ref_text"]
         au = _apa_authors(self.authors)
         if au and not au.endswith("."):
@@ -1245,7 +1246,11 @@ def parse_ris(text: str) -> List[Entry]:
         m = re.match(r"^([A-Z][A-Z0-9])\s{2}-\s?(.*)$", line)
         if not m:
             if cur and last_tag and line.strip():
-                cur[last_tag] = cur.get(last_tag, "") + " " + line.strip()
+                value = cur.get(last_tag)
+                if isinstance(value, list) and value:
+                    value[-1] += " " + line.strip()
+                elif isinstance(value, str):
+                    cur[last_tag] = value + " " + line.strip()
             continue
         tag, val = m.group(1), m.group(2).strip()
         if tag == "TY":
@@ -1260,6 +1265,7 @@ def parse_ris(text: str) -> List[Entry]:
             continue
         if tag in ("AU", "A1", "A2", "A3", "A4"):
             cur["AU"].append(val)
+            tag = "AU"
         elif tag == "KW":
             cur["KW"].append(val)
         else:
@@ -1274,9 +1280,9 @@ def _ris_record_to_entry(r: dict) -> Entry:
     ty = r.get("_type", "GEN")
     e = Entry(ref_id="", type=RIS_TO_CANONICAL.get(ty, "other"), source_key=r.get("ID", ""))
     e.authors = [a for a in r.get("AU", []) if a]
-    e.title = r.get("TI", "") or r.get("CT", "")
+    e.title = r.get("TI", "") or r.get("T1", "") or r.get("CT", "")
     e.journal = r.get("T2", "") or r.get("JO", "") or r.get("JF", "") or r.get("BT", "")
-    e.year = (r.get("PY", "") or "")[:4]
+    e.year = (r.get("PY", "") or r.get("Y1", ""))[:4]
     e.volume = r.get("VL", "")
     e.issue = r.get("IS", "")
     sp, ep = r.get("SP", ""), r.get("EP", "")
@@ -1563,7 +1569,13 @@ _YEAR_RE = r"(?:1[5-9]|20)\d{2}[a-z]?"
 _AY_ITEM = rf"[^()（）\n]{{1,120}}(?:\n(?!\n)[^()（）\n]{{1,120}}){{0,2}}?\b{_YEAR_RE}"
 
 MARKERS = {
-    "numeric-ref": re.compile(r"\(ref(?:s)?\.\s*(?P<body>\d+(?:\s*[,–-]\s*\d+)*)\)", re.I),
+    # Numbered references in prose: (ref. 2), refs. 2, 4–6, and line-wrapped ref. 2.
+    "numeric-ref": re.compile(
+        r"(?:(?P<paren>\([^\S\r\n]*)|(?<![\w./-]))\brefs?\.[^\S\r\n]*(?:\r?\n[^\S\r\n]*)?"
+        r"(?P<body>\d{1,4}(?:[^\S\r\n]*[,，\-–—][^\S\r\n]*\d{1,4})*)"
+        r"(?![\w/\-–—]|[.,]\d)(?(paren)[^\S\r\n]*\))",
+        re.I,
+    ),
     # [1]  [1,2]  [1-3]  [1, 3–5]  [5, Sec. 3]  — numeric / GB-T / IEEE / Vancouver
     "numeric-bracket": re.compile(
         r"(?<!\!)\[(?P<body>\d{1,4}(?:\s*[,，;；\-–—]\s*\d{1,4})*)"
@@ -1572,7 +1584,7 @@ MARKERS = {
         re.I,
     ),
     # superscripts handled as ^[1] or <sup>[1]</sup>
-    "superscript": re.compile(r"(?:\^|\{\{sup\}\}|<sup>)\s*\[(?P<body>\d{1,4}(?:\s*[,，;；\-–—]\s*\d{1,4})*)\]\s*(?:\{\{/sup\}\}|</sup>)?"),
+    "superscript": re.compile(r"(?:\^|\{\{sup\}\}|<sup>)\s*\[(?P<body>\d{1,4}(?:\s*[,，;；\-–—]\s*\d{1,4})*)\](?:\s*(?:\{\{/sup\}\}|</sup>))?"),
     # (Smith, 2020)  (Smith & Jones, 2020, p. 4)  (Smith et al., 2020; Lee, 2019)  （数据改编自 Zhang et al., 2017）
     "author-year": re.compile(
         rf"[\(（](?P<pre>(?:see|e\.g\.|cf\.|adapted\s+from|modified\s+from|reproduced\s+from|source\s*:\s*|参见|例如|引自|改编自|改绘自|数据来源(?:于)?|数据改编自|数据引自|资料来源(?:于)?)\s*)?(?P<body>{_AY_ITEM}(?:\s*[;；]\s*{_AY_ITEM}|\s*[,，]\s*{_YEAR_RE})*)\s*(?P<post>,\s*(?:pp?\.\s*)?[^)）\n]*)?[\)）]",
@@ -1621,9 +1633,22 @@ _REF_HEADINGS = re.compile(
     r"(?:\*{1,2})?(?:\s*(?:\{#[^}]+\}|[（(][^）)\n]{1,30}[）)]|`[^`\n]+`(?:\s+p\d+)?))?\s*$",
     re.I,
 )
+_REF_CONTINUATION = re.compile(r"[（(]\s*continued\s*[）)]\s*$", re.I)
 _NON_REF_SECTION = re.compile(
     r"(?:附录|appendix|致谢|acknowledg|supplementary|supporting\s+material|author\s+contributions|funding)",
     re.I,
+)
+_JOURNAL_REF_BOUNDARY = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:methods|materials and methods|data availability|"
+    r"code availability|online content|additional information|extended data)[ \t]*$|"
+    r"(?:publisher['’]s note|open access\s+this article|acknowledgements?|author contributions|"
+    r"competing interests|supplementary information|peer review information|"
+    r"reprints and permissions|Google Quantum AI and Collaborators)\b|©|<!-- refmgr-protected -->)",
+    re.I | re.M,
+)
+_REF_PAGE_TAIL = re.compile(
+    r"^---[ \t]+Page[ \t]+\d+[ \t]+---[ \t]*(?:\n[ \t]*(?:(?:article|letter)[ \t]*)?)*\Z",
+    re.I | re.M,
 )
 _FIG_CAPTION = re.compile(r"^\s*(?:\*\*)?(?:fig(?:ure)?\.?|table|图|圖|表)\s*[A-Z]?\d+", re.I)
 _CAPTION_LABEL_PUNCT = re.compile(r"^\s*(?:\*\*)?(?:fig(?:ure)?\.?|table|图|圖|表)\s*[A-Z]?\d+(?:\s*[:：.—–\-|]|\*\*)", re.I)
@@ -1643,7 +1668,7 @@ def _is_caption_line(line: str) -> bool:
 
 
 _ABBREV_END = re.compile(
-    r"(?:\b(?:et\s+al|fig|figs|tab|tabs|eq|eqs|sec|secs|no|nos|vol|pp?|e\.g|i\.e|vs|cf|dr|prof|mr|mrs|ms|inc|ltd|st|jan|feb|mar|apr|aug|sep|sept|oct|nov|dec)|"
+    r"(?:\b(?:et\s+al|fig|figs|tab|tabs|eq|eqs|sec|secs|refs?|no|nos|vol|pp?|e\.g|i\.e|vs|cf|dr|prof|mr|mrs|ms|inc|ltd|st|jan|feb|mar|apr|aug|sep|sept|oct|nov|dec)|"
     r"\b[A-Z])\.$",
     re.I,
 )
@@ -1687,11 +1712,16 @@ class Manuscript:
     warnings: List[str] = field(default_factory=list)
 
     @property
-    def body_text(self) -> str:
+    def ref_ranges(self) -> List[Tuple[int, int]]:
         s, e = self.ref_section_range
-        if s == 0 and e == 0:
-            return self.text
-        return self.text[:s] + self.text[e:]
+        return [(s, e), *self.extra_ref_ranges] if e > s else []
+
+    @property
+    def body_text(self) -> str:
+        body = self.text
+        for start, end in reversed(self.ref_ranges):
+            body = body[:start] + body[end:]
+        return body
 
 
 def _code_spans(text: str) -> List[Tuple[int, int]]:
@@ -1719,13 +1749,19 @@ def _math_spans(text: str) -> List[Tuple[int, int]]:
         inner = m.group(1)
         if re.match(r"^\d+(?:[.,]\d+)?\s", inner):
             continue
-        if re.search(r"[\\=<>^_+\-*/\[\]{}]", inner):
+        if re.search(r"[\\=<>^_+\-*/\[\]{}]", inner) or MARKERS["numeric-ref"].search(inner):
             spans.append((m.start(), m.end()))
     return spans
 
 
 def _in_spans(pos: int, spans: List[Tuple[int, int]]) -> bool:
     return any(s <= pos < e for s, e in spans)
+
+
+def _ref_end_before_page_tail(text: str, start: int, end: int) -> int:
+    # A page separator just before resumed prose remains associated with that prose.
+    tail = _REF_PAGE_TAIL.search(text, start, end)
+    return tail.start() if tail else end
 
 
 def parse_manuscript(text: str, path: str = "") -> Manuscript:
@@ -1794,9 +1830,10 @@ def parse_manuscript(text: str, path: str = "") -> Manuscript:
             ms.ref_section_range = (m_bib.start(), m_bib.end())
             is_latex_bib = True
 
-    if ms.ref_section_range == (0, 0):
+    if not is_latex_bib:
+        ranges = []
         for idx, h in enumerate(heads):
-            if _REF_HEADINGS.match(h["title"]):
+            if _REF_HEADINGS.match(h["title"]) and (not ranges or _REF_CONTINUATION.search(h["title"])):
                 ref_level = h["level"]
                 end_pos = len(text)
                 for nxt in heads[idx + 1:]:
@@ -1811,6 +1848,9 @@ def parse_manuscript(text: str, path: str = "") -> Manuscript:
                     ls = lines[li].strip()
                     if not ls:
                         continue
+                    if _JOURNAL_REF_BOUNDARY.match(ls):
+                        end_pos = offs[li]
+                        break
                     if _NON_REF_SECTION.match(ls) and len(ls) < 80:
                         end_pos = offs[li]
                         break
@@ -1822,8 +1862,9 @@ def parse_manuscript(text: str, path: str = "") -> Manuscript:
                         if re.match(r"^[A-Z][A-Z0-9\s\-:]{5,}$", nxt_nonempty):
                             end_pos = offs[li]
                             break
-                ms.ref_section_range = (h["start"], end_pos)
-                break
+                ranges.append((h["start"], _ref_end_before_page_tail(text, h["start"], end_pos)))
+        if ranges:
+            ms.ref_section_range, *ms.extra_ref_ranges = ranges
     if ms.ref_section_range == (0, 0):
         m = re.search(r"(?ms)^\s*\[1\]\s*.*?(?=^\s*\[2\]\s*)", text)
         if m:
@@ -1851,9 +1892,9 @@ def parse_manuscript(text: str, path: str = "") -> Manuscript:
         if first:
             for i, match in enumerate(first):
                 end = first[i + 1].start() if i + 1 < len(first) else len(text)
-                stop = re.search(r"(?mi)^(?:Methods|Data availability|Code availability|Publisher.s note|Acknowledgements|Author contributions|Competing interests|©|Google Quantum AI and Collaborators|<!-- refmgr-protected -->)", text[match.end():end])
+                stop = _JOURNAL_REF_BOUNDARY.search(text, match.end(), end)
                 if stop:
-                    end = match.end() + stop.start()
+                    end = _ref_end_before_page_tail(text, match.end(), stop.start())
                 inferred_items.append((match.start(), end))
             groups = []
             for a, b in inferred_items:
@@ -1865,7 +1906,7 @@ def parse_manuscript(text: str, path: str = "") -> Manuscript:
             ms.extra_ref_ranges = groups[1:]
             ms.warnings.append("reference sections inferred from sequential numbered entries")
     ms.ref_list_items = []
-    for ref_range in [ms.ref_section_range] + ms.extra_ref_ranges:
+    for ref_range in ms.ref_ranges:
         ms.ref_list_items.extend(_parse_ref_list(text, ref_range, is_latex_bib=is_latex_bib))
     numbered_ns = [it["n"] for it in ms.ref_list_items if not it.get("unnumbered")]
     if numbered_ns:
@@ -1886,7 +1927,22 @@ _PDF_FOOTER_LINE = re.compile(
 )
 
 
-def _clean_pdf_ref_chunk(raw: str) -> str:
+def _join_wrapped_ref_line(previous: str, continuation: str, source_folded: str = "") -> str:
+    if previous.endswith("\u00ad"):
+        return previous[:-1] + continuation
+    if previous.endswith("-") and continuation:
+        if re.search(r"(?:https?://|10\.\d{4,9}/)\S+-$", previous, re.I):
+            return previous + continuation
+        if continuation[0].islower():
+            left = re.search(r"[^\W\d_]+-$", previous)
+            right = re.match(r"[^\W\d_]+", continuation)
+            if left and right and (left.group() + right.group()).casefold() in source_folded:
+                return previous + continuation
+            return previous[:-1] + continuation
+    return f"{previous} {continuation}"
+
+
+def _clean_pdf_ref_chunk(raw: str, source_folded: str = "") -> str:
     """Strip cross-page publisher footers/page numbers and repair PDF ligatures & soft hyphenation."""
     s = (raw or "").translate(_LIGATURES)
     if "\n" not in s:
@@ -1896,8 +1952,8 @@ def _clean_pdf_ref_chunk(raw: str) -> str:
         st = ln.strip()
         if not st or _PDF_FOOTER_LINE.match(st):
             continue
-        if kept and kept[-1].endswith("-") and st[0].islower():
-            kept[-1] = kept[-1][:-1] + st
+        if kept and kept[-1].endswith(("-", "\u00ad")):
+            kept[-1] = _join_wrapped_ref_line(kept[-1], st, source_folded)
         else:
             kept.append(st)
     return " ".join(kept).strip()
@@ -1908,6 +1964,7 @@ def _parse_ref_list(text: str, rng: Tuple[int, int], is_latex_bib: bool = False)
     if s == 0 and e == 0:
         return []
     seg = text[s:e]
+    source_folded = text.casefold()
     items = []
     if is_latex_bib:
         pat_tex = re.compile(r"\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}\s*(.*?)(?=\\bibitem|\\end\{thebibliography\})", re.S)
@@ -1939,7 +1996,7 @@ def _parse_ref_list(text: str, rng: Tuple[int, int], is_latex_bib: bool = False)
             start = s + m.start()
             end = s + (ms_[i + 1].start() if i + 1 < len(ms_) else len(seg))
             item_raw = re.split(r"\n#{1,6}\s+", text[s + m.end():end], maxsplit=1)[0].strip()
-            item_text = _clean_pdf_ref_chunk(item_raw)
+            item_text = _clean_pdf_ref_chunk(item_raw, source_folded)
             items.append({"n": int(n), "start": start, "end": end,
                           "text": item_text, "label": m.group(0).strip()})
         return items
@@ -1959,11 +2016,6 @@ def _parse_ref_list(text: str, rng: Tuple[int, int], is_latex_bib: bool = False)
         if buf_text.strip():
             entries_raw.append((buf_start, buf_end, buf_text.strip()))
         buf_start, buf_end, buf_text = -1, -1, ""
-
-    def _join_wrapped(prev: str, nxt: str) -> str:
-        if prev.endswith("-") and nxt and nxt[0].islower():
-            return prev[:-1] + nxt
-        return f"{prev} {nxt}"
 
     def _is_appendix_or_table(li: int, stripped: str) -> bool:
         if _NON_REF_SECTION.match(stripped) and len(stripped) < 80:
@@ -2031,7 +2083,7 @@ def _parse_ref_list(text: str, rng: Tuple[int, int], is_latex_bib: bool = False)
             buf_end = s + offset + ln_len
             buf_text = stripped
         else:
-            buf_text = _join_wrapped(buf_text, stripped)
+            buf_text = _join_wrapped_ref_line(buf_text, stripped, source_folded)
             buf_end = s + offset + ln_len
         offset += ln_len
     _flush_buf()
@@ -2052,6 +2104,12 @@ def _find_citations(text: str, ms: Manuscript) -> Tuple[List[Citation], str]:
             if in_refs(m.start()) or _in_spans(m.start(), ignored_spans):
                 continue
             if fam in ("numeric-bracket", "numeric-cjk", "superscript") and _looks_like_noncitation(m, text, listed_numbers):
+                continue
+            if fam == "numeric-ref" and re.search(
+                r"\b(?:catalogue|catalog|sample|specimen|batch|lot|item|invoice|order|serial|fig(?:ure)?|table|eq(?:uation)?)\.?\s*$",
+                text[max(0, m.start() - 24):m.start()],
+                re.I,
+            ):
                 continue
             if fam == "author-year-narrative":
                 if _looks_like_non_narrative(m):
@@ -2384,14 +2442,65 @@ def _split_free_authors(auth_part: str) -> List[str]:
     return out
 
 
+_SURNAME_WORD = r"[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+"
+_NATURE_SURNAME = rf"(?:(?:{'|'.join(sorted(_NAME_PARTICLES))})\s+)*{_SURNAME_WORD}(?:\s+{_SURNAME_WORD})?"
+_NATURE_INITIALS = r"[A-Z]\.(?:\s*[-–]?[A-Z]\.)*"
+_NATURE_AUTHOR = re.compile(rf"(?P<family>{_NATURE_SURNAME}),\s*(?P<initials>{_NATURE_INITIALS})")
+_NATURE_AUTHOR_NO_COMMA = re.compile(rf"(?P<family>{_NATURE_SURNAME})\s+(?P<initials>{_NATURE_INITIALS})")
+_NATURE_AUTHOR_SEPARATOR = re.compile(r"^(?:\s*,\s*(?:&\s*|and\s+)?|\s*;\s*|\s+&\s+|\s+and\s+)")
+_CONFERENCE_VENUE = re.compile(
+    r"(?:^Proc\.\s|\b(?:proceedings|conference|symposium|workshop|neurips|nips|icml|iclr|cvpr|iccv|eccv|acl|emnlp|naacl|coling|aaai|ijcai|bmvc|"
+    r"(?:adv\.\s*)?neural\s+(?:information|inf\.)\s+(?:processing|process\.)\s+(?:systems|syst)|machine vision conference|"
+    r"learning representations|computational linguistics)\b)",
+    re.I,
+)
+
+
+def _split_nature_authors(text: str) -> Tuple[List[str], str]:
+    """Read the leading author list, stopping before title or standalone 'in' clauses."""
+    author = _NATURE_AUTHOR.match(text)
+    if not author:
+        corporate = re.match(r"^([^.]+?\b(?:AI|Collaboration|Collaborators|Consortium|Group|Organization|Organisation))\.\s+(.+)$", text)
+        if corporate:
+            return [corporate.group(1)], corporate.group(2)
+        boundary = re.match(r"^(.{2,400}?)(?<![A-Z])\.\s+(.+)$", text)
+        return (_split_free_authors(boundary.group(1)), boundary.group(2)) if boundary else ([], text)
+
+    authors = [f"{author['family']}, {author['initials']}"]
+    rest = text[author.end():]
+    while (separator := _NATURE_AUTHOR_SEPARATOR.match(rest)):
+        candidate = rest[separator.end():]
+        author = _NATURE_AUTHOR.match(candidate) or _NATURE_AUTHOR_NO_COMMA.match(candidate)
+        if not author:
+            break
+        authors.append(f"{author['family']}, {author['initials']}")
+        rest = candidate[author.end():]
+
+    abbreviated = re.match(r"^[\s,;]*et\s+al\.\s*", rest, re.I)
+    if abbreviated:
+        authors.append("others")
+        rest = rest[abbreviated.end():]
+    return authors, rest.strip()
+
+
 def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int] = None,
                         source_key: str = "") -> Entry:
     """Best-effort extraction of author/year/title/journal/vol/pages/DOI/arXiv from an unformatted bibliography line."""
     t = _clean_pdf_ref_chunk(raw)
-    doi_m = re.search(r"10\.\d{4,9}/[^\s\]\)]+", t)
+    # Rejoin PDF wraps immediately after a URL scheme, known DOI host, or path delimiter.
+    link_text = re.sub(r"(https?://)\s+(?=[\w.-]+\.[A-Za-z]{2,})", r"\1", t, flags=re.I)
+    link_text = re.sub(r"(https?://(?:dx\.)?doi\.)\s+(?=org/)", r"\1", link_text, flags=re.I)
+    link_text = re.sub(
+        r"(https?://\S+[/-])\s+(?=[\w][^\s()]*(?:\s+\((?:1[5-9]|20)\d{2}[a-z]?\)|\s*$))",
+        r"\1", link_text, flags=re.I,
+    )
+    url_m = re.search(r"https?://[^\s()]+", link_text, re.I)
+    url = url_m.group(0).rstrip(".,;") if url_m else ""
+    doi_m = re.search(r"10\.\d{4,9}/[^\s\]\)]+", link_text)
     doi = normalise_doi(doi_m.group(0)) if doi_m else ""
-    aid = arxiv_id_from_text(t)
-    t_no_id = re.sub(r"(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/\S+", "", t)
+    aid = arxiv_id_from_text(link_text)
+    t_no_id = re.sub(r"(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/\S+", "", link_text)
+    t_no_id = re.sub(r"https?://[^\s()]+", "", t_no_id, flags=re.I)
     t_no_id = re.sub(r"arxiv:\S+", "", t_no_id, flags=re.I).strip()
     t_year_scan = re.sub(r"https?://\S+", "", t_no_id)
     t_year_scan = re.sub(r"\b\d{1,5}\s*[-–—]+\s*\d{1,5}\b", "", t_year_scan)
@@ -2402,8 +2511,14 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
     ym_end_pub = None
     if not ym_paren:
         # Book / chapter end paren like "(Springer, New York, 2008)."
-        ym_end_pub = re.search(r"\(([^()]{2,80}?,\s*((?:1[5-9]|20)\d{2}))\)\s*\.?\s*$", t_no_id)
-    ym_paren_is_end = bool(ym_paren and not t_no_id[ym_paren.end():].strip(" .;"))
+        ym_end_pub = re.search(
+            r"\(([^()]{2,80}?,\s*((?:1[5-9]|20)\d{2}))\)(?:\s+(\d{1,5}\s*[-–—]\s*\d{1,5}))?\s*\.?\s*$",
+            t_no_id,
+        )
+    after_year = t_no_id[ym_paren.end():].strip(" .;") if ym_paren else ""
+    ym_paren_is_end = bool(ym_paren and (not after_year or re.fullmatch(
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s+[1-3]?\d", after_year, re.I,
+    )))
     ym_auth_yr = None if (ym_paren or ym_end_pub) else re.match(
         r"^(.{2,600}?)[.,\s]+((?:1[5-9]|20)\d{2})([a-z])?\.\s+(?=[A-Z\u4e00-\u9fff\"“])",
         t_year_scan,
@@ -2447,48 +2562,39 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
                 publisher = pub_parts[0]
                 if len(pub_parts) >= 3:
                     address = pub_parts[1]
-        auth_part, after_auth = "", body
-        corporate = re.match(r"^(.+?\b(?:AI|Collaboration|Collaborators|Consortium|Group|Organization|Organisation))\.\s+(.+)$", body)
-        m_etal = re.match(r"^(.{2,500}?\bet\s+al\.)\s+(.+)$", body, re.I)
-        if corporate:
-            auth_part, after_auth = corporate.group(1), corporate.group(2)
-        elif m_etal:
-            auth_part, after_auth = m_etal.group(1), m_etal.group(2)
-        else:
-            m_inv = re.match(
-                r"^((?:[A-Z\u00C0-\u024F][A-Za-z\u00C0-\u024F'\-]+(?:[\s\-][A-Z\u00C0-\u024F][A-Za-z\u00C0-\u024F'\-]+)?,\s*"
-                r"(?:[A-Z]\.(?:\s*[-–]?[A-Z]\.)*)(?:\s*(?:,|&|\band\b)\s*)?)+)\s+(.+)$",
-                body,
-            )
-            if m_inv:
-                auth_part, after_auth = m_inv.group(1), m_inv.group(2)
-            else:
-                m_dot = re.match(r"^(.{2,400}?)(?<![A-Z])\.\s+(.+)$", body)
-                if m_dot:
-                    auth_part, after_auth = m_dot.group(1), m_dot.group(2)
-        if auth_part:
-            authors = _split_free_authors(auth_part)
-        after_auth = after_auth.strip()
-        if after_auth.lower().startswith("in "):
+            if ym_end_pub.group(3):
+                pages = re.sub(r"\s*[-–—]+\s*", "-", ym_end_pub.group(3))
+        authors, after_auth = _split_nature_authors(body)
+        in_container = re.match(r"^(?:(?P<title>.+?[.?!])\s+)?in\s+(?P<container>.+)$", after_auth, re.I)
+        if in_container and in_container["title"] and not (ym_end_pub or _CONFERENCE_VENUE.search(in_container["container"])):
+            in_container = None
+        if in_container:
             inferred_chapter = True
-            pm_ch = re.search(r"\b(\d{1,5}\s*[-–—]\s*\d{1,5})\s*$", after_auth)
+            title = (in_container["title"] or "").rstrip(" .")
+            container = in_container["container"]
+            pm_ch = re.search(r"\b(\d{1,5}\s*[-–—]\s*\d{1,5})\s*$", container)
             if pm_ch:
                 pages = re.sub(r"\s*[-–—]+\s*", "-", pm_ch.group(1))
-                after_auth = after_auth[:pm_ch.start()].strip(" ,.")
-            title = after_auth[3:].strip(" .")
-            journal = title
+                container = container[:pm_ch.start()]
+            journal = container.strip(" ,.")
         else:
             m_jv = re.match(
-                r"^(?P<ti>.+?[.?!])\s+(?P<j>[A-Za-z][^?!]*?)\s+(?P<vol>\d{1,5})(?:\s*\((?P<iss>[^)]+)\))?,\s*"
-                r"(?P<pg>[A-Za-z]?\d+(?:\s*[-–—]\s*[A-Za-z]?\d+)?)\s*$",
+                r"^(?P<ti>.+?[.?!])\s+(?P<j>[A-Za-z][^?!]*?)\s+(?P<vol>\d{1,5})(?:\s*\((?P<iss>[^)]+)\))?"
+                r"(?:,\s*(?P<pg>[A-Za-z]?\d+(?:\s*[-–—]\s*[A-Za-z]?\d+)?))?\s*$",
                 after_auth,
             )
             if m_jv:
                 title = m_jv.group("ti").strip(" .")
                 journal = m_jv.group("j").strip(" ,.")
+                # A part label introduces another title clause, not the name of the venue.
+                if re.search(r":\s*(?:Part\s+)?[IVXLCDM]+$", title):
+                    subtitle = re.match(r"^(.+?[.?!])\s+(\S.+)$", journal)
+                    if subtitle:
+                        title = f"{m_jv['ti']} {subtitle[1].rstrip('.')}"
+                        journal = subtitle[2]
                 volume = m_jv.group("vol").strip()
                 issue = (m_jv.group("iss") or "").strip()
-                pages = re.sub(r"\s*[-–—]+\s*", "-", m_jv.group("pg").strip())
+                pages = re.sub(r"\s*[-–—]+\s*", "-", m_jv.group("pg") or "")
             else:
                 m_ti_j = re.match(r"^(?P<ti>.+?[.?!])\s+(?P<j>[A-Za-z\u4e00-\u9fff].+)$", after_auth)
                 if m_ti_j:
@@ -2528,6 +2634,8 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
             journal = (journal[:pm.start()] + journal[pm.end():]).strip(" ,.;:")
     if journal:
         journal = re.sub(r"^(?:In\s+|//\s*)", "", journal, flags=re.I)
+        if journal.lower() in ("preprint at", "preprint available at"):
+            journal = ""
         if year:
             journal = re.sub(rf"[,.\s]*\b{re.escape(year)}[a-z]?\b\.?$", "", journal).strip(" ,.;:")
 
@@ -2540,16 +2648,15 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
     }
     entry_type = code_to_type.get(explicit_type_code, "")
     if not entry_type:
-        if inferred_chapter:
+        if inferred_chapter and not _CONFERENCE_VENUE.search(journal):
             entry_type = "book-chapter"
         elif aid or _is_preprint_venue(journal) or is_preprint_doi(doi) or re.search(r"\b(?:arxiv|chemrxiv|biorxiv|medrxiv|corr|preprint)\b", f"{journal} {t}", re.I):
             entry_type = "preprint"
-        elif re.search(
-            r"\b(?:proceedings|conference|symposium|workshop|neurips|nips|icml|iclr|cvpr|iccv|eccv|acl|emnlp|naacl|coling|aaai|ijcai|bmvc|"
-            r"neural information processing systems|machine vision conference|learning representations|computational linguistics)\b",
-            journal, re.I,
-        ):
+        elif _CONFERENCE_VENUE.search(journal):
             entry_type = "conference-paper"
+        elif re.match(r"^(?:Doctoral dissertation|Ph\.?D\.? thesis),\s+", journal, re.I):
+            entry_type = "thesis-phd"
+            journal = journal.split(",", 1)[1].strip()
         elif (
             (journal and (volume or pages))
             or re.search(
@@ -2574,7 +2681,7 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
     e = Entry(
         ref_id="",
         type=entry_type,
-        title=title or t,
+        title=title if inferred_chapter else (title or t),
         authors=authors,
         year=year or None,
         journal=journal,
@@ -2584,6 +2691,7 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
         publisher=publisher,
         address=address,
         doi=doi,
+        url=url,
         arxiv_id=aid,
         source_file=source_file,
         source_key=source_key or (f"n{reflist_n}" if reflist_n is not None else ""),
@@ -2596,7 +2704,7 @@ def parse_free_ref_line(raw: str, source_file: str = "", reflist_n: Optional[int
 def resolve_citations(ms: Manuscript, lib: Library, canonical: Optional[Library] = None) -> None:
     """Fill Citation.resolved / unresolved using the library and the manuscript's own ref list."""
     items = ms.ref_list_items
-    is_numeric_dominant = ms.marker_style in ("numeric-bracket", "superscript", "numeric-cjk", "latex-cite")
+    is_numeric_dominant = ms.marker_style in ("numeric-bracket", "superscript", "numeric-cjk", "numeric-ref", "latex-cite")
     dropped: List[Citation] = []
     for c in ms.citations:
         c.resolved, c.unresolved = [], []
@@ -2801,6 +2909,18 @@ _UNIT_BEFORE_SUP = re.compile(
     r"(?:\b(?:cm|mm|nm|um|µm|μm|m|s|ms|min|h|mol|mmol|L|mL|g|mg|kg|Hz|kHz|MHz|V|mV|A|mA|K|C|eV|kJ|J|W|mW|Pa|bar|atm|Ω|Ohm)|\d|[×=∙·(])$"
 )
 
+_PDF_AFFILIATION = re.compile(
+    r"\b(?:university|universit[ée]|department|institute|institution|affiliations?|e-?mail|correspondence)\b|\w@\w",
+    re.I,
+)
+
+
+def _pdf_superscript(span: dict, body_size: float, baseline: float) -> bool:
+    flagged = bool(int(span.get("flags") or 0) & 1)
+    raised = baseline and float(span.get("origin", [0, baseline])[1]) < baseline - body_size * 0.12
+    size = float(span.get("size") or body_size)
+    return bool(flagged or raised) and (size <= body_size * 0.92 or len(span.get("text", "").strip()) <= 12)
+
 
 def _pymupdf_extract_page(page, page_idx: int) -> str:
     """Extract readable text from one PyMuPDF page, restoring numeric superscript citations as ^[n]
@@ -2817,20 +2937,35 @@ def _pymupdf_extract_page(page, page_idx: int) -> str:
         block_text = " ".join(sp.get("text", "") for sp in block_spans)
         numeric_sup = sum(bool(int(sp.get("flags", 0)) & 1) and bool(re.fullmatch(r"[0-9,–− -]+", sp.get("text", "").strip())) for sp in block_spans)
         prose_words = len(re.findall(r"\b(?:the|of|with|for|that|we|is|are|this|in)\b", block_text, re.I))
-        author_block = numeric_sup >= 3 and prose_words <= max(2, numeric_sup // 15)
-        block_author_candidate = author_block
+        block_author_candidate = numeric_sup >= 3 and prose_words <= max(2, numeric_sup // 15)
         for ln in blk.get("lines", []):
             spans = ln.get("spans") or []
             if not spans:
                 continue
             line_text = " ".join(sp.get("text", "") for sp in spans)
             line_prose = bool(re.search(r"\b(?:the|of|with|for|that|we|is|are|this|in|to|and)\b", line_text, re.I))
-            author_block = block_author_candidate and not line_prose
-            if author_block:
-                lines_out.append("<!-- refmgr-protected -->")
             y0 = float((ln.get("bbox") or [0, 0, 0, 0])[1])
-            sizes = [float(sp.get("size") or 0) for sp in spans if (sp.get("text") or "").strip()]
+            visible = [sp for sp in spans if (sp.get("text") or "").strip()]
+            if not visible:
+                continue
+            sizes = [float(sp.get("size") or 0) for sp in visible]
             body_sz = max(sizes) if sizes else 10.0
+            baseline = max(
+                (float(sp.get("origin", [0, 0])[1]) for sp in visible if float(sp.get("size") or 0) >= body_sz * 0.95),
+                default=0.0,
+            )
+            first = visible[0]
+            affiliation = (
+                page_idx == 0 and bool(_PDF_AFFILIATION.search(line_text))
+                and bool(re.fullmatch(r"[\d,\s*†‡✉]+", first["text"].strip()))
+                and _pdf_superscript(first, body_sz, baseline)
+            )
+            front_matter = (
+                page_idx == 0 and not seen_body_prose and y0 < page_h * 0.45
+                and any(_pdf_superscript(sp, body_sz, baseline) and re.fullmatch(r"[\d,\s]+", sp["text"])
+                        for sp in visible)
+            )
+            protected = affiliation or ((block_author_candidate or front_matter) and not line_prose)
             # Reconstruct line coalescing consecutive superscript spans
             buf = ""
             sup_buf = ""
@@ -2847,11 +2982,10 @@ def _pymupdf_extract_page(page, page_idx: int) -> str:
                 looks_like_unit = bool(_UNIT_BEFORE_SUP.search(prev)) or bool(re.search(r"(?:\d[dxyz]|\bO\([a-z])$", prev))
                 if re.search(r"(?:CAID\s*\d|CASP\d+|v\.\d+(?:\.\d+)*)$", prev):
                     looks_like_unit = False
-                in_p1_header = (page_idx == 0 and not seen_body_prose and y0 < page_h * 0.45)
-                if is_pure_num_cite and prev and not looks_like_unit and not author_block:
+                if is_pure_num_cite and prev and not looks_like_unit and not protected:
                     compact = re.sub(r"\s+", "", norm_st)
                     buf += f"^[{compact}]"
-                elif author_block:
+                elif protected:
                     buf += sup_buf
                 else:
                     buf += "^{" + sup_buf + "}"
@@ -2868,12 +3002,7 @@ def _pymupdf_extract_page(page, page_idx: int) -> str:
                         pass
                 if not txt:
                     continue
-                flags = int(sp.get("flags") or 0)
-                sz = float(sp.get("size") or body_sz)
-                baseline = max((float(other.get("origin", [0, 0])[1]) for other in spans if float(other.get("size", 0)) >= body_sz * 0.95), default=0)
-                raised = baseline and float(sp.get("origin", [0, baseline])[1]) < baseline - body_sz * 0.12
-                is_sup = (bool(flags & 1) or raised) and (sz <= body_sz * 0.92 or len(txt.strip()) <= 12)
-                if is_sup and txt.strip():
+                if _pdf_superscript(sp, body_sz, baseline) and txt.strip():
                     sup_buf += txt
                 else:
                     _flush_sup()
@@ -2884,10 +3013,12 @@ def _pymupdf_extract_page(page, page_idx: int) -> str:
                 continue
             if _PDF_FOOTER_LINE.match(line_clean.strip()) and (y0 < page_h * 0.12 or y0 > page_h * 0.88):
                 continue
-            if len(line_clean.strip()) >= 80 or re.match(r"^(?:Abstract|Introduction)\b", line_clean.strip(), re.I):
+            if not protected and (len(line_clean.strip()) >= 80 or re.match(r"^(?:Abstract|Introduction)\b", line_clean.strip(), re.I)):
                 seen_body_prose = True
+            if protected:
+                lines_out.append("<!-- refmgr-protected -->")
             lines_out.append(line_clean)
-            if author_block:
+            if protected:
                 lines_out.append("<!-- /refmgr-protected -->")
     return "\n".join(lines_out)
 

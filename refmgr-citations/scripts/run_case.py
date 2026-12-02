@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -246,7 +247,7 @@ def conversion_formats(actions: list, task_text: str, label_fmt: str) -> list:
 def apply_insertions(ms: R.Manuscript, ins: list) -> tuple:
     """Place \\cite{key} placeholders. Returns (new_text, applied_records, skipped_records)."""
     text = ms.text
-    ref_start, ref_end = ms.ref_section_range
+    ref_ranges = ms.ref_ranges
     applied = []
     skipped = []
     pending = []
@@ -257,11 +258,11 @@ def apply_insertions(ms: R.Manuscript, ins: list) -> tuple:
             skipped.append({"index": k, "sentence": sent, "reason": "empty_sentence"})
             continue
         matches = [m for m in re.finditer(re.escape(sent), text)
-                   if not (ref_end > ref_start and m.start() < ref_end and m.end() > ref_start)]
+                   if not any(m.start() < end and m.end() > start for start, end in ref_ranges)]
         if not matches and " " in sent:
             ws_pat = re.sub(r"\\\s+", r"\\s+", re.escape(re.sub(r"\s+", " ", sent)))
             matches = [m for m in re.finditer(ws_pat, text)
-                       if not (ref_end > ref_start and m.start() < ref_end and m.end() > ref_start)]
+                       if not any(m.start() < end and m.end() > start for start, end in ref_ranges)]
         paragraph = j.get("paragraph")
         if isinstance(paragraph, int):
             matches = [m for m in matches if text.count("\n\n", 0, m.start()) + 1 == paragraph]
@@ -274,6 +275,13 @@ def apply_insertions(ms: R.Manuscript, ins: list) -> tuple:
         keys = [str(rk).strip() for rk in (j.get("ref_keys") or []) if str(rk).strip()]
         if not keys:
             skipped.append({"index": k, "sentence": sent, "reason": "no_ref_keys"})
+            continue
+        gap = j.get("scope_gap")
+        if gap is not None and not isinstance(gap, str):
+            skipped.append({"index": k, "sentence": sent, "reason": "invalid_scope_gap"})
+            continue
+        if isinstance(gap, str) and gap.strip():
+            skipped.append({"index": k, "sentence": sent, "reason": "scope_gap"})
             continue
         sent_end = matches[0].end()
         matched_str = matches[0].group(0)
@@ -298,22 +306,29 @@ def apply_insertions(ms: R.Manuscript, ins: list) -> tuple:
         if body:
             footnote_bodies.setdefault(para_end, []).append((k, body))
 
-    # Build combined list of text insertions (pos, order_tie, text_to_insert)
+    # Apply marker and footnote body edits at original text offsets.
     edit_ops = []
     for pos, k, marker, body, para_end, j, sent in pending:
-        edit_ops.append((pos, 0, marker))
+        edit_ops.append((pos, 0, marker, k))
     for pe, bodies in footnote_bodies.items():
         bodies.sort(key=lambda x: x[0])
-        edit_ops.append((pe, 1, "\n\n" + "\n".join(b for _, b in bodies)))
+        edit_ops.append((pe, 1, "\n\n" + "\n".join(b for _, b in bodies), None))
 
     edit_ops.sort(key=lambda x: (-x[0], -x[1]))
-    for pos, _, ins_txt in edit_ops:
+    for pos, _, ins_txt, _ in edit_ops:
         text = text[:pos] + ins_txt + text[pos:]
+
+    rendered_positions = {}
+    offset = 0
+    for pos, _, ins_txt, decision_index in reversed(edit_ops):
+        if decision_index is not None:
+            rendered_positions[decision_index] = pos + offset
+        offset += len(ins_txt)
 
     for pos, k, marker, body, para_end, j, sent in sorted(pending, key=lambda x: x[0]):
         applied.append({"sentence": sent, "anchor": j.get("anchor"), "ref_keys": j.get("ref_keys"),
                         "form": j.get("form"), "why": j.get("why"), "confidence": j.get("confidence"),
-                        "placeholder": marker, "position": pos})
+                        "placeholder": marker, "position": pos, "rendered_start": rendered_positions[k]})
     return text, applied, skipped
 
 
@@ -324,7 +339,10 @@ def main(argv=None) -> int:
     ap.add_argument("--library", action="append", default=[])
     ap.add_argument("--task", default=None, help="task text OR action list like renumber+convert:gbt7714")
     ap.add_argument("--claim-matches", help="JSON judgments with cid, ref_id, verdict, claim_focus, evidence and basis")
+    ap.add_argument("--source-pages", help="for consistency: JSON object mapping ref_id to physical pages or XML units in order; judgments provide integer page")
     ap.add_argument("--insertions", help="JSON [{paragraph,sentence,anchor,ref_keys,form,why,confidence}] from the LLM insertion step")
+    ap.add_argument("--require-insertion-support", action="store_true",
+                    help="require evidence for the full sentence or the specified after-claim clause of every new in-text citation")
     ap.add_argument("--translations", help="JSON list of [zh_title, en_title] pairs for cross-language dedup")
     ap.add_argument("--output-plan", help="JSON overrides for custom case.json output_contract fields")
     ap.add_argument("--online", action="store_true", help="allow DOI lookup via api.crossref.org")
@@ -428,6 +446,8 @@ def run_case(a, out):
                 actions.append("dedup")
         if not selected:
             raise ValueError("no action recognized; use --task insert|renumber|dedup|convert|verify|check|consistency")
+        if a.require_insertion_support and not {"insert", "consistency"}.issubset(selected):
+            raise ValueError("--require-insertion-support requires insert+consistency")
         if not man_path and inline_manuscript_text is None and (not lib_paths or selected & {"insert", "renumber", "check", "consistency"}):
             extra_hint = f"; unclassified files: {[os.path.basename(x) for x in others]}" if others else ""
             raise FileNotFoundError(f"no manuscript (.md/.txt/.tex/.docx/.pdf) found for the requested action{extra_hint}")
@@ -476,7 +496,17 @@ def run_case(a, out):
         if sp == man_path or sp in lib_paths:
             continue
         low_s = sp.lower()
-        if low_s.endswith((".md", ".txt", ".tex", ".docx", ".pdf")):
+        if low_s.endswith(".pdf"):
+            stxt, engine = R.pdf_to_text(sp)
+            excerpt = stxt[:20000]
+            record = {"path": _norm_path(sp), "chars": len(excerpt), "excerpt": excerpt}
+            if len(stxt) > len(excerpt):
+                extracted_path = f"extracted/supporting-{len(supporting_info) + 1}.txt"
+                os.makedirs(os.path.join(work, "extracted"), exist_ok=True)
+                _write(os.path.join(work, extracted_path), stxt)
+                record.update(extracted_path=extracted_path, extraction_engine=engine)
+            supporting_info.append(record)
+        elif low_s.endswith((".md", ".txt", ".tex", ".docx")):
             stxt = _peek(sp, 20000)
             supporting_info.append({"path": _norm_path(sp), "chars": len(stxt), "excerpt": stxt})
     if supporting_info:
@@ -484,14 +514,17 @@ def run_case(a, out):
 
     insertions_applied = []
     insertions_skipped = []
+    deferred_insertions = []
     insertion_count = None
     if "insert" in selected and a.insertions:
         try:
             ins = read_json(a.insertions)
-            text, insertions_applied, insertions_skipped = apply_insertions(ms, ins)
+            text, insertions_applied, unplaced = apply_insertions(ms, ins)
+            deferred_insertions = [ins[item["index"]] for item in unplaced if item["reason"] == "scope_gap"]
+            insertions_skipped = [item for item in unplaced if item["reason"] != "scope_gap"]
             ms = R.parse_manuscript(text, man_path or "")
-            insertion_count = len(ins)
-            L(f"insertions: {len(insertions_applied)} placed, {len(insertions_skipped)} skipped")
+            insertion_count = len(ins) - len(deferred_insertions)
+            L(f"insertions: {len(insertions_applied)} placed, {len(deferred_insertions)} deferred, {len(insertions_skipped)} skipped")
         except Exception as ex:
             L(f"insertions unreadable: {ex}")
     L(f"manuscript: {len(text)} chars, sections={len(ms.sections)}, citations={len(ms.citations)}, style={ms.marker_style}")
@@ -569,6 +602,22 @@ def run_case(a, out):
         _write(os.path.join(out, name), value)
         artifacts[key] = name
 
+    # A strict rerun may withdraw a manuscript or a reference list previously published here.
+    previous_outputs = set()
+    result_path = os.path.join(out, "result.json")
+    if a.require_insertion_support and os.path.isfile(result_path):
+        try:
+            prior = read_json(result_path)
+        except (OSError, ValueError):
+            prior = None
+        if isinstance(prior, dict) and prior.get("case_id") == case_id and prior.get("sources") == sources_record:
+            prior_artifacts = prior.get("artifacts")
+            if isinstance(prior_artifacts, dict):
+                for key in ("manuscript_revised", "reference_list"):
+                    name = prior_artifacts.get(key)
+                    if isinstance(name, str) and re.fullmatch(r"manuscript_revised\.(?:md|txt|tex|latex)|references_(?:gbt7714|apa7)\.txt", name):
+                        previous_outputs.add(name)
+
     _write(os.path.join(out, "result.json"), {**result, "status_reason": "pipeline started; saved early"})
 
     source_lib = lib
@@ -598,8 +647,15 @@ def run_case(a, out):
                 continue
             if item.get("latex_key") and (source_lib.by_key(item["latex_key"]) or lib.by_key(item["latex_key"])):
                 continue
-            if (R._match_ref_text_to_library(item["text"], source_lib)
-                    or R._match_ref_text_to_library(item["text"], lib)):
+            matched = R._match_ref_text_to_library(item["text"], lib)
+            if matched:
+                entry = next(e for e in lib.entries if e.ref_id == matched)
+                if (not entry.url and "http" in item["text"].lower() and entry.sort_title
+                        and entry.sort_title in R.normalise_title(item["text"])
+                        and entry.year and re.search(r"\b" + re.escape(entry.year) + r"\b", item["text"])):
+                    entry.url = R.parse_free_ref_line(item["text"]).url
+                continue
+            if R._match_ref_text_to_library(item["text"], source_lib):
                 continue
             raw = item["text"]
             entry = R.parse_free_ref_line(
@@ -629,6 +685,11 @@ def run_case(a, out):
 
     if "insert" in selected:
         result["insertions"] = insertions_applied
+        if deferred_insertions:
+            result["deferred_insertions"] = deferred_insertions
+            reasons.append("proposed citations deferred because the source covers a narrower claim")
+            review.extend({"kind": "deferred_insertion", "claim": item.get("sentence"), "why": item["scope_gap"]}
+                          for item in deferred_insertions)
         if insertions_skipped:
             result["skipped_insertions"] = insertions_skipped
         if insertion_count is None or len(insertions_applied) < insertion_count:
@@ -642,7 +703,11 @@ def run_case(a, out):
     rn = None
     can_publish = True
     if rewrite or selected & {"check", "consistency"}:
-        rn = E.renumber(ms, lib, style, label_fmt, preserve_format=preserve_format) if rewrite else E.citation_order(ms, lib)
+        if rewrite:
+            rn = E.renumber(ms, lib, style, label_fmt, preserve_format=preserve_format,
+                            cited_only=bool(deferred_insertions))
+        else:
+            rn = E.citation_order(ms, lib)
         cons = E.consistency_check(ms, lib, rn, inserted_placeholders=inserted_ph)
         result["consistency"] = cons
         if rewrite:
@@ -650,14 +715,17 @@ def run_case(a, out):
             result["fidelity"] = E.fidelity_check(ms, rn["new_text"])
             if not result["fidelity"]["passed"]:
                 reasons.append("noncitation text changed during revision")
-            can_publish = result["fidelity"]["passed"] and not rn["unresolved"] and (style != "numeric" or E.check_numbered_output(ms, rn))
-            if not can_publish and not rn["unresolved"]:
+            readback_passed = style != "numeric" or (not rn["unresolved"] and E.check_numbered_output(ms, rn))
+            can_publish = result["fidelity"]["passed"] and not rn["unresolved"] and readback_passed
+            if not readback_passed and not rn["unresolved"]:
                 cons["issues"].append({"kind": "rendered_numbering_mismatch", "severity": "error"})
                 reasons.append("rendered citation markers and bibliography failed the read-back check")
         if rn["unresolved"]:
             reasons.append("unresolved citations need review")
         if any(issue["kind"] == "no_citations_detected" for issue in cons["issues"]):
             reasons.append("no in-text citations detected despite populated reference list")
+            if rewrite and style == "author-year" and not preserve_format:
+                can_publish = False
         if any(issue["kind"] in ("duplicate_reference_number", "numbering_not_first_appearance")
                for issue in cons["issues"]):
             reasons.append("the original reference numbering needs review")
@@ -672,69 +740,23 @@ def run_case(a, out):
         save("citation_map", "citation_map.json",
              [{**c.__dict__, "original_ref_ids": original_refs[c.cid]} for c in ms.citations])
 
-    if rewrite and can_publish:
-        ext = man_path.rsplit(".", 1)[-1].lower() if man_path and "." in man_path else "md"
-        out_ext = "md" if ext in ("docx", "pdf") else ext
-        save("manuscript_revised", f"manuscript_revised.{out_ext}", rn["new_text"])
-        result["stats"]["edits"] = len(rn["edits"])
-        changes.append({"step": "renumber", "what": {"edits": len(rn["edits"]), "entries": len(rn["order"])}})
-
-    if rewrite or "dedup" in selected:
-        change_details = {"merges": merge_log}
-        if rewrite and can_publish:
-            change_details.update(diff=R.diff_summary(original_text, rn["new_text"]), marker_edits=rn["edits"])
-        save("changes", "changes.json", change_details)
-
-    if rewrite and can_publish and lib.entries and not (ms.format == "tex" and preserve_format and _CONVERT_NEGATED.search(task_text)):
-        bib = rn["bibliography"]
-        save("reference_list", f"references_{bib['style']}.txt", bib["full_text"])
-
-    if export_formats:
-        conv_list = []
-        pub_style = rn["bibliography"]["style"] if (rewrite and can_publish and "reference_list" in artifacts) else None
-        for idx_fmt, exp_fmt in enumerate(export_formats):
-            if not lib.entries:
-                conv_list.append({"style": exp_fmt, "items": [], "field_report": [], "status": "empty_library"})
-                continue
-            if rewrite and exp_fmt == (rn["bibliography"]["style"] if rn else None):
-                conv = rn["bibliography"] if can_publish else None
-            else:
-                conv = E.convert(lib, exp_fmt, numbering=rn["numbering"] if (rewrite and exp_fmt == "gbt7714") else None)
-            if conv:
-                conv_obj = {key: conv[key] for key in ("style", "items", "field_report")}
-                conv_list.append(conv_obj)
-                suffix = {"bibtex": "bib", "ris": "ris", "json": "json"}.get(exp_fmt, "txt")
-                if "reference_list" not in artifacts:
-                    key = "reference_list"
-                elif suffix != "txt" and "library_export" not in artifacts:
-                    key = "library_export"
-                else:
-                    key = None if exp_fmt == pub_style else f"export_{exp_fmt}"
-                if key and key not in artifacts:
-                    save(key, f"references_{exp_fmt}.{suffix}", conv["full_text"])
-                changes.append({"step": "convert", "what": exp_fmt})
-            else:
-                conv_list.append({"style": exp_fmt, "items": [], "field_report": [], "status": "blocked"})
-        result["conversion"] = conv_list[0]
-        if len(conv_list) > 1:
-            result["conversions"] = conv_list
-
-    if "verify" in selected:
-        dois = sorted({R.normalise_doi(e.doi) for e in lib.entries if E.DOI_RE.fullmatch(R.normalise_doi(e.doi))})
-        crossref = E.fetch_crossref(dois) if a.online else {}
-        remote = {e.ref_id: crossref[R.normalise_doi(e.doi)] for e in lib.entries if R.normalise_doi(e.doi) in crossref}
-        doi_only = "verify:doi" in actions or bool(re.search(r"(?:仅|只)(?:需)?(?:核验|核对|检查)\s*doi\b", task_text, re.I))
-        report = E.verify_entries(lib, remote, offline=not a.online, doi_only=doi_only)
-        result["verification"] = report
-        result["stats"]["verify_errors"] = report["summary"]["errors"]
-        if report["summary"]["errors"] or report["summary"]["mismatch"]:
-            reasons.append("metadata verification found issues")
-        if a.online and set(dois) - crossref.keys():
-            reasons.append("some DOI lookups returned no usable Crossref metadata")
-        changes.append({"step": "verify", "what": report["summary"]})
-        L(f"verify: {report['summary']}")
+    insertion_targets = {}
+    if a.require_insertion_support:
+        citations_by_start = {citation.start: citation for citation in ms.citations}
+        for insertion in insertions_applied:
+            citation = citations_by_start.get(insertion["rendered_start"])
+            if citation and insertion["form"] != "footnote":
+                after_claim = (insertion["anchor"] or "").lower() == "after-claim"
+                insertion_targets[citation.cid] = insertion["sentence"] if after_claim else citation.claim
 
     if "consistency" in selected:
+        source_pages = None
+        if getattr(a,"source_pages",None):
+            source_pages = read_json(a.source_pages)
+            if not isinstance(source_pages,dict) or any(not isinstance(pages,list) or not all(isinstance(t,str) for t in pages)
+                                                        for pages in source_pages.values()):
+                raise ValueError("--source-pages requires {ref_id: [page text, ...]}")
+            source_pages = {k:[E.page_text(t) for t in pages] for k,pages in source_pages.items()}
         raw_judgments = []
         judgments = {}
         matched_judgment_indices = set()
@@ -767,7 +789,15 @@ def run_case(a, out):
                         j = cand
                         matched_judgment_indices.add(idx_j)
                         break
-            pairs.append(E.assess_claim(p, j, lib.get(p["ref_id"]) if p.get("ref_id") else None))
+            pairs.append(E.assess_claim(p, j, lib.get(p["ref_id"]) if p.get("ref_id") else None,
+                                        insertion_target=insertion_targets.get(p["cid"])))
+            if source_pages is not None:
+                verification=E.check_excerpt_page(source_pages.get(p["ref_id"]),j.get("evidence"),j.get("page"))
+                pairs[-1]["excerpt_page_check"]=verification
+                if verification["status"]!="matches_page":
+                    review.append({"kind":"excerpt_page_check","cid":p["cid"],"ref_id":p["ref_id"],**verification})
+                    if "quoted evidence needs page review" not in reasons:
+                        reasons.append("quoted evidence needs page review")
 
         unmatched_judgments = [
             {"cid": j.get("cid"), "ref_id": j.get("ref_id"), "claim_focus": j.get("claim_focus", "")}
@@ -777,6 +807,11 @@ def run_case(a, out):
                   (("pending", "pending"), ("supported", "supports"), ("mismatch", "mismatch"),
                    ("insufficient_evidence", "insufficient"), ("not_in_library", "not_in_library"))}
         result["claim_citation"] = {"pairs": pairs, **counts}
+        for pair in pairs:
+            if "source_conflict" in pair:
+                review.append({"kind":"source_conflict","cid":pair["cid"],"ref_id":pair["ref_id"],**pair["source_conflict"]})
+                if "same-work readings need review" not in reasons:
+                    reasons.append("same-work readings need review")
         if unmatched_judgments:
             result["claim_citation"]["unmatched_judgments"] = unmatched_judgments
             reasons.append("some claim judgments did not match current citation IDs")
@@ -788,6 +823,100 @@ def run_case(a, out):
         review.extend({"kind": "claim_review", "cid": p["cid"], "ref_id": p["ref_id"], "claim": p["claim"],
                        "verdict": p["verdict"], "why": p["basis"]} for p in pairs
                       if p["verdict"] in ("mismatch", "insufficient", "not_in_library"))
+
+    if a.require_insertion_support:
+        pairs_by_cid = {}
+        for pair in result["claim_citation"]["pairs"]:
+            pairs_by_cid.setdefault(pair["cid"], []).append(pair)
+        checked = []
+        for insertion in insertions_applied:
+            if insertion["form"] == "footnote":
+                continue
+            citation = citations_by_start.get(insertion["rendered_start"])
+            cid = citation.cid if citation else None
+            pairs = pairs_by_cid.get(cid, [])
+            checked.append({"cid": cid, "sentence": insertion["sentence"],
+                            "verdicts": [p["verdict"] for p in pairs],
+                            "passed": bool(pairs) and all(p["verdict"] == "supports" for p in pairs)})
+        passed = insertion_count is not None and not insertions_skipped and all(item["passed"] for item in checked)
+        result["insertion_support_check"] = {"passed": passed, "checked": checked}
+        if not passed:
+            reasons.append("new in-text citations lack supporting evidence or a valid anchor")
+            can_publish = False
+
+    if rewrite and can_publish:
+        ext = man_path.rsplit(".", 1)[-1].lower() if man_path and "." in man_path else "md"
+        out_ext = "md" if ext in ("docx", "pdf") else ext
+        save("manuscript_revised", f"manuscript_revised.{out_ext}", rn["new_text"])
+        result["stats"]["edits"] = len(rn["edits"])
+        changes.append({"step": "renumber", "what": {"edits": len(rn["edits"]), "entries": len(rn["order"])}})
+
+    if rewrite or "dedup" in selected:
+        change_details = {"merges": merge_log}
+        if rewrite and can_publish:
+            change_details.update(diff=R.diff_summary(original_text, rn["new_text"]), marker_edits=rn["edits"])
+        save("changes", "changes.json", change_details)
+
+    if rewrite and can_publish and rn["ref_entries"] and not (ms.format == "tex" and preserve_format and _CONVERT_NEGATED.search(task_text)):
+        bib = rn["bibliography"]
+        save("reference_list", f"references_{bib['style']}.txt", bib["full_text"])
+
+    if export_formats:
+        conv_list = []
+        pub_style = rn["bibliography"]["style"] if (rewrite and can_publish and "reference_list" in artifacts) else None
+        for exp_fmt in export_formats:
+            if not lib.entries:
+                conv_list.append({"style": exp_fmt, "items": [], "field_report": [], "status": "empty_library"})
+                continue
+            if rewrite and exp_fmt == (rn["bibliography"]["style"] if rn else None):
+                if can_publish and deferred_insertions and not rn["ref_entries"]:
+                    conv_list.append({"style": exp_fmt, "items": [], "field_report": [], "status": "no_cited_works"})
+                    continue
+                conv = rn["bibliography"] if can_publish else None
+            else:
+                numbering = E.citation_order(ms, lib)["numbering"] if rewrite and exp_fmt == "gbt7714" else None
+                conv = E.convert(lib, exp_fmt, numbering=numbering)
+            if conv:
+                conv_obj = {key: conv[key] for key in ("style", "items", "field_report")}
+                conv_list.append(conv_obj)
+                suffix = {"bibtex": "bib", "ris": "ris", "json": "json"}.get(exp_fmt, "txt")
+                if "reference_list" not in artifacts and not deferred_insertions:
+                    key = "reference_list"
+                elif suffix != "txt" and "library_export" not in artifacts:
+                    key = "library_export"
+                else:
+                    key = None if exp_fmt == pub_style else f"export_{exp_fmt}"
+                if key and key not in artifacts:
+                    save(key, f"references_{exp_fmt}.{suffix}", conv["full_text"])
+                changes.append({"step": "convert", "what": exp_fmt})
+            else:
+                conv_list.append({"style": exp_fmt, "items": [], "field_report": [], "status": "blocked"})
+        result["conversion"] = conv_list[0]
+        if len(conv_list) > 1:
+            result["conversions"] = conv_list
+
+    if "verify" in selected:
+        dois = sorted({R.normalise_doi(e.doi) for e in lib.entries if E.DOI_RE.fullmatch(R.normalise_doi(e.doi))})
+        crossref = E.fetch_crossref(dois) if a.online else {}
+        remote = {e.ref_id: crossref[R.normalise_doi(e.doi)] for e in lib.entries if R.normalise_doi(e.doi) in crossref}
+        doi_only = "verify:doi" in actions or bool(re.search(r"(?:仅|只)(?:需)?(?:核验|核对|检查)\s*doi\b", task_text, re.I))
+        report = E.verify_entries(lib, remote, offline=not a.online, doi_only=doi_only)
+        result["verification"] = report
+        result["stats"]["verify_errors"] = report["summary"]["errors"]
+        if report["summary"]["errors"] or report["summary"]["mismatch"]:
+            reasons.append("metadata verification found issues")
+        if a.online and set(dois) - crossref.keys():
+            reasons.append("some DOI lookups returned no usable Crossref metadata")
+        changes.append({"step": "verify", "what": report["summary"]})
+        L(f"verify: {report['summary']}")
+
+    input_paths = {os.path.normcase(os.path.realpath(p)) for p in [man_path, *lib_paths, *supporting_paths] if p}
+    for name in sorted(previous_outputs - set(artifacts.values())):
+        path = os.path.join(out, name)
+        if os.path.isfile(path) and not os.path.islink(path) and os.path.normcase(os.path.realpath(path)) not in input_paths:
+            if "previous_output" not in work_artifacts:
+                work_artifacts["previous_output"] = tempfile.mkdtemp(prefix="previous-output-", dir=work)
+            shutil.move(path, os.path.join(work_artifacts["previous_output"], name))
 
     result.update(
         status="partial" if reasons else "success",

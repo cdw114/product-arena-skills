@@ -1,5 +1,11 @@
 # Synthetic Benchmark: Baseline vs `literature-kg`
 
+## Regression and holdout protocol
+
+Use the same papers and question wording to regression-test a correction. Open fresh work and output directories, rerun extraction, graph construction, query replay, and strict evidence audit, and keep source hashes and validation JSON with the results. Include mutations that swap an adjacent table cell, change a comparison operator, or substitute a denominator from the wrong population when those failure modes occur.
+
+For a claim about generalisation, run an unseen corpus in a separate clean session with the same rubric, model configuration, and allowed tools. Score critical numbers and symbols, passage-level support, and executed query replay separately. Record case selection and results independently of the known regression cases.
+
 > **Notice**: All cases in this benchmark are **synthetic fixtures** (`tests/fixtures/benchmark/cases.json`), **not** official Harbor evaluation cases.
 
 ## Coverage Design
@@ -12,11 +18,27 @@ Three synthetic cases exercise the four failure modes most common when an unassi
 
 ## Reproduce
 
-Run without `-B` from the skill root:
+To print the synthetic report from the skill root:
 
 ```bash
-python3 scripts/run_benchmark.py
+python3 -B scripts/run_benchmark.py
 ```
+
+## Portable acceptance
+
+From the directory containing `SKILL.md`, run the following with an operator-chosen, fresh evidence directory outside the skill tree. Use Python 3 with the standard library. The synthetic cases require no PDF extractor.
+
+```bash
+python3 -B scripts/check_benchmark.py --evidence-dir /absolute/path/to/kg-check
+```
+
+On Windows PowerShell:
+
+```powershell
+python -B scripts/check_benchmark.py --evidence-dir 'D:\runs\kg-check'
+```
+
+The command writes `benchmark.json` (per-case scores), `benchmark.log` (standard output and errors), and `command.json` (working directory, exact arguments, and exit statuses). Exit 0 requires all three fixture cases to pass validation with zero self-loops and full quote, numerical grounding, and alignment scores. These results cover the bundled synthetic workflow. Review live-corpus evidence and validate the actual case separately.
 
 ## Measured Comparison
 

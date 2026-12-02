@@ -1,62 +1,51 @@
 ---
 name: literature-kg
-description: Build or update an evidence-backed knowledge graph from paper passages in JSON, JSONL, Markdown, plain text, or JATS XML. Use for 文献知识图谱, cross-paper entity alignment, or questions that require graph traversal and citations to the supplied papers.
+description: Build or update an evidence-backed knowledge graph from supplied papers in PDF, JSON, JSONL, Markdown, plain text, or JATS XML. Use for 阅读15 / 文献知识图谱, cross-paper entity alignment, or questions that require graph traversal and citations to supplied papers.
 ---
 
 # Literature Knowledge Graph
 
-Treat the supplied corpus as the strict evidence boundary. Identify each paper separately from its file format. Attach `source_id`, `paragraph_id`, and an exact verbatim excerpt to every substantive node and edge. Attribute claims to the paper that made or cited them, and add `page` only when supplied by the input.
+Use fresh WORK and OUTPUT directories. Commands below are relative to this skill's directory (use `python3` where needed). In Harbor, use `/skills/literature-kg` and add `--profile competition` at intake. Preserve case and question IDs, wording, requested formats, and evidence locations. Harbor allows 64 model requests and 900 seconds. Batch graph edits and queries.
 
-Set `SKILL_DIR` to the directory containing this file (default `/skills/literature-kg` in Harbor; if unsure, locate with `ls /skills/*/SKILL.md`). Invoke scripts with `python3 "$SKILL_DIR/scripts/..."` (or `python` on Windows; avoid PowerShell `python -c` / here-strings — write `.json`/`.py` files instead). **Budget rule**: start executing directly from `SKILL.md`; open `references/*.md` only on demand when needed. See [the minimal worked example](examples/minimal.md), [the incremental update example](examples/incremental.md), and [the synthetic benchmark](references/benchmark.md).
+1. **Intake.** Run `python -B scripts/inspect_inputs.py --input INPUT --work WORK`. Read the task and `WORK/scope.json`, then save a checkpoint with `python -B scripts/assemble_result.py --work WORK --out OUTPUT/result.json --status partial --evidence-audit`.
+2. **Ground and build.** Use `python -B scripts/find_paragraphs.py --para-dir WORK/paragraphs --overview`. Use `--dump --source ID` for unsectioned text and `--tables` for HTML/Markdown tables. Verify PDF rows, columns, units, footnotes and formulas against the pages. Write node/edge batches, then run `python -B scripts/graph_op.py batch --graph WORK/graph.draft.json --para-dir WORK/paragraphs --spec WORK/batch.json --upsert --snap-verbatim` and `graph_op.py check` on the draft with the same paragraph directory.
+3. **Resolve identity.** Use the draft directly for one paper. For multiple papers, run `align_candidates.py`, record evidence-backed `merge`, `keep_separate`, or `uncertain` decisions, and apply them with `apply_alignment.py --para-dir WORK/paragraphs`. Use the resulting aligned graph in subsequent steps. A shared metric, a comparison, or a joint analysis does not establish observation identity.
+4. **Query.** Draft `WORK/queries_spec.json`. Run `python -B scripts/query_kg.py --graph GRAPH --batch WORK/queries_spec.json --probe`. Put requested source and exact condition/column filters in the query for reported values. Confirm the returned rows, ordered edges, and direct relations match the question. Add claims citing the exact returned passages and record limitations.
+5. **Deliver and validate.**
+   ```sh
+   python -B scripts/export_graph.py --graph GRAPH --format json --out-dir OUTPUT
+   python -B scripts/assemble_result.py --work WORK --out OUTPUT/result.json --status success --evidence-audit --query-batch WORK/queries_spec.json
+   python -B scripts/validate_result.py --result OUTPUT/result.json --paragraphs WORK/paragraphs --evidence-audit --json-out WORK/validation.json
+   ```
+   Add requested export formats, `--report OUTPUT/report.md` if required, and `--case INPUT/case.json` to validation when available. Assembly runs the batch on delivered `graph.json`, includes the standalone replay under `query-replay/`, and renders paths, reported rows, and direct relations from the query results. Review the delivered report and replay outputs. Record gaps in `WORK/uncertainties.json` or `WORK/unreported.json` and deliver `partial` when required evidence or answers remain unresolved.
 
-## Harbor 64-Request Budget Allocation
+Every substantive node and edge needs a source ID, paragraph ID, and exact excerpt from the supplied corpus. Add page numbers only when established. Preserve paper-local observations and distinguish the authors' claims, cited findings, and background. Check that each specific comparison edge cites the passage comparing its actual endpoints. Record conflicts between result labels and the source's reported values without moving values between conditions.
 
-Keep the full run near ~20 tool/script turns, reserving the remaining budget for retries and long corpora:
+For a failed single-paper batch with explicit item IDs, inspect independent evidence using `python -B scripts/recover_partial.py --work WORK --out-dir INSPECTION`. Review the possible items in `INSPECTION/recovery.json` against the source, including the actual endpoints and direction of every edge. Create a review JSON containing the unchanged `fingerprints` and two objects, `items` and `queries`, mapping the IDs you can independently support to short reasons. Approve a question only if its complete answer follows from the remaining citations. Then run the same command with `--out-dir NEW_OUTPUT --review REVIEW.json`. The partial delivery includes the original-batch error, withheld item IDs and reasons, tested graph, individual query outcomes and portable replay. Missing endpoints or support remain explicit failures. An answer about the absence of evidence needs the complete corpus.
 
-| Phase | Target turns | Budget-saving command |
-|---|---|---|
-| Inventory & scope | 1–2 | `inspect_inputs.py --profile competition` + read `task.md`/`case.json` |
-| Early checkpoint | 1 | `assemble_result.py --status partial` |
-| Read passages & tables | 2–5 | `find_paragraphs.py --overview`, `--dump --source ID --out WORK/paper.txt`, `--tables --out WORK/tables.json` |
-| Build graph | 2–3 | `graph_op.py batch --spec batch.json --upsert --snap-verbatim` + `graph_op.py check` |
-| Align entities | 0–3 | Skip `align_candidates.py` for single-paper corpora; otherwise `align_candidates.py` + `apply_alignment.py --para-dir` |
-| Query & answer | 2 | `query_kg.py --batch queries_spec.json --probe`, then `--out-dir WORK/queries` |
-| Assemble, export & validate | 2–3 | `export_graph.py --format graphml,json,cypher,mermaid --out-dir OUTPUT` + `assemble_result.py --evidence-audit` + `validate_result.py --json-out` |
+## Open as needed
 
-## Budget-Efficient Workflow
+First select short exact passages with their source and paragraph IDs. Then build each edge from the passage's actual subject, predicate and object. For comparisons, identify the evaluated comparator. For measurements, bind the reported value, units and condition to the observation. Submit the checked graph and replay each question against it. A failed query is recorded beside the successful queries in the partial delivery; inspect its ID and error message, repair its specification, and replay the entire batch before claiming success.
 
-For each independent run, use fresh WORK and OUTPUT directories. PDF files in INPUT are indexed through installed `pdftotext -raw`, with `pypdf` as an available fallback. Raw pages and numeric-line coverage are saved under `WORK/pdf-extraction/`. Before building the graph, verify task-critical tables against the PDF pages, including row labels, H/D pairs, units and footnotes. Record unresolved cell assignments in `uncertainties.json` and deliver partial if they prevent answering required questions. Empty/image-only pages require a readable page-labelled extraction. See [evidence rules](references/evidence-rules.md).
+If a batch reports `REVIEW_QUOTE`, inspect the source and the complete `source_quote` in the diagnostic. Copied PDF text can contain a hyphen and spaces where a word wrapped across lines. A reviewed replacement goes into the indicated node or edge evidence field. Re-run the batch and queries; a proposed excerpt has no effect on graph validation.
 
-1. **Inventory inputs and scaffold scope.**
-   Run `python3 "$SKILL_DIR/scripts/inspect_inputs.py" --input INPUT --work WORK` (add `--profile competition` in Harbor).
-   Read `task.md` / `case.json` and check `WORK/scope.json` (auto-populated when `case.json.questions` exists, with `min_queries: 3` under `--profile competition`). Record deliverables and exact `questions` (`id`, `question`). See [the result contract](references/output-contract.md) and [the competition profile](references/competition.md).
-2. **Save an early partial checkpoint.**
-   Run `python3 "$SKILL_DIR/scripts/assemble_result.py" --work WORK --out RESULT --status partial --evidence-audit`. If inputs are missing or the run is interrupted, log gaps in `WORK/uncertainties.json` / `WORK/unreported.json` and rebuild.
-3. **Inspect passages, extract tables, and build the draft graph in batches.**
-   - Run `python3 "$SKILL_DIR/scripts/find_paragraphs.py" --para-dir WORK/paragraphs --overview` first. If `section_path` is empty (`(none)`), go straight to `--dump --source ID --out WORK/paper.txt` (optionally `--start N --limit M`). Whenever HTML or Markdown tables exist, run `find_paragraphs.py --para-dir WORK/paragraphs --tables --out WORK/tables.json` to get parsed headers, cell values, and exact `verbatim_row` quotes.
-   - Draft a JSON spec (`{"nodes": [...], "edges": [...]}` with optional symbolic `"ref"` handles, flat `source`/`paragraph`/`quote` shorthand, `quote_start`/`quote_end` anchors, and optional `uncertainty` on `reports_value`) and load it in one atomic call:
-     `python3 "$SKILL_DIR/scripts/graph_op.py" batch --graph WORK/graph.draft.json --para-dir WORK/paragraphs --spec WORK/batch.json --upsert --snap-verbatim`.
-   - For numerical findings, bind an `observation` to exact excerpts with field-level context. Render and register any task-critical PDF operator, table cell, or caption that cannot be trusted from extracted text. Use explicit graph relations for derivations and distinguish approximations, conjectures, and unconfirmed claims. See [evidence audit examples](references/evidence-audit.md).
-   - Note: `batch --upsert` appends evidence and fills empty definitions without overwriting existing definitions unless `--overwrite-fields` is also passed. Use `add-node` / `add-edge` / `update-node` / `delete-node` / `delete-edge` for targeted edits, then run `graph_op.py check --graph WORK/graph.draft.json --para-dir WORK/paragraphs`.
-4. **Align cross-paper entities with evidence.**
-   - **Single-paper fast path**: if `WORK/sources.json` has only 1 source, you may skip `align_candidates.py` and `apply_alignment.py` (`assemble_result.py` automatically falls back to `WORK/graph.draft.json`).
-   - Otherwise run `python3 "$SKILL_DIR/scripts/align_candidates.py" --graph WORK/graph.draft.json --out WORK/align_candidates.json`. Each candidate includes embedded definitions, sample quotes, and reported values plus T1–T4 checks.
-   - Write `merge`, `keep_separate`, or `uncertain` decisions to `WORK/alignment.json`. You may also add manual pairs beyond `align_candidates.json` (e.g., distinct mechanisms or model-vs-class pairs). Never merge nodes with conflicting comparable values unless documented in `conflict` and passed with `--allow-conflict`. Log within-paper inconsistencies and preprint revision notes in `WORK/uncertainties.json`.
-   - Apply decisions: `python3 "$SKILL_DIR/scripts/apply_alignment.py" --graph WORK/graph.draft.json --alignment WORK/alignment.json --para-dir WORK/paragraphs --out WORK/graph.aligned.json` (pass `--base-graph` and `--incremental-out WORK/incremental.json` for update tasks). See [evidence and alignment rules](references/evidence-rules.md).
-5. **Query the graph to answer all planned questions.**
-   - Preview returned IDs and `support_candidates` in one command before drafting answers:
-     `python3 "$SKILL_DIR/scripts/query_kg.py" --graph WORK/graph.aligned.json --batch WORK/queries_spec.json --probe`.
-   - Fill `claims` with item-and-passage citations and record `limitations` (use `[]` if none). The script renders `answer` and derives `support`. For an ordered chain use `path` or batch `paths`; mark questions that require a path or specific observation fields in `scope.json`. Then execute `query_kg.py --graph WORK/graph.aligned.json --batch WORK/queries_spec.json --out-dir WORK/queries`.
-   - Use `--verified-empty` for legitimate zero-result checks (e.g., `conflicts` on a conflict-free graph) and `--not-reported "reason"` when the corpus genuinely omits a requested fact; both validate cleanly under `status: "success"`. See [query commands](references/queries.md).
-6. **Assemble, export, and validate.**
-   - Write any custom contract fields not auto-synthesized from standard fields to `WORK/contract_values.json`.
-   - Export requested graph formats in one command: `python3 "$SKILL_DIR/scripts/export_graph.py" --graph WORK/graph.aligned.json --format graphml,json,cypher,mermaid --out-dir OUTPUT` (or `--format all`).
-   - Run `assemble_result.py --work WORK --out RESULT --status success --evidence-audit` (writes `kg_report.md` alongside `result.json`), then run `validate_result.py --result RESULT --paragraphs WORK/paragraphs --case INPUT/case.json --json-out WORK/validation.json`. Omit `--case` if no case file exists.
-   - Fix validation errors and review every interpretation against its evidence. Deliver `partial` with specific reasons when required questions or sources remain unresolved.
+For `REVIEW_LOCATION`, read the submitted and suggested passages in context. The complete quotation occurs once in a different paragraph of the same paper. Verify the entity, condition and attribution, then update the paragraph ID on the relevant graph item and query citation. Run the batch and queries again.
 
-## Extraction Coverage & Evidence Rules
+- [Minimal batch and query example](examples/minimal.md) · [Schema](references/schema.md) · [Query filters, claims, and replay](references/queries.md)
+- [Evidence rules and alignment](references/evidence-rules.md) · [PDF checks and observation audit](references/evidence-audit.md) · [Extraction and update options](references/workflow-options.md)
+- [Harbor profile](references/competition.md) · [Output contract](references/output-contract.md)
+- [Maintenance and handoff](AGENTS.md) · [Offline acceptance](references/benchmark.md#portable-acceptance)
 
-- **Core entities & relations**: Extract key `model`, `method`, `material`, `dataset`, `task`, `metric`, `condition`, `researcher`, `institution`, and `conclusion` nodes; link them via `uses`, `evaluated_on`, `proposed_by`, `compared_with`, `outperforms`, `supports`, `contradicts`, `extends`, `cites`, `measures`, `instance_of`, `related_to`, and `hypothesizes`. See [graph schema](references/schema.md).
-- **Paper-local measurements**: Keep every metric, numeric value, unit, and condition on paper-local `reports_value` edges (`--metric`, `--value`, `--unit`, `--conditions`). Never invent numbers or merge `reports_value` across papers.
-- **Verbatim quotes**: Copy an exact substring of the stored paragraph (including math linearization and punctuation). Check JATS XML (`WORK/jats-verification/`) when an index JSON flattens formulas, and log ambiguities in `WORK/uncertainties.json`.
-- **Attribution**: Use `author` for the paper's own findings, `cited` for third-party reports, and `background` for general facts. Never create edges from `cooccurrence_only`.
+### Query batch syntax
+
+A batch entry takes the operation name as a string, with its arguments beside it: `{"id":"Q1","question":"...","query":"by_source","source":"paper-a","claims":[{"kind":"quote","citations":[{"item":"N:sample","source_id":"paper-a","paragraph_id":"p1"}]}],"limitations":[]}`. Use a node ID for `neighbors` and `reports` queries. Any nonempty limitation requires `reason`, `statement`, and boolean `blocking`; consult references/evidence-rules.md for permitted reasons. Choose a query whose returned graph items cover every claim in your answer.
+
+Use each task question ID exactly once in the query batch. To compare two subjects from different papers in one answer, use `"query":"compare","a":"N:first","b":"N:second"`; it returns the two nodes, their incident edges and per-source evidence. A by_source query is appropriate for an answer restricted to a single paper.
+
+Audit the answer embedded in result.json against the task after assembly. The text in a separate report cannot supply evidence missing from the replayed query. If a question asks for a correction or comparison, cite every requested source in that one query. With --evidence-audit, every reports_value edge needs an observation object, for example `"observation":{"estimate":{"value":2,"raw":"2","context":"2 ohm","paragraph_id":"p1"}}` using the actual source excerpt. See references/evidence-audit.md.
+
+For a question requiring two papers, put both source IDs in its WORK/scope.json question under required_sources before assembly, even when the case gives them in prose. Use a single compare query with both nodes, or another query returning both passages. Cite both source IDs in its claims. A nonnumeric conclusion such as a limitation belongs in a supported interpretation claim; a separate prose answer will not enter the replay bundle.
+
+In an audited measurement, conditions is a text field. Keep its numeric conditions as anchored observation fields. Copy context character-for-character from the indexed paragraph, including preserved markup, and give units their own anchored field. Inspect validation.json errors before declaring success.
+
+For an exact TeX percentage use separate structured observation.value (numeric only) and observation.unit objects, each with raw and exact context. For requested physical pages, set include_page:true on each quote claim. See the JSON example under “Literal TeX percentages and physical page citations” in references/evidence-audit.md.

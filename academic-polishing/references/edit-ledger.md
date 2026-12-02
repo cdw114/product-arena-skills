@@ -38,3 +38,11 @@ Harbor 从 `work/ledger.json` 生成 `edit_ledger.json` 和 `edit_ledger.md`。�
 ```json
 {"translation_choices":[{"pair_id":"S2","source_excerpt":"处理组","translated_excerpt":"treated group","reason":"沿用文中的试验分组称谓。"}]}
 ```
+
+## 来源核对与作者问题
+
+回读疑点所在句及上下文，再查用户提供的同口径来源，包括表头、单位、图注和作者原话。先判断材料是否已能唯一确定所指、条件或归属。能确定时，在修改理由或来源核对中写明结论及材料位置。保留无法消解的原意，只提出会影响成稿的具体问题。交付前回查清单，已有肯定结论的事项从作者问题中移出；核对范围限制可单独说明。
+
+结构化交付可以在同一台账加入可选的 `source_checks` 数组。每项使用原稿中能唯一定位的 `source_excerpt`（或同时给 `source_start`）、`location` 和 `finding`。已定案项填 `"status":"resolved"`，位置写可复核的来源坐标，结论写明解决依据；真正待确认项填 `"status":"author"`，位置写原稿坐标，内容写仍需回答的问题。验收分别输出到 Markdown 台账，作者问题同时进入 `result.json` 的 `version_and_boundaries.human_confirmation_needed`。脚本检查字段及原稿摘录位置，来源是否足以定案需人工核对。任务另有自定义未决字段时，对照同一份作者问题清单填写。
+
+同一事项只保留一种状态。持续跟踪时可给事项加稳定的 `issue_id`。相同 ID 或未编号且原文位置和事项文字完全相同的记录如果出现两种状态，验收报错，冲突项暂缓发布。

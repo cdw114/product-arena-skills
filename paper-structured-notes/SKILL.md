@@ -31,6 +31,9 @@ python -B scripts/run.py check OUT --case INPUT/case.json
    and consult the [draft schema](references/notes_draft_schema.md) for field
    details. Anchor claims to short verbatim block quotes. State the study's
    actual model version and its relation to the family in the card when reported.
+   To recover a missing or mislocated excerpt, run `run.py inspect WORK --search "distinctive words"`.
+   Copy a continuous passage from the matching window with its displayed block ID,
+   preserving intervening citations and the requested length limit.
 3. **Review the meaning before validation.** For key claims, trace parameter
    identity to its defining row/group or model description. Match each value,
    uncertainty, unit and statistic to the same group, column, model or formula.
@@ -50,4 +53,15 @@ python -B scripts/run.py check OUT --case INPUT/case.json
    refusal checkpoint when recovery fails.
 
 For standalone or multi-file intake, use the [operator options](references/operator_options.md).
+
+Read each quantitative answer back from the final prose. Bind each reported measurement, uncertainty and interval endpoint to its own quantity with metric, signed value, unit, condition and exact evidence. For tables give the original row and column labels. Bind the operands of a derived result and show the arithmetic. Preserve the distinction between percentage points and percentages. Identifiers such as figure numbers, publication years and model versions do not constitute measurements.
+When a cited block is a heading, inspect `validation.json` for `heading_anchor_repairs`. Each proposal gives the unchanged excerpt and its unique paragraph on that same page. Review the source and use `run.py validate WORK OUT CASE --repair-heading-anchors` to apply these block-ID corrections to the delivered result. The report records the submitted ID and the applied change. Run `check` and review remaining evidence failures.
 See [AGENTS.md](AGENTS.md) for maintenance, verification and handoff.
+
+### Draft field examples
+
+Each evidence entry must be an object such as `{"anchor":"p2:b3","quote":"exact words from that block"}`. Bare IDs provide locations only. Findings use `statement`, `review:"supported"` and evidence. Assign every knowledge point a unique `id` and a `term`. Paper-card source labels are `reported`, `not_reported`, `uncertain`, or `conflicting`. For a quantitative answer, fill the structured values and separate conditions specified in references/notes_draft_schema.md.
+
+For a calculated difference or range, show arithmetic in the answer and finding. Put the reported operands in their quantities arrays with evidence. Reserve formula_checks for equations printed in the source.
+
+When the authors select “the former” or “the latter,” cite the passage naming the alternatives in order along with the selection sentence. Each quantitative finding needs its own quantities and supporting excerpts, including findings about experimental design or architecture.

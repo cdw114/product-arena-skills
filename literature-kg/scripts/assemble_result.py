@@ -4,7 +4,8 @@
 Usage:
   python3 scripts/assemble_result.py --work /app/work --out /app/output/result.json \
          [--case-id ID] [--status success|partial|not_determinable|refused] [--status-reason "..."] \
-         [--queries queries/*.json ...] [--incremental incremental.json] [--scope scope.json] \
+         [--queries queries/*.json ... | --query-batch queries_spec.json]
+         [--incremental incremental.json] [--scope scope.json] \
          [--contract-values contract_values.json] [--report kg_report.md | --no-report]
 
 Reads from <work>: graph.aligned.json (fallback graph.draft.json), sources.json, contract.json,
@@ -19,17 +20,20 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import glob
+from html import escape
 import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
+import tempfile
 sys.dont_write_bytecode = True
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kg_common import evidence_anchor, evidence_sources, load_paragraphs, read_json, write_json  # noqa: E402
-from evidence_review import edge_conflict, render_observation
+from evidence_review import claim_citation_matches, edge_conflict, render_observation
 from pdf_region import sha256
 from result_contract import contract_fields, contract_optional_properties, field_errors  # noqa: E402
 
@@ -44,14 +48,14 @@ def _dedup_evidence(result: dict) -> list[dict]:
     out, seen = [], set()
     for item in list(result.get("nodes", [])) + list(result.get("edges", [])):
         for ev in item.get("evidence", []):
-            key = (item["id"], evidence_anchor(ev), ev.get("attribution"), ev.get("evidence_strength"))
+            key = (item["id"], evidence_anchor(ev), ev.get("attribution"), ev.get("evidence_strength"), ev.get("visual_id"))
             if key in seen:
                 continue
             seen.add(key)
             out.append({**ev, "attached_to": item["id"]})
     for q in result.get("queries", []):
         for ev in q.get("evidence", []):
-            key = (ev.get("attached_to"), evidence_anchor(ev), ev.get("attribution"), ev.get("evidence_strength"))
+            key = (ev.get("attached_to"), evidence_anchor(ev), ev.get("attribution"), ev.get("evidence_strength"), ev.get("visual_id"))
             if key in seen:
                 continue
             seen.add(key)
@@ -103,6 +107,10 @@ def _md_cell(val) -> str:
 
 def render_markdown_report(result: dict) -> str:
     stats = result.get("stats", {})
+    visual_reviews = {
+        (review["source_id"], review["page"], review["id"]): review
+        for review in result.get("visual_reviews", [])
+    }
     lines = [
         f"# Literature Knowledge Graph Report (`{result.get('case_id')}`)",
         "",
@@ -132,8 +140,34 @@ def render_markdown_report(result: dict) -> str:
         lines.append(f"### {q.get('id', '?')}: {q.get('question') or '(unnamed query)'}")
         lines.append(f"- **Query**: `{q.get('query', {}).get('name')}` `{json.dumps(q.get('query', {}).get('args', {}), ensure_ascii=False)}`")
         lines.append(f"- **Status**: `{q.get('status')}`")
+        if q.get("status") == "error":
+            lines.append(f"- **Replay error**: {q.get('message', '')}")
         lines.append(f"- **Answer**: {q.get('answer') or '(none)'}")
         lines.append(f"- **Support**: {', '.join(f'`{s}`' for s in q.get('support', [])) or '(none)'}")
+        returned = q.get("result") or {}
+        if q.get("query", {}).get("name") == "reports":
+            lines.extend(["", "| edge | source | entity | metric | reported value | unit | conditions | column |",
+                          "|---|---|---|---|---|---|---|---|"])
+            for row in returned.get("per_source_values", []):
+                observation = row.get("observation") or {}
+                value = render_observation(row) if observation else row.get("value")
+                entry = observation.get("value") if isinstance(observation, dict) else None
+                cell = entry.get("table_cell") if isinstance(entry, dict) else None
+                column = cell.get("column", "") if isinstance(cell, dict) else ""
+                fields = (row["edge"], row["source_id"], row["src_name"], row["metric"],
+                          value, row["unit"], row["conditions"], column)
+                lines.append("| " + " | ".join(map(_md_cell, fields)) + " |")
+            lines.append("")
+        routes = returned.get("paths", [{"path_steps": returned.get("path_steps", [])}])
+        for route in routes:
+            if route["path_steps"]:
+                steps = ["`{from}` → `{edge}` ({type}, {direction}) → `{to}`".format(**step)
+                         for step in route["path_steps"]]
+                lines.append(f"- **Executed path**: {' / '.join(steps)}")
+        if "direct_edges" in returned:
+            relations = [f"`{edge['src']}` → `{edge['type']}` → `{edge['dst']}` (`{edge['id']}`)"
+                         for edge in returned["direct_edges"]]
+            lines.append(f"- **Returned direct relations**: {', '.join(relations) or '(none)'}")
         if q.get("unresolvable"):
             lines.append(f"- **Gaps / Unresolvable**: {'; '.join(q['unresolvable'])}")
         for limitation in q.get("limitations", []):
@@ -142,28 +176,29 @@ def render_markdown_report(result: dict) -> str:
         support_ids = set(q.get("support", []))
         evs = q.get("evidence", [])
         if citations:
-            prioritized = [ev for ev in evs if any(
-                cite["item"] == ev.get("attached_to") and cite["paragraph_id"] == ev.get("paragraph_id")
-                and (not cite.get("source_id") or cite["source_id"] == ev.get("source_id"))
-                and (not cite.get("quote") or cite["quote"] == ev.get("quote"))
-                for cite in citations
-            )]
+            prioritized = [ev for ev in evs if any(claim_citation_matches(cite, [ev]) for cite in citations)]
             remaining = []
         else:
             prioritized = [ev for ev in evs if ev.get("attached_to") in support_ids][:12]
             remaining = [ev for ev in evs if ev.get("attached_to") not in support_ids][: (4 if prioritized else 6)]
         for ev in prioritized + remaining:
-            lines.append(f"  - [{ev.get('source_id')} / {ev.get('paragraph_id')}] ({ev.get('attached_to')}): \"{ev.get('quote')}\"")
+            review = visual_reviews.get((ev.get("source_id"), ev.get("page"), ev.get("visual_id")))
+            review_link = f" · [PDF review]({review['image']})" if review else ""
+            lines.append(f"  - [{ev.get('source_id')} / {ev.get('paragraph_id')}] ({ev.get('attached_to')}): "
+                         f"\"{ev.get('quote')}\"{review_link}")
         lines.append("")
 
-    if result.get("visual_reviews"):
+    if visual_reviews:
         lines.extend(["## Reviewed PDF Regions", ""])
-        for review in result["visual_reviews"]:
+        for review in visual_reviews.values():
             page = f"PDF page {review['page']}"
             if review.get("printed_page"):
                 page += f", printed page {review['printed_page']}"
             lines.append(f"- [{review['id']}]({review['image']}) · {review['source_id']} · "
                          f"{page} · {review['label']} · {review['region_px']}")
+            if review.get("transcription"):
+                lines.extend(["", "  <details>", "  <summary>Reviewed transcription</summary>",
+                              f"  <pre>{escape(review['transcription'])}</pre>", "  </details>", ""])
         lines.append("")
 
     nodes_by_id = {n["id"]: n for n in result.get("nodes", [])}
@@ -248,6 +283,7 @@ def main():
     ap.add_argument("--status", default="partial", choices=("success", "partial", "not_determinable", "refused"))
     ap.add_argument("--status-reason", default="")
     ap.add_argument("--queries", nargs="*", default=None, help="query json files (default: <work>/queries/*.json)")
+    ap.add_argument("--query-batch", help="run this spec against graph.json beside --out and include a portable replay")
     ap.add_argument("--incremental", default=None)
     ap.add_argument("--scope", default=None)
     ap.add_argument("--contract-values", default=None)
@@ -256,12 +292,19 @@ def main():
     ap.add_argument("--evidence-audit", action="store_true", help="mark this run for structured evidence validation")
     a = ap.parse_args()
     W = Path(a.work)
+    output = Path(a.out).parent
 
     def load(p, default=None):
         p = Path(p)
         return read_json(p) if p.exists() else default
 
     graph = load(W / "graph.aligned.json") or load(W / "graph.draft.json") or {"nodes": [], "edges": []}
+    if a.query_batch:
+        if a.queries is not None:
+            ap.error("--query-batch and --queries are mutually exclusive")
+        delivered_graph = load(output / "graph.json")
+        if delivered_graph != graph:
+            ap.error("export the current work graph to graph.json beside --out before replaying queries")
     for n in graph.get("nodes", []):
         if "sources" not in n:
             n["sources"] = evidence_sources(n)
@@ -275,6 +318,58 @@ def main():
 
     # queries
     qfiles = a.queries
+    failed = []
+    if a.query_batch:
+        scripts = Path(__file__).resolve().parent
+        replay = output / "query-replay"
+        with tempfile.TemporaryDirectory(dir=output) as scratch:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(scripts / "query_kg.py"), "--graph", str(output / "graph.json"),
+                 "--batch", a.query_batch, "--out-dir", scratch],
+                capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            try:
+                summary = json.loads(proc.stdout)
+            except ValueError:
+                summary = {}
+            rows = summary.get("queries", [])
+            if proc.returncode and not (proc.returncode == 1 and rows and summary.get("errors") and
+                                        summary.get("executed") == len(rows) and
+                                        all((Path(scratch) / f"{row['id']}.json").is_file() for row in rows)):
+                ap.error(f"query batch replay failed\n{proc.stderr}{proc.stdout}")
+            if proc.returncode:
+                if a.status == "success":
+                    a.status = "partial"
+                failed = [row for row in rows if row.get("status") == "error"]
+                a.status_reason = "Query replay failed for " + ", ".join(row["id"] for row in failed)
+                check = subprocess.run([sys.executable, "-B", str(scripts / "graph_op.py"), "check",
+                                        "--graph", str(output / "graph.json"), "--para-dir", str(W / "paragraphs")],
+                                       capture_output=True, text=True, encoding="utf-8",
+                                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                if check.returncode:
+                    ap.error(f"cannot retain an invalid graph for partial replay\n{check.stdout}{check.stderr}")
+                uncertainties_extra.extend({"item": row["id"], "reason": "validation_error",
+                                            "statement": row["message"]} for row in failed)
+            ids = [row["id"] for row in rows]
+            replay.mkdir(exist_ok=True)
+            for name in ("query_kg.py", "kg_common.py", "evidence_review.py"):
+                shutil.copyfile(scripts / name, replay / name)
+            spec = replay / "queries_spec.json"
+            if Path(a.query_batch).resolve() != spec.resolve():
+                shutil.copyfile(a.query_batch, spec)
+            (replay / "README.md").write_text(
+                "# Replay the delivered queries\n\n"
+                "From the delivery directory, with Python 3, run the command below. "
+                "Compare each JSON file in `replayed/` with its counterpart in `queries/`.\n\n"
+                "```sh\npython -B query-replay/query_kg.py --graph graph.json "
+                "--batch query-replay/queries_spec.json --out-dir replayed\n```\n",
+                encoding="utf-8",
+            )
+            query_dir = output / "queries"
+            query_dir.mkdir(exist_ok=True)
+            qfiles = [query_dir / f"{qid}.json" for qid in ids]
+            for path in qfiles:
+                shutil.copyfile(Path(scratch) / path.name, path)
     if qfiles is None:
         qfiles = sorted(glob.glob(str(W / "queries" / "*.json")))
     queries = []
@@ -451,6 +546,24 @@ def main():
         "report_path": str(report_path) if report_path else None,
         "assembled_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     }
+    if a.query_batch:
+        result["_meta"]["query_replay"] = {
+            "graph": "graph.json",
+            "spec": "query-replay/queries_spec.json",
+            "instructions": "query-replay/README.md",
+            "results": [path.relative_to(output).as_posix() for path in qfiles],
+        }
+    if failed and result["_meta"]["evidence_audit"]:
+        from validate_result import validate
+        failures, _ = validate({**result, "status":"success"}, load_paragraphs(W / "paragraphs"),
+                               None, [], 0, True, output)
+        item_ids = {item["id"] for item in graph["nodes"] + graph["edges"]}
+        # A failed answer can be retained as an explicit gap. An audited edge
+        # or node which fails the graph checks cannot be presented as verified.
+        invalid = [msg for msg in failures if msg.startswith("E09 ") or
+                   len(msg.split(maxsplit=2)) >= 2 and msg.split(maxsplit=2)[1].rstrip(":") in item_ids]
+        if invalid:
+            ap.error("cannot retain graph with invalid evidence: " + " | ".join(invalid))
     if result["_meta"]["evidence_audit"] and result["status"] == "success":
         from validate_result import validate
 
@@ -464,7 +577,10 @@ def main():
                                            for line in failures)
     if report_path:
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(render_markdown_report(result), encoding="utf-8", newline="\n")
+        report = render_markdown_report(result)
+        if a.query_batch and report_path.parent.resolve() == output.resolve():
+            report += "\n[Replay the delivered queries](query-replay/README.md)\n"
+        report_path.write_text(report, encoding="utf-8", newline="\n")
 
     write_json(a.out, result)
     print(json.dumps({

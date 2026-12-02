@@ -12,6 +12,19 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
 class PolishingTest(unittest.TestCase):
+    def test_proof_ledger_checks_physical_unit_and_direction(self):
+        pages=self.write("pages.json",json.dumps(["section one","Note: The score is 0.45."]))
+        draft=self.write("draft.json",json.dumps(["Note: The score is 0.46."]))
+        row=dict(page=1,source_excerpt="0.46",revised_excerpt="0.45",reason="将底本中的 0.46 改为 0.45")
+        data=dict(revised=["Note: The score is 0.45."],edits=[row])
+        args=("polish_audit.py","proof-ledger","--pages",pages,"--draft",draft,"--answer")
+        code,result=self.run_script(*args,self.write("answer.json",json.dumps(data)))
+        self.assertEqual(code,2)
+        self.assertEqual(result["rows"][0]["matching_units"],[2])
+        self.assertEqual(result["rows"][0]["findings"],["claimed_location","reversed_numeric_attribution"])
+        row.update(page=2,reason="将编辑稿中的 0.46 改为底本中的 0.45")
+        self.assertEqual(self.run_script(*args,self.write("answer.json",json.dumps(data)))[0],0)
+
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -64,6 +77,29 @@ class PolishingTest(unittest.TestCase):
                 self.assertEqual(len(findings), 2)
                 span = findings[0]["source_spans"][0]
                 self.assertEqual(source[span["start"]:span["end"]], span["text"])
+
+    def test_verbatim_proof_preserves_labels_without_changing_normal_polishing(self):
+        source = self.write("reference.txt", "Warning: Keep the ﬁeld dry.\nNote: Seal the vial.")
+        revised = self.write("restored.txt", "Keep the field dry.\nNote: Seal the vial.")
+        args = ("polish_audit.py", "compare", "--source", source, "--revised", revised)
+        self.assertEqual(self.run_script(*args)[0], 0)
+        status, report = self.run_script(*args, "--verbatim-proof")
+        self.assertEqual(status, 2)
+        finding = next(f for f in report["blocking"] if f["check"] == "verbatim_proof")
+        self.assertTrue(finding["source_context"].startswith("Warning:"))
+        revised.write_text("Warning: Keep the field dry. Note: Seal the vial.", encoding="utf-8")
+        self.assertEqual(self.run_script(*args, "--verbatim-proof")[0], 0)
+
+    def test_leading_decimal_probability_preserves_value(self):
+        for source, equivalent, wrong in (
+            ("Drift was detected (p = .037).", "Drift was detected (p = 0.037).", "Drift was detected (p = .37)."),
+            ("The offset was −.52 mV.", "The offset was −0.52 mV.", "The offset was .52 mV."),
+            ("The estimate was .43e-2.", "The estimate was 0.43e-2.", "The estimate was .43e-3."),
+        ):
+            self.assertEqual(self.audit(source, equivalent)[0], 0)
+            code, report = self.audit(source, wrong)
+            self.assertEqual(code, 2)
+            self.assertIn("numbers", {item["check"] for item in report["blocking"]})
 
     def test_protected_claims(self):
         for before, after, fmt, check in (
@@ -602,10 +638,140 @@ class PolishingTest(unittest.TestCase):
                     'target': 'manual re-examination', 'reason': 'Four outcomes remain uncertain.',
                     'status': 'already_applied', 'revised_excerpt': 'inconclusive'}]
         self.assertEqual(check_evidence(records, self.root, 'Four outcomes are inconclusive.')['status'], 'pass')
+        records[0]['status'] = 'supports'
+        self.assertEqual(check_evidence(records, self.root, 'Four outcomes are inconclusive.')['status'], 'pass')
+        self.assertEqual(check_evidence(records, self.root, 'Four outcomes remain uncertain.')['status'], 'review')
         records[0]['status'] = 'source_supported_addition'
         self.assertEqual(check_evidence(records, self.root, 'Four outcomes are inconclusive.')['status'], 'review')
         records[0]['quote'] = 'confirmed successful'
         self.assertEqual(check_evidence(records, self.root, 'Four outcomes are inconclusive.', True)['status'], 'review')
+
+
+    def test_conditional_clause_moves_without_swapping_roles(self):
+        source = "We expect their importance to increase as the error rates decrease."
+        equivalent = "We expect that, as the error rates decrease, their importance will increase."
+        reversed_roles = "We expect that, as their importance decreases, the error rates will increase."
+        self.assertEqual(self.audit(source, equivalent)[0], 0)
+        self.assertEqual(self.audit(source, reversed_roles)[0], 2)
+
+    def test_fixed_context_can_move_but_numeric_changes_stay_blocking(self):
+        source = "We trained the model using the cut-off of 30 September 2019."
+        equivalent = "Using the cut-off of 30 September 2019, we trained the model."
+        self.assertEqual(self.audit(source, equivalent)[0], 0)
+        self.assertEqual(self.audit(source, equivalent.replace("2019", "2021"))[0], 2)
+
+    def test_condition_move_with_unchanged_figure_pointer(self):
+        source = "The cell operated at 200 mA in 0.1 M electrolyte (Fig. 3e)."
+        equivalent = "In 0.1 M electrolyte, the cell operated at 200 mA (Fig. 3e)."
+        self.assertEqual(self.audit(source, equivalent)[0], 0)
+        for altered in (equivalent.replace("0.1 M", "0.2 M"),
+                        equivalent.replace("the cell", "the reference cell"),
+                        equivalent.replace("Fig. 3e", "Fig. 3f")):
+            with self.subTest(revised=altered):
+                self.assertEqual(self.audit(source, altered)[0], 2)
+
+    def test_verify_requires_evidence_for_added_numbers_and_blocks_replacements(self):
+        original = "The archive extends to 3.75 days."
+        evidence = "Evaluations end at 3.5 days."
+        case = self.write("case.json", json.dumps({"case_id": "edition", "text": original,
+                                                   "allow_fact_additions": True}))
+        self.write("evidence.txt", evidence)
+        work, out = self.root / "work", self.root / "out"
+        self.run_script("run_case.py", "init", "--case", case, "--work", work)
+        for revised, excerpt, evidence_path, expected in (
+            (original + " " + evidence, evidence, "evidence.txt", 0),
+            (original + " Evaluations end at 3.25 days.", "Evaluations end at 3.25 days.", "evidence.txt", 2),
+            ("The archive extends to 3.5 days.", "The archive extends to 3.5 days.", "evidence.txt", 2),
+            (original + " " + evidence, evidence, "work/revised.md", 2),
+        ):
+            with self.subTest(revised=revised, evidence_path=evidence_path):
+                self.write("work/revised.md", revised)
+                ledger = {"edits": [{"edit_id": "E1", "edit_type": "structure", "source_excerpt": original,
+                                    "revised_excerpt": revised, "reason": "Explain the distinction between the bounds."}],
+                          "evidence_records": [{"status": "source_supported_addition", "path": evidence_path,
+                                                "quote": evidence, "location": "Methods", "target": "Evaluation bound",
+                                                "reason": "The Methods report the evaluation bound.",
+                                                "revised_excerpt": excerpt}]}
+                self.write("work/ledger.json", json.dumps(ledger))
+                code, result = self.run_script("run_case.py", "verify", "--case", case, "--work", work, "--out", out)
+                self.assertEqual(code, expected)
+                self.assertFalse(result["ledger_errors"])
+                if expected == 0:
+                    details = json.loads((out / "result.json").read_text(encoding="utf-8"))["version_and_boundaries"]
+                    self.assertEqual(details["explained_changes"][0]["evidence_record_indices"], [0])
+
+    def test_verify_pairs_moved_condition_with_unchanged_role_and_quantity(self):
+        source = "We evaluated the test cell at 200 mA, maintaining a voltage of −3.5 V in 0.1 M electrolyte."
+        revised = "In 0.1 M electrolyte, we evaluated the test cell at 200 mA. The voltage remained at −3.5 V."
+        case = self.write("case.json", json.dumps({"case_id": "movement", "text": source}))
+        self.write("evidence.txt", source)
+        work, out = self.root / "work", self.root / "out"
+        self.run_script("run_case.py", "init", "--case", case, "--work", work)
+        for candidate, expected in (
+            (revised, 0), (revised.replace("0.1 M", "0.2 M"), 2),
+            (revised.replace("test cell", "reference cell"), 2),
+            ("The reference cell used 0.1 M electrolyte. We evaluated the test cell at 200 mA. "
+             "The voltage remained at −3.5 V.", 2),
+            ("The reference cell used 0.1 M electrolyte, whereas we evaluated the test cell at 200 mA. "
+             "The voltage remained at −3.5 V.", 2),
+        ):
+            with self.subTest(revised=candidate):
+                self.write("work/revised.md", candidate)
+                record = {"status": "supports", "path": "evidence.txt", "quote": source, "location": "Methods",
+                          "target": "Electrolyte assigned to the test cell", "reason": "The condition is unchanged.",
+                          "relocated_condition": "0.1 M electrolyte", "condition_anchors": ["test cell", "200 mA"],
+                          "source_excerpt": source, "revised_excerpt": candidate}
+                edit = {"edit_id": "E1", "edit_type": "long_sentence_split", "source_excerpt": source,
+                        "revised_excerpt": candidate, "reason": "Separate the test setup from its outcome."}
+                self.write("work/ledger.json", json.dumps({"edits": [edit], "evidence_records": [record]}))
+                code, result = self.run_script("run_case.py", "verify", "--case", case, "--work", work, "--out", out)
+                self.assertEqual(code, expected)
+                self.assertFalse(result["ledger_errors"])
+                if expected == 0:
+                    details = json.loads((out / "result.json").read_text(encoding="utf-8"))["version_and_boundaries"]
+                    self.assertEqual([x["resolution"] for x in details["explained_changes"]],
+                                     ["condition_relocation", "condition_relocation"])
+
+    def test_pdf_mode_distinguishes_inline_reference_and_statistic(self):
+        before = self.write("source.md", "The method is outlined elsewhere17,37. The test gave P = 2.27 × 10−13.")
+        after = self.write("revision.md", "The method is outlined elsewhere ^{17,37}. The test gave P = 2.27 × 10⁻¹³.")
+        options = ("compare", "--source", before, "--revised", after, "--pdf-extracted")
+        self.assertEqual(self.run_script("polish_audit.py", *options)[0], 0)
+        after.write_text("The method is outlined elsewhere ^{17,38}. The test gave P = 2.27 × 10⁻¹³.",
+                         encoding="utf-8")
+        code, report = self.run_script("polish_audit.py", *options)
+        self.assertEqual(code, 2)
+        self.assertTrue(any(finding["check"] == "citations" for finding in report["blocking"]))
+
+    def test_bilingual_quantities_can_move_with_their_objects(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from delivery_checks import check_bilingual
+        primary = "We estimate 1/Λ for the 72-qubit processor."
+        aligned = self.write("bilingual.md", f"## S1\n\n{primary}\n\n我们估计72比特处理器的1/Λ。")
+        self.assertEqual(check_bilingual(primary, aligned)["status"], "pass")
+        aligned.write_text(f"## S1\n\n{primary}\n\n我们估计1比特处理器的72/Λ。", encoding="utf-8")
+        result = check_bilingual(primary, aligned)
+        self.assertIn("quantity_binding", [error["check"] for error in result["errors"]])
+
+    def test_original_task_requires_real_bilingual_and_correction_artifacts(self):
+        case = self.write("case.json", json.dumps({"case_id": "delivery", "text": "The rate rose.",
+                                                 "correction_items": ["E1", "E2"]}))
+        self.write("task.md", "5. 交付：英文稿（\x60revised.md\x60）、\x60bilingual.md\x60、\x60correction_check.md\x60。\n")
+        work, out = self.root / "work", self.root / "out"
+        self.run_script("run_case.py", "init", "--case", case, "--work", work)
+        flags = ("verify", "--case", case, "--work", work, "--out", out)
+        code, summary = self.run_script("run_case.py", *flags)
+        self.assertEqual(code, 2)
+        self.assertEqual(summary["contract_errors"], 2)
+        self.write("out/bilingual.md", "## S1\n\nThe rate rose.\n\n速率上升。")
+        correction = self.write("out/correction_check.md",
+                                "| ID | 原措辞 | 采用措辞 | 更正依据 | 页码 |\n"
+                                "|---|---|---|---|---|\n| E1 | A | B | Notice | p. 1 |\n")
+        code, summary = self.run_script("run_case.py", *flags)
+        self.assertEqual(code, 2)
+        self.assertTrue(summary["delivery_review"])
+        correction.write_text(correction.read_text(encoding="utf-8") + "| E2 | C | D | Notice | p. 2 |\n", encoding="utf-8")
+        self.assertEqual(self.run_script("run_case.py", *flags)[0], 0)
 
 
 if __name__ == "__main__":

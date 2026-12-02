@@ -3,7 +3,7 @@
 > 把科学 PDF（论文 / 预印本 / 试卷 / 中文报告 / 扫描件）解析为**带页码与坐标定位**的结构化结果。
 > 每个输出块都有 `id`、`page`、`bbox`，任何读不出的内容都被显式标记而不是猜测。
 
-Playground「阅读01｜文献文档解析」参赛作品。对应四个评审维度：**提得全**（标题/作者/摘要/章节/表格/公式/图注/脚注/参考文献）、**排得对**（双栏阅读顺序、跨页段落、续表）、**拆得清**（块级结构与类型）、**核得回**（每个结论可回到页码 + 边界框）。
+Playground「阅读01｜文献文档解析」参赛作品。对应四个评审维度：**提得全**（标题/作者/摘要/章节/表格/公式/图注/脚注/参考文献）、**排得对**（多栏阅读顺序、跨页段落、续表）、**拆得清**（块级结构与类型）、**核得回**（每个结论可回到页码 + 边界框）。
 
 ---
 
@@ -12,7 +12,7 @@ Playground「阅读01｜文献文档解析」参赛作品。对应四个评审�
 ### 环境
 - Python ≥ 3.9
 - 必需：`PyMuPDF ≥ 1.23`（Harbor 镜像 `pdf-text-tool` 已预装）
-- 可选（扫描件 OCR，任一即可）：`rapidocr_onnxruntime`（推荐，纯 onnx 无系统依赖）/ `paddleocr` / `tesseract`（需语言包）/ `ocr-tool` CLI
+- 可选（扫描件 OCR，任一即可）：`rapidocr_onnxruntime` / `paddleocr` / `tesseract` CLI（中文与英文扫描请安装 `chi_sim` 和 `eng` 语言包）/ `ocr-tool` CLI
 
 ```bash
 pip install -r requirements.txt            # 只装 pymupdf
@@ -22,7 +22,7 @@ pip install rapidocr_onnxruntime          # 可选：扫描件 OCR
 ### 从 case.json 运行（平台/比赛用法）
 ```bash
 mkdir -p /app/work /app/output
-python3 scripts/run_case.py --case /input/case.json --work /app/work --out /app/output
+python3 scripts/run_case.py
 ```
 产出：
 ```
@@ -65,7 +65,7 @@ python3 scripts/pdfparse.py paper.pdf out_dir --lang eng --ocr auto --pages 1-20
     "tables": [{"id": "p1-b26", "number": "1", "page": 1, "caption": "…", "rows": 6, "cols": 3, "markdown": "| … |"}],
     "figures": [...], "equations": [{"id": "p1-b22", "page": 1, "bbox": [...], "text": "…", "tag": "(1)"}],
     "references": [...], "footnotes": [...],
-    "questions": [{"question": "…", "answer": "…", "status": "found", "confidence": "high", "answer_block": "p2-b03",
+    "questions": [{"question": "…", "answer": "…", "status": "verified", "confidence": "high", "answer_block": "p2-b03",
                    "evidence": [{"id": "p2-b03", "page": 2, "bbox": [...], "contains_answer": true}]}]
   },
   "evidence": {"block_index": [{"id": "p1-b01", "page": 1, "type": "title", "bbox": [...], "text": "…"}],
@@ -76,7 +76,7 @@ python3 scripts/pdfparse.py paper.pdf out_dir --lang eng --ocr auto --pages 1-20
   "sources": [{"type": "file", "path": "/input/x.pdf", "sha256": "…", "pages": 12}]
 }
 ```
-如果 case.json 给了 `output_contract`，runner 会把相应字段**同时放在顶层**（如 `outline`、`tables`、`answers`、`markdown`）。
+runner 根据 `output_contract` 映射字段。终端待办会指出有疑点的结构、页码和证据块。表格问答候选带行标签、表头、单元格和坐标。修订并记录原文证据后运行 `python3 scripts/run_case.py --finalize`，刷新自动投影、参考文献计数和内容待办。使用 `--validate-result` 可只做校验。输出 `valid` 表示契约校验状态，`state` 表示实际完成程度。
 
 ### document.json 块类型
 `title` `authors` `affiliation` `abstract_label` `abstract` `keywords` `heading` `paragraph` `list` `table` `table_caption` `figure` `caption` `equation` `footnote` `reference` `header` `footer` `page_number` `small_text` `other`
@@ -88,14 +88,14 @@ python3 scripts/pdfparse.py paper.pdf out_dir --lang eng --ocr auto --pages 1-20
 
 | 步骤 | 做法 | 解决的问题 |
 |-|-|-|
-| 行提取 | PyMuPDF span 级 `get_text("dict")`，按基线聚合行；上/下标由字号比 + 垂直偏移恢复为 Unicode；Symbol 字体码点映射 | 公式符号、`⁻`、希腊字母 |
+| 行提取 | PyMuPDF `get_text("rawdict")` 保留字符位置；用水平字距恢复未编码的词间空格，用字号与垂直位置恢复上标和下标 | 公式符号、文献角码、词间空格 |
 | 原生块 | 利用 PDF 自带 block 编号聚类，减少碎行 | 段落完整性 |
-| 栏检测 | 跨栏全宽元素（标题/通栏表/图注）切成**带**；每带内用 2pt 竖条覆盖率找空白列，要求两侧各 ≥25% 行、允许 ≤2 行跨越 | 双栏阅读顺序；跨栏图注不破坏切点 |
+| 栏检测 | 用重叠 y 范围中反复出现的正文边界找栏缝，结合竖条覆盖率回退；通栏元素划分横向区段，同基线合并只在栏内进行 | 常见双栏和三栏阅读顺序 |
 | 阅读顺序 | 块按行顺序编号，最终排序只用编号；表格插到其栏内位于其下方第一个文本块前 | 摘要标签略低于首行仍排在前；表格不跳到页首 |
 | 页眉页脚 | 归一化文本跨页重复（≥2 页）才判定；纯数字/符号不算；脚注永远不是页眉 | 不同页眉不误删正文；页码不污染表格 |
 | 分类 | 字号比 + 粗/斜体 + 正则（章节号 `1.`/`1.1`/`III.`/`A.`/`一、`、`Fig./Table`、`[n]`、`(N)`、列表符）；纯数字大字非标题 | 中英文混排、幻灯片数字 |
 | 表格 | `find_tables` 行列跨度 → 显式 `rowspan/colspan` grid；多层表头检测；续表按表头相似 + "continued" 链接 | 合并单元格、跨页续表 |
-| OCR | 页面文字 < 30 字符 → 200 dpi 渲染 → rapidocr/paddleocr/tesseract/ocr-tool；行级置信 < 0.80 标 `uncertain` | 扫描件；不猜 |
+| OCR | 无文字时识别整页，有可选页眉但扫描正文时识别正文区域。行级置信 < 0.80 标 `uncertain` | 保留原生文字和识别依据 |
 | 问答 | 词干化 + bigram 加权 TF-IDF 检索块 → 取最相关句 → 标注 `answer_block` | 答案可核 |
 
 详细算法见 [references/method.md](references/method.md)。
@@ -106,8 +106,8 @@ python3 scripts/pdfparse.py paper.pdf out_dir --lang eng --ocr auto --pages 1-20
 
 | 情况 | `status.state` | 说明 |
 |-|-|-|
-| 全部页有文字层 | `success` | |
-| 部分页 OCR、部分页不可读 | `partial` | `pages_unreadable` 列出页码，`notes` 说明原因 |
+| 任务范围内的页面与输出均已完成 | `success` | 解析出的问答候选经过原页复核后再结案 |
+| 部分页未处理或不可读、低置信 OCR、输出契约或问答需要人工完成 | `partial` | 查看 `not_done`、`pages_unreadable`、`contract_errors` 和 `questions_to_verify` |
 | 全部页不可读（扫描件无 OCR）/ 加密 / 找不到 PDF | `failed` | `reason` 给出人工接管位置 |
 | OCR 低置信、公式乱码 | 块 `flags:["uncertain"]` | `uncertainty.low_confidence_blocks` |
 
@@ -116,7 +116,7 @@ python3 scripts/pdfparse.py paper.pdf out_dir --lang eng --ocr auto --pages 1-20
 ---
 
 ## 5. 限制
-见 [references/limitations.md](references/limitations.md)。要点：不做 LaTeX 化；不读图内文字；不处理竖排/RTL；超大 PDF 请用 `--pages` 分批。
+见 [references/limitations.md](references/limitations.md)。版面分析覆盖常见横排单栏、双栏和三栏。多面板说明文字与正文同时跨栏时仍需核对原页。超大 PDF 可用 `--pages` 分批。
 
 ---
 
@@ -125,28 +125,53 @@ python3 scripts/pdfparse.py paper.pdf out_dir --lang eng --ocr auto --pages 1-20
 
 一键复现自测（合成素材，约 3 s）：
 ```bash
+python3 -m pip install fpdf2    # 示例 PDF 生成依赖，另需系统 TTF 字体
 python3 src/reproduce.py        # 写 execution/results/ 与 execution/run.log
+python3 -m unittest discover -s tests -v
 ```
-它用与评测相同的入口 `scripts/run_case.py` 跑三组：合成论文（15 项核对：标题/作者/单位/关键词/章节树/表格/多层表头/续表/公式/参考文献/阅读顺序/3 个问答）、扫描件（无 OCR 时必须诚实 `failed`）、缺失文件（必须 `failed` 且**不回退到别的 PDF**）。结果在 `execution/results/selftest_summary.json`，当前 **18/18**。`characterization.json` 里的数字全部来自这次自测，**不是**隐藏用例的得分。
+自测使用与评测相同的入口。它覆盖合成论文、明确关闭 OCR 的扫描件，以及缺失输入。回归测试另覆盖部分页、超时、加密输入、契约字段、OCR 回退与问答证据。真实中文 OCR 检查需要 PyMuPDF、Tesseract 及 `chi_sim` 语言包。仓库原有的合成自测日志记录的是对应生成时间的结果，正式用例表现由平台评测。
+
+### 真实论文与 DeepSeek 对照
+
+将 `WEEKLY_GELU_PDF` 指向公共 GELU 原文，再运行测试。回归断言通过正常入口读取原 PDF 的首次产物，检查首页字段、章节树、图表区分、脚注和文献计数。提供 `WEEKLY_ATTENTION_PDF` 和 `WEEKLY_BERT_PDF` 可额外运行双栏、作者区域与真实表格回归。PDF 单独取得。
+
+泛化评估先选定至少三份未用于调参的材料。覆盖双栏论文、含合并单元格和续表的文档、中英混排或有局部扫描的文档。为每份材料预先写好要核对的字段、表头和数据格、原页、应排除的误分类。首次产物和复核后的终稿分别保存。
+
+DeepSeek 对照使用同一文档、题目、版本、工具、预算和初始会话设置，每个样本成对重复。在终稿和日志准备好之后，运行 `python3 src/compare_runs.py pairs.json`。输入的每对记录引用两个实际产物，可按真实日志填写 `seconds`、`model_requests` 和 `source_page_reads`，未知指标留空。独立核对原文并事先写下检查项，支持 `equals`、`contains` 和 `absent`。最小清单形状如下，内容为格式示例。
+
+```json
+{
+  "cases": [{
+    "case_id": "example",
+    "checks": [
+      {"name": "title", "pointer": "/result/document/title", "equals": "Example title"},
+      {"name": "no false table", "pointer": "/result/tables", "equals": []}
+    ],
+    "pairs": [{
+      "baseline": {"result": "baseline/result.json"},
+      "with_skill": {"result": "with-skill/result.json"}
+    }]
+  }]
+}
+```
 
 ---
 
 ## 7. 文件清单
 ```
-SKILL.md                      Skill 入口（frontmatter + 执行流程 + 检查清单）
+SKILL.md                      Skill 入口（三步流程）
 README.md                     本文件
 requirements.txt              依赖
 GITHUB_URL.txt                公开仓库链接
 scripts/run_case.py           case.json → /app/output/result.json
 scripts/pdfparse.py            解析器（单文件，可独立 CLI）
 src/reproduce.py              本地自测（18 项）
+src/compare_runs.py           对照已记录的两组评估结果
 characterization.json         自测结果的表征（明确标注为本地合成素材）
 references/method.md          算法细节
 references/limitations.md      限制与失败处理
 examples/README.md            最小示例（标明为示例）
 examples/case.example.json    示例输入
-examples/synth_paper.pdf      合成论文（examples/make_synth.py 生成，可复现）
-examples/synth_paper_scan.pdf 合成扫描件（无文字层）
 examples/make_synth.py        素材生成脚本（fpdf2，跨平台字体查找）
 examples/result_excerpt.json  示意输出（精简）
 examples/document_excerpt.md  示意输出（前 48 行）

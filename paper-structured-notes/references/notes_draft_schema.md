@@ -117,7 +117,7 @@ Record every used equation and footnote condition separately. Matching records
 support traceability; mathematical interpretation still requires visual review.
 
 Top-level `source_discrepancies` contains objects with `description` and
-`evidence` from at least two distinct source blocks. Both descriptions stay
+`evidence` from at least two distinct source blocks or two separate complete sentences in one block. Both descriptions stay
 visible in notes.md and result.json.
 
 ## Claim readback
@@ -146,6 +146,9 @@ claim, and `source_measurement` is the original estimate with its uncertainty
 and unit as a single literal fragment, for example `2.4 ± 0.1 s`. Supply one
 matched excerpt that contains both fragments and describes that result alone.
 Use one such record per estimate. The validator checks the fragments within
-each quote. Interpret ranges, compare multi-result passages and review
+each quote against the source block, retaining whole condition labels and the
+printed unit's case (for example, `mM` versus `mm`). Interpret ranges, compare multi-result passages and review
 conversions against the full source yourself. For tables, continue using the
 structured row and column binding on quantities.
+
+For arithmetic derived from source values, put the calculation and its result in the statement or answer, explicitly mark the result as calculated, and use `quantities` for the separately quoted source operands. A new derived result is absent from the source and cannot be cited as a reported value. Leave `formula_checks` empty for ordinary arithmetic; this field is for transcribing an equation printed in the source.

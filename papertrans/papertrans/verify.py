@@ -27,7 +27,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .protect import restore, marks_from_json, PLACEHOLDER_RE, extract_citations, extract_canonical_xrefs, term_pattern, normalize_quantities, _DATE_RE
+from .protect import (
+    restore, marks_from_json, PLACEHOLDER_RE, extract_citations, extract_canonical_xrefs, term_pattern,
+    normalize_quantities, without_figure_references, _DATE_RE, _ZH_TIME_BOUNDARY,
+)
 from .assemble import backfill
 from . import review
 
@@ -49,8 +52,12 @@ UNSURE_RE = re.compile(r"\[(?:待确认|UNSURE)[:：][^\]]*\]")
 NUM_RE = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?:[eE][-−+]?\d+)?(?![A-Za-z0-9])")   # sign-less, not embedded in identifiers
 _SUP_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉⁻", "01234567890123456789-")
 UNIT_AFTER_NUM = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?:\s*[–\-~±]\s*\d+(?:\.\d+)?)?\s?(mg|kg|μg|µg|ng|mol|mmol|km|cm|mm|μm|µm|nm|pm|mL|μL|µL|ms|hr|hrs|day|days|week|weeks|year|years|kDa|Da|eV|keV|MeV|J|kJ|W|mW|kW|V|mV|kV|mA|Hz|kHz|MHz|GHz|Pa|kPa|MPa|GPa|bar|atm|T|K|°C|N|ppm|ppb|M|mM|%)(?![A-Za-z])")
+_REPEATED_UNIT = re.compile(rf"\d[ ]*(?:[%％]{{2,}}|‰{{2,}}|(?P<time>天|周|小时|分钟|年)[ ]*(?P=time){_ZH_TIME_BOUNDARY})")
 
 LENGTH_BAND = {"zh": (0.22, 1.3), "ja": (0.3, 1.4), "en": (0.6, 1.6)}
+NUMBERED_EQUATION = re.compile(
+    r"^\s*[\w∂]+(?:[_^][^\s=]+)?\s*[=≤≥≪≫]\s*.+?\s*\(\d+(?:\.\d+)+\)\.?\s*$",
+)
 
 
 def _norm_sup_scripts(text: str) -> str:
@@ -133,10 +140,23 @@ def check_segment(sid: str, src: str, tgt_raw: str, marks_json: list[dict], glos
         sev = "warn"
         issues.append({"type": "placeholder_order_changed", "severity": sev, "n_inversions": len(inv), "pairs": pairs})
     # 2 numbers (compare on backfilled target without [待确认: ...] notes; tolerate digits attached to source alphanumeric identifiers and spelled-out words)
-    src_nums = _nums(src)
-    tgt_nums = _nums(clean_target)
+    num_source, num_target = src, clean_target
+    if role == "footnote":
+        source_label = re.match(r"^\s*(?:\^\{?(\d{1,3})\}?|(\d{1,3}))[.)]?\s*(?=[A-Z]|https?://)",
+                                _norm_sup_scripts(src))
+        if source_label:
+            number = source_label[1] or source_label[2]
+            target_text = _norm_sup_scripts(clean_target)
+            target_label = re.match(r"^\s*\^?\{?(\d{1,3})\}?(?!\d)[.)、．]?\s*", target_text)
+            if not target_label or target_label[1] != number:
+                issues.append({"type": "footnote_number_mismatch", "severity": "fail", "values": [number]})
+            num_source = _norm_sup_scripts(src)[source_label.end():]
+            num_target = target_text[target_label.end():] if target_label else target_text
+    # A figure's number can become alphanumeric when localized (2, A to C → 2A 至 C).
+    # Its identity, including the panels, is checked via xref_mismatch below.
+    src_nums = _nums(without_figure_references(num_source))
+    tgt_nums = _nums(without_figure_references(num_target))
     id_nums = Counter(re.findall(r"(?<=[A-Za-z])(\d+)", _norm_sup_scripts(src)))
-    lead_fn_nums = Counter(re.findall(r"(?:^|\n)\s*(\d{1,3})(?=[A-Z])", _norm_sup_scripts(src)))
     word_nums = Counter(_WORD_NUMS[w.lower()] for w in _WORD_NUM_RE.findall(src))
     glossary_nums: Counter = Counter()
     for mk in marks:
@@ -145,12 +165,16 @@ def check_segment(sid: str, src: str, tgt_raw: str, marks_json: list[dict], glos
             if gt:
                 glossary_nums.update(_nums(gt))
     missing_nums = list((src_nums - tgt_nums).elements())
-    extra_nums = list((tgt_nums - src_nums - id_nums - lead_fn_nums - word_nums - glossary_nums).elements())
+    extra_nums = list((tgt_nums - src_nums - id_nums - word_nums - glossary_nums).elements())
     if missing_nums:
         issues.append({"type": "numbers_missing", "severity": "fail", "values": missing_nums[:10]})
     if extra_nums:
         issues.append({"type": "numbers_added", "severity": "warn", "values": extra_nums[:10]})
     # 3 units
+    duplicate_units = Counter(_REPEATED_UNIT.findall(clean_target)) - Counter(_REPEATED_UNIT.findall(src))
+    if duplicate_units:
+        issues.append({"type": "quantity_unit_duplicated", "severity": "fail",
+                       "values": [m[0] for m in _REPEATED_UNIT.finditer(clean_target)][:10]})
     su, tu = Counter(UNIT_AFTER_NUM.findall(normalize_quantities(src))), Counter(UNIT_AFTER_NUM.findall(normalize_quantities(clean_target)))
     miss_u = list((su - tu).elements())
     if miss_u:
@@ -216,14 +240,17 @@ def check_segment(sid: str, src: str, tgt_raw: str, marks_json: list[dict], glos
 
 
 
-def _table_cells(text):
-    rows = [line.strip() for line in text.splitlines() if "\t" in line or line.strip().startswith("|")]
-    cells = []
-    for line in rows:
-        if re.fullmatch(r"[| :\-]+", line):
-            continue
-        cells.extend(line.strip("|").split("|") if "|" in line else line.split("\t"))
-    return cells
+def _table_rows(text):
+    rows = []
+    for line in text.splitlines():
+        if "\t" in line:
+            rows.append([cell.strip() for cell in line.split("\t")])
+        elif line.lstrip().startswith("|") and not re.fullmatch(r"[| :\-]+", line.strip()):
+            inner = line.strip()[1:]
+            if inner.endswith("|") and not inner.endswith(r"\|"):
+                inner = inner[:-1]
+            rows.append([cell.strip() for cell in re.split(r"(?<!\\)\|", inner)])
+    return rows
 
 
 def verify(segments: list[dict], translations: dict[str, str], marks: dict[str, list], glossary: dict[str, Any],
@@ -241,6 +268,7 @@ def verify(segments: list[dict], translations: dict[str, str], marks: dict[str, 
         flags = s.get("flags", {})
         raw = translations.get(sid, "")
         marks_for_segment = marks.get(sid, [])
+        table_checks = []
         if flags.get("verbatim"):
             data = {"id": sid, "issues": [], "placeholders": {"expected": 0, "found": 0}, "restored": source, "target": source, "n_unsure": 0}
             if isinstance(raw, str) and raw.strip() and raw.strip() != source.strip():
@@ -254,19 +282,30 @@ def verify(segments: list[dict], translations: dict[str, str], marks: dict[str, 
         else:
             data = check_segment(sid, source, raw, marks_for_segment, glossary, lang, s.get("role", "body"))
             target = data["target"]
-            if flags.get("table_rows") and [line.count("\t") for line in source.splitlines()] != [
-                    line.count("\t") for line in target.splitlines()]:
-                data["issues"].append({"type": "table_structure_mismatch", "severity": "fail",
-                                       "detail": "译文的表格行数或列分隔符与原文不同。",
-                                       "suggestion": "按原文顺序逐单元格翻译，保留换行和制表符。"})
+            target_lines = {"".join(line.split()) for line in target.splitlines()}
+            for line in source.splitlines():
+                if NUMBERED_EQUATION.fullmatch(line) and "".join(line.split()) not in target_lines:
+                    data["issues"].append({"type": "numbered_equation_modified", "severity": "fail",
+                                           "source_sentence": line,
+                                           "suggestion": "此公式与正文同段。公式及式号须原样保留。"})
             if s.get("role") == "table":
-                source_cells = _table_cells(source)
-                target_cells = _table_cells(target)
-                if len(source_cells) != len(target_cells) or any(_nums(a) != _nums(b) for a, b in zip(source_cells, target_cells)):
+                source_rows = _table_rows(source)
+                target_rows = _table_rows(target)
+                if [len(row) for row in source_rows] != [len(row) for row in target_rows]:
+                    data["issues"].append({"type": "table_structure_mismatch", "severity": "fail",
+                                           "detail": "译文的表格行列与原文不同。",
+                                           "suggestion": "保留每一行和每一列，包括空的表头单元格。"})
+                elif any(bool(a) != bool(b) or _nums(a) != _nums(b)
+                         for source_row, target_row in zip(source_rows, target_rows)
+                         for a, b in zip(source_row, target_row)):
                     data["issues"].append({"type": "table_cell_mismatch", "severity": "fail",
-                                           "detail": "表格的对应单元格数值发生变化。"})
+                                           "detail": "表格的对应单元格数值或空白位置发生变化。"})
+                else:
+                    table_checks, issues = review.check_table_windows(source_rows, target_rows, lang)
+                    data["issues"].extend(issues)
             data["issues"].extend(review.swapped_pairs(source, target))
-            candidate = review.candidates(s, raw, target)
+            data["issues"].extend(review.significance_percentages(source, target, lang))
+            candidate = review.candidates(s, raw, target, table_checks)
             if candidate:
                 resp = (reviews or {}).get(sid, {})
                 state, issue = review.evaluate(candidate, resp)
@@ -274,6 +313,19 @@ def verify(segments: list[dict], translations: dict[str, str], marks: dict[str, 
                 if diag:
                     review_warnings.append({"id": sid, "reason": diag})
                 review_states[sid] = state
+                if state == "ok":
+                    # A revision-bound review can clear a word-order advisory
+                    # when its checklist actually covers both reordered items.
+                    sentences = [item["source_sentence"] for item in candidate["sentences"]]
+                    for advisory in data["issues"]:
+                        if advisory["type"] != "placeholder_order_changed":
+                            continue
+                        pairs = advisory["pairs"]
+                        if advisory["n_inversions"] == len(pairs) and all(
+                            any(pair["a"] in sentence and pair["b"] in sentence for sentence in sentences)
+                            for pair in pairs
+                        ):
+                            advisory["severity"] = "info"
                 if state == "pending":
                     queue.append(candidate)
                 if issue:
@@ -281,6 +333,8 @@ def verify(segments: list[dict], translations: dict[str, str], marks: dict[str, 
         fragment = flags.get("source_formula_incomplete")
         if fragment:
             data["issues"].append({"type": "source_formula_incomplete", "severity": "fail", "source_sentence": fragment})
+        elif flags.get("source_review_required"):
+            data["issues"].append({"type": "source_formula_unreviewed", "severity": "warn"})
         data.update(source=source, target=target, page=s.get("page"), pages=s.get("pages"), locators=s.get("locators", []))
         results.append(data)
     # duplicates: same translation used for two different segments (copy-paste failure)

@@ -152,7 +152,7 @@ def _normalize_math_text(s: str) -> str:
     s = _SCI_COEFF_RE.sub(lambda m: f"{m.group(1)}e{m.group(2).translate(_SUPERSCRIPTS)}", s)
     s = _SCI_TEN_RE.sub(lambda m: f"1e{m.group(1).translate(_SUPERSCRIPTS)}", s)
     symbols = {"sim": "≈", "approx": "≈", "simeq": "≈", "cong": "≈", "equiv": "=",
-               "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥", "pm": "±",
+               "leq": "≤", "le": "≤", "lesssim": "≲", "geq": "≥", "ge": "≥", "gtrsim": "≳", "pm": "±",
                "mp": "∓", "times": "×", "cdot": "·", "to": "–", "lt": "<", "gt": ">"}
     s = re.sub(r"\\(" + "|".join(symbols) + r")(?![A-Za-z])", lambda m: symbols[m[1]], s)
     s = s.replace("\\%", "%")
@@ -197,14 +197,16 @@ _TYPO_CHAR_MAP = {
     "\u2019": "'",
     "\u201c": '"',
     "\u201d": '"',
+    "\u2010": "-",
     "\u2013": "-",
     "\u2014": "-",
     "\u2212": "-",
     "\u00a0": " ",
 }
+_PDF_LINE_WRAP = re.compile(r"(?<=[^\W\d_])[-\u2010\u00ad][ \t]*(?:\r\n|\r|\n)[ \t]*(?=[^\W\d_])")
 
 
-def _build_norm_map(text: str) -> tuple[str, list[tuple[int, int]]]:
+def _build_norm_map(text: str, wrap_mode: str = "") -> tuple[str, list[tuple[int, int]]]:
     """Normalize ligatures, smart quotes/dashes, and whitespace while tracking original character spans."""
     norm_chars: list[str] = []
     spans: list[tuple[int, int]] = []
@@ -212,6 +214,17 @@ def _build_norm_map(text: str) -> tuple[str, list[tuple[int, int]]]:
     i = 0
     while i < n:
         ch = text[i]
+        if wrap_mode and ch in "-\u2010\u00ad":
+            wrap = _PDF_LINE_WRAP.match(text, i)
+            if wrap:
+                if wrap_mode == "retain_hyphen" and ch != "\u00ad":
+                    norm_chars.append("-")
+                    spans.append((i, i + 1))
+                i = wrap.end()
+                continue
+            if ch == "\u00ad":
+                i += 1
+                continue
         if ch == "\u00a0" or ch.isspace():
             ws_start = i
             while i < n and (text[i] == "\u00a0" or text[i].isspace()):
@@ -237,40 +250,80 @@ def _build_norm_map(text: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(norm_chars), spans
 
 
-def _normalize_typo(s: str) -> str:
-    norm_s, _ = _build_norm_map(s)
-    return norm_s
+def _normalized_quote_spans(needle: str, text: str, pdf_wrap: bool = False) -> list[tuple[int, int]]:
+    modes = ("", "retain_hyphen", "join_word") if pdf_wrap else ("",)
+    for mode in modes:
+        normalized_needle, _ = _build_norm_map(needle, mode)
+        if not normalized_needle:
+            continue
+        normalized_text, spans = _build_norm_map(text, mode)
+        matches = set()
+        pos = normalized_text.find(normalized_needle)
+        while pos != -1:
+            end = pos + len(normalized_needle)
+            # A normalized match cannot start or end inside a single glyph.
+            if (pos == 0 or spans[pos] != spans[pos - 1]) and (end == len(spans) or spans[end] != spans[end - 1]):
+                matches.add((spans[pos][0], spans[end - 1][1]))
+            pos = normalized_text.find(normalized_needle, pos + 1)
+        if matches:
+            return sorted(matches)
+    return []
 
 
-def snap_verbatim_quote(quote: str, text: str) -> str | None:
-    """Snap a quote differing only in ligatures/smart-quotes/dashes/whitespace to a unique exact substring."""
+def snap_verbatim_quote(quote: str, text: str, *, pdf_wrap: bool = False) -> str | None:
+    """Map typographic and optional PDF line-wrap differences to a unique original excerpt."""
     if not isinstance(quote, str) or not quote.strip() or not isinstance(text, str) or not text:
         return None
     if quote_in_text(quote, text):
         return quote
-    q_norm = _normalize_typo(quote)
-    if not q_norm:
-        return None
-    t_norm, spans = _build_norm_map(text)
-    if not t_norm:
-        return None
-    matches: list[int] = []
-    pos = t_norm.find(q_norm)
-    while pos != -1:
-        matches.append(pos)
-        pos = t_norm.find(q_norm, pos + 1)
+    matches = _normalized_quote_spans(quote, text, pdf_wrap)
     if len(matches) != 1:
         return None
-    m = matches[0]
-    orig_start = spans[m][0]
-    orig_end = spans[m + len(q_norm) - 1][1]
+    orig_start, orig_end = matches[0]
     snippet = text[orig_start:orig_end]
     if quote == quote.strip():
         snippet = snippet.strip()
     return snippet if quote_in_text(snippet, text) else None
 
 
-def resolve_quote_anchors(text: str, start_anchor: str, end_anchor: str | None = None) -> tuple[str | None, str | None]:
+def suggest_flattened_wrap(quote: str, text: str) -> str | None:
+    """Locate a whole excerpt for human review when flattening erased line breaks.
+
+    A hyphen followed by spaces can be meaningful. Never accept this
+    transformation as evidence of a PDF wrap. Return only an exact slice.
+    """
+    if not isinstance(quote, str) or len(quote.strip()) < 12 or len(quote) > 2000:
+        return None
+    wrapped = re.compile(r"(?<=[^\W\d_])[-\u2010][ \t]+(?=[^\W\d_])")
+    if not wrapped.search(text):
+        return None
+    view, spans = _build_norm_map(text)
+    needle, _ = _build_norm_map(quote)
+    if not needle:
+        return None
+    # Build a searchable view while retaining the original offsets. Punctuation,
+    # digits, signs and whitespace outside alphabetic splits stay significant.
+    chars, offsets = [], []
+    begin = 0
+    for gap in wrapped.finditer(view):
+        chars.append(view[begin:gap.start()])
+        offsets.extend(spans[begin:gap.start()])
+        begin = gap.end()
+    chars.append(view[begin:])
+    offsets.extend(spans[begin:])
+    joined = "".join(chars)
+    loc = joined.find(needle)
+    if loc < 0 or joined.find(needle, loc + 1) >= 0:
+        return None
+    last = loc + len(needle) - 1
+    if (loc and offsets[loc] == offsets[loc - 1]) or (last+1 < len(offsets) and offsets[last] == offsets[last+1]):
+        return None
+    candidate = text[offsets[loc][0]:offsets[last][1]]
+    return candidate if wrapped.search(candidate) else None
+
+
+def resolve_quote_anchors(text: str, start_anchor: str, end_anchor: str | None = None,
+                          *, pdf_wrap: bool = False) -> tuple[str | None, str | None]:
     """Extract an exact substring of `text` bounded by `start_anchor` and optional `end_anchor`."""
     if not isinstance(text, str) or not text:
         return None, "paragraph text is empty"
@@ -285,18 +338,7 @@ def resolve_quote_anchors(text: str, start_anchor: str, end_anchor: str | None =
             pos = text.find(needle, pos + 1)
         if hits:
             return hits
-        n_needle = _normalize_typo(needle)
-        if not n_needle:
-            return []
-        t_norm, spans = _build_norm_map(text)
-        pos = t_norm.find(n_needle)
-        while pos != -1:
-            o_start = spans[pos][0]
-            o_end = spans[pos + len(n_needle) - 1][1]
-            if o_start >= min_orig:
-                hits.append((o_start, o_end))
-            pos = t_norm.find(n_needle, pos + 1)
-        return hits
+        return [span for span in _normalized_quote_spans(needle, text, pdf_wrap) if span[0] >= min_orig]
 
     start_hits = _find_spans(start_anchor, 0)
     if not start_hits:
@@ -422,7 +464,7 @@ def value_grounded_in_quotes(value, quotes, unit: str = "") -> bool:
 
     # A pair must occur as one expression, preserving its relation and order.
     number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
-    endpoint = r"[~≈<>≤≥]*\s*(" + number + r")\s*%?"
+    endpoint = r"[~≈<>≤≥≲≳]*\s*(" + number + r")\s*%?"
     normalized_raw = _normalize_math_text(raw.replace(r"\pm", "±"))
     for separator in (r"(?:±|\+/-)", r"(?:to|–|—|-)"):
         pair = endpoint + r"\s*" + separator + r"\s*" + endpoint
@@ -440,13 +482,14 @@ def value_grounded_in_quotes(value, quotes, unit: str = "") -> bool:
     def normalize_operators(text):
         return (_normalize_math_text(text).replace("<=", "≤").replace(">=", "≥").replace("~", "≈"))
 
-    qualified = re.fullmatch(r"([≈<>≤≥])\s*(" + number + r")\s*%?", normalize_operators(raw))
+    qualifier = r"([≈<>≤≥≲≳])\s*(" + number + r")"
+    qualified = re.fullmatch(qualifier + r"\s*%?", normalize_operators(raw))
     if qualified:
         op, val = qualified.groups()
         return any(
             match[1] == op and _parse_decimal(match[2]) == _parse_decimal(val)
             for quote in quote_list
-            for match in re.finditer(r"([≈<>≤≥])\s*(" + number + r")(?![\d.])", normalize_operators(quote))
+            for match in re.finditer(qualifier + r"(?![\d.])", normalize_operators(quote))
         )
 
     v_norm = norm(raw)

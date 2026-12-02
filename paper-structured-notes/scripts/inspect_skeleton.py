@@ -74,6 +74,31 @@ def _render_blocks(blocks: list[dict], tables_by_anchor: dict[str, dict], includ
     return "\n\n".join(rendered)
 
 
+def search_excerpt(text: str, query: str, pattern: re.Pattern | None = None) -> str | None:
+    """Return a consecutive source window containing the first match in the block."""
+    if pattern is not None:
+        match = pattern.search(text)
+        if not match:
+            return None
+        start, end = match.span()
+    else:
+        folded_text = text.casefold()
+        folded_query = query.casefold()
+        start = folded_text.find(folded_query)
+        if start < 0:
+            return None
+        end = start + len(folded_query)
+        if len(folded_text) != len(text) and folded_query:
+            source_indices = [i for i, char in enumerate(text) for _ in char.casefold()]
+            start, end = source_indices[start], source_indices[end - 1] + 1
+    width = 400
+    left = 0
+    if end > width:
+        padding = max(0, (width - (end - start)) // 2)
+        left = min(max(0, start - padding), max(0, len(text) - width))
+    return text[left:left + width]
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     skel = _load_skeleton(args.work)
     blocks_by_id = {b["bid"]: b for b in skel.get("blocks", [])}
@@ -160,10 +185,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             if b.get("kind") in ("artifact", "figure_text") and not args.include_noise:
                 continue
             txt = b.get("text", "")
-            matched = bool(rx.search(txt)) if rx else (q.casefold() in txt.casefold())
-            if matched:
+            excerpt = search_excerpt(txt, q, rx)
+            if excerpt is not None:
                 sid = block_sid.get(b["bid"], "?")
-                print(f"[{b['bid']}|{b.get('kind')}|{sid}] {txt[:400]}")
+                print(f"[{b['bid']}|{b.get('kind')}|{sid}] {excerpt}")
                 hits += 1
                 if hits >= args.limit:
                     break
