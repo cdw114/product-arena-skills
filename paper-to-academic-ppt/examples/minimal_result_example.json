@@ -1,0 +1,61 @@
+{
+  "is_example": true,
+  "note": "ILLUSTRATIVE EXAMPLE OUTPUT ONLY — NOT a formal test case result.",
+  "case_id": "example-illustrative-001",
+  "status": "success",
+  "status_reason": "all_audits_passed",
+  "presentation_path": "/app/output/presentation.pptx",
+  "run_status": {
+    "status": "success",
+    "reason": "all_audits_passed",
+    "problems": [],
+    "generated_at": "2026-12-14T00:00:00Z",
+    "skill": "paper-to-academic-ppt",
+    "skill_version": "1.0.0",
+    "stage": "build"
+  },
+  "result": {
+    "deck_title": "Gaussian Error Linear Units (GELUs): Probabilistic Gating for Deep Networks",
+    "slide_count": 8,
+    "editable_presentation": {
+      "pptx_path": "/app/output/presentation.pptx",
+      "pptx_filename": "presentation.pptx",
+      "speaker_notes_md": "/app/output/speaker_notes.md",
+      "evidence_map_md": "/app/output/evidence_map.md",
+      "evidence_map_json": "/app/output/evidence_map.json",
+      "render_log_json": "/app/output/render_and_version_log.json"
+    },
+    "render_and_version_record": {
+      "render": {
+        "render_status": "ok",
+        "office_tool": "/usr/bin/soffice",
+        "pdf_tool": "pdftoppm",
+        "pdf_preview_path": "/app/output/preview.pdf",
+        "preview_count": 8
+      },
+      "template_compliance": {
+        "template_used": "/input/seminar_template.pptx",
+        "adapt_mode": false,
+        "slide_dimensions_in": [13.333, 7.5],
+        "font_policy": "inherit_template_fonts",
+        "missing_template_fonts": [],
+        "placeholder_fallbacks_count": 0,
+        "overflow_risk_slides": []
+      },
+      "geometry_audit": {
+        "passed": true,
+        "issues": [],
+        "warnings": []
+      }
+    }
+  },
+  "evidence": {
+    "anchor_format": "p{page}:b{block} with verbatim quote, ref_id, and attribution",
+    "verification": {
+      "anchors_checked": 14,
+      "anchors_ok": 14,
+      "anchors_failed": 0,
+      "evidence_audit_passed": true
+    }
+  }
+}

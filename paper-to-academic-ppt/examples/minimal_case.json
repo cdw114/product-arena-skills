@@ -1,0 +1,33 @@
+{
+  "is_example": true,
+  "note": "Illustrative minimal input case only — NOT an official benchmark case.",
+  "case_id": "example-illustrative-001",
+  "paper_path": "sample_paper.pdf",
+  "template_path": "seminar_template.pptx",
+  "constraints": {
+    "language": "en",
+    "audience": "Machine learning lab journal club",
+    "duration_minutes": 10,
+    "slide_count_min": 6,
+    "slide_count_max": 10
+  },
+  "output_contract": {
+    "type": "object",
+    "required": [
+      "case_id",
+      "status",
+      "presentation_path",
+      "slides",
+      "evidence_map",
+      "speaker_notes"
+    ],
+    "properties": {
+      "case_id": { "type": "string" },
+      "status": { "type": "string", "enum": ["success", "partial", "cannot_determine", "refused"] },
+      "presentation_path": { "type": "file" },
+      "slides": { "type": "array", "minItems": 6 },
+      "evidence_map": { "type": "array" },
+      "speaker_notes": { "type": "array" }
+    }
+  }
+}
