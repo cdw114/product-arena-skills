@@ -1,6 +1,6 @@
 # Product Arena Skills
 
-本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 10 道题。
+本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 11 道题。
 每个子目录对应一道题。打开其中的 `SKILL.md` 可查看调用方法、输入要求和交付格式。
 
 ## 作品索引
@@ -17,6 +17,7 @@
 | `写作13` | [`latex-build-doctor`](./latex-build-doctor) | LaTeX 写作与编译 | LaTeX 编译诊断与修复闭环——把「编不过」拆成可验证的根因与最小补丁：递归识别主文件/子文件/宏包/参考文献后端，选对引擎（pdfLaTeX / XeLaTeX / LuaLaTeX / late |
 | `阅读14` | [`nanopublication`](./nanopublication) | Nanopublication | Extract atomic scientific claims (nanopublications) from a paper passage. |
 | `阅读15` | [`literature-kg`](./literature-kg) | 文献知识图谱构建 | Build an evidence-backed literature knowledge graph from one or more paper corpora (JATS paragraph t |
+| `科研绘图G04` | [`figure-text-bilingual-layout`](./figure-text-bilingual-layout) | 文字修正与中英双语排版 | 指导 AI 调用生图模型修正科研图片错字、数字、科学符号与单位并完成中/英/中英双语防遮挡排版，附 3x 放大核验与非目标图形保真检测。 |
 
 ## 怎么用这些 Skill
 
