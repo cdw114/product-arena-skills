@@ -1,6 +1,6 @@
 # Product Arena Skills
 
-本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 11 道题。
+本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 12 道题。
 每个子目录对应一道题。打开其中的 `SKILL.md` 可查看调用方法、输入要求和交付格式。
 
 ## 作品索引
@@ -18,6 +18,7 @@
 | `阅读14` | [`nanopublication`](./nanopublication) | Nanopublication | Extract atomic scientific claims (nanopublications) from a paper passage. |
 | `阅读15` | [`literature-kg`](./literature-kg) | 文献知识图谱构建 | Build an evidence-backed literature knowledge graph from one or more paper corpora (JATS paragraph t |
 | `科研绘图G04` | [`figure-text-bilingual-layout`](./figure-text-bilingual-layout) | 文字修正与中英双语排版 | 指导 AI 调用生图模型修正科研图片错字、数字、科学符号与单位并完成中/英/中英双语防遮挡排版，附 3x 放大核验与非目标图形保真检测。 |
+| `科研绘图S06` | [`sci-artwork-export-preflight`](./sci-artwork-export-preflight) | 规范导出与文件检查 | 按给定的 JSON 技术规范调用 matplotlib 作图脚本导出 TIFF/PDF/EPS 科研图稿，并对磁盘真实文件执行尺寸、DPI、色彩（含纯 Python CMYK/Grayscale）、字体嵌入、透明度、线宽与完整性预检。 |
 
 ## 怎么用这些 Skill
 
