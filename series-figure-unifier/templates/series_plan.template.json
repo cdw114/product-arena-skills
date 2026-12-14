@@ -1,0 +1,39 @@
+{
+  "schema_version": "series-plan/v1",
+  "series_id": "example-series",
+  "figures": [
+    {
+      "figure_id": "fig1_workflow",
+      "role": "existing_unified",
+      "title": "Figure 1. Experimental Workflow Overview",
+      "subtitle": "Unified series style — horizontal 4-stage pipeline",
+      "orientation": "horizontal",
+      "layout": "horizontal",
+      "expected_node_count": 4,
+      "output_svg": "figures/fig1_workflow.svg",
+      "output_png": "figures/fig1_workflow.png",
+      "render_png": true,
+      "show_legend": true,
+      "preserved_elements": [
+        "350 °C, 2 h",
+        "H2/Ar (5%)"
+      ],
+      "nodes": [
+        {
+          "id": "n1",
+          "stage_id": "stage_1_prep",
+          "badge": "Step 1",
+          "label": "Precursor Mixing",
+          "sublabel": "Aqueous solution, pH 7.0",
+          "color_role": "primary",
+          "assets": [
+            { "asset_id": "asset_sample", "count": 1 }
+          ]
+        }
+      ],
+      "edges": [],
+      "panels": [],
+      "annotations": []
+    }
+  ]
+}

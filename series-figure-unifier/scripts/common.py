@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""
+common.py — Pure-stdlib shared utilities for series-figure-unifier.
+
+Provides:
+- Tolerant JSON / lightweight YAML reading & UTF-8 JSON writing
+- Pure-stdlib PNG/JPEG/GIF/WEBP header inspection + optional Pillow palette analysis
+- Pure-stdlib SVG XML parsing (viewBox, colors, fonts, text, symbols, orientation, nodes)
+- Color normalization, WCAG contrast ratio, and perceptual distance
+- System font discovery (CJK + Latin safe stacks) and text-width/wrapping estimation
+- File hashing, path resolution, and secret-safe environment inspection
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import unicodedata
+import xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+SVG_NS = "http://www.w3.org/2000/svg"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+
+CSS_NAMED_COLORS: Dict[str, str] = {
+    "white": "#FFFFFF",
+    "black": "#000000",
+    "red": "#FF0000",
+    "green": "#008000",
+    "blue": "#0000FF",
+    "yellow": "#FFFF00",
+    "cyan": "#00FFFF",
+    "magenta": "#FF00FF",
+    "gray": "#808080",
+    "grey": "#808080",
+    "silver": "#C0C0C0",
+    "maroon": "#800000",
+    "olive": "#808000",
+    "purple": "#800080",
+    "teal": "#008080",
+    "navy": "#000080",
+    "orange": "#FFA500",
+    "lightgray": "#D3D3D3",
+    "lightgrey": "#D3D3D3",
+    "darkgray": "#A9A9A9",
+    "darkgrey": "#A9A9A9",
+    "dimgray": "#696969",
+    "dimgrey": "#696969",
+    "steelblue": "#4682B4",
+    "slategray": "#708090",
+    "slategrey": "#708090",
+    "whitesmoke": "#F5F5F5",
+    "ghostwhite": "#F8F8FF",
+    "aliceblue": "#F0F8FF",
+    "ivory": "#FFFFF0",
+    "beige": "#F5F5DC",
+    "coral": "#FF7F50",
+    "tomato": "#FF6347",
+    "gold": "#FFD700",
+    "indigo": "#4B0082",
+    "crimson": "#DC143C",
+    "forestgreen": "#228B22",
+    "royalblue": "#4169E1",
+    "dodgerblue": "#1E90FF",
+    "midnightblue": "#191970",
+}
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+SVG_EXTS = {".svg"}
+DATA_EXTS = {".json", ".yaml", ".yml", ".toml", ".csv"}
+DOC_EXTS = {".md", ".txt"}
+
+
+def read_text(path: Path | str) -> str:
+    return Path(path).read_text(encoding="utf-8-sig")
+
+
+def write_text(path: Path | str, text: str) -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8", newline="\n")
+    return p
+
+
+def read_json(path: Path | str) -> Any:
+    return json.loads(read_text(path))
+
+
+def write_json(path: Path | str, data: Any, indent: int = 2) -> Path:
+    text = json.dumps(data, ensure_ascii=False, indent=indent) + "\n"
+    return write_text(path, text)
+
+
+def sha256_file(path: Path | str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if not s:
+        return ""
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        if s.startswith('"'):
+            try:
+                return json.loads(s)
+            except Exception:
+                return s[1:-1]
+        return s[1:-1].replace("''", "'")
+    low = s.lower()
+    if low in ("null", "~", "none"):
+        return None
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            return json.loads(s)
+        except Exception:
+            inner = s[1:-1].strip()
+            return [_parse_yaml_scalar(x) for x in inner.split(",") if x.strip()] if inner else []
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            return json.loads(s)
+        except Exception:
+            out: Dict[str, Any] = {}
+            inner = s[1:-1].strip()
+            for part in inner.split(","):
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    out[k.strip().strip("'\"")] = _parse_yaml_scalar(v)
+            return out
+    if re.fullmatch(r"[+-]?\d+", s):
+        try:
+            return int(s)
+        except ValueError:
+            pass
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", s):
+        try:
+            return float(s)
+        except ValueError:
+            pass
+    return s
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_s = False
+    in_d = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s and (i == 0 or line[i - 1] != "\\"):
+            in_d = not in_d
+        elif ch == "#" and not in_s and not in_d and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
+
+
+def parse_yaml_lite(text: str) -> Any:
+    """Parse YAML using PyYAML when installed, or a clean stdlib indentation parser."""
+    try:
+        import yaml  # type: ignore
+
+        parsed = yaml.safe_load(text)
+        return parsed if parsed is not None else {}
+    except Exception:
+        pass
+
+    # Fallback indentation-based YAML subset parser (handles dicts, lists, scalars, multiline > / |).
+    raw_lines = text.splitlines()
+    lines: List[Tuple[int, str]] = []
+    for raw in raw_lines:
+        cleaned = _strip_yaml_comment(raw).rstrip()
+        if not cleaned.strip() or cleaned.strip() in ("---", "..."):
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        lines.append((indent, cleaned.lstrip(" ")))
+
+    if not lines:
+        return {}
+
+    def parse_block(idx: int, min_indent: int) -> Tuple[Any, int]:
+        if idx >= len(lines):
+            return {}, idx
+        indent0, content0 = lines[idx]
+        if content0.startswith("- ") or content0 == "-":
+            arr: List[Any] = []
+            while idx < len(lines):
+                ind, txt = lines[idx]
+                if ind < min_indent or ind != indent0 or not (txt.startswith("- ") or txt == "-"):
+                    break
+                rest = txt[2:].strip() if txt.startswith("- ") else ""
+                idx += 1
+                if not rest:
+                    if idx < len(lines) and lines[idx][0] > ind:
+                        val, idx = parse_block(idx, lines[idx][0])
+                        arr.append(val)
+                    else:
+                        arr.append(None)
+                elif ":" in rest and not rest.startswith(('"', "'", "{", "[")):
+                    # Inline dict starting on list item line
+                    k, v = rest.split(":", 1)
+                    item: Dict[str, Any] = {}
+                    key = k.strip().strip("'\"")
+                    v_str = v.strip()
+                    if v_str:
+                        item[key] = _parse_yaml_scalar(v_str)
+                    elif idx < len(lines) and lines[idx][0] > ind:
+                        item[key], idx = parse_block(idx, lines[idx][0])
+                    else:
+                        item[key] = None
+                    while idx < len(lines) and lines[idx][0] > ind:
+                        sub_ind, sub_txt = lines[idx]
+                        if ":" in sub_txt and not sub_txt.startswith("- "):
+                            sk, sv = sub_txt.split(":", 1)
+                            skey = sk.strip().strip("'\"")
+                            sv_str = sv.strip()
+                            idx += 1
+                            if sv_str:
+                                item[skey] = _parse_yaml_scalar(sv_str)
+                            elif idx < len(lines) and lines[idx][0] > sub_ind:
+                                item[skey], idx = parse_block(idx, lines[idx][0])
+                            else:
+                                item[skey] = None
+                        else:
+                            break
+                    arr.append(item)
+                else:
+                    arr.append(_parse_yaml_scalar(rest))
+            return arr, idx
+
+        obj: Dict[str, Any] = {}
+        while idx < len(lines):
+            ind, txt = lines[idx]
+            if ind < min_indent or ind != indent0:
+                break
+            if ":" not in txt:
+                idx += 1
+                continue
+            k, v = txt.split(":", 1)
+            key = k.strip().strip("'\"")
+            v_str = v.strip()
+            idx += 1
+            if v_str in ("|", ">", "|-", ">-"):
+                buf: List[str] = []
+                if idx < len(lines) and lines[idx][0] > ind:
+                    block_ind = lines[idx][0]
+                    while idx < len(lines) and lines[idx][0] >= block_ind:
+                        buf.append(lines[idx][1])
+                        idx += 1
+                joiner = "\n" if v_str.startswith("|") else " "
+                obj[key] = joiner.join(buf)
+            elif v_str:
+                obj[key] = _parse_yaml_scalar(v_str)
+            elif idx < len(lines) and lines[idx][0] > ind:
+                obj[key], idx = parse_block(idx, lines[idx][0])
+            else:
+                obj[key] = None
+        return obj, idx
+
+    result, _ = parse_block(0, lines[0][0])
+    return result
+
+
+def read_yaml_or_json(path: Path | str) -> Any:
+    p = Path(path)
+    text = read_text(p)
+    if p.suffix.lower() == ".json":
+        return json.loads(text)
+    try:
+        return json.loads(text)
+    except Exception:
+        return parse_yaml_lite(text)
+
+
+# ---------------------------------------------------------------------------
+# Color normalization & perceptual metrics
+# ---------------------------------------------------------------------------
+
+def normalize_color(raw: Optional[str]) -> Optional[str]:
+    """Normalize CSS hex / rgb() / named color to uppercase #RRGGBB, or None for non-colors."""
+    if not raw:
+        return None
+    s = raw.strip().lower()
+    if s in ("none", "transparent", "inherit", "currentcolor", ""):
+        return None
+    if s.startswith("url("):
+        return None
+    if s in CSS_NAMED_COLORS:
+        return CSS_NAMED_COLORS[s]
+    m_hex = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})", s)
+    if m_hex:
+        h = m_hex.group(1)
+        if len(h) in (3, 4):
+            r, g, b = h[0] * 2, h[1] * 2, h[2] * 2
+            return f"#{r}{g}{b}".upper()
+        return f"#{h[:6]}".upper()
+    m_rgb = re.fullmatch(
+        r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[\d.]+)?\s*\)",
+        s,
+    )
+    if m_rgb:
+        r, g, b = (max(0, min(255, int(m_rgb.group(i)))) for i in (1, 2, 3))
+        return f"#{r:02X}{g:02X}{b:02X}"
+    return None
+
+
+def hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
+    h = normalize_color(hex_color) or "#000000"
+    return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+
+
+def rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
+
+
+def color_distance(c1: str, c2: str) -> float:
+    """Weighted redmean perceptual RGB distance (0 = identical, ~765 = max)."""
+    r1, g1, b1 = hex_to_rgb(c1)
+    r2, g2, b2 = hex_to_rgb(c2)
+    rmean = (r1 + r2) / 2.0
+    dr, dg, db = r1 - r2, g1 - g2, b1 - b2
+    return math.sqrt(((2 + rmean / 256.0) * dr * dr) + (4 * dg * dg) + ((2 + (255 - rmean) / 256.0) * db * db))
+
+
+def relative_luminance(hex_color: str) -> float:
+    r, g, b = (c / 255.0 for c in hex_to_rgb(hex_color))
+    def lin(v: float) -> float:
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def contrast_ratio(c1: str, c2: str) -> float:
+    l1 = relative_luminance(c1)
+    l2 = relative_luminance(c2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def blend_with_white(hex_color: str, factor: float = 0.85) -> str:
+    """Lighten a hex color toward white (factor=0 -> original, factor=1 -> white)."""
+    r, g, b = hex_to_rgb(hex_color)
+    nr = int(round(r + (255 - r) * factor))
+    ng = int(round(g + (255 - g) * factor))
+    nb = int(round(b + (255 - b) * factor))
+    return rgb_to_hex(nr, ng, nb)
+
+
+def is_neutral_color(hex_color: str) -> bool:
+    r, g, b = hex_to_rgb(hex_color)
+    mx, mn = max(r, g, b), min(r, g, b)
+    chroma = mx - mn
+    if chroma <= 22:
+        return True
+    # Treat dark slate/charcoal text colors and near-white pale fills as neutral for primary palette picking
+    sat = chroma / max(mx, 1)
+    if mx <= 75 and sat < 0.55:
+        return True
+    if mn >= 220 and sat < 0.15:
+        return True
+    return False
+
+
+def is_vibrant_brand_color(hex_color: str) -> bool:
+    """Return True if color is a suitable primary/secondary/accent chromatic token (not pale tint or ink)."""
+    if is_neutral_color(hex_color):
+        return False
+    r, g, b = hex_to_rgb(hex_color)
+    mx, mn = max(r, g, b), min(r, g, b)
+    chroma = mx - mn
+    lum = (r + g + b) / 3.0
+    return chroma >= 38 and 42 <= lum <= 210
+
+
+# ---------------------------------------------------------------------------
+# Font discovery & text layout math
+# ---------------------------------------------------------------------------
+
+def discover_system_fonts() -> Dict[str, Any]:
+    """Probe available system fonts so SVG and PNG previews render consistently."""
+    installed: List[str] = []
+    if shutil.which("fc-list"):
+        try:
+            proc = subprocess.run(
+                ["fc-list", ":", "family"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                seen = set()
+                for line in proc.stdout.splitlines():
+                    for part in line.split(","):
+                        name = part.strip()
+                        if name and name not in seen:
+                            seen.add(name)
+                            installed.append(name)
+        except Exception:
+            pass
+
+    lower_map = {f.lower(): f for f in installed}
+    latin_pref = ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans", "Noto Sans", "Segoe UI"]
+    cjk_pref = [
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "WenQuanYi Micro Hei",
+        "WenQuanYi Zen Hei",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "SimHei",
+        "Droid Sans Fallback",
+    ]
+    chosen_latin = [lower_map[n.lower()] for n in latin_pref if n.lower() in lower_map]
+    chosen_cjk = [lower_map[n.lower()] for n in cjk_pref if n.lower() in lower_map]
+
+    if chosen_latin or chosen_cjk:
+        stack = chosen_latin[:2] + chosen_cjk[:2] + ["DejaVu Sans", "sans-serif"]
+    else:
+        stack = ["Arial", "Helvetica", "Noto Sans CJK SC", "Microsoft YaHei", "DejaVu Sans", "sans-serif"]
+    dedup_stack = list(dict.fromkeys(stack))
+    return {
+        "installed_count": len(installed),
+        "chosen_latin": chosen_latin[:3],
+        "chosen_cjk": chosen_cjk[:3],
+        "recommended_font_family": ", ".join(dedup_stack),
+    }
+
+
+def estimate_text_width(text: str, font_size: float) -> float:
+    """Estimate rendered text width in SVG px accounting for CJK wide glyphs."""
+    total = 0.0
+    for ch in text:
+        if ch.isspace():
+            total += 0.30
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            total += 1.02
+        elif ch in "ilIj1.,;:|!'`":
+            total += 0.34
+        elif ch in "mwMW@#%&":
+            total += 0.84
+        elif ch.isupper() or ch.isdigit():
+            total += 0.64
+        else:
+            total += 0.56
+    return total * font_size
+
+
+def wrap_text_lines(text: str, max_width: float, font_size: float, max_lines: int = 4) -> List[str]:
+    """Wrap mixed Latin/CJK text to fit within max_width without losing scientific content."""
+    if not text:
+        return []
+    paragraphs = [p.strip() for p in str(text).splitlines() if p.strip()]
+    lines: List[str] = []
+    for para in paragraphs:
+        if estimate_text_width(para, font_size) <= max_width:
+            lines.append(para)
+            continue
+        # Tokenize by spaces while preserving CJK break opportunities
+        tokens: List[str] = []
+        buf = ""
+        for ch in para:
+            if ch.isspace():
+                if buf:
+                    tokens.append(buf)
+                    buf = ""
+                tokens.append(" ")
+            elif unicodedata.east_asian_width(ch) in ("W", "F"):
+                if buf:
+                    tokens.append(buf)
+                    buf = ""
+                tokens.append(ch)
+            else:
+                buf += ch
+        if buf:
+            tokens.append(buf)
+
+        cur = ""
+        for tok in tokens:
+            if tok == " " and not cur:
+                continue
+            cand = cur + tok
+            if estimate_text_width(cand.strip(), font_size) <= max_width or not cur:
+                cur = cand
+            else:
+                lines.append(cur.strip())
+                cur = "" if tok == " " else tok
+        if cur.strip():
+            lines.append(cur.strip())
+
+    # Never drop scientific content: if lines exceed max_lines, join tail lines carefully or keep all
+    if max_lines > 0 and len(lines) > max_lines:
+        return lines
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Raster image inspection (pure stdlib + optional Pillow)
+# ---------------------------------------------------------------------------
+
+def inspect_image_file(path: Path | str, max_palette: int = 8) -> Dict[str, Any]:
+    """Inspect raster image dimensions, format, DPI, and optional dominant palette."""
+    p = Path(path)
+    info: Dict[str, Any] = {
+        "path": str(p),
+        "size_bytes": p.stat().st_size if p.exists() else 0,
+        "format": p.suffix.lower().lstrip("."),
+        "width": None,
+        "height": None,
+        "dpi": None,
+        "has_alpha": None,
+        "dominant_colors": [],
+        "background_hex": None,
+        "non_blank": None,
+    }
+    if not p.exists() or info["size_bytes"] == 0:
+        return info
+
+    raw = p.read_bytes()
+    # Pure-stdlib PNG header inspection
+    if raw[:8] == b"\x89PNG\r\n\x1a\n" and len(raw) >= 29:
+        info["format"] = "png"
+        w, h, _bd, color_type = struct.unpack(">IIBB", raw[16:26])
+        info["width"], info["height"] = w, h
+        info["has_alpha"] = color_type in (4, 6)
+        # Scan pHYs chunk for DPI
+        idx = 8
+        while idx + 12 <= len(raw):
+            length = struct.unpack(">I", raw[idx : idx + 4])[0]
+            ctype = raw[idx + 4 : idx + 8]
+            if ctype == b"pHYs" and length == 9 and idx + 17 <= len(raw):
+                xppm, yppm, unit = struct.unpack(">IIB", raw[idx + 8 : idx + 17])
+                if unit == 1 and xppm > 0:
+                    info["dpi"] = round(xppm / 39.3700787, 1)
+                break
+            if ctype == b"IEND":
+                break
+            idx += 12 + length
+    elif raw[:3] == b"\xff\xd8\xff":
+        info["format"] = "jpeg"
+        idx = 2
+        while idx + 9 < len(raw):
+            if raw[idx] != 0xFF:
+                idx += 1
+                continue
+            marker = raw[idx + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", raw[idx + 5 : idx + 9])
+                info["width"], info["height"] = w, h
+                break
+            if idx + 4 > len(raw):
+                break
+            seg_len = struct.unpack(">H", raw[idx + 2 : idx + 4])[0]
+            idx += 2 + max(seg_len, 2)
+    elif raw[:6] in (b"GIF87a", b"GIF89a") and len(raw) >= 10:
+        info["format"] = "gif"
+        w, h = struct.unpack("<HH", raw[6:10])
+        info["width"], info["height"] = w, h
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" and len(raw) >= 30:
+        info["format"] = "webp"
+        chunk = raw[12:16]
+        if chunk == b"VP8X":
+            w = 1 + int.from_bytes(raw[24:27], "little")
+            h = 1 + int.from_bytes(raw[27:30], "little")
+            info["width"], info["height"] = w, h
+
+    # Optional Pillow dominant color & non-blank analysis
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(p) as im:
+            info["width"], info["height"] = im.size
+            info["has_alpha"] = "A" in im.getbands()
+            dpi_val = im.info.get("dpi")
+            if isinstance(dpi_val, (tuple, list)) and dpi_val:
+                info["dpi"] = round(float(dpi_val[0]), 1)
+            small = im.convert("RGBA")
+            small.thumbnail((160, 160))
+            pixels = list(small.getdata())
+            opaque = [(r, g, b) for (r, g, b, a) in pixels if a > 32]
+            if opaque:
+                # Corner pixels estimate background
+                sw, sh = small.size
+                corners = [
+                    small.getpixel((0, 0)),
+                    small.getpixel((sw - 1, 0)),
+                    small.getpixel((0, sh - 1)),
+                    small.getpixel((sw - 1, sh - 1)),
+                ]
+                opaque_corners = [(r, g, b) for (r, g, b, a) in corners if a > 32]
+                if opaque_corners:
+                    bg = Counter(opaque_corners).most_common(1)[0][0]
+                    info["background_hex"] = rgb_to_hex(*bg)
+                # Quantize to 16-step buckets for dominant palette
+                q_counts: Counter = Counter()
+                for r, g, b in opaque:
+                    qr, qg, qb = (r // 16) * 16, (g // 16) * 16, (b // 16) * 16
+                    q_counts[(qr, qg, qb)] += 1
+                unique_buckets = len(q_counts)
+                info["non_blank"] = unique_buckets > 1
+                dom: List[str] = []
+                for (qr, qg, qb), _cnt in q_counts.most_common(max_palette * 3):
+                    hx = rgb_to_hex(min(255, qr + 8), min(255, qg + 8), min(255, qb + 8))
+                    if hx not in dom:
+                        dom.append(hx)
+                    if len(dom) >= max_palette:
+                        break
+                info["dominant_colors"] = dom
+            else:
+                info["non_blank"] = False
+    except Exception:
+        pass
+
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib SVG analysis
+# ---------------------------------------------------------------------------
+
+def _local_tag(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _parse_style_attr(style_str: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for part in style_str.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _parse_float(val: Optional[str]) -> Optional[float]:
+    if not val:
+        return None
+    m = re.match(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+))", str(val))
+    return float(m.group(1)) if m else None
+
+
+def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
+    """Extract structure, viewBox, colors, fonts, texts, symbols, and nodes from an SVG."""
+    p = Path(path)
+    info: Dict[str, Any] = {
+        "path": str(p),
+        "valid_xml": False,
+        "error": None,
+        "width": None,
+        "height": None,
+        "viewBox": None,
+        "colors": [],
+        "fill_colors": [],
+        "stroke_colors": [],
+        "font_families": [],
+        "font_sizes": [],
+        "stroke_widths": [],
+        "texts": [],
+        "symbols": [],
+        "asset_instances": [],
+        "nodes": [],
+        "embedded_images": 0,
+        "declared_orientation": None,
+        "inferred_orientation": None,
+    }
+    if not p.exists():
+        info["error"] = "file not found"
+        return info
+
+    try:
+        tree = ET.parse(p)
+        root = tree.getroot()
+    except Exception as exc:
+        info["error"] = str(exc)
+        return info
+
+    info["valid_xml"] = True
+    vb = root.attrib.get("viewBox")
+    if vb:
+        parts = [float(x) for x in re.split(r"[\s,]+", vb.strip()) if x]
+        if len(parts) == 4:
+            info["viewBox"] = parts
+            info["width"] = parts[2]
+            info["height"] = parts[3]
+    if info["width"] is None:
+        info["width"] = _parse_float(root.attrib.get("width"))
+    if info["height"] is None:
+        info["height"] = _parse_float(root.attrib.get("height"))
+    info["declared_orientation"] = root.attrib.get("data-orientation")
+
+    fills: Counter = Counter()
+    strokes: Counter = Counter()
+    fonts: Counter = Counter()
+    fsizes: Counter = Counter()
+    swidths: Counter = Counter()
+    texts: List[str] = []
+    symbols: List[str] = []
+    asset_instances: List[Dict[str, Any]] = []
+    nodes: List[Dict[str, Any]] = []
+
+    for elem in root.iter():
+        tag = _local_tag(elem.tag)
+        style_map = _parse_style_attr(elem.attrib.get("style", ""))
+
+        fill_raw = style_map.get("fill") or elem.attrib.get("fill")
+        stroke_raw = style_map.get("stroke") or elem.attrib.get("stroke")
+        fc = normalize_color(fill_raw)
+        sc = normalize_color(stroke_raw)
+        if fc:
+            fills[fc] += 1
+        if sc:
+            strokes[sc] += 1
+
+        ff = style_map.get("font-family") or elem.attrib.get("font-family")
+        if ff:
+            fonts[ff.strip().strip("'\"")] += 1
+        fs = _parse_float(style_map.get("font-size") or elem.attrib.get("font-size"))
+        if fs is not None:
+            fsizes[round(fs, 2)] += 1
+        sw = _parse_float(style_map.get("stroke-width") or elem.attrib.get("stroke-width"))
+        if sw is not None:
+            swidths[round(sw, 2)] += 1
+
+        if tag == "symbol" and elem.attrib.get("id"):
+            symbols.append(elem.attrib["id"])
+        elif tag == "image":
+            info["embedded_images"] += 1
+        elif tag == "text":
+            full_txt = " ".join("".join(elem.itertext()).split())
+            if full_txt:
+                texts.append(full_txt)
+        elif tag in ("use", "g") and elem.attrib.get("data-asset-id"):
+            asset_instances.append(
+                {
+                    "asset_id": elem.attrib["data-asset-id"],
+                    "node_id": elem.attrib.get("data-node-id"),
+                    "stage_id": elem.attrib.get("data-stage-id"),
+                    "instance": elem.attrib.get("data-instance"),
+                    "tag": tag,
+                }
+            )
+        if tag == "g" and elem.attrib.get("data-node-id") and not elem.attrib.get("data-asset-id"):
+            cx = _parse_float(elem.attrib.get("data-cx"))
+            cy = _parse_float(elem.attrib.get("data-cy"))
+            nodes.append(
+                {
+                    "node_id": elem.attrib["data-node-id"],
+                    "stage_id": elem.attrib.get("data-stage-id"),
+                    "cx": cx,
+                    "cy": cy,
+                    "bbox": elem.attrib.get("data-bbox"),
+                }
+            )
+
+    all_colors = Counter()
+    all_colors.update(fills)
+    all_colors.update(strokes)
+
+    info["colors"] = [c for c, _ in all_colors.most_common()]
+    info["fill_colors"] = [c for c, _ in fills.most_common()]
+    info["stroke_colors"] = [c for c, _ in strokes.most_common()]
+    info["font_families"] = [f for f, _ in fonts.most_common()]
+    info["font_sizes"] = sorted(fsizes.keys())
+    info["stroke_widths"] = sorted(swidths.keys())
+    info["texts"] = texts
+    info["symbols"] = symbols
+    info["asset_instances"] = asset_instances
+    info["nodes"] = nodes
+
+    # Infer orientation from node centers if present, otherwise from aspect ratio
+    pts = [(n["cx"], n["cy"]) for n in nodes if n["cx"] is not None and n["cy"] is not None]
+    if len(pts) >= 2:
+        xs = [pt[0] for pt in pts]
+        ys = [pt[1] for pt in pts]
+        x_span = max(xs) - min(xs)
+        y_span = max(ys) - min(ys)
+        if x_span > y_span * 1.25:
+            info["inferred_orientation"] = "horizontal"
+        elif y_span > x_span * 1.25:
+            info["inferred_orientation"] = "vertical"
+        else:
+            info["inferred_orientation"] = "grid_or_cyclic"
+    elif info["width"] and info["height"]:
+        ratio = info["width"] / max(info["height"], 1.0)
+        if ratio >= 1.2:
+            info["inferred_orientation"] = "horizontal"
+        elif ratio <= 0.85:
+            info["inferred_orientation"] = "vertical"
+        else:
+            info["inferred_orientation"] = "square"
+
+    return info
+
+
+def encode_file_data_uri(path: Path | str) -> str:
+    p = Path(path)
+    ext = p.suffix.lower().lstrip(".")
+    mime = {
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "webp": "image/webp",
+        "gif": "image/gif",
+        "svg": "image/svg+xml",
+    }.get(ext, "application/octet-stream")
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def probe_svg_renderers() -> Dict[str, Any]:
+    """Detect available SVG -> PNG rasterizers in the current environment."""
+    available: List[str] = []
+    details: Dict[str, Any] = {}
+
+    for tool in ("rsvg-convert", "resvg", "inkscape", "magick", "convert", "chromium", "google-chrome", "chromium-browser", "msedge"):
+        found = shutil.which(tool)
+        if not found:
+            continue
+        # Guard against Windows System32/convert.exe (NTFS utility, not ImageMagick)
+        if tool == "convert" and (os.name == "nt" or "system32" in found.lower()):
+            continue
+        if tool == "convert":
+            try:
+                ver = subprocess.run([found, "-version"], capture_output=True, text=True, timeout=3, check=False)
+                if "imagemagick" not in (ver.stdout + ver.stderr).lower():
+                    continue
+            except Exception:
+                continue
+        available.append(tool)
+        details[tool] = found
+
+    for mod in ("cairosvg", "PIL", "cairo", "svgelements", "playwright", "resvg_py"):
+        try:
+            __import__(mod)
+            available.append(f"python:{mod}")
+            details[f"python:{mod}"] = True
+        except Exception:
+            details[f"python:{mod}"] = False
+
+    preferred = None
+    for cand in (
+        "rsvg-convert",
+        "python:cairosvg",
+        "resvg",
+        "python:resvg_py",
+        "inkscape",
+        "python:playwright",
+        "chromium",
+        "google-chrome",
+        "chromium-browser",
+        "msedge",
+        "magick",
+        "convert",
+    ):
+        if cand in available:
+            preferred = cand
+            break
+    if preferred is None and "python:cairo" in available and "python:PIL" in available:
+        preferred = "python:cairo+PIL"
+
+    return {
+        "preferred": preferred,
+        "available": available,
+        "details": details,
+    }
+
+
+def resolve_input_path(raw: str, search_roots: Sequence[Path]) -> Optional[Path]:
+    """Resolve a relative or container-style path against candidate input roots."""
+    if not raw or "://" in raw:
+        return None
+    p = Path(raw)
+    if p.is_absolute() and p.exists():
+        return p.resolve()
+    clean = raw.lstrip("/")
+    for root in search_roots:
+        for cand in (root / raw, root / clean, root / Path(raw).name):
+            if cand.exists():
+                return cand.resolve()
+    return None

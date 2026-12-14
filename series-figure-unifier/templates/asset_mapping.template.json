@@ -1,0 +1,26 @@
+{
+  "schema_version": "series-asset-mapping/v1",
+  "series_id": "example-series",
+  "locked": true,
+  "assets": {
+    "asset_sample": {
+      "asset_id": "asset_sample",
+      "symbol_id": "asset-asset_sample",
+      "semantic_role": "sample_preparation",
+      "description": "Sample preparation icon",
+      "source_path": null,
+      "kind": "svg",
+      "recolor_mode": "role_mapped",
+      "accent_color": null,
+      "viewBox": "0 0 64 64"
+    }
+  },
+  "stage_to_asset": {
+    "stage_1_prep": {
+      "asset_id": "asset_sample",
+      "default_count": 1,
+      "display_label": "Sample Preparation"
+    }
+  },
+  "figure_asset_usage": {}
+}

@@ -1,0 +1,76 @@
+{
+  "schema_version": "series-style-config/v1",
+  "series_id": "example-series",
+  "locked": true,
+  "source_reference": null,
+  "canvas": {
+    "default_width": 1200,
+    "default_height": 480,
+    "vertical_width": 840,
+    "vertical_height": 1040,
+    "margin": 44,
+    "header_height": 68,
+    "footer_height": 48,
+    "background": "#FFFFFF",
+    "dpi": 300
+  },
+  "palette": {
+    "primary": "#2B5B84",
+    "secondary": "#2A9D8F",
+    "accent": "#D96B27",
+    "highlight": "#6C5CE7",
+    "background": "#FFFFFF",
+    "panel_fill": "#F8FAFC",
+    "panel_stroke": "#CBD5E1",
+    "node_fill": "#F1F5F9",
+    "node_stroke": "#2B5B84",
+    "badge_fill": "#2B5B84",
+    "badge_text": "#FFFFFF",
+    "text_primary": "#1E293B",
+    "text_secondary": "#475569",
+    "arrow_color": "#334155",
+    "category_colors": [
+      "#2B5B84",
+      "#2A9D8F",
+      "#D96B27",
+      "#6C5CE7",
+      "#B85042",
+      "#4A7C59"
+    ],
+    "allowed_hex_set": []
+  },
+  "typography": {
+    "font_family": "Arial, Helvetica, Noto Sans CJK SC, DejaVu Sans, sans-serif",
+    "title_size": 20,
+    "subtitle_size": 13,
+    "panel_title_size": 15,
+    "node_title_size": 14,
+    "node_body_size": 12,
+    "edge_label_size": 11,
+    "badge_size": 11,
+    "legend_size": 12,
+    "title_weight": "700",
+    "node_title_weight": "700",
+    "body_weight": "400",
+    "line_height": 1.32
+  },
+  "geometry": {
+    "node_corner_radius": 10,
+    "panel_corner_radius": 12,
+    "node_stroke_width": 2.0,
+    "panel_stroke_width": 1.4,
+    "arrow_stroke_width": 2.0,
+    "arrow_head_size": 9,
+    "icon_box_size": 52,
+    "icon_stroke_width": 1.8,
+    "connector_style": "straight",
+    "shadow_enabled": false
+  },
+  "rendering_rules": {
+    "icon_style": "flat_vector",
+    "preserve_asset_aspect_ratio": true,
+    "recolor_svg_assets": "role_mapped",
+    "svg_asset_exempt_colors": ["#FFFFFF", "#000000"],
+    "prompt_style_anchor": ""
+  }
+}

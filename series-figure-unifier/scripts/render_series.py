@@ -1,0 +1,1700 @@
+#!/usr/bin/env python3
+"""
+render_series.py — Unified editable SVG composer, in-place SVG restyler, and
+multi-backend SVG-to-PNG preview rasterizer for series-figure-unifier.
+
+Subcommands:
+- compose     : Render all figures in series_plan.json using locked style_config.json
+                and asset_mapping.json into editable SVGs (+ optional PNG previews).
+- restyle-svg : Restyle an existing editable SVG in-place to match locked style_config.json
+                and asset_mapping.json while preserving original geometry & text verbatim.
+- rasterize   : Rasterize a single SVG to PNG using the highest-fidelity available backend.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from html import escape as xml_escape
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from asset_unifier import normalize_svg_asset_to_symbol, wrap_raster_asset_to_symbol
+from common import (
+    IMAGE_EXTS,
+    SVG_EXTS,
+    SVG_NS,
+    blend_with_white,
+    color_distance,
+    contrast_ratio,
+    estimate_text_width,
+    inspect_image_file,
+    inspect_svg_file,
+    is_neutral_color,
+    normalize_color,
+    probe_svg_renderers,
+    read_json,
+    wrap_text_lines,
+    write_json,
+    write_text,
+)
+
+
+# ---------------------------------------------------------------------------
+# Built-in clean vector fallback icon symbols (when an asset has no external file)
+# ---------------------------------------------------------------------------
+
+def _builtin_symbol_xml(symbol_id: str, shape_hint: str, primary: str, secondary: str, accent: str) -> str:
+    tint = blend_with_white(primary, 0.84)
+    h = (shape_hint or "").lower()
+    if any(k in h for k in ("flask", "reactor", "chem", "synth", "beaker", "tube")):
+        body = (
+            f'<path d="M24 8 H40 M27 8 V24 L14 48 A4 4 0 0 0 17.5 54 H46.5 A4 4 0 0 0 50 48 L37 24 V8" '
+            f'fill="{tint}" stroke="{primary}" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>'
+            f'<path d="M19 42 H45 L48 48 A2 2 0 0 1 46 51 H18 A2 2 0 0 1 16 48 Z" fill="{secondary}" stroke="none"/>'
+            f'<circle cx="29" cy="36" r="2.2" fill="{accent}"/>'
+            f'<circle cx="36" cy="32" r="1.8" fill="{primary}"/>'
+        )
+    elif any(k in h for k in ("cell", "bio", "micro", "organ", "sample", "tissue")):
+        body = (
+            f'<ellipse cx="32" cy="32" rx="22" ry="18" fill="{tint}" stroke="{primary}" stroke-width="2.6"/>'
+            f'<circle cx="28" cy="31" r="8" fill="{secondary}" stroke="{primary}" stroke-width="2"/>'
+            f'<circle cx="43" cy="26" r="3.5" fill="{accent}"/>'
+            f'<circle cx="42" cy="38" r="2.6" fill="{primary}"/>'
+        )
+    elif any(k in h for k in ("nano", "particle", "catalyst", "crystal", "material", "atom", "mol")):
+        body = (
+            f'<polygon points="32,8 52,20 52,44 32,56 12,44 12,20" fill="{tint}" stroke="{primary}" stroke-width="2.6" stroke-linejoin="round"/>'
+            f'<circle cx="32" cy="32" r="7" fill="{accent}" stroke="{primary}" stroke-width="2"/>'
+            f'<circle cx="32" cy="14" r="3.2" fill="{secondary}"/>'
+            f'<circle cx="47" cy="41" r="3.2" fill="{secondary}"/>'
+            f'<circle cx="17" cy="41" r="3.2" fill="{secondary}"/>'
+        )
+    elif any(k in h for k in ("data", "model", "ai", "compute", "server", "network", "cpu", "graph")):
+        body = (
+            f'<rect x="10" y="12" width="44" height="40" rx="6" fill="{tint}" stroke="{primary}" stroke-width="2.6"/>'
+            f'<line x1="18" y1="42" x2="26" y2="30" stroke="{secondary}" stroke-width="2.6" stroke-linecap="round"/>'
+            f'<line x1="26" y1="30" x2="36" y2="35" stroke="{secondary}" stroke-width="2.6" stroke-linecap="round"/>'
+            f'<line x1="36" y1="35" x2="46" y2="21" stroke="{accent}" stroke-width="2.6" stroke-linecap="round"/>'
+            f'<circle cx="18" cy="42" r="2.8" fill="{primary}"/>'
+            f'<circle cx="26" cy="30" r="2.8" fill="{primary}"/>'
+            f'<circle cx="36" cy="35" r="2.8" fill="{primary}"/>'
+            f'<circle cx="46" cy="21" r="3.2" fill="{accent}"/>'
+        )
+    elif any(k in h for k in ("sensor", "detect", "microscope", "spectrum", "measure", "charact", "test")):
+        body = (
+            f'<circle cx="28" cy="28" r="16" fill="{tint}" stroke="{primary}" stroke-width="2.6"/>'
+            f'<line x1="40" y1="40" x2="54" y2="54" stroke="{primary}" stroke-width="4" stroke-linecap="round"/>'
+            f'<path d="M18 30 Q23 18 28 28 T38 26" fill="none" stroke="{accent}" stroke-width="2.4" stroke-linecap="round"/>'
+        )
+    else:
+        body = (
+            f'<rect x="10" y="10" width="44" height="44" rx="10" fill="{tint}" stroke="{primary}" stroke-width="2.6"/>'
+            f'<circle cx="32" cy="32" r="11" fill="{secondary}" stroke="{primary}" stroke-width="2"/>'
+            f'<circle cx="32" cy="32" r="4" fill="{accent}"/>'
+        )
+    return f'<symbol id="{xml_escape(symbol_id)}" viewBox="0 0 64 64">{body}</symbol>'
+
+
+def _build_asset_symbol_xml(
+    asset_id: str,
+    asset_entry: Dict[str, Any],
+    style_config: Dict[str, Any],
+    base_dir: Optional[Path] = None,
+) -> Tuple[str, str]:
+    """Return (symbol_id, symbol_xml_string) for any registered asset."""
+    sym_id = asset_entry.get("symbol_id") or f"asset-{re.sub(r'[^a-zA-Z0-9_-]+', '-', asset_id)}"
+    if asset_entry.get("inline_svg_symbol"):
+        return sym_id, str(asset_entry["inline_svg_symbol"])
+
+    raw_src = asset_entry.get("source_path")
+    resolved: Optional[Path] = None
+    if raw_src:
+        p = Path(raw_src)
+        if p.exists():
+            resolved = p
+        elif base_dir and (base_dir / raw_src).exists():
+            resolved = base_dir / raw_src
+
+    if resolved and resolved.exists():
+        ext = resolved.suffix.lower()
+        if ext in SVG_EXTS:
+            xml_str, _, _ = normalize_svg_asset_to_symbol(
+                resolved,
+                sym_id,
+                style_config,
+                recolor_mode=asset_entry.get("recolor_mode", style_config.get("rendering_rules", {}).get("recolor_svg_assets", "role_mapped")),
+                accent_color=asset_entry.get("accent_color"),
+            )
+            return sym_id, xml_str
+        if ext in IMAGE_EXTS:
+            xml_str, _, _, _ = wrap_raster_asset_to_symbol(resolved, sym_id)
+            return sym_id, xml_str
+
+    pal = style_config["palette"]
+    hint = f"{asset_id} {asset_entry.get('semantic_role', '')} {asset_entry.get('description', '')}"
+    return sym_id, _builtin_symbol_xml(
+        sym_id,
+        hint,
+        asset_entry.get("accent_color") or pal["primary"],
+        pal["secondary"],
+        pal["accent"],
+    )
+
+
+def _resolve_node_assets(node: Dict[str, Any], asset_mapping: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Resolve list of {'asset_id': str, 'count': int} for a node."""
+    resolved: List[Dict[str, Any]] = []
+    if isinstance(node.get("assets"), list) and node["assets"]:
+        for item in node["assets"]:
+            if isinstance(item, str):
+                resolved.append({"asset_id": item, "count": 1})
+            elif isinstance(item, dict) and item.get("asset_id"):
+                resolved.append({"asset_id": str(item["asset_id"]), "count": max(1, int(item.get("count", 1)))})
+        return resolved
+
+    if node.get("asset_id"):
+        resolved.append({"asset_id": str(node["asset_id"]), "count": max(1, int(node.get("asset_count", 1)))})
+        return resolved
+
+    stage_key = node.get("stage_id") or node.get("stage") or node.get("object_type") or node.get("id")
+    s2a = asset_mapping.get("stage_to_asset", {})
+    if stage_key and stage_key in s2a:
+        val = s2a[stage_key]
+        if isinstance(val, str):
+            resolved.append({"asset_id": val, "count": max(1, int(node.get("asset_count", 1)))})
+        elif isinstance(val, dict) and val.get("asset_id"):
+            resolved.append({"asset_id": str(val["asset_id"]), "count": max(1, int(node.get("asset_count", val.get("default_count", 1))))})
+        elif isinstance(val, list):
+            for it in val:
+                if isinstance(it, str):
+                    resolved.append({"asset_id": it, "count": 1})
+                elif isinstance(it, dict) and it.get("asset_id"):
+                    resolved.append({"asset_id": str(it["asset_id"]), "count": max(1, int(it.get("count", 1)))})
+    return resolved
+
+
+# ---------------------------------------------------------------------------
+# SVG text & icon tray rendering helpers
+# ---------------------------------------------------------------------------
+
+def _render_multiline_text(
+    x: float,
+    y_top: float,
+    lines: List[str],
+    font_family: str,
+    font_size: float,
+    font_weight: str,
+    fill: str,
+    line_height: float,
+    anchor: str = "middle",
+    extra_attrs: str = "",
+) -> Tuple[str, float]:
+    """Render wrapped lines as a single editable <text> with <tspan> elements. Returns (svg_str, total_height)."""
+    if not lines:
+        return "", 0.0
+    step = font_size * line_height
+    y0 = y_top + font_size * 0.88
+    tspans = []
+    for idx, line in enumerate(lines):
+        dy = "0" if idx == 0 else f"{step:.1f}"
+        tspans.append(f'<tspan x="{x:.1f}" dy="{dy}">{xml_escape(line)}</tspan>')
+    attr_tail = f" {extra_attrs}" if extra_attrs else ""
+    svg = (
+        f'<text x="{x:.1f}" y="{y0:.1f}" text-anchor="{anchor}" '
+        f'font-family="{xml_escape(font_family)}" font-size="{font_size}" '
+        f'font-weight="{xml_escape(str(font_weight))}" fill="{fill}"{attr_tail}>'
+        + "".join(tspans)
+        + "</text>"
+    )
+    total_h = font_size + max(0, len(lines) - 1) * step
+    return svg, total_h
+
+
+def _render_icon_tray(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    node_id: str,
+    stage_id: Optional[str],
+    resolved_assets: List[Dict[str, Any]],
+    symbol_ids: Dict[str, str],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Render exact requested count of every asset inside (x, y, w, h) without overlap."""
+    instances: List[Tuple[str, int]] = []
+    for item in resolved_assets:
+        aid = item["asset_id"]
+        cnt = item["count"]
+        for k in range(1, cnt + 1):
+            instances.append((aid, k))
+    if not instances:
+        return "", []
+
+    n = len(instances)
+    cols = min(n, 4) if n <= 4 else min(n, math.ceil(math.sqrt(n * (w / max(h, 1.0)))))
+    cols = max(1, min(cols, n))
+    rows = math.ceil(n / cols)
+    gap = 6.0
+    cell_w = (w - gap * (cols - 1)) / cols
+    cell_h = (h - gap * (rows - 1)) / rows
+    icon_sz = max(16.0, min(cell_w, cell_h))
+
+    used_w = cols * icon_sz + (cols - 1) * gap
+    used_h = rows * icon_sz + (rows - 1) * gap
+    start_x = x + (w - used_w) / 2.0
+    start_y = y + (h - used_h) / 2.0
+
+    parts: List[str] = []
+    usage_records: List[Dict[str, Any]] = []
+    for idx, (aid, inst_num) in enumerate(instances):
+        r = idx // cols
+        c = idx % cols
+        # Center last partial row
+        row_items = min(cols, n - r * cols)
+        row_offset = ((cols - row_items) * (icon_sz + gap)) / 2.0 if row_items < cols else 0.0
+        ix = start_x + row_offset + c * (icon_sz + gap)
+        iy = start_y + r * (icon_sz + gap)
+        sym_id = symbol_ids[aid]
+        stage_attr = f' data-stage-id="{xml_escape(str(stage_id))}"' if stage_id else ""
+        parts.append(
+            f'<use href="#{xml_escape(sym_id)}" x="{ix:.1f}" y="{iy:.1f}" '
+            f'width="{icon_sz:.1f}" height="{icon_sz:.1f}" '
+            f'data-asset-id="{xml_escape(aid)}" data-node-id="{xml_escape(node_id)}"'
+            f'{stage_attr} data-instance="{inst_num}"/>'
+        )
+    for item in resolved_assets:
+        usage_records.append(
+            {
+                "node_id": node_id,
+                "stage_id": stage_id,
+                "asset_id": item["asset_id"],
+                "count": item["count"],
+            }
+        )
+    return "\n    ".join(parts), usage_records
+
+
+def _pick_node_colors(node: Dict[str, Any], idx: int, style: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Return (fill_hex, stroke_hex, badge_hex) strictly from locked palette tokens."""
+    pal = style["palette"]
+    cats = pal.get("category_colors") or [pal["primary"]]
+    role = str(node.get("color_role") or "").lower()
+    if role in ("primary", "secondary", "accent", "highlight"):
+        stroke = pal.get(role, pal["primary"])
+        fill = blend_with_white(stroke, 0.88)
+        badge = stroke
+    elif isinstance(node.get("category_index"), int):
+        stroke = cats[node["category_index"] % len(cats)]
+        fill = blend_with_white(stroke, 0.88)
+        badge = stroke
+    elif node.get("highlight"):
+        stroke = pal["accent"]
+        fill = blend_with_white(stroke, 0.88)
+        badge = stroke
+    else:
+        stroke = pal.get("node_stroke", pal["primary"])
+        fill = pal.get("node_fill", blend_with_white(stroke, 0.88))
+        badge = pal.get("badge_fill", stroke)
+    return fill, stroke, badge
+
+
+# ---------------------------------------------------------------------------
+# Edge routing helpers
+# ---------------------------------------------------------------------------
+
+def _render_edge(
+    src_box: Tuple[float, float, float, float],
+    dst_box: Tuple[float, float, float, float],
+    edge: Dict[str, Any],
+    orientation: str,
+    style: Dict[str, Any],
+    canvas_w: float,
+    canvas_h: float,
+    all_boxes: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
+) -> str:
+    pal = style["palette"]
+    typo = style["typography"]
+    geom = style["geometry"]
+
+    sx, sy, sw, sh = src_box
+    dx, dy, dw, dh = dst_box
+    scx, scy = sx + sw / 2.0, sy + sh / 2.0
+    dcx, dcy = dx + dw / 2.0, dy + dh / 2.0
+
+    is_dashed = bool(edge.get("dashed") or edge.get("style") == "dashed")
+    is_accent = bool(edge.get("accent") or edge.get("feedback"))
+    stroke = pal["accent"] if is_accent else pal["arrow_color"]
+    marker_id = "series-arrow-accent" if is_accent else "series-arrow"
+    dash_attr = ' stroke-dasharray="6,4"' if is_dashed else ""
+    sw_px = geom["arrow_stroke_width"]
+    label = edge.get("label") or ""
+
+    # Detect backward/feedback edge
+    is_feedback = bool(edge.get("feedback")) or (
+        orientation == "horizontal" and dcx < scx - 10 and abs(dcy - scy) < max(sh, dh) * 0.8
+    ) or (
+        orientation == "vertical" and dcy < scy - 10 and abs(dcx - scx) < max(sw, dw) * 0.8
+    )
+
+    if is_feedback:
+        boxes_vals = list(all_boxes.values()) if all_boxes else [src_box, dst_box]
+        min_top = min(b[1] for b in boxes_vals)
+        max_bot = max(b[1] + b[3] for b in boxes_vals)
+        max_right = max(b[0] + b[2] for b in boxes_vals)
+        if orientation == "vertical":
+            x1, y1 = sx + sw, scy
+            x2, y2 = dx + dw, dcy
+            cx = min(max_right + 52.0, canvas_w - 20.0)
+            path_d = f"M {x1:.1f} {y1:.1f} C {cx:.1f} {y1:.1f}, {cx:.1f} {y2:.1f}, {x2 + 4:.1f} {y2:.1f}"
+            lx, ly = cx - 4, (y1 + y2) / 2.0
+        else:
+            mid_y = (min_top + max_bot) / 2.0
+            # Route cleanly OVER the top if target is in upper half (avoids crossing lower branches!), else UNDER the bottom
+            if dcy < mid_y - 10 and min_top > 120:
+                x1, y1 = scx, sy
+                x2, y2 = dcx, dy
+                cy = max(min_top - 34.0, 122.0)
+                path_d = f"M {x1:.1f} {y1:.1f} C {x1:.1f} {cy:.1f}, {x2:.1f} {cy:.1f}, {x2:.1f} {y2 - 4:.1f}"
+                # Cubic Bezier midpoint at t=0.5 sits at y_mid = 0.25*(y1+y2)/2 + 0.75*cy
+                ymid = 0.125 * (y1 + y2) + 0.75 * cy
+                lx, ly = (x1 + x2) / 2.0, ymid - 2.0
+            else:
+                x1, y1 = scx, sy + sh
+                x2, y2 = dcx, dy + dh
+                cy = min(max_bot + 38.0, canvas_h - 68.0)
+                path_d = f"M {x1:.1f} {y1:.1f} C {x1:.1f} {cy:.1f}, {x2:.1f} {cy:.1f}, {x2:.1f} {y2 + 4:.1f}"
+                lx, ly = (x1 + x2) / 2.0, cy - 6
+    elif orientation in ("cyclic", "circular"):
+        # Compute clean border intersection points along the chord + outward quadratic curve
+        vx, vy = dcx - scx, dcy - scy
+        def rect_exit(cx0: float, cy0: float, rw: float, rh: float, ux: float, uy: float) -> Tuple[float, float]:
+            tx = (rw / 2.0) / abs(ux) if abs(ux) > 1e-6 else 1e9
+            ty = (rh / 2.0) / abs(uy) if abs(uy) > 1e-6 else 1e9
+            t = min(tx, ty)
+            return cx0 + ux * t, cy0 + uy * t
+        dist = max(math.hypot(vx, vy), 1.0)
+        ux, uy = vx / dist, vy / dist
+        x1, y1 = rect_exit(scx, scy, sw, sh, ux, uy)
+        x2, y2 = rect_exit(dcx, dcy, dw, dh, -ux, -uy)
+        x2 -= ux * 4.0
+        y2 -= uy * 4.0
+        mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        ccx, ccy = canvas_w / 2.0, canvas_h / 2.0
+        ox, oy = mx - ccx, my - ccy
+        olen = max(math.hypot(ox, oy), 1.0)
+        bx, by = mx + (ox / olen) * 34.0, my + (oy / olen) * 34.0
+        path_d = f"M {x1:.1f} {y1:.1f} Q {bx:.1f} {by:.1f} {x2:.1f} {y2:.1f}"
+        lx, ly = bx, by - 6
+    else:
+        # Pick exit/entry sides cleanly based on relative vector
+        vx, vy = dcx - scx, dcy - scy
+        if abs(vx) >= abs(vy):
+            if vx >= 0:
+                x1, y1 = sx + sw, scy
+                x2, y2 = dx - 4, dcy
+            else:
+                x1, y1 = sx, scy
+                x2, y2 = dx + dw + 4, dcy
+            if abs(y1 - y2) <= 6:
+                path_d = f"M {x1:.1f} {y1:.1f} L {x2:.1f} {y2:.1f}"
+                lx, ly = (x1 + x2) / 2.0, y1 - 10
+            else:
+                mx = (x1 + x2) / 2.0
+                path_d = f"M {x1:.1f} {y1:.1f} C {mx:.1f} {y1:.1f}, {mx:.1f} {y2:.1f}, {x2:.1f} {y2:.1f}"
+                lx, ly = mx, (y1 + y2) / 2.0 - 8
+        else:
+            if vy >= 0:
+                x1, y1 = scx, sy + sh
+                x2, y2 = dcx, dy - 4
+            else:
+                x1, y1 = scx, sy
+                x2, y2 = dcx, dy + dh + 4
+            if abs(x1 - x2) <= 6:
+                path_d = f"M {x1:.1f} {y1:.1f} L {x2:.1f} {y2:.1f}"
+                lx, ly = x1 + 10, (y1 + y2) / 2.0
+            else:
+                my = (y1 + y2) / 2.0
+                path_d = f"M {x1:.1f} {y1:.1f} C {x1:.1f} {my:.1f}, {x2:.1f} {my:.1f}, {x2:.1f} {y2:.1f}"
+                lx, ly = (x1 + x2) / 2.0, my - 8
+
+    parts = [
+        f'<path d="{path_d}" fill="none" stroke="{stroke}" stroke-width="{sw_px}" '
+        f'stroke-linecap="round"{dash_attr} marker-end="url(#{marker_id})"/>'
+    ]
+    if label:
+        fs = typo["edge_label_size"]
+        tw = estimate_text_width(label, fs) + 12
+        th = fs + 6
+        parts.append(
+            f'<rect x="{lx - tw / 2:.1f}" y="{ly - th / 2 - 2:.1f}" width="{tw:.1f}" height="{th:.1f}" '
+            f'rx="4" fill="{pal["background"]}" stroke="none"/>'
+        )
+        parts.append(
+            f'<text x="{lx:.1f}" y="{ly + fs * 0.25:.1f}" text-anchor="middle" '
+            f'font-family="{xml_escape(typo["font_family"])}" font-size="{fs}" '
+            f'font-weight="{typo["body_weight"]}" fill="{pal["text_secondary"]}">{xml_escape(label)}</text>'
+        )
+    return "\n    ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Main Structured Figure Composer
+# ---------------------------------------------------------------------------
+
+def compose_figure_svg(
+    fig_spec: Dict[str, Any],
+    style_config: Dict[str, Any],
+    asset_mapping: Dict[str, Any],
+    base_dir: Optional[Path] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Compose a complete, editable, publication-grade SVG from fig_spec + locked configs.
+    Returns (svg_text, figure_metadata).
+    """
+    fig_id = str(fig_spec.get("figure_id") or "figure")
+    title = str(fig_spec.get("title") or "")
+    subtitle = str(fig_spec.get("subtitle") or "")
+    orientation = str(fig_spec.get("orientation") or "horizontal").lower()
+    layout_mode = str(fig_spec.get("layout") or orientation).lower()
+    nodes: List[Dict[str, Any]] = list(fig_spec.get("nodes") or [])
+    edges: List[Dict[str, Any]] = list(fig_spec.get("edges") or [])
+    panels: List[Dict[str, Any]] = list(fig_spec.get("panels") or [])
+    annotations: List[Dict[str, Any]] = list(fig_spec.get("annotations") or [])
+    show_legend = bool(fig_spec.get("show_legend", True))
+
+    # Default sequential edges if none explicitly supplied for linear/cyclic flows
+    if not edges and len(nodes) >= 2 and layout_mode in ("horizontal", "vertical", "cyclic", "circular"):
+        for i in range(len(nodes) - 1):
+            edges.append({"from": nodes[i]["id"], "to": nodes[i + 1]["id"]})
+        if layout_mode in ("cyclic", "circular"):
+            edges.append({"from": nodes[-1]["id"], "to": nodes[0]["id"]})
+
+    pal = style_config["palette"]
+    typo = style_config["typography"]
+    geom = style_config["geometry"]
+    canvas_cfg = style_config["canvas"]
+
+    margin = float(canvas_cfg.get("margin", 44))
+    header_h = float(canvas_cfg.get("header_height", 68)) if (title or subtitle) else 20.0
+    legend_h = float(canvas_cfg.get("footer_height", 48)) if show_legend else 16.0
+    icon_box = float(geom.get("icon_box_size", 52))
+    r_node = float(geom.get("node_corner_radius", 10))
+    sw_node = float(geom.get("node_stroke_width", 2.0))
+    lh = float(typo.get("line_height", 1.32))
+    ff = typo["font_family"]
+
+    # Resolve assets for every node and collect all needed <symbol> defs
+    assets_reg = asset_mapping.get("assets", {})
+    node_resolved_assets: Dict[str, List[Dict[str, Any]]] = {}
+    needed_asset_ids: List[str] = []
+    for n in nodes:
+        nid = str(n["id"])
+        ra = _resolve_node_assets(n, asset_mapping)
+        node_resolved_assets[nid] = ra
+        for item in ra:
+            aid = item["asset_id"]
+            if aid not in needed_asset_ids:
+                needed_asset_ids.append(aid)
+
+    symbol_ids: Dict[str, str] = {}
+    symbol_defs: List[str] = []
+    for aid in needed_asset_ids:
+        entry = assets_reg.get(aid) or {"asset_id": aid, "semantic_role": aid, "description": aid}
+        sym_id, sym_xml = _build_asset_symbol_xml(aid, entry, style_config, base_dir=base_dir)
+        symbol_ids[aid] = sym_id
+        symbol_defs.append(sym_xml)
+
+    # Measure required card dimensions per node so text NEVER overflows!
+    def measure_card(node: Dict[str, Any], target_w: float, horizontal_card: bool = False) -> Tuple[float, List[str], List[str]]:
+        nid = str(node["id"])
+        ra = node_resolved_assets[nid]
+        total_icons = sum(x["count"] for x in ra)
+        lbl = str(node.get("label") or nid)
+        sub = str(node.get("sublabel") or node.get("description") or "")
+        badge = str(node.get("badge") or "")
+
+        if horizontal_card:
+            icon_col_w = (min(130.0, max(icon_box + 16, total_icons * 38.0)) if total_icons > 0 else 0.0)
+            text_w = max(120.0, target_w - icon_col_w - 36.0)
+            t_lines = wrap_text_lines(lbl, text_w, typo["node_title_size"], max_lines=3)
+            s_lines = wrap_text_lines(sub, text_w, typo["node_body_size"], max_lines=5)
+            text_h = (
+                len(t_lines) * typo["node_title_size"] * lh
+                + (8.0 if s_lines else 0.0)
+                + len(s_lines) * typo["node_body_size"] * lh
+                + (24.0 if badge else 0.0)
+            )
+            icon_h = (icon_box + 12) if total_icons <= 2 else (icon_box * 1.45)
+            h = max(92.0, text_h + 28.0, icon_h + 24.0)
+            return h, t_lines, s_lines
+        else:
+            text_w = max(110.0, target_w - 28.0)
+            t_lines = wrap_text_lines(lbl, text_w, typo["node_title_size"], max_lines=3)
+            s_lines = wrap_text_lines(sub, text_w, typo["node_body_size"], max_lines=5)
+            icon_h = (icon_box + 16.0) if total_icons > 0 else 0.0
+            if total_icons >= 5:
+                icon_h = icon_box * 1.65
+            badge_h = 24.0 if badge else 6.0
+            text_h = (
+                len(t_lines) * typo["node_title_size"] * lh
+                + (8.0 if s_lines else 0.0)
+                + len(s_lines) * typo["node_body_size"] * lh
+            )
+            h = max(136.0, badge_h + icon_h + text_h + 34.0)
+            return h, t_lines, s_lines
+
+    node_boxes: Dict[str, Tuple[float, float, float, float]] = {}
+    node_wrapped: Dict[str, Tuple[List[str], List[str], bool]] = {}
+    n_count = max(1, len(nodes))
+    has_feedback = any(
+        e.get("feedback") for e in edges
+    ) or any(
+        (
+            next((i for i, x in enumerate(nodes) if x["id"] == e.get("to")), 0)
+            < next((i for i, x in enumerate(nodes) if x["id"] == e.get("from")), 0)
+        )
+        for e in edges
+        if layout_mode in ("horizontal", "vertical")
+    )
+
+    if layout_mode == "custom_coords":
+        canvas_w = float(fig_spec.get("width") or canvas_cfg.get("default_width", 1200))
+        canvas_h = float(fig_spec.get("height") or canvas_cfg.get("default_height", 640))
+        for n in nodes:
+            nid = str(n["id"])
+            nx = float(n.get("x", margin))
+            ny = float(n.get("y", margin + header_h))
+            nw = float(n.get("w", 210))
+            nh = float(n.get("h", 160))
+            h_calc, tl, sl = measure_card(n, nw, horizontal_card=False)
+            nh = max(nh, h_calc)
+            node_boxes[nid] = (nx, ny, nw, nh)
+            node_wrapped[nid] = (tl, sl, False)
+
+    elif layout_mode == "vertical":
+        gap_y = 44.0
+        card_w = float(fig_spec.get("node_width") or 560.0)
+        side_feedback_pad = 72.0 if has_feedback else 0.0
+        canvas_w = float(fig_spec.get("width") or max(canvas_cfg.get("vertical_width", 760), card_w + margin * 2 + side_feedback_pad))
+        start_x = (canvas_w - side_feedback_pad - card_w) / 2.0
+        cur_y = margin + header_h + 12.0
+        for n in nodes:
+            nid = str(n["id"])
+            ch, tl, sl = measure_card(n, card_w, horizontal_card=True)
+            node_boxes[nid] = (start_x, cur_y, card_w, ch)
+            node_wrapped[nid] = (tl, sl, True)
+            cur_y += ch + gap_y
+        canvas_h = float(fig_spec.get("height") or (cur_y - gap_y + 24.0 + legend_h + margin))
+
+    elif layout_mode in ("grid", "matrix"):
+        cols = int(fig_spec.get("columns") or (2 if n_count <= 4 else 3))
+        cols = max(1, min(cols, n_count))
+        rows = math.ceil(n_count / cols)
+        gap_x, gap_y = 40.0, 38.0
+        card_w = float(fig_spec.get("node_width") or min(310.0, max(210.0, (1120.0 - gap_x * (cols - 1)) / cols)))
+        row_heights: List[float] = []
+        tmp_wrapped: List[Tuple[List[str], List[str]]] = []
+        for n in nodes:
+            ch, tl, sl = measure_card(n, card_w, horizontal_card=False)
+            tmp_wrapped.append((tl, sl))
+            r_idx = len(tmp_wrapped) - 1
+            if r_idx % cols == 0:
+                row_heights.append(ch)
+            else:
+                row_heights[-1] = max(row_heights[-1], ch)
+        grid_w = cols * card_w + (cols - 1) * gap_x
+        canvas_w = float(fig_spec.get("width") or max(canvas_cfg.get("default_width", 1120), grid_w + margin * 2))
+        start_x = (canvas_w - grid_w) / 2.0
+        cur_y = margin + header_h + 16.0
+        for idx, n in enumerate(nodes):
+            r = idx // cols
+            c = idx % cols
+            ry = cur_y + sum(row_heights[:r]) + r * gap_y
+            rx = start_x + c * (card_w + gap_x)
+            nid = str(n["id"])
+            node_boxes[nid] = (rx, ry, card_w, row_heights[r])
+            node_wrapped[nid] = (tmp_wrapped[idx][0], tmp_wrapped[idx][1], False)
+        total_grid_h = sum(row_heights) + max(0, rows - 1) * gap_y
+        canvas_h = float(fig_spec.get("height") or (cur_y + total_grid_h + 28.0 + legend_h + margin))
+
+    elif layout_mode in ("cyclic", "circular"):
+        card_w = float(fig_spec.get("node_width") or 220.0)
+        max_ch = 154.0
+        tmp_w: Dict[str, Tuple[List[str], List[str]]] = {}
+        for n in nodes:
+            ch, tl, sl = measure_card(n, card_w, horizontal_card=False)
+            max_ch = max(max_ch, ch)
+            tmp_w[str(n["id"])] = (tl, sl)
+        rx_rad = max(295.0, 125.0 * n_count / math.pi + card_w * 0.55)
+        ry_rad = max(215.0, 95.0 * n_count / math.pi + max_ch * 0.52)
+        canvas_w = float(fig_spec.get("width") or max(960.0, rx_rad * 2 + card_w + margin * 2 + 40))
+        canvas_h = float(fig_spec.get("height") or (ry_rad * 2 + max_ch + header_h + legend_h + margin * 2 + 30))
+        cx0 = canvas_w / 2.0
+        cy0 = margin + header_h + (canvas_h - header_h - legend_h - margin * 2) / 2.0
+        for idx, n in enumerate(nodes):
+            angle = -math.pi / 2.0 + 2.0 * math.pi * idx / n_count
+            nx = cx0 + rx_rad * math.cos(angle) - card_w / 2.0
+            ny = cy0 + ry_rad * math.sin(angle) - max_ch / 2.0
+            nid = str(n["id"])
+            node_boxes[nid] = (nx, ny, card_w, max_ch)
+            node_wrapped[nid] = (tmp_w[nid][0], tmp_w[nid][1], False)
+
+    elif layout_mode in ("branching", "layered"):
+        # Group by explicit layer index (default sequential)
+        layers: Dict[int, List[Dict[str, Any]]] = {}
+        for idx, n in enumerate(nodes):
+            lyr = int(n.get("layer", idx))
+            layers.setdefault(lyr, []).append(n)
+        sorted_layers = [layers[k] for k in sorted(layers.keys())]
+        is_vert = orientation == "vertical"
+        gap_main = 68.0
+        gap_cross = 28.0
+        if not is_vert:
+            card_w = float(fig_spec.get("node_width") or 220.0)
+            col_heights: List[float] = []
+            measured: Dict[str, Tuple[float, List[str], List[str]]] = {}
+            for col in sorted_layers:
+                hs = []
+                for n in col:
+                    ch, tl, sl = measure_card(n, card_w, horizontal_card=False)
+                    measured[str(n["id"])] = (ch, tl, sl)
+                    hs.append(ch)
+                col_heights.append(sum(hs) + max(0, len(hs) - 1) * gap_cross)
+            total_w = len(sorted_layers) * card_w + max(0, len(sorted_layers) - 1) * gap_main
+            max_col_h = max(col_heights) if col_heights else 220.0
+            fb_top = 46.0 if has_feedback else 20.0
+            fb_bot = 46.0 if has_feedback else 24.0
+            canvas_w = float(fig_spec.get("width") or max(canvas_cfg.get("default_width", 1200), total_w + margin * 2))
+            canvas_h = float(fig_spec.get("height") or (margin + header_h + fb_top + max_col_h + fb_bot + legend_h + margin))
+            start_x = (canvas_w - total_w) / 2.0
+            top_area = margin + header_h + fb_top
+            for c_idx, col in enumerate(sorted_layers):
+                cx = start_x + c_idx * (card_w + gap_main)
+                cy = top_area + (max_col_h - col_heights[c_idx]) / 2.0
+                for n in col:
+                    nid = str(n["id"])
+                    ch, tl, sl = measured[nid]
+                    node_boxes[nid] = (cx, cy, card_w, ch)
+                    node_wrapped[nid] = (tl, sl, False)
+                    cy += ch + gap_cross
+        else:
+            card_w = float(fig_spec.get("node_width") or 240.0)
+            row_widths: List[float] = []
+            row_hs: List[float] = []
+            measured = {}
+            for row in sorted_layers:
+                mh = 140.0
+                for n in row:
+                    ch, tl, sl = measure_card(n, card_w, horizontal_card=False)
+                    measured[str(n["id"])] = (ch, tl, sl)
+                    mh = max(mh, ch)
+                row_hs.append(mh)
+                row_widths.append(len(row) * card_w + max(0, len(row) - 1) * gap_cross)
+            max_row_w = max(row_widths) if row_widths else 600.0
+            total_h = sum(row_hs) + max(0, len(row_hs) - 1) * gap_main
+            canvas_w = float(fig_spec.get("width") or max(canvas_cfg.get("vertical_width", 860), max_row_w + margin * 2))
+            canvas_h = float(fig_spec.get("height") or (margin + header_h + 20.0 + total_h + 28.0 + legend_h + margin))
+            cur_y = margin + header_h + 20.0
+            for r_idx, row in enumerate(sorted_layers):
+                rx = (canvas_w - row_widths[r_idx]) / 2.0
+                for n in row:
+                    nid = str(n["id"])
+                    _, tl, sl = measured[nid]
+                    node_boxes[nid] = (rx, cur_y, card_w, row_hs[r_idx])
+                    node_wrapped[nid] = (tl, sl, False)
+                    rx += card_w + gap_cross
+                cur_y += row_hs[r_idx] + gap_main
+
+    else:
+        # Default: crisp horizontal left-to-right pipeline with edge-label-aware gap
+        max_elbl_w = max(
+            (estimate_text_width(str(e.get("label") or ""), typo["edge_label_size"]) for e in edges if e.get("label")),
+            default=0.0,
+        )
+        gap_x = max(58.0, max_elbl_w + 30.0)
+        min_card_w = 190.0
+        max_card_w = 255.0
+        default_w = float(fig_spec.get("width") or canvas_cfg.get("default_width", 1200))
+        avail_w = default_w - margin * 2 - gap_x * max(0, n_count - 1)
+        card_w = float(fig_spec.get("node_width") or max(min_card_w, min(max_card_w, avail_w / n_count)))
+        total_flow_w = n_count * card_w + max(0, n_count - 1) * gap_x
+        canvas_w = float(fig_spec.get("width") or max(default_w, total_flow_w + margin * 2))
+        max_ch = 160.0
+        tmp_wrap: Dict[str, Tuple[List[str], List[str]]] = {}
+        for n in nodes:
+            ch, tl, sl = measure_card(n, card_w, horizontal_card=False)
+            max_ch = max(max_ch, ch)
+            tmp_wrap[str(n["id"])] = (tl, sl)
+        feedback_pad = 56.0 if has_feedback else 12.0
+        canvas_h = float(fig_spec.get("height") or max(canvas_cfg.get("default_height", 440), margin + header_h + 24.0 + max_ch + feedback_pad + legend_h + margin))
+        start_x = (canvas_w - total_flow_w) / 2.0
+        card_y = margin + header_h + (canvas_h - header_h - legend_h - feedback_pad - margin * 2 - max_ch) / 2.0
+        card_y = max(margin + header_h + 14.0, card_y)
+        for idx, n in enumerate(nodes):
+            nid = str(n["id"])
+            nx = start_x + idx * (card_w + gap_x)
+            node_boxes[nid] = (nx, card_y, card_w, max_ch)
+            node_wrapped[nid] = (tmp_wrap[nid][0], tmp_wrap[nid][1], False)
+
+    # -----------------------------------------------------------------------
+    # Assemble SVG Document
+    # -----------------------------------------------------------------------
+    arrow_sz = float(geom.get("arrow_head_size", 9))
+    svg_parts: List[str] = [
+        f'<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="{SVG_NS}" width="{int(round(canvas_w))}" height="{int(round(canvas_h))}" '
+        f'viewBox="0 0 {canvas_w:.1f} {canvas_h:.1f}" '
+        f'data-figure-id="{xml_escape(fig_id)}" data-orientation="{xml_escape(orientation)}" '
+        f'data-layout="{xml_escape(layout_mode)}" data-series-id="{xml_escape(str(style_config.get("series_id", "")))}" '
+        f'data-node-count="{len(nodes)}">',
+        "  <defs>",
+        f'    <marker id="series-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="{arrow_sz}" markerHeight="{arrow_sz}" orient="auto-start-reverse">',
+        f'      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="{pal["arrow_color"]}"/>',
+        "    </marker>",
+        f'    <marker id="series-arrow-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="{arrow_sz}" markerHeight="{arrow_sz}" orient="auto-start-reverse">',
+        f'      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="{pal["accent"]}"/>',
+        "    </marker>",
+    ]
+    for sdef in symbol_defs:
+        svg_parts.append("    " + sdef)
+    svg_parts.append("  </defs>")
+
+    # Background canvas
+    svg_parts.append(
+        f'  <rect id="canvas-bg" x="0" y="0" width="{canvas_w:.1f}" height="{canvas_h:.1f}" fill="{pal["background"]}"/>'
+    )
+
+    # Header (title + subtitle)
+    if title or subtitle:
+        svg_parts.append('  <g id="figure-header">')
+        if title:
+            svg_parts.append(
+                f'    <text x="{margin:.1f}" y="{margin + typo["title_size"]:.1f}" text-anchor="start" '
+                f'font-family="{xml_escape(ff)}" font-size="{typo["title_size"]}" '
+                f'font-weight="{typo["title_weight"]}" fill="{pal["text_primary"]}">{xml_escape(title)}</text>'
+            )
+        if subtitle:
+            svg_parts.append(
+                f'    <text x="{margin:.1f}" y="{margin + typo["title_size"] + 22:.1f}" text-anchor="start" '
+                f'font-family="{xml_escape(ff)}" font-size="{typo["subtitle_size"]}" '
+                f'font-weight="{typo["body_weight"]}" fill="{pal["text_secondary"]}">{xml_escape(subtitle)}</text>'
+            )
+        # Subtle divider rule
+        div_y = margin + header_h - 6.0
+        svg_parts.append(
+            f'    <line x1="{margin:.1f}" y1="{div_y:.1f}" x2="{canvas_w - margin:.1f}" y2="{div_y:.1f}" '
+            f'stroke="{pal["panel_stroke"]}" stroke-width="{geom["panel_stroke_width"]}"/>'
+        )
+        svg_parts.append("  </g>")
+
+    # Optional grouping panels (computed automatically around member node_ids)
+    if panels:
+        svg_parts.append('  <g id="figure-panels">')
+        for p_idx, panel in enumerate(panels):
+            member_ids = [str(m) for m in panel.get("node_ids", []) if str(m) in node_boxes]
+            if member_ids:
+                px1 = min(node_boxes[m][0] for m in member_ids) - 18.0
+                py1 = min(node_boxes[m][1] for m in member_ids) - 34.0
+                px2 = max(node_boxes[m][0] + node_boxes[m][2] for m in member_ids) + 18.0
+                py2 = max(node_boxes[m][1] + node_boxes[m][3] for m in member_ids) + 18.0
+            else:
+                px1 = float(panel.get("x", margin))
+                py1 = float(panel.get("y", margin + header_h))
+                px2 = px1 + float(panel.get("w", 240))
+                py2 = py1 + float(panel.get("h", 180))
+            pw, ph = px2 - px1, py2 - py1
+            plabel = str(panel.get("label") or panel.get("title") or f"Panel {p_idx + 1}")
+            svg_parts.append(
+                f'    <rect x="{px1:.1f}" y="{py1:.1f}" width="{pw:.1f}" height="{ph:.1f}" '
+                f'rx="{geom["panel_corner_radius"]}" fill="{pal["panel_fill"]}" '
+                f'stroke="{pal["panel_stroke"]}" stroke-width="{geom["panel_stroke_width"]}" stroke-dasharray="6,3"/>'
+            )
+            svg_parts.append(
+                f'    <text x="{px1 + 12:.1f}" y="{py1 + 20:.1f}" text-anchor="start" '
+                f'font-family="{xml_escape(ff)}" font-size="{typo["panel_title_size"]}" '
+                f'font-weight="{typo["node_title_weight"]}" fill="{pal["primary"]}">{xml_escape(plabel)}</text>'
+            )
+        svg_parts.append("  </g>")
+
+    # Center core label for cyclic diagrams
+    if layout_mode in ("cyclic", "circular") and fig_spec.get("center_label"):
+        ccx = canvas_w / 2.0
+        ccy = margin + header_h + (canvas_h - header_h - legend_h - margin * 2) / 2.0
+        clines = wrap_text_lines(str(fig_spec["center_label"]), 136.0, typo["panel_title_size"], max_lines=3)
+        ctxt, ch_t = _render_multiline_text(
+            ccx, ccy - (len(clines) * typo["panel_title_size"] * lh) / 2.0, clines,
+            ff, typo["panel_title_size"], typo["node_title_weight"], pal["primary"], lh,
+        )
+        svg_parts.append('  <g id="cycle-center">')
+        svg_parts.append(
+            f'    <circle cx="{ccx:.1f}" cy="{ccy:.1f}" r="88" fill="{pal["panel_fill"]}" '
+            f'stroke="{pal["panel_stroke"]}" stroke-width="{geom["panel_stroke_width"]}"/>'
+        )
+        svg_parts.append("    " + ctxt)
+        svg_parts.append("  </g>")
+
+    # Edges layer (drawn behind node cards)
+    svg_parts.append('  <g id="figure-edges">')
+    for e in edges:
+        src = str(e.get("from") or "")
+        dst = str(e.get("to") or "")
+        if src in node_boxes and dst in node_boxes:
+            svg_parts.append(
+                "    "
+                + _render_edge(node_boxes[src], node_boxes[dst], e, layout_mode, style_config, canvas_w, canvas_h, all_boxes=node_boxes)
+            )
+    svg_parts.append("  </g>")
+
+    # Nodes layer
+    all_usage: List[Dict[str, Any]] = []
+    svg_parts.append('  <g id="figure-nodes">')
+    for idx, n in enumerate(nodes):
+        nid = str(n["id"])
+        stage_id = n.get("stage_id") or n.get("stage")
+        nx, ny, nw, nh = node_boxes[nid]
+        t_lines, s_lines, is_hcard = node_wrapped[nid]
+        n_fill, n_stroke, n_badge = _pick_node_colors(n, idx, style_config)
+        badge_txt = str(n.get("badge") or "")
+        ra = node_resolved_assets[nid]
+        cx, cy = nx + nw / 2.0, ny + nh / 2.0
+        stage_attr = f' data-stage-id="{xml_escape(str(stage_id))}"' if stage_id else ""
+        bbox_str = f"{nx:.1f},{ny:.1f},{nw:.1f},{nh:.1f}"
+
+        svg_parts.append(
+            f'    <g id="node-{xml_escape(nid)}" data-node-id="{xml_escape(nid)}"{stage_attr} '
+            f'data-cx="{cx:.1f}" data-cy="{cy:.1f}" data-bbox="{bbox_str}">'
+        )
+        # Card background
+        svg_parts.append(
+            f'      <rect x="{nx:.1f}" y="{ny:.1f}" width="{nw:.1f}" height="{nh:.1f}" '
+            f'rx="{r_node}" fill="{n_fill}" stroke="{n_stroke}" stroke-width="{sw_node}"/>'
+        )
+        # Top accent stripe inside card
+        svg_parts.append(
+            f'      <rect x="{nx + sw_node / 2:.1f}" y="{ny + sw_node / 2:.1f}" '
+            f'width="{nw - sw_node:.1f}" height="5" rx="2" fill="{n_stroke}"/>'
+        )
+
+        # Optional stage badge pill
+        content_top = ny + 14.0
+        if badge_txt:
+            bw = max(36.0, estimate_text_width(badge_txt, typo["badge_size"]) + 16.0)
+            bh = 20.0
+            bx = nx + 12.0
+            by = ny + 12.0
+            badge_fg = pal["badge_text"] if contrast_ratio(pal["badge_text"], n_badge) >= 4.5 else "#FFFFFF"
+            svg_parts.append(
+                f'      <rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="10" fill="{n_badge}"/>'
+            )
+            svg_parts.append(
+                f'      <text x="{bx + bw / 2:.1f}" y="{by + 14.0:.1f}" text-anchor="middle" '
+                f'font-family="{xml_escape(ff)}" font-size="{typo["badge_size"]}" '
+                f'font-weight="700" fill="{badge_fg}">{xml_escape(badge_txt)}</text>'
+            )
+            content_top = by + bh + 6.0
+
+        if is_hcard:
+            total_icons = sum(x["count"] for x in ra)
+            icon_col_w = min(130.0, max(icon_box + 16, total_icons * 38.0)) if total_icons > 0 else 0.0
+            if total_icons > 0:
+                tray_xml, usage = _render_icon_tray(
+                    nx + 14.0,
+                    content_top,
+                    icon_col_w - 8.0,
+                    nh - (content_top - ny) - 12.0,
+                    nid,
+                    stage_id,
+                    ra,
+                    symbol_ids,
+                )
+                if tray_xml:
+                    svg_parts.append("      " + tray_xml)
+                all_usage.extend(usage)
+            tx = nx + 18.0 + icon_col_w
+            t_svg, th = _render_multiline_text(
+                tx, content_top + 2.0, t_lines, ff, typo["node_title_size"], typo["node_title_weight"],
+                pal["text_primary"], lh, anchor="start",
+            )
+            if t_svg:
+                svg_parts.append("      " + t_svg)
+            if s_lines:
+                s_svg, _ = _render_multiline_text(
+                    tx, content_top + th + 8.0, s_lines, ff, typo["node_body_size"], typo["body_weight"],
+                    pal["text_secondary"], lh, anchor="start",
+                )
+                svg_parts.append("      " + s_svg)
+        else:
+            total_icons = sum(x["count"] for x in ra)
+            cur_y = content_top
+            if total_icons > 0:
+                tray_h = (icon_box + 8.0) if total_icons <= 4 else (icon_box * 1.55)
+                tray_xml, usage = _render_icon_tray(
+                    nx + 12.0, cur_y, nw - 24.0, tray_h, nid, stage_id, ra, symbol_ids,
+                )
+                if tray_xml:
+                    svg_parts.append("      " + tray_xml)
+                all_usage.extend(usage)
+                cur_y += tray_h + 8.0
+            t_svg, th = _render_multiline_text(
+                cx, cur_y, t_lines, ff, typo["node_title_size"], typo["node_title_weight"],
+                pal["text_primary"], lh, anchor="middle",
+            )
+            if t_svg:
+                svg_parts.append("      " + t_svg)
+                cur_y += th + 7.0
+            if s_lines:
+                s_svg, _ = _render_multiline_text(
+                    cx, cur_y, s_lines, ff, typo["node_body_size"], typo["body_weight"],
+                    pal["text_secondary"], lh, anchor="middle",
+                )
+                svg_parts.append("      " + s_svg)
+
+        svg_parts.append("    </g>")
+    svg_parts.append("  </g>")
+
+    # Optional explicit freeform annotations (preserved formulas, notes, callouts)
+    if annotations:
+        svg_parts.append('  <g id="figure-annotations">')
+        for ann in annotations:
+            ax = float(ann.get("x", margin))
+            ay = float(ann.get("y", canvas_h - legend_h - 14.0))
+            atext = str(ann.get("text") or "")
+            anchor = str(ann.get("anchor") or "start")
+            svg_parts.append(
+                f'    <text x="{ax:.1f}" y="{ay:.1f}" text-anchor="{anchor}" '
+                f'font-family="{xml_escape(ff)}" font-size="{typo["edge_label_size"]}" '
+                f'font-weight="{typo["body_weight"]}" fill="{pal["text_secondary"]}">{xml_escape(atext)}</text>'
+            )
+        svg_parts.append("  </g>")
+
+    # Unified Legend strip (uses data-legend-asset so it never pollutes node asset counts!)
+    if show_legend and needed_asset_ids:
+        ly = canvas_h - margin - 26.0
+        svg_parts.append('  <g id="figure-legend">')
+        svg_parts.append(
+            f'    <line x1="{margin:.1f}" y1="{ly - 10:.1f}" x2="{canvas_w - margin:.1f}" y2="{ly - 10:.1f}" '
+            f'stroke="{pal["panel_stroke"]}" stroke-width="1"/>'
+        )
+        lx = margin
+        svg_parts.append(
+            f'    <text x="{lx:.1f}" y="{ly + 14:.1f}" text-anchor="start" '
+            f'font-family="{xml_escape(ff)}" font-size="{typo["legend_size"]}" '
+            f'font-weight="700" fill="{pal["text_primary"]}">Assets:</text>'
+        )
+        lx += estimate_text_width("Assets:", typo["legend_size"]) + 16.0
+        for aid in needed_asset_ids:
+            entry = assets_reg.get(aid, {})
+            lbl = str(entry.get("description") or entry.get("semantic_role") or aid)
+            sym_id = symbol_ids[aid]
+            svg_parts.append(
+                f'    <use href="#{xml_escape(sym_id)}" x="{lx:.1f}" y="{ly:.1f}" width="20" height="20" '
+                f'data-legend-asset="{xml_escape(aid)}"/>'
+            )
+            lx += 26.0
+            svg_parts.append(
+                f'    <text x="{lx:.1f}" y="{ly + 14:.1f}" text-anchor="start" '
+                f'font-family="{xml_escape(ff)}" font-size="{typo["legend_size"]}" '
+                f'font-weight="{typo["body_weight"]}" fill="{pal["text_secondary"]}">{xml_escape(lbl)}</text>'
+            )
+            lx += estimate_text_width(lbl, typo["legend_size"]) + 24.0
+            if lx > canvas_w - margin - 100.0:
+                break
+        svg_parts.append("  </g>")
+
+    svg_parts.append("</svg>\n")
+    svg_text = "\n".join(svg_parts)
+
+    meta = {
+        "figure_id": fig_id,
+        "role": fig_spec.get("role", "unified"),
+        "orientation": orientation,
+        "layout": layout_mode,
+        "node_count": len(nodes),
+        "width": int(round(canvas_w)),
+        "height": int(round(canvas_h)),
+        "assets_used": all_usage,
+        "preserved_elements": fig_spec.get("preserved_elements", []),
+    }
+    return svg_text, meta
+
+
+# ---------------------------------------------------------------------------
+# In-Place SVG Style & Asset Restyler (preserves original SVG geometry & text)
+# ---------------------------------------------------------------------------
+
+def restyle_existing_svg(
+    src_svg: Path,
+    dst_svg: Path,
+    style_config: Dict[str, Any],
+    asset_mapping: Dict[str, Any],
+    base_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Unify palette, font-family, font-size tiers, stroke widths, and tagged assets in an existing SVG."""
+    ET.register_namespace("", SVG_NS)
+    tree = ET.parse(src_svg)
+    root = tree.getroot()
+
+    pal = style_config["palette"]
+    typo = style_config["typography"]
+    geom = style_config["geometry"]
+    allowed_colors = pal.get("allowed_hex_set") or [pal["primary"], pal["secondary"], pal["accent"], pal["node_fill"], pal["node_stroke"], pal["text_primary"], "#FFFFFF"]
+    chromatic_targets = [c for c in [pal["primary"], pal["secondary"], pal["accent"], pal["highlight"]] if c]
+    exempt = {normalize_color(c) for c in style_config.get("rendering_rules", {}).get("svg_asset_exempt_colors", ["#FFFFFF"])}
+
+    size_tiers = sorted(
+        {
+            float(typo["edge_label_size"]),
+            float(typo["node_body_size"]),
+            float(typo["node_title_size"]),
+            float(typo["panel_title_size"]),
+            float(typo["title_size"]),
+        }
+    )
+
+    def map_to_palette(raw: Optional[str], is_stroke: bool) -> Optional[str]:
+        nc = normalize_color(raw)
+        if not nc or nc in exempt or nc in allowed_colors:
+            return nc
+        if is_neutral_color(nc):
+            r = int(nc[1:3], 16)
+            if r > 238:
+                return pal["background"]
+            if r > 200:
+                return pal["panel_stroke"] if is_stroke else pal["node_fill"]
+            if r > 120:
+                return pal["text_secondary"]
+            return pal["text_primary"]
+        # Map chromatic color to nearest locked palette chromatic token (or its light tint if very bright)
+        r, g, b = int(nc[1:3], 16), int(nc[3:5], 16), int(nc[5:7], 16)
+        lum = (r + g + b) / 3.0
+        nearest = min(chromatic_targets, key=lambda t: color_distance(nc, t))
+        if not is_stroke and lum > 205:
+            return blend_with_white(nearest, 0.88)
+        return nearest
+
+    def snap_font_size(raw: Optional[str]) -> Optional[str]:
+        if not raw:
+            return raw
+        m = re.match(r"^\s*([0-9.]+)", str(raw))
+        if not m:
+            return raw
+        val = float(m.group(1))
+        nearest = min(size_tiers, key=lambda t: abs(t - val))
+        return f"{nearest:g}"
+
+    # Inject shared <defs> symbols if any element requests data-replace-asset
+    defs_elem = None
+    for child in list(root):
+        if child.tag.endswith("defs"):
+            defs_elem = child
+            break
+    if defs_elem is None:
+        defs_elem = ET.Element(f"{{{SVG_NS}}}defs")
+        root.insert(0, defs_elem)
+
+    assets_reg = asset_mapping.get("assets", {})
+    injected_symbols = set()
+
+    for elem in root.iter():
+        tag = elem.tag.split("}", 1)[-1]
+        if "fill" in elem.attrib:
+            mapped = map_to_palette(elem.attrib["fill"], is_stroke=False)
+            if mapped:
+                elem.attrib["fill"] = mapped
+        if "stroke" in elem.attrib:
+            mapped = map_to_palette(elem.attrib["stroke"], is_stroke=True)
+            if mapped:
+                elem.attrib["stroke"] = mapped
+        if "stroke-width" in elem.attrib and tag in ("rect", "path", "line", "polyline", "polygon", "circle", "ellipse"):
+            elem.attrib["stroke-width"] = str(geom["node_stroke_width"])
+        if tag in ("text", "tspan"):
+            elem.attrib["font-family"] = typo["font_family"]
+            if "font-size" in elem.attrib:
+                elem.attrib["font-size"] = snap_font_size(elem.attrib["font-size"]) or elem.attrib["font-size"]
+        if "style" in elem.attrib:
+            parts = []
+            for p in elem.attrib["style"].split(";"):
+                if ":" not in p:
+                    continue
+                k, v = p.split(":", 1)
+                kl = k.strip().lower()
+                vs = v.strip()
+                if kl == "fill":
+                    vs = map_to_palette(vs, is_stroke=False) or vs
+                elif kl == "stroke":
+                    vs = map_to_palette(vs, is_stroke=True) or vs
+                elif kl == "font-family":
+                    vs = typo["font_family"]
+                elif kl == "font-size":
+                    vs = snap_font_size(vs) or vs
+                parts.append(f"{k.strip()}:{vs}")
+            elem.attrib["style"] = ";".join(parts)
+
+        # Swap tagged asset placeholders
+        rep_aid = elem.attrib.get("data-replace-asset")
+        if rep_aid and rep_aid in assets_reg:
+            entry = assets_reg[rep_aid]
+            sym_id, sym_xml = _build_asset_symbol_xml(rep_aid, entry, style_config, base_dir=base_dir)
+            if sym_id not in injected_symbols:
+                defs_elem.append(ET.fromstring(sym_xml))
+                injected_symbols.add(sym_id)
+            x = elem.attrib.get("data-x", "0")
+            y = elem.attrib.get("data-y", "0")
+            w = elem.attrib.get("data-w", str(geom["icon_box_size"]))
+            h = elem.attrib.get("data-h", str(geom["icon_box_size"]))
+            for ch in list(elem):
+                elem.remove(ch)
+            use_el = ET.SubElement(
+                elem,
+                f"{{{SVG_NS}}}use",
+                {
+                    "href": f"#{sym_id}",
+                    "x": str(x),
+                    "y": str(y),
+                    "width": str(w),
+                    "height": str(h),
+                    "data-asset-id": rep_aid,
+                },
+            )
+            _ = use_el
+
+    dst_svg.parent.mkdir(parents=True, exist_ok=True)
+    xml_out = ET.tostring(root, encoding="unicode")
+    write_text(dst_svg, '<?xml version="1.0" encoding="UTF-8"?>\n' + xml_out + "\n")
+    return inspect_svg_file(dst_svg)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Backend SVG -> PNG Rasterizer
+# ---------------------------------------------------------------------------
+
+def _rasterize_with_pycairo_fallback(svg_path: Path, png_path: Path, scale: float = 2.0) -> Tuple[bool, str]:
+    """
+    Lightweight pure-Python SVG-subset rasterizer using pycairo (+ Pillow for embedded PNGs).
+    Handles rects, lines, paths (M/L/H/V/C/Q/Z), polygons, circles, ellipses, texts/tspans,
+    and <symbol>/<use> icons emitted by compose_figure_svg.
+    """
+    try:
+        import cairo  # type: ignore
+    except Exception as exc:
+        return False, f"pycairo unavailable: {exc}"
+
+    try:
+        tree = ET.parse(svg_path)
+        root = tree.getroot()
+        vb = root.attrib.get("viewBox")
+        if vb:
+            _, _, vw, vh = [float(x) for x in re.split(r"[\s,]+", vb.strip())[:4]]
+        else:
+            vw = float(re.sub(r"[^\d.]", "", root.attrib.get("width", "1200")) or 1200)
+            vh = float(re.sub(r"[^\d.]", "", root.attrib.get("height", "600")) or 600)
+
+        pw, ph = max(1, int(round(vw * scale))), max(1, int(round(vh * scale)))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, pw, ph)
+        ctx = cairo.Context(surface)
+        ctx.scale(scale, scale)
+
+        # Collect symbols
+        symbols: Dict[str, ET.Element] = {}
+        for el in root.iter():
+            if el.tag.endswith("symbol") and el.attrib.get("id"):
+                symbols[el.attrib["id"]] = el
+
+        def set_color(c_str: Optional[str]) -> bool:
+            nc = normalize_color(c_str)
+            if not nc:
+                return False
+            r, g, b = int(nc[1:3], 16) / 255.0, int(nc[3:5], 16) / 255.0, int(nc[5:7], 16) / 255.0
+            ctx.set_source_rgb(r, g, b)
+            return True
+
+        def draw_rounded_rect(x: float, y: float, w: float, h: float, r: float) -> None:
+            r = min(r, w / 2.0, h / 2.0)
+            ctx.new_sub_path()
+            ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+            ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+            ctx.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+            ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+            ctx.close_path()
+
+        def trace_path_d(d: str) -> Tuple[Optional[Tuple[float, float]], Optional[Tuple[float, float]]]:
+            tokens = re.findall(r"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)", d)
+            idx = 0
+            cmd = ""
+            cx = cy = 0.0
+            prev_pt: Optional[Tuple[float, float]] = None
+            last_pt: Optional[Tuple[float, float]] = None
+            ctx.new_path()
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok.isalpha():
+                    cmd = tok
+                    idx += 1
+                    if cmd in ("Z", "z"):
+                        ctx.close_path()
+                    continue
+                if cmd == "M":
+                    cx, cy = float(tokens[idx]), float(tokens[idx + 1])
+                    idx += 2
+                    ctx.move_to(cx, cy)
+                    last_pt = (cx, cy)
+                    cmd = "L"
+                elif cmd == "L":
+                    prev_pt = (cx, cy)
+                    cx, cy = float(tokens[idx]), float(tokens[idx + 1])
+                    idx += 2
+                    ctx.line_to(cx, cy)
+                    last_pt = (cx, cy)
+                elif cmd == "H":
+                    prev_pt = (cx, cy)
+                    cx = float(tokens[idx])
+                    idx += 1
+                    ctx.line_to(cx, cy)
+                    last_pt = (cx, cy)
+                elif cmd == "V":
+                    prev_pt = (cx, cy)
+                    cy = float(tokens[idx])
+                    idx += 1
+                    ctx.line_to(cx, cy)
+                    last_pt = (cx, cy)
+                elif cmd == "C":
+                    x1, y1 = float(tokens[idx]), float(tokens[idx + 1])
+                    x2, y2 = float(tokens[idx + 2]), float(tokens[idx + 3])
+                    x3, y3 = float(tokens[idx + 4]), float(tokens[idx + 5])
+                    idx += 6
+                    prev_pt = (x2, y2)
+                    ctx.curve_to(x1, y1, x2, y2, x3, y3)
+                    cx, cy = x3, y3
+                    last_pt = (cx, cy)
+                elif cmd == "Q":
+                    qx, qy = float(tokens[idx]), float(tokens[idx + 1])
+                    x2, y2 = float(tokens[idx + 2]), float(tokens[idx + 3])
+                    idx += 4
+                    c1x, c1y = cx + 2.0 / 3.0 * (qx - cx), cy + 2.0 / 3.0 * (qy - cy)
+                    c2x, c2y = x2 + 2.0 / 3.0 * (qx - x2), y2 + 2.0 / 3.0 * (qy - y2)
+                    prev_pt = (qx, qy)
+                    ctx.curve_to(c1x, c1y, c2x, c2y, x2, y2)
+                    cx, cy = x2, y2
+                    last_pt = (cx, cy)
+                elif cmd == "A":
+                    # Simplified arc fallback: straight segment to arc endpoint
+                    prev_pt = (cx, cy)
+                    cx, cy = float(tokens[idx + 5]), float(tokens[idx + 6])
+                    idx += 7
+                    ctx.line_to(cx, cy)
+                    last_pt = (cx, cy)
+                else:
+                    idx += 1
+            return prev_pt, last_pt
+
+        def render_elem(el: ET.Element) -> None:
+            tag = el.tag.split("}", 1)[-1]
+            if tag in ("defs", "marker", "symbol"):
+                return
+            fill = el.attrib.get("fill")
+            stroke = el.attrib.get("stroke")
+            sw = float(el.attrib.get("stroke-width", "1.5") or 1.5)
+            dash = el.attrib.get("stroke-dasharray")
+
+            if tag == "g":
+                for ch in el:
+                    render_elem(ch)
+                return
+
+            if tag == "rect":
+                x = float(el.attrib.get("x", 0))
+                y = float(el.attrib.get("y", 0))
+                w = float(el.attrib.get("width", 0))
+                h = float(el.attrib.get("height", 0))
+                rx = float(el.attrib.get("rx", 0))
+                ctx.new_path()
+                draw_rounded_rect(x, y, w, h, rx)
+                if set_color(fill):
+                    ctx.fill_preserve()
+                if set_color(stroke):
+                    ctx.set_line_width(sw)
+                    ctx.set_dash([float(v) for v in dash.split(",")] if dash else [])
+                    ctx.stroke()
+                else:
+                    ctx.new_path()
+                ctx.set_dash([])
+            elif tag == "circle":
+                cx = float(el.attrib.get("cx", 0))
+                cy = float(el.attrib.get("cy", 0))
+                r = float(el.attrib.get("r", 0))
+                ctx.new_path()
+                ctx.arc(cx, cy, r, 0, 2 * math.pi)
+                if set_color(fill):
+                    ctx.fill_preserve()
+                if set_color(stroke):
+                    ctx.set_line_width(sw)
+                    ctx.stroke()
+                else:
+                    ctx.new_path()
+            elif tag == "ellipse":
+                cx = float(el.attrib.get("cx", 0))
+                cy = float(el.attrib.get("cy", 0))
+                rx = float(el.attrib.get("rx", 1))
+                ry = float(el.attrib.get("ry", 1))
+                ctx.new_path()
+                ctx.save()
+                ctx.translate(cx, cy)
+                ctx.scale(rx, ry)
+                ctx.arc(0, 0, 1.0, 0, 2 * math.pi)
+                ctx.restore()
+                if set_color(fill):
+                    ctx.fill_preserve()
+                if set_color(stroke):
+                    ctx.set_line_width(sw)
+                    ctx.stroke()
+                else:
+                    ctx.new_path()
+            elif tag == "line":
+                x1, y1 = float(el.attrib.get("x1", 0)), float(el.attrib.get("y1", 0))
+                x2, y2 = float(el.attrib.get("x2", 0)), float(el.attrib.get("y2", 0))
+                ctx.new_path()
+                ctx.move_to(x1, y1)
+                ctx.line_to(x2, y2)
+                if set_color(stroke):
+                    ctx.set_line_width(sw)
+                    ctx.stroke()
+                else:
+                    ctx.new_path()
+            elif tag == "polygon":
+                pts = [float(v) for v in re.split(r"[\s,]+", el.attrib.get("points", "").strip()) if v]
+                if len(pts) >= 4:
+                    ctx.new_path()
+                    ctx.move_to(pts[0], pts[1])
+                    for i in range(2, len(pts) - 1, 2):
+                        ctx.line_to(pts[i], pts[i + 1])
+                    ctx.close_path()
+                    if set_color(fill):
+                        ctx.fill_preserve()
+                    if set_color(stroke):
+                        ctx.set_line_width(sw)
+                        ctx.stroke()
+                    else:
+                        ctx.new_path()
+            elif tag == "path":
+                d = el.attrib.get("d", "")
+                if d:
+                    prev_pt, last_pt = trace_path_d(d)
+                    if fill and fill != "none" and set_color(fill):
+                        ctx.fill_preserve()
+                    if set_color(stroke):
+                        ctx.set_line_width(sw)
+                        ctx.set_dash([float(v) for v in dash.split(",")] if dash else [])
+                        ctx.stroke()
+                    else:
+                        ctx.new_path()
+                    ctx.set_dash([])
+                    # Draw arrowhead if marker-end is set
+                    if el.attrib.get("marker-end") and prev_pt and last_pt:
+                        ang = math.atan2(last_pt[1] - prev_pt[1], last_pt[0] - prev_pt[0])
+                        alen = 9.0
+                        if set_color(stroke or "#334155"):
+                            ctx.move_to(last_pt[0], last_pt[1])
+                            ctx.line_to(last_pt[0] - alen * math.cos(ang - 0.42), last_pt[1] - alen * math.sin(ang - 0.42))
+                            ctx.line_to(last_pt[0] - alen * math.cos(ang + 0.42), last_pt[1] - alen * math.sin(ang + 0.42))
+                            ctx.close_path()
+                            ctx.fill()
+            elif tag == "image":
+                href = el.attrib.get("href") or el.attrib.get(f"{{{SVG_NS}}}href") or ""
+                if href.startswith("data:image/"):
+                    try:
+                        from PIL import Image  # type: ignore
+
+                        raw_b = base64.b64decode(href.split(",", 1)[1])
+                        im = Image.open(io.BytesIO(raw_b)).convert("RGBA")
+                        # Convert RGBA to premultiplied BGRA for Cairo ARGB32
+                        arr = bytearray(im.width * im.height * 4)
+                        px = im.tobytes()
+                        for i in range(0, len(px), 4):
+                            r, g, b, a = px[i], px[i + 1], px[i + 2], px[i + 3]
+                            arr[i] = (b * a) // 255
+                            arr[i + 1] = (g * a) // 255
+                            arr[i + 2] = (r * a) // 255
+                            arr[i + 3] = a
+                        img_surf = cairo.ImageSurface.create_for_data(arr, cairo.FORMAT_ARGB32, im.width, im.height)
+                        ix = float(el.attrib.get("x", 0))
+                        iy = float(el.attrib.get("y", 0))
+                        iw = float(el.attrib.get("width", im.width))
+                        ih = float(el.attrib.get("height", im.height))
+                        ctx.save()
+                        ctx.translate(ix, iy)
+                        ctx.scale(iw / max(im.width, 1), ih / max(im.height, 1))
+                        ctx.set_source_surface(img_surf, 0, 0)
+                        ctx.paint()
+                        ctx.restore()
+                    except Exception:
+                        pass
+            elif tag == "use":
+                href = (el.attrib.get("href") or "").lstrip("#")
+                sym = symbols.get(href)
+                if sym is not None:
+                    ux = float(el.attrib.get("x", 0))
+                    uy = float(el.attrib.get("y", 0))
+                    uw = float(el.attrib.get("width", 48))
+                    uh = float(el.attrib.get("height", 48))
+                    svb = sym.attrib.get("viewBox", "0 0 64 64")
+                    sx0, sy0, sw0, sh0 = [float(v) for v in re.split(r"[\s,]+", svb.strip())[:4]]
+                    sc = min(uw / max(sw0, 1.0), uh / max(sh0, 1.0))
+                    ox = ux + (uw - sw0 * sc) / 2.0
+                    oy = uy + (uh - sh0 * sc) / 2.0
+                    ctx.save()
+                    ctx.translate(ox, oy)
+                    ctx.scale(sc, sc)
+                    ctx.translate(-sx0, -sy0)
+                    for ch in sym:
+                        render_elem(ch)
+                    ctx.restore()
+            elif tag == "text":
+                fs = float(el.attrib.get("font-size", 13))
+                weight = cairo.FONT_WEIGHT_BOLD if str(el.attrib.get("font-weight", "")) in ("700", "bold", "600") else cairo.FONT_WEIGHT_NORMAL
+                ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, weight)
+                ctx.set_font_size(fs)
+                if not set_color(fill or "#1E293B"):
+                    ctx.set_source_rgb(0.12, 0.16, 0.23)
+                anchor = el.attrib.get("text-anchor", "start")
+                tx = float(el.attrib.get("x", 0))
+                ty = float(el.attrib.get("y", 0))
+                tspans = [ch for ch in el if ch.tag.endswith("tspan")]
+                if tspans:
+                    cur_y = ty
+                    for ts in tspans:
+                        txt = ts.text or ""
+                        dx_x = float(ts.attrib.get("x", tx))
+                        dy = float(ts.attrib.get("dy", 0))
+                        cur_y += dy
+                        ext = ctx.text_extents(txt)
+                        draw_x = dx_x - (ext.width / 2.0 if anchor == "middle" else (ext.width if anchor == "end" else 0.0))
+                        ctx.move_to(draw_x, cur_y)
+                        ctx.show_text(txt)
+                else:
+                    txt = "".join(el.itertext()).strip()
+                    if txt:
+                        ext = ctx.text_extents(txt)
+                        draw_x = tx - (ext.width / 2.0 if anchor == "middle" else (ext.width if anchor == "end" else 0.0))
+                        ctx.move_to(draw_x, ty)
+                        ctx.show_text(txt)
+
+        for child in root:
+            render_elem(child)
+
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        surface.write_to_png(str(png_path))
+        return png_path.exists() and png_path.stat().st_size > 0, "python:pycairo-fallback"
+    except Exception as exc:
+        return False, f"pycairo fallback error: {exc}"
+
+
+def rasterize_svg_to_png(svg_path: Path, png_path: Path, dpi: int = 200) -> Dict[str, Any]:
+    """Rasterize editable SVG to PNG preview using best available renderer."""
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    scale = max(1.0, dpi / 96.0)
+    errors: List[str] = []
+
+    # 1. rsvg-convert
+    if shutil.which("rsvg-convert"):
+        try:
+            proc = subprocess.run(
+                ["rsvg-convert", "-d", str(dpi), "-p", str(dpi), "-o", str(png_path), str(svg_path)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if proc.returncode == 0 and png_path.exists() and png_path.stat().st_size > 0:
+                return {"ok": True, "backend": "rsvg-convert", "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
+            errors.append(f"rsvg-convert: {(proc.stderr or proc.stdout).strip()[:200]}")
+        except Exception as exc:
+            errors.append(f"rsvg-convert: {exc}")
+
+    # 2. cairosvg
+    try:
+        import cairosvg  # type: ignore
+
+        cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), scale=scale)
+        if png_path.exists() and png_path.stat().st_size > 0:
+            return {"ok": True, "backend": "python:cairosvg", "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
+    except Exception as exc:
+        errors.append(f"cairosvg: {exc}")
+
+    # 3. resvg
+    if shutil.which("resvg"):
+        try:
+            proc = subprocess.run(
+                ["resvg", "--dpi", str(dpi), str(svg_path), str(png_path)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if proc.returncode == 0 and png_path.exists() and png_path.stat().st_size > 0:
+                return {"ok": True, "backend": "resvg", "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
+            errors.append(f"resvg: {(proc.stderr or proc.stdout).strip()[:200]}")
+        except Exception as exc:
+            errors.append(f"resvg: {exc}")
+
+    # 4. inkscape
+    if shutil.which("inkscape"):
+        try:
+            proc = subprocess.run(
+                ["inkscape", str(svg_path), "--export-type=png", f"--export-dpi={dpi}", f"--export-filename={png_path}"],
+                capture_output=True, text=True, timeout=90, check=False,
+            )
+            if proc.returncode == 0 and png_path.exists() and png_path.stat().st_size > 0:
+                return {"ok": True, "backend": "inkscape", "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
+            errors.append(f"inkscape: {(proc.stderr or proc.stdout).strip()[:200]}")
+        except Exception as exc:
+            errors.append(f"inkscape: {exc}")
+
+    # 5. ImageMagick (guard against Windows System32/convert.exe)
+    for mag in ("magick", "convert"):
+        found_mag = shutil.which(mag)
+        if not found_mag:
+            continue
+        if mag == "convert" and (sys.platform == "win32" or "system32" in found_mag.lower()):
+            continue
+        try:
+            proc = subprocess.run(
+                [found_mag, "-density", str(dpi), str(svg_path), str(png_path)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if proc.returncode == 0 and png_path.exists() and png_path.stat().st_size > 0:
+                return {"ok": True, "backend": mag, "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
+        except Exception as exc:
+            errors.append(f"{mag}: {exc}")
+
+    # 6. pycairo fallback
+    ok, msg = _rasterize_with_pycairo_fallback(svg_path, png_path, scale=scale)
+    if ok:
+        return {"ok": True, "backend": msg, "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
+    errors.append(msg)
+
+    return {"ok": False, "backend": None, "png_path": str(png_path), "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Render unified scientific figure series SVGs and PNG previews.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_comp = sub.add_parser("compose", help="Compose all figures in series_plan.json.")
+    p_comp.add_argument("--plan", required=True, help="Path to series_plan.json")
+    p_comp.add_argument("--style", required=True, help="Path to style_config.json")
+    p_comp.add_argument("--mapping", required=True, help="Path to asset_mapping.json")
+    p_comp.add_argument("--out", required=True, help="Output directory for generated SVGs & PNGs")
+    p_comp.add_argument("--work", default=None, help="Optional work directory to write render_manifest.json")
+    p_comp.add_argument("--base-dir", default=None, help="Base directory for relative asset paths")
+    p_comp.add_argument("--png", action="store_true", help="Also rasterize PNG previews")
+    p_comp.add_argument("--dpi", type=int, default=200, help="PNG preview DPI (default: 200)")
+
+    p_re = sub.add_parser("restyle-svg", help="Restyle an existing SVG in-place.")
+    p_re.add_argument("--src", required=True)
+    p_re.add_argument("--dst", required=True)
+    p_re.add_argument("--style", required=True)
+    p_re.add_argument("--mapping", required=True)
+    p_re.add_argument("--png", default=None, help="Optional output PNG preview path")
+    p_re.add_argument("--dpi", type=int, default=200)
+
+    p_ras = sub.add_parser("rasterize", help="Rasterize one SVG to PNG.")
+    p_ras.add_argument("--svg", required=True)
+    p_ras.add_argument("--png", required=True)
+    p_ras.add_argument("--dpi", type=int, default=200)
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "compose":
+        plan = read_json(args.plan)
+        style = read_json(args.style)
+        mapping = read_json(args.mapping)
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        base_dir = Path(args.base_dir) if args.base_dir else Path(args.plan).resolve().parent
+
+        figures_out: List[Dict[str, Any]] = []
+        mapping.setdefault("figure_asset_usage", {})
+
+        for fig in plan.get("figures", []):
+            fid = str(fig.get("figure_id") or f"fig_{len(figures_out) + 1}")
+            svg_rel = fig.get("output_svg") or f"figures/{fid}.svg"
+            png_rel = fig.get("output_png") or f"figures/{fid}.png"
+            svg_path = out_dir / svg_rel
+            png_path = out_dir / png_rel
+
+            svg_text, meta = compose_figure_svg(fig, style, mapping, base_dir=base_dir)
+            write_text(svg_path, svg_text)
+            mapping["figure_asset_usage"][fid] = meta["assets_used"]
+
+            rec: Dict[str, Any] = {
+                **meta,
+                "svg_path": svg_rel,
+                "svg_abs_path": str(svg_path.resolve()),
+                "png_path": None,
+                "png_status": "not_requested",
+                "rasterizer": None,
+            }
+            want_png = args.png or bool(fig.get("render_png", False))
+            if want_png:
+                ras = rasterize_svg_to_png(svg_path, png_path, dpi=args.dpi)
+                if ras["ok"]:
+                    rec["png_path"] = png_rel
+                    rec["png_abs_path"] = str(png_path.resolve())
+                    rec["png_status"] = "rendered"
+                    rec["rasterizer"] = ras["backend"]
+                    rec["png_info"] = ras.get("image_info")
+                else:
+                    rec["png_status"] = "failed"
+                    rec["png_errors"] = ras.get("errors", [])
+            figures_out.append(rec)
+            print(
+                f"[render_series] {fid}: svg={svg_rel} nodes={meta['node_count']} "
+                f"orientation={meta['orientation']} png={rec['png_status']}({rec['rasterizer']})"
+            )
+
+        # Persist updated asset usage back into asset_mapping.json
+        write_json(args.mapping, mapping)
+
+        manifest = {
+            "schema_version": "series-render-manifest/v1",
+            "series_id": style.get("series_id"),
+            "figures": figures_out,
+            "renderers_probed": probe_svg_renderers(),
+        }
+        if args.work:
+            write_json(Path(args.work) / "render_manifest.json", manifest)
+        else:
+            write_json(out_dir / "render_manifest.json", manifest)
+        return 0
+
+    if args.cmd == "restyle-svg":
+        style = read_json(args.style)
+        mapping = read_json(args.mapping)
+        info = restyle_existing_svg(Path(args.src), Path(args.dst), style, mapping)
+        out = {"svg": info}
+        if args.png:
+            out["png"] = rasterize_svg_to_png(Path(args.dst), Path(args.png), dpi=args.dpi)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "rasterize":
+        res = rasterize_svg_to_png(Path(args.svg), Path(args.png), dpi=args.dpi)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
