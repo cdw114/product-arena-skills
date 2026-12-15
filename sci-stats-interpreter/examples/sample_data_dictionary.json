@@ -1,0 +1,36 @@
+{
+  "dataset_note": "SYNTHETIC ILLUSTRATIVE EXAMPLE ONLY — for demonstrating Skill I/O contract and cleaning audit.",
+  "fields": [
+    {
+      "name": "subject_id",
+      "type": "id",
+      "description": "Unique synthetic participant identifier"
+    },
+    {
+      "name": "treatment_arm",
+      "type": "categorical",
+      "description": "Randomized synthetic treatment arm (Placebo / LowDose / HighDose)"
+    },
+    {
+      "name": "baseline_crp_mg_L",
+      "type": "numeric",
+      "unit": "mg/L",
+      "min": 0.0,
+      "max": 500.0,
+      "description": "Baseline C-reactive protein concentration"
+    },
+    {
+      "name": "followup_crp",
+      "type": "numeric",
+      "unit": "mg/L",
+      "min": 0.0,
+      "max": 500.0,
+      "description": "Follow-up C-reactive protein concentration (contains mixed inline mg/L and ug/L units in example)"
+    },
+    {
+      "name": "clinical_response",
+      "type": "categorical",
+      "description": "Binary clinical response indicator (Yes / No)"
+    }
+  ]
+}
