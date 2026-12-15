@@ -1,0 +1,16 @@
+Table 1: Illustrative Synthetic Published Aggregate Transcription (Example Only)
+StudyID,Batch_ID,Group,Analyte,val,raw_unit,date
+001,B1,Control,hs-CRP,12.5*,Âµg/mL,2024/03/15
+001,B1,Control,CRP,12500,ug/L,2024-03-15
+001,B2,Control,CRP,12.5,mg/L,2024-03-15
+002,B1,treatment,CRP,0,mg/L,2024-04-01
+003,B1,Treatment,CRP,ND,mg/L,2024-04-02
+004,B1,Treatment,CRP,<50,ug/L,2024-04-03
+005,B1,Control,CRP,-999,mg/L,2024-04-04
+006,B1,Treatment,CRP,-5.2,mg/L,2024-04-05
+007,B1,Control,FPG,90.078,mg/dL,2024-04-06
+008,B1,Control,Temp,310.15,K,2024-04-07
+008,B1,Control,Temp,37.0,Â°C,2024-04-07
+009,B1,Treatment,CRP,18.2,mg/L,2024-04-08
+009,B1,Treatment,CRP,24.9,mg/L,2024-04-08
+Note: * denotes published summary mean; illustrative synthetic example only.

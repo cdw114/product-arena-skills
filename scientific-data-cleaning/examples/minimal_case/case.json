@@ -1,0 +1,25 @@
+{
+  "case_id": "EXAMPLE-SYNTHETIC-001",
+  "title": "Illustrative Minimal Example (Not a Formal Benchmark Case)",
+  "output_contract": {
+    "required_fields": [
+      "case_id",
+      "status",
+      "cleaned_table",
+      "quality_report",
+      "cleaning_rules",
+      "change_log",
+      "reconciliation_verification",
+      "sources",
+      "uncertainty"
+    ],
+    "required_files": [
+      "cleaned_data.csv",
+      "quality_report.json",
+      "quality_report.md",
+      "cleaning_rules.json",
+      "change_log.jsonl",
+      "result.json"
+    ]
+  }
+}

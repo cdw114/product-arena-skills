@@ -1,6 +1,6 @@
 # Product Arena Skills
 
-本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 15 道题。
+本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 16 道题。
 每个子目录对应一道题。打开其中的 `SKILL.md` 可查看调用方法、输入要求和交付格式。
 
 ## 作品索引
@@ -22,6 +22,7 @@
 | `论文转PPT` | [`paper-to-academic-ppt`](./paper-to-academic-ppt) | 论文转学术 PPT | 将论文与模板/听众/时长/页数约束重构为主张-证据式可编辑学术 PPT，提供图表类型防混淆裁切、母版保真构建与改版、七维事实/数值/备注防复读审计及真实 PDF/PNG 渲染核验。 |
 | `科研绘图G01` | [`series-figure-unifier`](./series-figure-unifier) | 系列图的素材与风格统一 | 指导 AI 复用科研系列图素材并统一对象画法、图标、配色、线宽与字体，保留原科学内容、方向与节点数，支持不可变配置继承以新增或替换图稿，附 6 种布局合成、原地 SVG 统一、生图提示词锁与 7 维一致性审计。 |
 | `学术PPT生成与编辑` | [`academic-ppt-studio`](./academic-ppt-studio) | 学术 PPT 生成与编辑 | 面向科研汇报的学术 PPT 模板新建、外科式局部编辑与可核验迭代 Skill，支持母版与版式继承、图表原图/重绘三分类闸门、未改动页与母版 SHA-256 零误伤证明、多轮版本 diff/无损回退、数值与图号溯源审计及 PDF/PNG 导出核验。 |
+| `科研数据清洗` | [`scientific-data-cleaning`](./scientific-data-cleaning) | 科研数据清洗与处理 | 面向已发表论文汇总表转录与科研表格的确定性清洗 Skill：提供编码/乱码可逆修复、真值 0/ND/<LOD/哨兵零填补分级、精确十进制单位换算与可逆校验、批次安全主键去重与冲突隔离、零漂移质量报告及 8 项独立磁盘对账验证。 |
 
 ## 怎么用这些 Skill
 

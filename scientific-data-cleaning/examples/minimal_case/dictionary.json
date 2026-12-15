@@ -1,0 +1,43 @@
+{
+  "primary_key": ["study_id", "batch", "cohort", "metric"],
+  "numeric_sentinels": ["-999", "-9999"],
+  "columns": {
+    "study_id": {
+      "aliases": ["StudyID", "study"],
+      "dtype": "id",
+      "nullable": false,
+      "description": "Published study identifier (preserve leading zeros)."
+    },
+    "batch": {
+      "aliases": ["Batch_ID", "run_batch"],
+      "dtype": "string",
+      "nullable": false,
+      "description": "Distinct assay or publication batch; must NOT be collapsed across batches."
+    },
+    "cohort": {
+      "aliases": ["Group", "arm"],
+      "dtype": "category",
+      "allowed_values": ["Control", "Treatment"],
+      "nullable": false
+    },
+    "metric": {
+      "aliases": ["Analyte", "parameter"],
+      "dtype": "string",
+      "nullable": false
+    },
+    "reported_value": {
+      "aliases": ["val", "value"],
+      "dtype": "decimal",
+      "strip_footnote_markers": true,
+      "on_invalid": "null_and_flag"
+    },
+    "unit": {
+      "aliases": ["raw_unit", "units"],
+      "dtype": "unit"
+    },
+    "reported_date": {
+      "aliases": ["date"],
+      "dtype": "date"
+    }
+  }
+}
