@@ -17,7 +17,7 @@
 
 ## 二、好作品：Skill 架构、关键流程、输入输出与适用边界
 
-本作品构建了名为 **`sci-data-viz`** 的纯文本 UTF-8 Skill 工具包（共 25 个文本文件、零二进制/零软链接/零凭据），将完整科研可视化链路固化为 **6 步确定性、可审计的工作流**：
+本作品构建了名为 **`sci-data-viz`** 的纯文本 UTF-8 Skill 工具包（共 26 个文本文件、含 `GITHUB_URL.txt`、零二进制/零软链接/零凭据），将完整科研可视化链路固化为 **6 步确定性、可审计的工作流**：
 
 ### 核心工作流与模块分工
 
@@ -52,13 +52,14 @@
     5. `s5_zh_timeseries_edge`（UTF-8-BOM 中文列名时间序列，含 8 天采样间断、`N/A` 与 `<LOD` 混合类型）：11/11 PASS，成功调用宿主 `NotoSansCJK` 零缺字渲染中文，且在 8 天采样间断及缺失点处主动断线而不静默插值。
   - **独立复现脚本回跑验证**：5/5 场景重新运行自动生成的 `plot_*.py`，重算的面板清单数据与原始结果 **100% 完全一致**（PNG 字节大小逐字节相等）。
 - **纯 Python 标准库零依赖环境（Windows Python 3.14.6，无 numpy/scipy/matplotlib/Pillow）**：
-  - 5/5 场景全部无报错跑通，自动优雅降级为 `stdlib_svg_fallback` 输出可编辑矢量 SVG 与完整 `result.json`，图-数最大相对误差 `0.0`，并在 `uncertainty` 中如实标注缺失 Matplotlib/PNG/PDF 降级说明。
-- **边界与负对照防伪测试（`test_edge_cases.py`，6/6 通过）**：
-  - 只读 SQLite 守卫成功拦截 `DROP TABLE` 破坏性语句；
-  - 小样本（$n=3$/组）触发 `small_sample_warning`；
-  - 高基数（12 类）自动 Top-8 折叠为 `Other` 并强制零基线；
-  - **数据篡改负对照**：人为将 `manifest` 中的绘图均值篡改为 `999.0`，`verify_figure.py` 立即触发 `numerical_data_fidelity: FAIL`；
-  - **色盲失效负对照**：对经典红绿配色 `["#D62728", "#2CA02C"]`（无冗余形状）执行审计，准确捕获红绿色盲不可区分并触发 `FAIL`。
+  - 5/5 场景全部无报错跑通，自动优雅降级为 `stdlib_svg_fallback` 输出可编辑矢量 SVG 与完整 `result.json`，图-数最大相对误差 `0.0`，静态 SVG `<text>` XML 边界/重叠审计覆盖全部真实文字元素，并在 `uncertainty` 中如实标注缺失 Matplotlib/PNG/PDF 降级说明。
+- **跨模型只读对抗盲测修复与边界防伪回归（Windows Python 3.14.6 沙箱实测）**：
+  - 针对两轮独立跨模型盲测（纯标准库对抗盲测 + 全栈 `matplotlib`/`scipy`/`pandas`/`openpyxl` 真实论文数据压测）暴露的全部 P0/P1/P2 问题完成加固并经双环境复测与 PNG 目视验收：
+    - **Unicode 上下标零豆腐块与诚实字形审计（P0）**：`pub_style.py` 自动将 `CO₂`、`mA·cm⁻²` 等化学/数学上下标转为直立无衬线 MathTeX（`CO$_2$`、`mA·cm$^{-2}$`），PNG 与 PDF 彻底消除豆腐块及 `LastResortHE-Regular` 回退字体；同时 `audit_figure_glyphs` 与 `verify_figure.py` 结合 `FT2Font.get_char_index()`、Matplotlib 运行期 `Glyph ... missing` 警告捕获与 PDF `LastResort` 字节扫描，确保任何真实缺字均严格报 `fail`（经 `\uE000` 缺字负对照验证）。
+    - **多 Sheet Excel `.xlsx` 精确读取（P1）**：`data_io.py`、`inspect_case.py` 与 `recommend_viz.py` 完整支持 `--table <sheet_name>` 与全工作表扫描（`openpyxl` 与纯标准库 `zipfile`+XML 双路径均安全规范化 `Target="/xl/..."` 绝对路径，并在首表为小元数据表时自动提示/切至主数据表）。
+    - **高基数分组与排版防碰撞（P1）**：`recommend_viz.py`（>7 类剥离 `hue`）、`render_figure.py`（`scatter`/`pca`/`time_series` 自动 Top-6+`Other` 折叠与色板升级；`group_comparison` >7 类自动切换单色位置编码 `#0072B2` 保留全部类别且通过 CVD 审计）、分组图统计副标题置顶消除与 `****` 显著性括号碰撞、长/多 x 轴标签自动 `30°` 旋转、ECDF/PCA 多系列图例轴外右侧放置、对数轴 `<=0` 观测剔除数显式披露于图面与图注、中文 y 轴本地化（`累积概率`/`概率密度`）以及 `MPLCONFIGDIR` 沙箱只读兜底。
+    - **SQLite 异常捕获、零方差列跳过与显式哨兵清洗（P0/P1）**：SQLite 无效 SQL / `DROP TABLE` / 空表平稳输出结构化 `sql_log` 与 `uncertainty`；零方差常量列自动检出并跳过；新增 `replace_sentinels_with_null` 与纯 Python 静态 SVG `<text>` XML 排版审计。
+  - 原有边界与负对照防伪测试（`test_edge_cases.py`）全部通过：只读 SQLite 拦截 `DROP TABLE`；小样本（$n=3$/组）触发 `small_sample_warning`；高基数（12 类）Top-8 折叠 + 零基线；篡改 `manifest` 均值触发 `numerical_data_fidelity: FAIL`；红绿无冗余配色触发 CVD `FAIL`。
 
 ### 2. 基线绘图脚本 vs `sci-data-viz` 客观指标对照（3 类典型科研场景）
 

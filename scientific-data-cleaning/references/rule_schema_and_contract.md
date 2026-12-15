@@ -110,10 +110,21 @@ python3 -B "$S/scripts/run_cleaning.py" run \
       "on_qc_fail": "null_and_flag"
     }
   },
-  "custom_unit_factors": [],
-  "composite_splits": [],
+  "custom_unit_factors": [
+    {"from": "ppm", "to": "mg/L", "factor": "1", "offset": "0"}
+  ],
+  "composite_splits": [
+    {
+      "source_column": "mean_sd",
+      "primary_target": "estimate",
+      "secondary_target": "sd",
+      "pattern": "pm"
+    }
+  ],
   "cross_checks": [
-    {"id": "ci_low_est", "type": "order", "left": "ci_low", "right": "estimate", "op": "<="}
+    {"id": "ci_bounds", "type": "order", "columns": ["ci_low", "estimate", "ci_high"], "op": "<="},
+    {"id": "subgroup_n", "type": "subset_count", "part": "n_sub", "whole": "n_total"},
+    {"id": "pct_sum", "type": "sum_check", "columns": ["pct_a", "pct_b"], "target": 100, "tolerance": 0.5}
   ],
   "deduplication": {
     "primary_key": ["sample_id", "batch", "metric"],
@@ -136,6 +147,20 @@ python3 -B "$S/scripts/run_cleaning.py" run \
 ### Schema Mode Choice (`io_options.output_schema_mode`)
 - **`strict_canonical_with_sidecar_audit` (default)**: `cleaned_data.csv` contains strictly the canonical dictionary columns (preventing schema mismatch against exact-column verifiers), while `cleaned_audit_rows.csv` stores the 1-to-1 `raw_row_id`, `disposition`, `survivor_raw_row_id`, `qc_flags`, and `censor_notes`.
 - **`clean_plus_flags`**: Appends `_raw_row_id`, `_qc_flags`, `_censor_notes` directly to `cleaned_data.csv` when downstream consumers want inline flags.
+
+### `composite_splits` & `cross_checks` Validation Rules
+- **`composite_splits`** items require `source_column` (or alias `column`), target columns via either `primary_target` + `secondary_target` OR 2-element `target_columns: ["estimate", "sd"]`, and `pattern` in `{"pm", "paren", "auto"}` (also accepts aliases `"mean_plus_minus_sd"`, `"mean_pm_sd"`, `"plus_minus"`, `"mean_paren_sd"`, `"median_iqr"`). Invalid/missing required fields fail `compile-rules --validate` with exit code `2` instead of being silently skipped.
+- **`cross_checks`** items require `type` in `{"order", "subset_count", "sum_check"}`:
+  - `order`: accepts either `left` + `right` OR an ordered `columns: ["ci_low", "estimate", "ci_high"]` chain (`op`: `"<="` or `"<"`).
+  - `subset_count`: requires `part` and `whole` (`part <= whole`).
+  - `sum_check`: requires non-empty `columns`, `target` (default `100`), and `tolerance` (default `0.5`).
+
+### CSV/TSV Dictionary & Rules Ingestion
+- `case_discovery.py` and `rule_compiler.py` natively ingest tabular `.csv`/`.tsv` dictionaries (e.g., `field_dict.csv`, `data_dict.tsv`) recognizing case-insensitive column keys (`canonical_name`/`column_name`/`field_name`/`name`, `aliases`/`synonyms`, `dtype`/`type`, `is_pk`/`primary_key`/`role`, `target_unit`, `min_value`, `max_value`, `sentinels`) and pipe/semicolon/comma-delimited lists.
+
+### Medium-Aware `ppm`/`ppb` & Bracketed Censoring (`<LOQ (0.05)`)
+- Left/right censoring handles both numeric inequalities (`<0.05`, `≤ 0.1`, `>1000`) and bracketed tokens (`<LOQ (0.05)`, `<LOD(0.05 ug/L)`, `BDL (0.1)`, `>ULQ (1000)`), converting bounds to the metric's target unit in audit metadata without fabricating point values.
+- Bare `ppm`/`ppb`/`ppt` converts cleanly to `mass_fraction` (`1 ppm = 1 mg/kg`) and `dimensionless_ratio` (`1 ppm = 1e-6`); for `mass_concentration` (`mg/L`), it emits `ambiguous_unit_medium` unless the workorder confirms the aqueous density assumption via `custom_unit_factors` or explicit `ppm (w/v)`.
 
 ---
 

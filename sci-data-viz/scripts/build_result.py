@@ -125,9 +125,19 @@ def build_result(
                 for a in t["profile"].get("anomalies", []):
                     uncertainty.append({"source": f"{db['relative_path']}::{t['table']}", **a})
     if analysis_bundle:
+        if analysis_bundle.get("status") == "query_failed":
+            uncertainty.append(
+                {
+                    "category": "query_failure_or_empty",
+                    "detail": analysis_bundle.get("error") or "SQLite query failed cleanly without fabricating rows.",
+                }
+            )
         for s in analysis_bundle.get("sql_log", []):
             if s.get("status") != "ok":
-                uncertainty.append({"category": "query_failure", **s})
+                uncertainty.append({"category": "query_failure_or_empty", **s})
+    if viz_plan:
+        for ga in viz_plan.get("encoding_guardrails_applied", []):
+            uncertainty.append({"category": "encoding_guardrail", **ga})
     for m in manifests:
         for w in m.get("warnings", []):
             uncertainty.append({"category": "render_warning", "figure_id": m.get("figure_id"), "detail": w})
@@ -139,9 +149,12 @@ def build_result(
 
     # Determine honest overall status
     any_hard_fail = any(v.get("overall_status") == "fail" for v in verifications)
+    query_failed = bool(analysis_bundle and analysis_bundle.get("status") == "query_failed")
     if mode == "partial":
         status = "partial"
-    elif any_hard_fail:
+    elif query_failed and not figures_out:
+        status = "failed"
+    elif any_hard_fail or query_failed:
         status = "partial"
     elif not figures_out:
         status = "partial"
@@ -176,6 +189,8 @@ def build_result(
                 "inferred_goal": (viz_plan or {}).get("inferred_goal"),
                 "recommendations": (viz_plan or {}).get("recommendations", []),
                 "rejected_antipatterns": (viz_plan or {}).get("rejected_antipatterns", []),
+                "encoding_guardrails_applied": (viz_plan or {}).get("encoding_guardrails_applied", []),
+                "cleaning_suggestions": (viz_plan or {}).get("cleaning_suggestions", []),
                 "journal_spec": (viz_plan or {}).get("journal_spec"),
                 "palette_plan": (viz_plan or {}).get("palette_plan"),
             }

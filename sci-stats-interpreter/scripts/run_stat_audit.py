@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -150,6 +151,16 @@ def _auto_plan_analyses(
     return specs
 
 
+def _safe_filename(name: str, max_len: int = 80) -> str:
+    """Sanitize analysis/column name into a flat, cross-platform filename stem."""
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", str(name).strip())
+    cleaned = cleaned.replace("..", "_")
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._")
+    if not cleaned:
+        cleaned = "analysis"
+    return cleaned[:max_len]
+
+
 def _execute_one_analysis(
     spec: Dict[str, Any],
     cleaning: Dict[str, Any],
@@ -167,6 +178,7 @@ def _execute_one_analysis(
     units = {c: str(p.get("unit") or "unspecified") for c, p in profiles.items()}
     design = str(spec.get("design", "group")).lower()
     name = str(spec.get("name") or f"analysis_{idx}")
+    safe_fig_stem = out_dir / "figures" / f"fig{idx}_{_safe_filename(name)}"
     hc = cleaning.get("human_confirmations", [])
 
     chart_info: Optional[Dict[str, Any]] = None
@@ -212,7 +224,7 @@ def _execute_one_analysis(
                 subtitle=sub,
                 xlabel=group_col,
                 ylabel=f"{outcome} ({unit_str})",
-                out_stem=out_dir / "figures" / f"fig{idx}_{name}",
+                out_stem=safe_fig_stem,
                 seed=seed,
             )
 
@@ -241,7 +253,7 @@ def _execute_one_analysis(
                 subtitle=f"{pt.get('test', '')}: p={pt.get('p_value')} (n={len(x1p)} pairs)",
                 xlabel="Condition",
                 ylabel=f"Value ({unit_str})",
-                out_stem=out_dir / "figures" / f"fig{idx}_{name}",
+                out_stem=safe_fig_stem,
                 seed=seed,
             )
 
@@ -270,7 +282,7 @@ def _execute_one_analysis(
                 subtitle=f"{pt.get('test', '')}: est={coef}, p={pt.get('p_value')} (n={len(xs)})",
                 xlabel=f"{xv} ({units.get(xv)})",
                 ylabel=f"{yv} ({units.get(yv)})",
-                out_stem=out_dir / "figures" / f"fig{idx}_{name}",
+                out_stem=safe_fig_stem,
                 seed=seed,
             )
 
@@ -300,7 +312,7 @@ def _execute_one_analysis(
                 subtitle=f"R^2={mf['r_squared']}, adj R^2={mf['adjusted_r_squared']}, F={mf['f_statistic']}, p={mf['p_value']}",
                 xlabel=f"Predicted {outcome} ({units.get(outcome)})",
                 ylabel=f"Observed {outcome} ({units.get(outcome)})",
-                out_stem=out_dir / "figures" / f"fig{idx}_{name}",
+                out_stem=safe_fig_stem,
                 seed=seed,
             )
 
@@ -318,7 +330,7 @@ def _execute_one_analysis(
                 subtitle=f"{pt.get('test', '')}: p={pt.get('p_value')}, Cramer's V={res['effect_sizes']['cramers_v']['estimate']}",
                 xlabel=rv,
                 ylabel=f"Proportion ({res['col_levels'][0]})",
-                out_stem=out_dir / "figures" / f"fig{idx}_{name}",
+                out_stem=safe_fig_stem,
                 seed=seed,
             )
 
@@ -511,7 +523,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             artifacts.append({"kind": f"figure_{rf['format']}", **rf})
 
     rep_script = generate_reproduce_script(
-        {"skill_script": str(Path(__file__).resolve()), "cli_argv": sys.argv[1:]},
+        {
+            "skill_script": str(Path(__file__).resolve()),
+            "cwd": str(Path.cwd().resolve()),
+            "cli_argv": sys.argv[1:],
+        },
         out_dir / "reproduce_analysis.py",
     )
     artifacts.append({"kind": "reproduce_script", **rep_script})

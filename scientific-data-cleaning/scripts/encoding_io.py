@@ -11,6 +11,7 @@ import csv
 import hashlib
 import io
 import json
+import posixpath
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
@@ -62,7 +63,7 @@ _PREAMBLE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _FOOTER_PREFIX_RE = re.compile(
-    r"^(?:notes?\s*[：:.]|abbreviations?\s*[：:.]|source\s*[：:.]|footnote\s*[：:.]|legend\s*[：:.]|注\s*[：:]|说明\s*[：:]|\*\s*p\s*[<≤=]|†|‡)",
+    r"^(?:notes?\s*[：:.]|abbreviations?\s*[：:.]|source\s*[：:.]|footnote\s*[：:.]|footer\s*[：:.]|legend\s*[：:.]|注\s*[：:]|说明\s*[：:]|\*\s*p\s*[<≤=]|†|‡)",
     re.IGNORECASE,
 )
 
@@ -321,52 +322,125 @@ def _parse_csv_records_with_line_numbers(text: str, delimiter: str) -> Tuple[Lis
 
 
 def sniff_delimiter(text: str, forced_delimiter: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
-    """Sniff delimiter robustly even in presence of preamble/footer lines."""
+    """Sniff delimiter robustly even with preamble/footer lines, ragged rows, and EU decimal commas."""
     if forced_delimiter:
         return forced_delimiter, {"method": "forced", "delimiter": forced_delimiter}
 
     candidates = [",", "\t", ";", "|"]
     raw_lines = [ln for _, ln in _split_lines_preserving_numbers(text) if ln.strip()]
-    sample_lines = raw_lines[:60]
+    sample_lines = raw_lines[:80]
     if not sample_lines:
         return ",", {"method": "default_empty", "delimiter": ","}
 
+    # Filter obvious leading comments/preamble titles & trailing footers when evaluating candidate header + body.
+    core_lines: List[str] = []
+    for ln in sample_lines:
+        st = ln.strip()
+        if st.startswith("#") or st.startswith("//"):
+            continue
+        if _FOOTER_PREFIX_RE.match(st) and not any(st.count(d) >= 2 for d in candidates):
+            continue
+        core_lines.append(ln)
+    # Also peel single-line non-delimited banner/title lines at the very top (e.g. "Table 1: ...").
+    while len(core_lines) >= 2:
+        st0 = core_lines[0].strip()
+        if _PREAMBLE_PREFIX_RE.match(st0) and max(st0.count(d) for d in candidates) <= 1:
+            core_lines.pop(0)
+        else:
+            break
+
+    eval_lines = core_lines if core_lines else sample_lines
+    total_lines = max(len(eval_lines), 1)
+    header_line = eval_lines[0]
+
     best_delim = ","
-    best_score = (-1.0, -1)
+    best_score = (-1.0, -1, -1)
     scores: Dict[str, Dict[str, Any]] = {}
 
     for delim in candidates:
         widths: List[int] = []
-        for ln in sample_lines:
-            if _PREAMBLE_PREFIX_RE.match(ln.strip()) and ln.count(delim) == 0:
-                continue
+        for ln in eval_lines:
             try:
                 row = next(csv.reader([ln], delimiter=delim))
             except csv.Error:
                 row = ln.split(delim)
             widths.append(len(row))
+
         multi_widths = [w for w in widths if w > 1]
         if not multi_widths:
-            scores[delim] = {"modal_width": 1, "consistent_rows": 0, "score": 0.0}
+            scores[delim] = {
+                "modal_width": 1,
+                "consistent_rows": 0,
+                "multi_coverage": 0.0,
+                "header_width": widths[0] if widths else 1,
+                "score": 0.0,
+            }
             continue
+
         freq: Dict[int, int] = {}
         for w in multi_widths:
             freq[w] = freq.get(w, 0) + 1
         modal_w, modal_c = max(freq.items(), key=lambda kv: (kv[1], kv[0]))
-        consistency = modal_c / max(len(multi_widths), 1)
-        coverage = modal_c / max(len(widths), 1)
-        score = consistency * 0.65 + coverage * 0.35 + (0.05 if modal_w >= 3 else 0.0)
+
+        # Coverage across ALL candidate table lines (not just the subset containing delim!).
+        multi_cov = len(multi_widths) / total_lines
+        modal_cov = modal_c / total_lines
+        near_modal_c = sum(1 for w in multi_widths if abs(w - modal_w) <= 1)
+        near_modal_cov = near_modal_c / total_lines
+        header_w = widths[0]
+
+        # Strong signal when the first candidate header line splits cleanly into modal_w (or >= 2 cols).
+        if header_w >= 2 and header_w == modal_w:
+            header_score = 1.0
+        elif header_w >= 2 and abs(header_w - modal_w) <= 1:
+            header_score = 0.75
+        elif header_w >= 2:
+            header_score = 0.45
+        else:
+            header_score = 0.0
+
+        width_bonus = 0.08 if modal_w >= 3 else 0.0
+        score = near_modal_cov * 0.40 + modal_cov * 0.25 + multi_cov * 0.15 + header_score * 0.20 + width_bonus
+
+        # Hard penalty for sparse low-coverage delimiters (e.g. 2 rows with EU decimal comma "12,50" in a ';'-table).
+        if multi_cov < 0.5:
+            score *= multi_cov * 0.5
+        if header_w == 1:
+            score *= 0.45
+
+        # Extra guard: if delim == "," and every comma in eval_lines is sandwiched between digits (decimal comma),
+        # penalize heavily when another delimiter splits the header cleanly.
+        if delim == ",":
+            comma_total = sum(ln.count(",") for ln in eval_lines)
+            digit_comma = sum(len(re.findall(r"\d,\d", ln)) for ln in eval_lines)
+            if comma_total > 0 and digit_comma == comma_total and header_w == 1:
+                score *= 0.25
+
         scores[delim] = {
             "modal_width": modal_w,
             "consistent_rows": modal_c,
+            "near_modal_rows": near_modal_c,
+            "multi_coverage": round(multi_cov, 4),
+            "header_width": header_w,
             "score": round(score, 4),
         }
-        rank = (score, modal_c)
+        rank = (score, near_modal_c, modal_w)
         if rank > best_score:
             best_score = rank
             best_delim = delim
 
-    return best_delim, {"method": "sniffed", "delimiter": best_delim, "candidates": scores}
+    # Warn if header cells under chosen delimiter still contain high counts of another delimiter.
+    header_cells = next(csv.reader([header_line], delimiter=best_delim))
+    suspicious_other = None
+    for other in candidates:
+        if other != best_delim and len(header_cells) <= 2 and sum(c.count(other) for c in header_cells) >= 2:
+            suspicious_other = other
+            break
+
+    info: Dict[str, Any] = {"method": "sniffed", "delimiter": best_delim, "candidates": scores}
+    if suspicious_other is not None:
+        info["suspected_delimiter_mismatch"] = suspicious_other
+    return best_delim, info
 
 
 def _is_blank_row(row: Sequence[str]) -> bool:
@@ -470,10 +544,29 @@ def _excel_col_to_index(col_ref: str) -> int:
     return idx - 1
 
 
+def list_xlsx_sheets(path: Path) -> List[str]:
+    """List all worksheet names in an XLSX workbook (uses openpyxl if installed, else pure stdlib)."""
+    try:
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            return list(wb.sheetnames)
+        finally:
+            wb.close()
+    except ImportError:
+        pass
+    with zipfile.ZipFile(path, "r") as zf:
+        wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
+        ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        return [sh.attrib.get("name", f"Sheet{idx + 1}") for idx, sh in enumerate(wb_xml.findall(".//main:sheet", ns))]
+
+
 def read_xlsx_sheet_stdlib(path: Path, sheet_name: Optional[str] = None) -> Tuple[str, List[List[str]], List[str]]:
-    """Pure-stdlib XLSX reader supporting sharedStrings, inlineStr, and sparse cell references."""
+    """Pure-stdlib XLSX reader supporting sharedStrings, inlineStr, absolute/relative rels, and sparse cells."""
     with zipfile.ZipFile(path, "r") as zf:
         names = set(zf.namelist())
+        names_low = {n.lower(): n for n in names}
         wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
         ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
         rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
@@ -484,10 +577,13 @@ def read_xlsx_sheet_stdlib(path: Path, sheet_name: Optional[str] = None) -> Tupl
             for rel in rels_xml:
                 rid = rel.attrib.get("Id")
                 target = rel.attrib.get("Target", "")
-                if rid:
-                    if not target.startswith("xl/"):
-                        target = "xl/" + target.lstrip("/")
-                    rels_map[rid] = target
+                if rid and target:
+                    norm_t = target.replace("\\", "/")
+                    if norm_t.startswith("/") or norm_t.startswith("xl/"):
+                        resolved = norm_t.lstrip("/")
+                    else:
+                        resolved = posixpath.normpath(posixpath.join("xl", norm_t)).lstrip("/")
+                    rels_map[rid] = resolved
 
         sheets: List[Tuple[str, str]] = []
         for idx, sh in enumerate(wb_xml.findall(".//main:sheet", ns)):
@@ -495,6 +591,9 @@ def read_xlsx_sheet_stdlib(path: Path, sheet_name: Optional[str] = None) -> Tupl
             rid = sh.attrib.get(rel_ns)
             target = rels_map.get(rid or "", f"xl/worksheets/sheet{idx + 1}.xml")
             sheets.append((sname, target))
+
+        if not sheets:
+            return "", [], []
 
         all_sheet_names = [s[0] for s in sheets]
         chosen = sheets[0]
@@ -511,7 +610,10 @@ def read_xlsx_sheet_stdlib(path: Path, sheet_name: Optional[str] = None) -> Tupl
                 parts = [t.text or "" for t in si.findall(".//main:t", ns)]
                 shared_strings.append("".join(parts))
 
-        ws = ET.fromstring(zf.read(chosen[1]))
+        target_member = chosen[1]
+        if target_member not in names:
+            target_member = names_low.get(target_member.lower(), target_member)
+        ws = ET.fromstring(zf.read(target_member))
         raw_rows: List[Dict[int, str]] = []
         max_col = 0
         for row_el in ws.findall(".//main:sheetData/main:row", ns):

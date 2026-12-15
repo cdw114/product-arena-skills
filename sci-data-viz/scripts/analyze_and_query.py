@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,6 +23,7 @@ from data_io import (  # noqa: E402
     apply_cleaning_rules,
     load_tabular,
     profile_table,
+    sha256_file,
     try_parse_float,
     write_csv,
 )
@@ -59,23 +61,86 @@ def run_analysis(
     cleaned_csv_out: Optional[Path] = None,
 ) -> Dict[str, Any]:
     sql_log: List[Dict[str, Any]] = []
+    p_data = Path(data_path)
     try:
         raw = load_tabular(data_path, fmt=fmt, table=table, sql=sql)
         if raw.get("sql"):
+            q_status = "empty" if raw["n_rows"] == 0 else "ok"
             sql_log.append(
                 {
                     "sql": raw["sql"],
-                    "status": "ok",
+                    "status": q_status,
                     "rows_returned": raw["n_rows"],
                     "columns": raw["columns"],
                 }
             )
-    except Exception as exc:
-        if sql:
-            sql_log.append({"sql": sql, "status": "failed", "error": str(exc)})
+    except (sqlite3.Error, ValueError) as exc:
+        if sql or (p_data.suffix.lower() in (".db", ".sqlite", ".sqlite3")):
+            err_msg = str(exc)
+            sql_log.append(
+                {
+                    "sql": sql or f'SELECT * FROM "{table}"',
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "error": err_msg,
+                    "rows_returned": 0,
+                }
+            )
+            return {
+                "schema_version": "1.0.0",
+                "status": "query_failed",
+                "error": err_msg,
+                "source": {
+                    "path": str(p_data),
+                    "sha256": sha256_file(p_data) if p_data.exists() else None,
+                    "format": "sqlite",
+                    "encoding": "sqlite-utf8",
+                    "table": table,
+                    "sql": sql,
+                    "load_warnings": [f"SQLite query failed: {err_msg}"],
+                },
+                "sql_log": sql_log,
+                "raw_snapshot": {
+                    "n_rows": 0,
+                    "n_cols": 0,
+                    "exact_duplicate_rows": 0,
+                    "anomalies": [
+                        {
+                            "type": "query_failure_or_empty",
+                            "severity": "high",
+                            "sql": sql,
+                            "detail": f"SQLite query failed cleanly without fabricating rows: {err_msg}",
+                        }
+                    ],
+                },
+                "cleaning": {
+                    "n_raw": 0,
+                    "n_clean": 0,
+                    "rules_applied": cleaning_rules or {},
+                    "change_log": [],
+                    "cleaned_csv_path": None,
+                },
+                "descriptives": {},
+                "sensitivity": {},
+                "group_comparisons": {},
+                "bivariate_regression": None,
+                "correlation_matrix_pearson": None,
+                "correlation_matrix_spearman": None,
+                "pca_summary": None,
+                "trend_tests": {},
+            }
         raise
 
     raw_profile = profile_table(raw["columns"], raw["rows"])
+    if raw["n_rows"] == 0:
+        raw_profile["anomalies"].append(
+            {
+                "type": "query_failure_or_empty",
+                "severity": "warn",
+                "sql": raw.get("sql"),
+                "detail": "Data source or SQL query returned 0 rows; no rows fabricated.",
+            }
+        )
     cleaned = apply_cleaning_rules(raw["columns"], raw["rows"], cleaning_rules or {})
     clean_profile = profile_table(cleaned["columns"], cleaned["rows"])
 
@@ -171,6 +236,7 @@ def run_analysis(
 
     return {
         "schema_version": "1.0.0",
+        "status": "empty" if raw["n_rows"] == 0 else "ok",
         "source": {
             "path": raw["path"],
             "sha256": raw["sha256"],
@@ -245,10 +311,12 @@ def main() -> None:
     print(
         json.dumps(
             {
-                "status": "ok",
+                "status": bundle.get("status", "ok"),
+                "error": bundle.get("error"),
                 "n_raw": bundle["cleaning"]["n_raw"],
                 "n_clean": bundle["cleaning"]["n_clean"],
                 "n_anomalies_raw": len(bundle["raw_snapshot"]["anomalies"]),
+                "sql_log": bundle["sql_log"],
                 "group_comparisons_cols": list(bundle["group_comparisons"].keys()),
                 "has_bivariate": bundle["bivariate_regression"] is not None,
                 "has_pca": bundle["pca_summary"] is not None,

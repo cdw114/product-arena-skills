@@ -69,6 +69,22 @@ Optional overrides when `task.md` specifies exact variables, SQLite table, goal,
 
 **Tailor `/app/work/figure_spec.json`** to match the exact scientific questions in `/input/task.md`:
 - Update `title`, panel `x`/`y`/`hue`/`features`, explicit units (`x_unit`, `y_unit`), SQL query (`data_source.sql`), explicit `cleaning_rules`, and `caption_context`!
+- Note on automatic guardrails: `recommend_viz.py` automatically skips zero-variance constant numeric columns and refuses binding high-cardinality categorical columns (`> 7` categories) to `hue` (preventing CVD/grayscale palette wrap-around). Check `viz_plan.json`'s `encoding_guardrails_applied` and `cleaning_suggestions` before rendering!
+- **Explicit `cleaning_rules` schema** (apply in BOTH `analyze_and_query.py --rules-json` and `figure_spec.json -> data_source.cleaning_rules` whenever Step 1 reports sentinel codes like `-999`, mixed-type tokens like `87.9*`/`BDL`, or required deduplication; every replacement/drop is logged to `change_log` — never silent):
+
+```json
+{
+  "replace_sentinels_with_null": {"去除率 (%)": [-999, "BDL"]},
+  "coerce_numeric_cols": ["去除率 (%)"],
+  "drop_exact_duplicates": false,
+  "drop_missing_cols": ["去除率 (%)"],
+  "filter_equals": {},
+  "filter_in": {},
+  "rename_columns": {},
+  "exclude_iqr_outliers_cols": []
+}
+```
+
 - Supported declarative `chart_type` values in `render_figure.py`:
   - `group_comparison` (IQR box + raw points + assumption-chosen `mean_ci95` or `median_iqr` + per-group `n` + Holm-Bonferroni significance brackets + redundant color & marker)
   - `scatter_regression` (scatter or `cividis` hexbin when `n > 500` + OLS fit + 95% confidence band + Pearson `r`, Spearman `rho`, `R^2`, `p`, `n`)
@@ -162,14 +178,15 @@ If `/input/case.json`'s `output_contract` declares custom top-level keys not aut
 
 | Condition | Automated Behavior & Required Action |
 |---|---|
-| Missing values / sentinel codes (`NA`, `?`, `-999`) | Detected in Step 1; never silently imputed. Counted in `anomalies` and `uncertainty`; explicit rule logged in `cleaning_rules`. |
+| Missing values / sentinel codes (`NA`, `?`, `-999`) | Detected in Step 1 (`potential_numeric_sentinel`); never silently imputed. Enable explicit `replace_sentinels_with_null` in `cleaning_rules` after verifying against the data dictionary; all replacements are logged in `change_log` and `uncertainty`. |
+| Zero-variance constant columns | Detected in Step 1 (`zero_variance_constant`) and automatically skipped from default `x`/`y` auto-selection in Step 2. |
 | Exact duplicate rows | Detected with exact count & indices; kept by default with raw-vs-deduplicated sensitivity table in `analysis_bundle.json`. |
 | Mixed-type numeric columns | Non-numeric tokens flagged with sample values & row indices; coerced to `null` only via explicit `coerce_numeric_cols` rule and logged. |
 | Small sample size (`n < 5` per group) | Suppresses unreliable parametric significance brackets, renders individual raw data points, and emits `small_sample` uncertainty notice. |
-| High cardinality (`> 7` categories) | Rejects rainbow hue encoding; switches to horizontal `ranked_dot` with Top-K + `Other` aggregation or faceting. |
+| High cardinality (`> 7` categories) | Automatically dropped from `hue` in `recommend_viz.py` (and safely collapsed to Top-6 + `Other` if manually specified in `render_figure.py`); use horizontal `ranked_dot` or faceting to prevent CVD/grayscale failure. |
 | Large dataset (`n > 500`) | Switches scatter panel to `cividis` hexbin / translucent density + OLS CI band to prevent overplotting. |
 | Irregular time-series gaps | Detects gaps `> 1.8x` median step and inserts `NaN` line breaks instead of silently interpolating across missing periods. |
-| SQLite query failure or empty result | Read-only URI mode (`mode=ro`); catches SQL errors cleanly, records exact SQL and error in `sql_log` and `uncertainty`, never fabricates rows. |
+| SQLite query failure or empty result | Read-only URI mode (`mode=ro`); `analyze_and_query.py` catches `sqlite3.Error`/`ValueError` cleanly without crashing, writes exact SQL and error to `sql_log` (`status: "error"`) and `uncertainty`, and never fabricates rows. |
 | Missing CJK font in Linux container | Detected in Step 1 and Step 4 (`audit_figure_glyphs`); switch figure axis labels to clear ASCII/English while providing complete Chinese caption & `result.json` summary, and record font note in `uncertainty`. |
 | Missing Matplotlib / SciPy | Automatically degrades to `stdlib_svg.py` (editable vector SVG) and stdlib statistical approximations with explicit backend tags and `uncertainty` notice. |
 

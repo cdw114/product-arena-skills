@@ -14,6 +14,8 @@ import json
 import math
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -172,6 +174,202 @@ def _detect_delimiter(sample_text: str, suffix: str) -> str:
     if not scores:
         return ","
     return max(scores, key=scores.get)
+
+
+def _col_letters_to_idx(ref: str) -> int:
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _normalize_xlsx_target(target: str) -> str:
+    """Safely normalize both relative ('worksheets/sheet1.xml') and absolute ('/xl/worksheets/sheet1.xml') targets."""
+    t = str(target).strip().replace("\\", "/")
+    if t.startswith("/"):
+        t = t.lstrip("/")
+    while t.startswith("./"):
+        t = t[2:]
+    if not t.startswith("xl/"):
+        t = "xl/" + t
+    return t
+
+
+def _read_xlsx_stdlib_all_sheets(path: Path) -> Dict[str, List[List[Any]]]:
+    """Pure-Python stdlib .xlsx reader using zipfile + xml.etree.ElementTree."""
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns_pkg_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+    with zipfile.ZipFile(path, "r") as zf:
+        names_in_zip = set(zf.namelist())
+        # 1. Shared strings table (optional)
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in names_in_zip:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.findall(f"{{{ns_main}}}si"):
+                txt_parts = [t.text or "" for t in si.iter(f"{{{ns_main}}}t")]
+                shared_strings.append("".join(txt_parts))
+
+        # 2. Relationships rId -> normalized zip member path
+        rel_map: Dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names_in_zip:
+            rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rel_root.findall(f"{{{ns_pkg_rel}}}Relationship"):
+                rid = rel.attrib.get("Id", "")
+                tgt = rel.attrib.get("Target", "")
+                if rid and tgt:
+                    rel_map[rid] = _normalize_xlsx_target(tgt)
+
+        # 3. Workbook sheet list in order
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheet_entries: List[Tuple[str, str]] = []
+        for sh in wb_root.findall(f".//{{{ns_main}}}sheet"):
+            sname = sh.attrib.get("name", "Sheet")
+            rid = sh.attrib.get(f"{{{ns_rel}}}id", "")
+            member = rel_map.get(rid)
+            if member and member in names_in_zip:
+                sheet_entries.append((sname, member))
+            elif member:
+                # Case-insensitive fallback match inside zip
+                low_map = {z.lower(): z for z in names_in_zip}
+                if member.lower() in low_map:
+                    sheet_entries.append((sname, low_map[member.lower()]))
+
+        # 4. Parse each worksheet grid
+        sheets_data: Dict[str, List[List[Any]]] = {}
+        for sname, member in sheet_entries:
+            s_root = ET.fromstring(zf.read(member))
+            grid: List[List[Any]] = []
+            for row_el in s_root.findall(f".//{{{ns_main}}}sheetData/{{{ns_main}}}row"):
+                row_cells: Dict[int, Any] = {}
+                max_c = -1
+                for c_el in row_el.findall(f"{{{ns_main}}}c"):
+                    ref = c_el.attrib.get("r", "")
+                    c_idx = _col_letters_to_idx(ref) if ref else (max_c + 1)
+                    max_c = max(max_c, c_idx)
+                    ctype = c_el.attrib.get("t", "")
+                    val: Any = None
+                    if ctype == "s":
+                        v_el = c_el.find(f"{{{ns_main}}}v")
+                        if v_el is not None and v_el.text is not None:
+                            si_idx = int(v_el.text)
+                            val = shared_strings[si_idx] if 0 <= si_idx < len(shared_strings) else ""
+                    elif ctype == "inlineStr":
+                        val = "".join(t.text or "" for t in c_el.iter(f"{{{ns_main}}}t"))
+                    elif ctype == "b":
+                        v_el = c_el.find(f"{{{ns_main}}}v")
+                        val = (v_el.text == "1") if (v_el is not None) else None
+                    elif ctype == "str":
+                        v_el = c_el.find(f"{{{ns_main}}}v")
+                        val = v_el.text if v_el is not None else ""
+                    else:
+                        v_el = c_el.find(f"{{{ns_main}}}v")
+                        if v_el is not None and v_el.text is not None:
+                            raw_txt = v_el.text.strip()
+                            f_val, ok_f = try_parse_float(raw_txt)
+                            val = f_val if ok_f else raw_txt
+                    row_cells[c_idx] = val
+                if max_c >= 0:
+                    row_list = [row_cells.get(i) for i in range(max_c + 1)]
+                    if any(v is not None and str(v).strip() != "" for v in row_list):
+                        grid.append(row_list)
+            sheets_data[sname] = grid
+        return sheets_data
+
+
+def _grid_to_columns_rows(grid: Sequence[Sequence[Any]]) -> Tuple[List[str], List[Dict[str, Any]], List[str]]:
+    warnings: List[str] = []
+    if not grid:
+        return [], [], ["Worksheet is empty."]
+    raw_header = [str(c).strip() if c is not None else "" for c in grid[0]]
+    seen_cols: Counter[str] = Counter()
+    cols: List[str] = []
+    for idx, c in enumerate(raw_header):
+        name = c if c else f"unnamed_col_{idx}"
+        seen_cols[name] += 1
+        if seen_cols[name] > 1:
+            new_name = f"{name}__dup{seen_cols[name]}"
+            warnings.append(f"Duplicate Excel header '{name}' renamed to '{new_name}'.")
+            cols.append(new_name)
+        else:
+            cols.append(name)
+    rows: List[Dict[str, Any]] = []
+    for r in grid[1:]:
+        padded = list(r) + [None] * max(0, len(cols) - len(r))
+        rec = {cols[i]: (None if is_missing_token(padded[i]) else padded[i]) for i in range(len(cols))}
+        if any(v is not None for v in rec.values()):
+            rows.append(rec)
+    return cols, rows, warnings
+
+
+def _read_xlsx_all_sheets(path: Path) -> Tuple[Dict[str, Tuple[List[str], List[Dict[str, Any]], List[str]]], str]:
+    """Read all worksheets of an .xlsx/.xls workbook using openpyxl (preferred) or pure-stdlib fallback."""
+    if path.suffix.lower() == ".xlsx":
+        try:
+            import openpyxl  # type: ignore
+
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            try:
+                out: Dict[str, Tuple[List[str], List[Dict[str, Any]], List[str]]] = {}
+                for sname in wb.sheetnames:
+                    ws = wb[sname]
+                    grid = [
+                        list(r)
+                        for r in ws.iter_rows(values_only=True)
+                        if any(v is not None and str(v).strip() != "" for v in r)
+                    ]
+                    out[sname] = _grid_to_columns_rows(grid)
+                return out, "openpyxl"
+            finally:
+                wb.close()
+        except Exception:
+            # Fallback to pure-stdlib zipfile/XML reader (handles Target="/xl/..." cleanly even if openpyxl absent or fails)
+            grids = _read_xlsx_stdlib_all_sheets(path)
+            return {sname: _grid_to_columns_rows(grid) for sname, grid in grids.items()}, "stdlib_xlsx_xml"
+
+    # Legacy .xls requires pandas
+    try:
+        import pandas as pd  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("Reading legacy .xls files requires pandas/xlrd, which is not installed.") from exc
+    xl = pd.ExcelFile(path)
+    out_xls: Dict[str, Tuple[List[str], List[Dict[str, Any]], List[str]]] = {}
+    for sname in xl.sheet_names:
+        df = xl.parse(sname)
+        cols = [str(c).strip() for c in df.columns]
+        rows = [
+            {str(k).strip(): (None if is_missing_token(v) else v) for k, v in rec.items()}
+            for rec in df.to_dict(orient="records")
+        ]
+        out_xls[sname] = (cols, rows, [])
+    return out_xls, "pandas"
+
+
+def inspect_xlsx_sheets(path: str | Path) -> Dict[str, Any]:
+    """Inspect all worksheets of an Excel workbook (sheet names, row counts, columns, backend)."""
+    p = Path(path)
+    sheets_map, backend = _read_xlsx_all_sheets(p)
+    sheets_info = []
+    for sname, (cols, rows, warns) in sheets_map.items():
+        sheets_info.append(
+            {
+                "sheet": sname,
+                "row_count": len(rows),
+                "col_count": len(cols),
+                "columns": cols,
+                "warnings": warns,
+                "sample_rows": rows[:3],
+            }
+        )
+    return {
+        "path": str(p),
+        "sha256": sha256_file(p),
+        "backend": backend,
+        "sheet_names": list(sheets_map.keys()),
+        "sheets": sheets_info,
+    }
 
 
 def load_tabular(
@@ -387,22 +585,50 @@ def load_tabular(
         }
 
     if ext in ("xlsx", "xls"):
-        try:
-            import pandas as pd  # type: ignore
-        except ImportError as exc:
-            raise RuntimeError("Reading Excel files requires pandas/openpyxl, which is not installed.") from exc
-        df = pd.read_excel(p, sheet_name=sheet)
-        cols = [str(c).strip() for c in df.columns]
-        rows = []
-        for rec in df.to_dict(orient="records"):
-            rows.append({str(k).strip(): (None if is_missing_token(v) else v) for k, v in rec.items()})
+        sheets_map, backend = _read_xlsx_all_sheets(p)
+        sheet_names = list(sheets_map.keys())
+        if not sheet_names:
+            raise ValueError(f"Excel workbook has no worksheets: {p}")
+
+        chosen_sheet: str
+        if table is not None and str(table).strip() != "":
+            t_req = str(table).strip()
+            if t_req in sheets_map:
+                chosen_sheet = t_req
+            elif t_req.isdigit() and 0 <= int(t_req) < len(sheet_names):
+                chosen_sheet = sheet_names[int(t_req)]
+            else:
+                raise ValueError(f"Worksheet '{t_req}' not found in {p}. Available sheets: {sheet_names}")
+        elif isinstance(sheet, str) and sheet in sheets_map:
+            chosen_sheet = sheet
+        elif isinstance(sheet, int) and 0 <= sheet < len(sheet_names):
+            chosen_sheet = sheet_names[sheet]
+            # Auto-detect when Sheet 0 is a tiny metadata sheet (< 5 rows) and a larger data sheet exists
+            if sheet == 0 and len(sheet_names) > 1:
+                first_n = len(sheets_map[chosen_sheet][1])
+                largest_sheet = max(sheet_names, key=lambda s: (len(sheets_map[s][1]), len(sheets_map[s][0])))
+                largest_n = len(sheets_map[largest_sheet][1])
+                if first_n < 5 and largest_n >= 5 and largest_sheet != chosen_sheet:
+                    warnings.append(
+                        f"Multiple Excel sheets present {sheet_names}; Sheet 0 '{chosen_sheet}' has only {first_n} row(s) (metadata-like), "
+                        f"so automatically selected largest data sheet '{largest_sheet}' ({largest_n} rows). Pass --table <sheet_name> to override."
+                    )
+                    chosen_sheet = largest_sheet
+                else:
+                    warnings.append(f"Multiple Excel sheets present {sheet_names}; loaded '{chosen_sheet}'. Pass --table <sheet_name> to select another.")
+        else:
+            chosen_sheet = sheet_names[0]
+
+        cols, rows, sh_warns = sheets_map[chosen_sheet]
+        warnings.extend(sh_warns)
         return {
             "path": str(p),
             "sha256": digest,
             "format": ext,
-            "encoding": None,
+            "encoding": f"excel-{backend}",
             "delimiter": None,
-            "table": str(sheet),
+            "table": chosen_sheet,
+            "available_sheets": sheet_names,
             "sql": None,
             "columns": cols,
             "rows": rows,
@@ -527,6 +753,9 @@ def profile_table(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> Dic
 
         dt_vals = [d for v in non_missing if (d := try_parse_datetime(v)) is not None]
 
+        num_ratio = len(num_vals) / n_valid if n_valid else 0.0
+        is_numeric_col = (num_ratio >= 0.85) or (len(num_vals) >= 3 and (num_ratio >= 0.70 or (unit is not None and num_ratio >= 0.60)))
+
         # Classify column semantic type
         col_type = "empty"
         if n_valid == 0:
@@ -542,7 +771,7 @@ def profile_table(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> Dic
         elif len(dt_vals) / n_valid >= 0.85:
             col_type = "datetime"
             datetime_cols.append(c)
-        elif len(num_vals) / n_valid >= 0.85:
+        elif is_numeric_col:
             # Check if low-cardinality integer code (categorical/ordinal)
             distinct_nums = sorted(set(num_vals))
             is_all_int = all(abs(x - round(x)) < 1e-9 for x in num_vals)
@@ -623,6 +852,7 @@ def profile_table(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> Dic
                 else 0.0
             )
             sentinels_found = [x for x in s_vals if x in NUMERIC_SENTINELS]
+            is_constant = (n_num >= 1 and (s_vals[0] == s_vals[-1] or sd_v == 0.0))
             profile.update(
                 {
                     "min": round(s_vals[0], 6),
@@ -639,8 +869,19 @@ def profile_table(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> Dic
                     "mad_outlier_count": len(mad_outliers),
                     "has_negative": any(x < 0 for x in s_vals),
                     "has_zero": any(x == 0 for x in s_vals),
+                    "is_constant": is_constant,
                 }
             )
+            if is_constant:
+                anomalies.append(
+                    {
+                        "type": "zero_variance_constant",
+                        "column": c,
+                        "severity": "warn",
+                        "constant_value": round(s_vals[0], 6),
+                        "detail": f"Numeric column '{c}' has zero variance (all {n_num} valid value(s) equal {s_vals[0]:g}); excluded from default automatic x/y selection.",
+                    }
+                )
             if iqr_outliers:
                 anomalies.append(
                     {
@@ -743,6 +984,7 @@ def apply_cleaning_rules(
       - drop_exact_duplicates: bool (default False)
       - drop_missing_cols: list[str] (drop rows missing any of these required columns)
       - coerce_numeric_cols: list[str] (parse float; unparseable becomes None and logged)
+      - replace_sentinels_with_null: list[float|str] or dict[col, list[float|str]] (explicitly convert sentinel codes like -999 or 'BDL' to None and log)
       - filter_equals: dict[str, Any]
       - filter_in: dict[str, list[Any]]
       - rename_columns: dict[str, str]
@@ -767,6 +1009,49 @@ def apply_cleaning_rules(
                 "rows_after": len(cur_rows),
             }
         )
+
+    # 1b. Explicit sentinel-to-null replacement (opt-in only; fully logged)
+    sentinel_spec = rules.get("replace_sentinels_with_null")
+    if sentinel_spec:
+        if isinstance(sentinel_spec, list):
+            col_sentinel_map = {c: sentinel_spec for c in cur_cols}
+        elif isinstance(sentinel_spec, dict):
+            col_sentinel_map = {k: (v if isinstance(v, list) else [v]) for k, v in sentinel_spec.items() if k in cur_cols}
+        else:
+            col_sentinel_map = {}
+
+        for col, tokens in col_sentinel_map.items():
+            str_tokens = {str(t).strip().lower() for t in tokens}
+            num_tokens = set()
+            for t in tokens:
+                ft, ok_t = try_parse_float(t)
+                if ok_t and ft is not None:
+                    num_tokens.add(ft)
+            replaced_entries = []
+            for idx, r in enumerate(cur_rows):
+                raw_v = r.get(col)
+                if is_missing_token(raw_v):
+                    continue
+                matched = str(raw_v).strip().lower() in str_tokens
+                if not matched and num_tokens:
+                    fv, ok_v = try_parse_float(raw_v)
+                    if ok_v and fv is not None and any(abs(fv - nt) <= 1e-9 for nt in num_tokens):
+                        matched = True
+                if matched:
+                    replaced_entries.append({"row_index": idx, "raw_value": str(raw_v)})
+                    r[col] = None
+            if replaced_entries:
+                change_log.append(
+                    {
+                        "step": "replace_sentinels_with_null",
+                        "column": col,
+                        "sentinels": tokens,
+                        "cells_replaced_with_null": len(replaced_entries),
+                        "sample_replaced": replaced_entries[:10],
+                        "rows_before": len(cur_rows),
+                        "rows_after": len(cur_rows),
+                    }
+                )
 
     # 2. Numeric coercion (explicitly logs every coerced/invalid cell)
     coerce_cols = rules.get("coerce_numeric_cols") or []

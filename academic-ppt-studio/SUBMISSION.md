@@ -68,8 +68,20 @@
 3. **跨平台与真实 PowerPoint 渲染核验**：
    - 在 WSL Ubuntu 24.04（纯 Python 3.12 标准库，`fitz/pptx/matplotlib` 均未安装）完整跑通全部测试并验证 `fc-match` 精确字体预检。
    - 使用本地 Microsoft PowerPoint COM 实开全部 3 份生成/编辑后的 `.pptx` 文件（`test2_realistic/output/deck.pptx`、`rev005_struct/deck.pptx`、`test1_minimal/output/deck.pptx`），**零损坏、零修复弹窗**；全部 6 页演讲者备注在 PowerPoint 备注页完整可见；真实导出 PDF 与逐页 1280×720 PNG 并完成逐页目检（无文字溢出、无元素重叠、表格比例均衡、换图后图注同步正确）。
-4. **提交包合规核验**：
-   - 共 15 个纯 UTF-8 文本文件（远低于 50 文件上限），单文件最大 ~74 KB（远低于 500 KB 上限），总计 ~278 KB（远低于 2 MB 上限），无二进制文件、无 `__pycache__`、无软链接、无凭证信息。
+4. **独立盲测问题闭环与专项回归通过**：针对独立只读盲测识别的全部 P0/P1/P2 边界项完成修复并通过专项回归验证（纯标准库 Python 3.14.6 环境，零回归）：
+   - **P0 严格契约校验**：`render_audit.py` 补全 `allowed_top_level_keys` / `additionalProperties: false`、`status_enum`、基础字段类型校验以及 `deliverables` / `*_path` 声明文件真实存在性检查；负测试准确拦截多余顶层键（`extra_forbidden_key`）、非法状态枚举（`success`）与缺失产物路径。
+   - **P1 编辑态证据同步**：`deck_editor.py` 在执行 `insert_visual`、`replace_image` 与 `add_slide` 时自动同步 `visuals[]`（含图注、来源、`sha256`）及 `sources[]` 到 `evidence_map.json`（并在 `insert_visual` 缺 `matplotlib` 时同样降级为原生表），消除编辑插图后的 `unbacked_figure_or_table_ref` 误报。
+   - **P1 复合数值拆解溯源**：`render_audit.py` 按 `±`/`+/-`/`/`/`–` 拆分复合数值并做精确十进制规范化比对，消除 `chart_fallback_to_table` 生成 `"19.5 ± 0.5"` 时的 `unverified_numeric_tokens` 误报，同时仍准确拦截伪造数值 `19.9`。
+   - **P2 零占位符标题识别与表格 Diff 可见性**：`ooxml_core.py` 对无 `<p:ph type="title"/>` 的自定义版式按命名及顶部最大字号文本框兜底提取 `title`（且不重复进入正文）；`deck_editor.py` 与 `render_audit.py` 将 `<a:tbl>` 表格行纳入 `slide_diffs[].text_diff`，使单元格修补在逐页 diff 中清晰可查。
+5. **真论文双环境压测闭环（`ppt_test_venv` + 纯标准库 `D:\python\python.exe` 全项通过）**：针对两轮真实顶刊论文压测与本机 PowerPoint 实渲发现的全部 P0/P1/P2 问题完成修复并双环境回归验证通过：
+   - **P0-1（ECMA-376 `CT_Presentation` 严格子元素顺序）**：在 `ooxml_core.py` 提取 `ensure_sld_id_lst()` 并接入 `deck_builder.py` / `deck_editor.py`，确保对真 Office 空模板（如初始无 `<p:sldIdLst>` 的 `template.pptx`）新建或插页时，`<p:sldIdLst>` 严格位于 `sldMasterIdLst`/`notesMasterIdLst` 之后、`sldSz`/`notesSz`/`defaultTextStyle` 之前，消除 PowerPoint 实开 0 页风险。
+   - **P0-2（深色模板原生表格 WCAG ≥ 4.5:1 配色与审计阻断）**：`resolve_table_palette()` 按母版/版式背景亮度自适应高对比度表头与显式奇偶行填充，实测 `template_dark_16x9.pptx` 表格最低对比度达 **8.33:1**（WCAG AAA）；`render_audit.py` 新增 `low_table_contrast` 报错门禁，并复测成功拦截旧版低对比度暗底表格（`RC=1`）。
+   - **P1-1 & P1-2（Lancet 中圆点小数规范化 + 关键百分比/`p` 值与页码范围防篡改）**：`render_audit.py` 规范化 `1·59` / `p=0·0012` / `−` 等排版符号，在真实 `08_RECOVERY.pdf` 干净版实现 `0` 误报，同时对 `19%→18%`（页码窗口校验捕获 `metric_not_on_cited_page`）与 `p=0.0012→p=0.0045`（捕获 `unverified_critical_metrics`）均精准阻断（`RC=1`）。
+   - **P1-3（JATS XML 纯标准库全量提取）**：`source_extractor.py` 新增 `extract_jats_xml()`，在真实 `17_Ru-PCN-PEI.xml` 上提取 38 个章节、166 个正文与嵌套列表段落、4 张图注与 4 张结构化表格。
+   - **P1-4（LaTeX 源码解析 + 矢量 PDF 图件安全嵌入）**：`source_extractor.py` 在真实 `04_SSD_作者源码.tar.gz` 提取 21 条 `\caption{}`、12 张 `\begin{tabular}` 表与 12 处 `\includegraphics`；`prepare_raster_image_bytes()` 在有 `pymupdf`/`pdftoppm` 时自动将矢量 `.pdf` 图件 300 DPI 栅格化为 PNG 嵌入，无栅格化工具时显式报 `unsupported_visual_format` 错误，严禁将原始 `.pdf` 字节塞入 `ppt/media/`。
+   - **P1-5 & P2（多行长图注自适应框高、`pymupdf` 提图回退与跨页图号引用）**：108 字中英长图注自动扩高至 57.92 pt 且零溢出；`10_A-Lab.pdf` 缺 `pdfimages` CLI 时经 `pymupdf` 回退提取 20 张内嵌图且无 `FutureWarning`；跨页提及本册已展示的 `Fig. 2` 归入 `cross_slide_refs`，零误报。
+6. **提交包合规核验**：
+   - 共 16 个纯 UTF-8 无 BOM（统一 LF）文本文件（含 `GITHUB_URL.txt`，远低于 50 文件上限），单文件最大 ~77 KB（远低于 500 KB 上限），总计 ~343 KB（远低于 2 MB 上限），无二进制文件、无 `__pycache__`、无软链接、无凭证信息。
 
 ### 2. 相对无 Skill 基础 Agent 的可核验能力增益（设计对照）
 

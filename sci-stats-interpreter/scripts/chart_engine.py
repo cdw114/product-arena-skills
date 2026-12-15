@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import html
 import math
+import os
 import random
 import struct
+import tempfile
+import warnings
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -508,6 +511,156 @@ def _render_scatter_fallback(
 
 
 # ---------------------------------------------------------------------------
+# Matplotlib environment & CJK font detection / glyph audit helpers
+# ---------------------------------------------------------------------------
+
+_CJK_FONT_CANDIDATES = [
+    "Microsoft YaHei",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "SimHei",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+    "Source Han Sans SC",
+    "DengXian",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "SimSun",
+    "NSimSun",
+    "KaiTi",
+    "FangSong",
+    "Droid Sans Fallback",
+    "AR PL UMing CN",
+    "Arial Unicode MS",
+]
+
+
+def _ensure_writable_mplconfigdir() -> str:
+    """Ensure MPLCONFIGDIR points to a writable directory before importing matplotlib."""
+    cur = os.environ.get("MPLCONFIGDIR")
+    if cur:
+        try:
+            p = Path(cur)
+            p.mkdir(parents=True, exist_ok=True)
+            probe = p / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return str(p)
+        except Exception:
+            pass
+    fallback = Path(tempfile.gettempdir()) / "sci_stats_mplconfig"
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        fallback = Path(tempfile.mkdtemp(prefix="sci_stats_mpl_"))
+    os.environ["MPLCONFIGDIR"] = str(fallback)
+    return str(fallback)
+
+
+def _has_cjk(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF) or (0x3000 <= cp <= 0x303F) or (0xFF00 <= cp <= 0xFFEF):
+            return True
+    return False
+
+
+def _configure_matplotlib_fonts(plt: Any, all_text: str) -> Dict[str, Any]:
+    """Detect installed CJK fonts, configure fallback chain, and audit real FT2Font glyphs."""
+    import matplotlib.font_manager as fm  # type: ignore
+    from matplotlib.ft2font import FT2Font  # type: ignore
+
+    name_to_paths: Dict[str, List[str]] = {}
+    for entry in fm.fontManager.ttflist:
+        name_to_paths.setdefault(entry.name, []).append(entry.fname)
+
+    detected_cjk: List[str] = []
+    for cand in _CJK_FONT_CANDIDATES:
+        if cand in name_to_paths and cand not in detected_cjk:
+            detected_cjk.append(cand)
+
+    cjk_needed = _has_cjk(all_text)
+    if cjk_needed and detected_cjk:
+        stack = detected_cjk[:3] + ["DejaVu Sans"]
+    elif detected_cjk:
+        stack = ["DejaVu Sans"] + detected_cjk[:2]
+    else:
+        stack = ["DejaVu Sans"]
+
+    plt.rcParams.update(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": stack,
+            "axes.unicode_minus": False,
+            "font.size": 10,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "pdf.fonttype": 42,
+            "svg.fonttype": "none",
+        }
+    )
+
+    # Audit every distinct non-whitespace character against loaded FT2Font tables
+    loaded_fonts: List[Any] = []
+    for fname in stack:
+        paths = name_to_paths.get(fname) or []
+        if paths:
+            try:
+                loaded_fonts.append(FT2Font(paths[0]))
+            except Exception:
+                pass
+
+    unique_chars = sorted({ch for ch in all_text if not ch.isspace()})
+    missing_chars: List[str] = []
+    if loaded_fonts:
+        for ch in unique_chars:
+            cp = ord(ch)
+            if not any(ft.get_char_index(cp) != 0 for ft in loaded_fonts):
+                missing_chars.append(ch)
+
+    audit: Dict[str, Any] = {
+        "cjk_chars_present": cjk_needed,
+        "detected_cjk_fonts": detected_cjk[:6],
+        "selected_font_stack": stack,
+        "missing_glyphs": missing_chars[:30],
+        "font_audit_status": "pass" if not missing_chars else "warn_missing_glyphs",
+        "warnings": [],
+    }
+    if cjk_needed and not detected_cjk:
+        audit["warnings"].append(
+            "CJK characters present in labels, but no CJK font is installed in this environment; "
+            "glyphs may render as fallback boxes unless a CJK font (e.g. Noto Sans CJK SC) is installed."
+        )
+    if missing_chars:
+        audit["warnings"].append(
+            f"{len(missing_chars)} character(s) missing from active font stack {stack}: {''.join(missing_chars[:20])}"
+        )
+    return audit
+
+
+def _compute_bulk_ylim(all_vals: Sequence[float]) -> Optional[Tuple[float, float, List[float]]]:
+    """Detect extreme isolated values (>10 IQR from median) that crush boxplot legibility."""
+    if len(all_vals) < 8:
+        return None
+    s = sorted(all_vals)
+    q1 = quantile(s, 0.25)
+    med = quantile(s, 0.5)
+    q3 = quantile(s, 0.75)
+    iqr = q3 - q1
+    if iqr <= 1e-12:
+        return None
+    lo_fence = med - 10.0 * iqr
+    hi_fence = med + 10.0 * iqr
+    extreme = [v for v in s if v < lo_fence or v > hi_fence]
+    bulk = [v for v in s if lo_fence <= v <= hi_fence]
+    if not extreme or len(bulk) < 5:
+        return None
+    bmin, bmax = min(bulk), max(bulk)
+    bspan = max(1e-6, bmax - bmin)
+    return bmin - 0.14 * bspan, bmax + 0.18 * bspan, extreme
+
+
+# ---------------------------------------------------------------------------
 # Public rendering API (prefers matplotlib, falls back to stdlib SVG+PNG)
 # ---------------------------------------------------------------------------
 
@@ -537,6 +690,7 @@ def render_analysis_chart(
 
     mpl_ok = False
     try:
+        _ensure_writable_mplconfigdir()
         import matplotlib  # type: ignore
 
         matplotlib.use("Agg")
@@ -546,19 +700,26 @@ def render_analysis_chart(
     except Exception:
         mpl_ok = False
 
+    # Collect all visible label text for CJK detection & glyph audit
+    label_texts = [title, subtitle, xlabel, ylabel]
+    if "grouped" in payload and isinstance(payload["grouped"], dict):
+        label_texts.extend(str(k) for k in payload["grouped"].keys())
+    if "conditions" in payload and isinstance(payload["conditions"], (list, tuple)):
+        label_texts.extend(str(c) for c in payload["conditions"])
+    if "row_proportions" in payload and isinstance(payload["row_proportions"], dict):
+        label_texts.extend(str(k) for k in payload["row_proportions"].keys())
+    if "col_levels" in payload and isinstance(payload["col_levels"], (list, tuple)):
+        label_texts.extend(str(c) for c in payload["col_levels"])
+    all_text = " ".join(label_texts)
+
     files: List[Dict[str, Any]] = []
+    font_audit: Dict[str, Any] = {"font_audit_status": "stdlib_fallback", "warnings": []}
+    axis_note: Optional[str] = None
+
     if mpl_ok:
-        plt.rcParams.update(
-            {
-                "font.size": 10,
-                "axes.spines.top": False,
-                "axes.spines.right": False,
-                "pdf.fonttype": 42,
-                "svg.fonttype": "none",
-            }
-        )
+        font_audit = _configure_matplotlib_fonts(plt, all_text)
         rng = random.Random(seed)
-        fig, ax = plt.subplots(figsize=(8.2, 5.2), dpi=300)
+        fig, ax = plt.subplots(figsize=(8.6, 5.4), dpi=300)
         if design in ("two_independent_groups", "k_independent_groups"):
             grouped: Dict[str, List[float]] = payload["grouped"]
             names = list(grouped.keys())
@@ -597,11 +758,38 @@ def render_analysis_chart(
                         zorder=5,
                         label="Mean ± 95% CI" if idx == 0 else None,
                     )
+            tick_labels = [f"{g}\n(n={len(grouped[g])})" for g in names]
             ax.set_xticks(list(range(1, len(names) + 1)))
-            ax.set_xticklabels([f"{g}\n(n={len(grouped[g])})" for g in names])
+            max_lbl = max((len(str(g)) for g in names), default=0)
+            if max_lbl > 16 or (len(names) >= 4 and max_lbl > 12):
+                ax.set_xticklabels(tick_labels, rotation=16, ha="right")
+            else:
+                ax.set_xticklabels(tick_labels)
             ax.set_xlabel(xlabel)
             ax.set_ylabel(ylabel)
             ax.legend(frameon=False, loc="best")
+
+            # Protect against single extreme sentinel (>10 IQR) flattening all boxplots
+            flat_vals = [v for vals in data for v in vals if is_finite(v)]
+            zoom_info = _compute_bulk_ylim(flat_vals)
+            if zoom_info is not None:
+                ylo, yhi, ext_vals = zoom_info
+                ax.set_ylim(ylo, yhi)
+                ext_preview = ", ".join(f"{v:.4g}" for v in ext_vals[:3])
+                axis_note = (
+                    f"Display zoomed to bulk range; {len(ext_vals)} extreme/sentinel value(s) "
+                    f"outside axis ({ext_preview}) retained in audit."
+                )
+                ax.text(
+                    0.01,
+                    0.02,
+                    axis_note,
+                    transform=ax.transAxes,
+                    fontsize=8.5,
+                    color="#7A3E00",
+                    bbox={"boxstyle": "round,pad=0.3", "facecolor": "#FFF4E0", "edgecolor": "#E69F00", "alpha": 0.92},
+                    zorder=8,
+                )
         elif design == "paired_two_conditions":
             c1, c2 = payload["conditions"]
             x1, x2 = payload["x1"], payload["x2"]
@@ -643,17 +831,27 @@ def render_analysis_chart(
                 ax.text(b.get_x() + b.get_width() / 2, min(1.03, props[i] + highs[i] + 0.03), f"{rec['count']}/{rec['row_total']}", ha="center", va="bottom", fontsize=9)
             ax.set_ylim(0, 1.12)
             ax.set_xticks(xs_idx)
-            ax.set_xticklabels(r_levels)
+            max_lbl = max((len(str(r)) for r in r_levels), default=0)
+            if max_lbl > 16 or (len(r_levels) >= 4 and max_lbl > 12):
+                ax.set_xticklabels(r_levels, rotation=16, ha="right")
+            else:
+                ax.set_xticklabels(r_levels)
             ax.set_xlabel(xlabel)
             ax.set_ylabel(f"Proportion of {c0} (with 95% Wilson CI)")
         ax.set_title(f"{title}\n{subtitle}", fontsize=11, pad=12)
         ax.grid(axis="y", linestyle="--", alpha=0.35)
-        fig.tight_layout()
-        for ext in ("png", "svg", "pdf"):
-            out_p = stem.with_suffix(f".{ext}")
-            fig.savefig(out_p, dpi=300)
-            files.append({"path": str(out_p), "format": ext, "backend": "matplotlib", "sha256": sha256_file(out_p)})
+        with warnings.catch_warnings(record=True) as caught_warns:
+            warnings.simplefilter("always")
+            fig.tight_layout()
+            for ext in ("png", "svg", "pdf"):
+                out_p = stem.with_suffix(f".{ext}")
+                fig.savefig(out_p, dpi=300)
+                files.append({"path": str(out_p), "format": ext, "backend": "matplotlib", "sha256": sha256_file(out_p)})
         plt.close(fig)
+        glyph_warns = [str(w.message) for w in caught_warns if "glyph" in str(w.message).lower() or "missing from font" in str(w.message).lower()]
+        if glyph_warns:
+            font_audit["font_audit_status"] = "warn_missing_glyphs"
+            font_audit["warnings"].extend(glyph_warns[:10])
     else:
         if design in ("two_independent_groups", "k_independent_groups"):
             files = _render_group_fallback(payload["grouped"], title, subtitle, ylabel, stem, seed=seed)
@@ -672,4 +870,6 @@ def render_analysis_chart(
         "chart_selection": rationale,
         "rendered_files": files,
         "backend_used": "matplotlib" if mpl_ok else "stdlib_svg_png_fallback",
+        "font_audit": font_audit,
+        "axis_zoom_note": axis_note,
     }

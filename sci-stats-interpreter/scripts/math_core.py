@@ -32,30 +32,26 @@ def backend_info() -> Dict[str, object]:
         "matplotlib": None,
         "mode": "scipy" if (np is not None and sp_stats is not None) else "stdlib_fallback",
     }
-    try:
-        import scipy  # type: ignore
+    import importlib.metadata as _imeta
 
-        info["scipy"] = getattr(scipy, "__version__", "installed")
-    except Exception:
-        pass
-    try:
-        import pandas  # type: ignore
+    for pkg in ("scipy", "pandas", "statsmodels", "matplotlib"):
+        try:
+            info[pkg] = _imeta.version(pkg)
+        except Exception:
+            try:
+                if pkg == "matplotlib":
+                    import os
+                    import tempfile
+                    from pathlib import Path
 
-        info["pandas"] = getattr(pandas, "__version__", "installed")
-    except Exception:
-        pass
-    try:
-        import statsmodels  # type: ignore
-
-        info["statsmodels"] = getattr(statsmodels, "__version__", "installed")
-    except Exception:
-        pass
-    try:
-        import matplotlib  # type: ignore
-
-        info["matplotlib"] = getattr(matplotlib, "__version__", "installed")
-    except Exception:
-        pass
+                    if not os.environ.get("MPLCONFIGDIR"):
+                        d = Path(tempfile.gettempdir()) / "sci_stats_mplconfig"
+                        d.mkdir(parents=True, exist_ok=True)
+                        os.environ["MPLCONFIGDIR"] = str(d)
+                mod = __import__(pkg)
+                info[pkg] = getattr(mod, "__version__", "installed")
+            except Exception:
+                pass
     return info
 
 
@@ -804,6 +800,65 @@ def wilson_ci(successes: int, total: int, alpha: float = 0.05) -> Tuple[float, f
     center = (p + (z * z) / (2.0 * total)) / denom
     half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)) / denom
     return max(0.0, center - half), min(1.0, center + half)
+
+
+# ---------------------------------------------------------------------------
+# Exact small-sample rank-test distributions (Wilcoxon & Mann-Whitney DP)
+# ---------------------------------------------------------------------------
+
+
+def wilcoxon_exact_two_sided_p(ranks: Sequence[float], w_min: float) -> float:
+    """Exact two-sided Wilcoxon signed-rank p-value via integer DP on 2*ranks.
+
+    Handles both untied and tied average ranks (which are exact half-integers,
+    so 2*r_i are exact integers) and matches ``scipy.stats.wilcoxon(..., method='exact')``.
+    Recommended for n <= 25.
+    """
+    n = len(ranks)
+    if n == 0:
+        return float("nan")
+    doubled = [int(round(2.0 * r)) for r in ranks]
+    total_sum = sum(doubled)
+    target = int(round(2.0 * w_min))
+    if 2 * target >= total_sum:
+        return 1.0
+    dp = [0] * (target + 1)
+    dp[0] = 1
+    for wi in doubled:
+        if wi <= target:
+            for s in range(target, wi - 1, -1):
+                dp[s] += dp[s - wi]
+    tail = sum(dp)
+    return min(1.0, (2.0 * tail) / float(1 << n))
+
+
+def mann_whitney_exact_two_sided_p(n1: int, n2: int, u_min: int) -> float:
+    """Exact two-sided Mann-Whitney U p-value for untied samples via integer DP.
+
+    Matches ``scipy.stats.mannwhitneyu(..., method='exact')`` to machine precision.
+    """
+    if n1 <= 0 or n2 <= 0:
+        return float("nan")
+    max_u = n1 * n2
+    if 2 * u_min >= max_u:
+        return 1.0
+    u_lim = max(0, int(u_min))
+    dp = [[0] * (u_lim + 1) for _ in range(n1 + 1)]
+    dp[0][0] = 1
+    for m in range(n1 + n2):
+        k_hi = min(n1 - 1, m)
+        for k in range(k_hi, -1, -1):
+            inc = m - k
+            if inc <= u_lim:
+                src = dp[k]
+                dst = dp[k + 1]
+                for u in range(u_lim - inc + 1):
+                    val = src[u]
+                    if val:
+                        dst[u + inc] += val
+    tail = sum(dp[n1])
+    total = math.comb(n1 + n2, n1)
+    return min(1.0, (2.0 * tail) / float(total))
 
 
 # ---------------------------------------------------------------------------

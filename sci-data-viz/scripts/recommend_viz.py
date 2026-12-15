@@ -31,7 +31,7 @@ def _load_ref(name: str) -> Dict[str, Any]:
 
 
 def _pick_primary_dataset(profile: Dict[str, Any], dataset_index: int = 0, table_name: Optional[str] = None) -> Dict[str, Any]:
-    """Select primary dataset metadata + profile from case_profile.json."""
+    """Select primary dataset metadata + profile from case_profile.json (CSV, SQLite, or multi-sheet Excel)."""
     if table_name:
         for db in profile.get("sqlite_databases", []):
             for t in db.get("tables", []):
@@ -43,20 +43,44 @@ def _pick_primary_dataset(profile: Dict[str, Any], dataset_index: int = 0, table
                         "sha256": db["sha256"],
                         "profile": t["profile"],
                     }
+        for wb in profile.get("excel_workbooks", []):
+            for sh in wb.get("sheets", []):
+                if sh["sheet"] == table_name:
+                    return {
+                        "path": wb["path"],
+                        "format": Path(wb["path"]).suffix.lstrip(".").lower() or "xlsx",
+                        "table": sh["sheet"],
+                        "sha256": wb["sha256"],
+                        "profile": sh["profile"],
+                    }
+        for td in profile.get("tabular_datasets", []):
+            if td.get("table") == table_name:
+                return {
+                    "path": td["path"],
+                    "format": td["format"],
+                    "table": td.get("table"),
+                    "sha256": td["sha256"],
+                    "profile": td["profile"],
+                }
     tabs = profile.get("tabular_datasets", [])
     if tabs and dataset_index < len(tabs):
+        # If dataset_index == 0 and first sheet is a tiny metadata sheet (<5 rows) with larger sibling, prefer largest
         d = tabs[dataset_index]
+        if dataset_index == 0 and len(tabs) > 1 and d["profile"]["n_rows"] < 5:
+            best = max(tabs, key=lambda item: (item["profile"]["n_rows"], item["profile"]["n_cols"]))
+            if best["profile"]["n_rows"] >= 5:
+                d = best
         return {
             "path": d["path"],
             "format": d["format"],
-            "table": None,
+            "table": d.get("table"),
             "sha256": d["sha256"],
             "profile": d["profile"],
         }
     dbs = profile.get("sqlite_databases", [])
     if dbs:
         db = dbs[0]
-        t = db["tables"][0]
+        t = max(db["tables"], key=lambda item: item["row_count"]) if db.get("tables") else db["tables"][0]
         return {
             "path": db["path"],
             "format": "sqlite",
@@ -95,20 +119,98 @@ def recommend_for_profile(
     cat_cols = list(prof["categorical_columns"])
     dt_cols = list(prof["datetime_columns"])
 
-    # Filter out obvious ID-like columns from numeric predictors
-    feature_num_cols = [
-        c for c in num_cols
-        if c.lower() not in ("id", "row_id", "index", "sample_id", "record_id")
-    ] or num_cols
+    max_hues = int(matrix.get("encoding_guardrails", {}).get("max_categorical_hues", 7))
+    guardrail_actions: List[Dict[str, Any]] = []
 
-    # Determine grouping column if present (low-to-moderate cardinality categorical)
-    group_candidates = []
+    # Filter out obvious ID-like columns and zero-variance constant columns from numeric features
+    skipped_constant_cols: List[str] = []
+    feature_num_cols: List[str] = []
+    for c in num_cols:
+        cm = _col_meta(prof, c)
+        if c.lower() in ("id", "row_id", "index", "sample_id", "record_id"):
+            continue
+        if cm.get("is_constant") or cm.get("sd") == 0 or cm.get("n_distinct", 2) <= 1:
+            skipped_constant_cols.append(c)
+            continue
+        feature_num_cols.append(c)
+    if skipped_constant_cols:
+        guardrail_actions.append(
+            {
+                "rule": "zero_variance_columns_skipped",
+                "columns": skipped_constant_cols,
+                "reason": "Skipped constant (zero-variance) numeric column(s) from automatic x/y selection.",
+            }
+        )
+    if not feature_num_cols:
+        feature_num_cols = list(num_cols)
+
+    # Determine grouping column strictly respecting max_categorical_hues (<= 7)
+    group_candidates: List[str] = []
+    high_card_cats: List[Dict[str, Any]] = []
     for c in cat_cols:
         cm = _col_meta(prof, c)
-        if 2 <= cm.get("n_distinct", 0) <= 12:
+        nd = int(cm.get("n_distinct", 0))
+        if 2 <= nd <= max_hues:
             group_candidates.append(c)
+        elif nd > max_hues:
+            high_card_cats.append({"column": c, "n_distinct": nd})
 
-    chosen_hue = hue_col if (hue_col and hue_col in [c["name"] for c in prof["columns"]]) else (group_candidates[0] if group_candidates else None)
+    chosen_hue: Optional[str] = None
+    if hue_col and hue_col in [c["name"] for c in prof["columns"]]:
+        h_nd = int(_col_meta(prof, hue_col).get("n_distinct", 0))
+        if h_nd > max_hues:
+            guardrail_actions.append(
+                {
+                    "rule": "high_cardinality_hue_dropped",
+                    "column": hue_col,
+                    "n_distinct": h_nd,
+                    "max_categorical_hues": max_hues,
+                    "reason": f"Dropped '{hue_col}' ({h_nd} categories > {max_hues} hue threshold) from color hue encoding to prevent palette wrap-around and CVD/grayscale failure; use horizontal ranked_dot (Top-K + Other) or faceting instead.",
+                }
+            )
+            chosen_hue = None
+        else:
+            chosen_hue = hue_col
+    elif group_candidates:
+        chosen_hue = group_candidates[0]
+    elif high_card_cats:
+        guardrail_actions.append(
+            {
+                "rule": "high_cardinality_hue_dropped",
+                "columns": high_card_cats,
+                "max_categorical_hues": max_hues,
+                "reason": f"Excluded high-cardinality categorical column(s) (> {max_hues} categories) from hue encoding to guarantee CVD/grayscale legibility; recommend faceting or horizontal ranked_dot (Top-K + Other).",
+            }
+        )
+
+    # Build explicit opt-in cleaning suggestions when sentinels or mixed types were detected
+    cleaning_suggestions: List[Dict[str, Any]] = []
+    for anom in prof.get("anomalies", []):
+        atype = anom.get("type")
+        if atype == "potential_numeric_sentinel":
+            cleaning_suggestions.append(
+                {
+                    "column": anom.get("column"),
+                    "issue": "potential_numeric_sentinel",
+                    "detected_values": anom.get("values"),
+                    "suggested_rule_snippet": {
+                        "replace_sentinels_with_null": {anom.get("column"): anom.get("values")}
+                    },
+                    "note": "Verify against data dictionary before enabling replace_sentinels_with_null in figure_spec.json.",
+                }
+            )
+        elif atype == "mixed_types_or_coercion":
+            cleaning_suggestions.append(
+                {
+                    "column": anom.get("column"),
+                    "issue": "mixed_types_or_coercion",
+                    "sample_tokens": anom.get("sample_tokens"),
+                    "suggested_rule_snippet": {
+                        "coerce_numeric_cols": [anom.get("column")]
+                    },
+                    "note": "Enable coerce_numeric_cols to log and convert non-numeric tokens to null transparently.",
+                }
+            )
 
     # Infer analytical archetype when goal == "auto"
     inferred_goal = goal
@@ -369,6 +471,17 @@ def recommend_for_profile(
         rule = _rule_by_id("group_comparison_continuous")
         gx = x_col or chosen_hue or cat_cols[0]
         gy = y_col or feature_num_cols[0]
+        gx_nd = int(_col_meta(prof, gx).get("n_distinct", 0))
+        if gx_nd > max_hues:
+            guardrail_actions.append(
+                {
+                    "rule": "high_cardinality_group_single_color",
+                    "column": gx,
+                    "n_distinct": gx_nd,
+                    "max_categorical_hues": max_hues,
+                    "reason": f"x column '{gx}' has {gx_nd} categories (> {max_hues} hue threshold); group_comparison uses single-color position encoding (#0072B2) to preserve all categories without CVD/grayscale palette wrap-around.",
+                }
+            )
         recommendations.append({"goal": "comparison", "rule_id": rule["id"], "recommended": rule["recommended"]})
         rejections.extend(rule["rejected"])
         panels.append(
@@ -392,7 +505,7 @@ def recommend_for_profile(
                 "chart_type": "distribution",
                 "variant": "ecdf",
                 "x": gy,
-                "hue": gx,
+                "hue": gx if gx_nd <= max_hues else None,
                 "x_label": _col_meta(prof, gy)["base_name"],
                 "x_unit": _col_meta(prof, gy).get("detected_unit"),
                 "palette": pal_key,
@@ -538,11 +651,14 @@ def recommend_for_profile(
             "table": ds.get("table"),
             "n_rows": n_rows,
             "numeric_columns": num_cols,
+            "skipped_constant_columns": skipped_constant_cols,
             "categorical_columns": cat_cols,
             "datetime_columns": dt_cols,
             "exact_duplicates": prof["exact_duplicate_rows"],
             "anomalies_count": len(prof["anomalies"]),
         },
+        "encoding_guardrails_applied": guardrail_actions,
+        "cleaning_suggestions": cleaning_suggestions,
         "recommendations": recommendations,
         "rejected_antipatterns": unique_rejections,
         "journal_spec": {"preset": journal_preset, **j_spec},

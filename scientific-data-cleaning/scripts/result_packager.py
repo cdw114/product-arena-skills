@@ -183,6 +183,8 @@ def package_result(
         "reconciliation": rr,
         "uncertainties": uncertainties,
         "provenance": run_manifest["inputs"],
+        "provenance_sha256": {inp["path"]: inp["sha256"] for inp in run_manifest["inputs"]},
+        "summary_metrics": result["quality_summary"],
     }
     for req_field in contract["required_result_fields"]:
         if req_field not in result and req_field in alias_value_map:

@@ -5,10 +5,119 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 REF_DIR = Path(__file__).resolve().parent.parent / "references"
+
+SUBSCRIPT_MAP = str.maketrans(
+    "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
+    "0123456789+-=()aehijklmnoprstuvx",
+)
+SUPERSCRIPT_MAP = str.maketrans(
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ",
+    "0123456789+-=()ni",
+)
+_SUB_RUN_RE = re.compile(r"[₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ]+")
+_SUP_RUN_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ]+")
+_MATH_SEG_RE = re.compile(r"(\$[^$]+\$)")
+
+
+def ensure_writable_mplconfigdir() -> str:
+    """Ensure MPLCONFIGDIR points to a writable directory to avoid sandbox [WinError 5] cache warnings."""
+    cur = os.environ.get("MPLCONFIGDIR")
+    if cur:
+        try:
+            Path(cur).mkdir(parents=True, exist_ok=True)
+            probe = Path(cur) / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return cur
+        except OSError:
+            pass
+    # Probe all default Matplotlib config/cache locations across Windows (%LOCALAPPDATA%/matplotlib) & POSIX (~/.matplotlib)
+    candidates = [Path.home() / ".matplotlib"]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "matplotlib")
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_cfg:
+        candidates.append(Path(xdg_cfg) / "matplotlib")
+    all_ok = True
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+        except OSError:
+            all_ok = False
+            break
+    if all_ok:
+        return str(candidates[0])
+    fallback = Path(tempfile.gettempdir()) / "sci_data_viz_mplconfig"
+    fallback.mkdir(parents=True, exist_ok=True)
+    os.environ["MPLCONFIGDIR"] = str(fallback)
+    os.environ["XDG_CACHE_HOME"] = str(fallback)
+    return str(fallback)
+
+
+def normalize_mpl_text(text: Any, primary_charmap: Optional[Set[int]] = None) -> str:
+    """Convert Unicode chemical/math sub/superscripts into crisp Matplotlib upright MathTeX.
+
+    Prevents missing-glyph tofu boxes (e.g., CO₂, mA·cm⁻² in CJK fonts that lack U+2082/U+207B)
+    while leaving existing $...$ mathtext expressions untouched.
+    """
+    s = str(text)
+    if not s:
+        return s
+
+    def _transform_plain(seg: str) -> str:
+        # Always convert Unicode sub/superscript runs to MathTeX so PNG and Type42 PDF never fall back to LastResort
+        seg = _SUB_RUN_RE.sub(lambda m: "$_{" + m.group(0).translate(SUBSCRIPT_MAP) + "}$", seg)
+        seg = _SUP_RUN_RE.sub(lambda m: "$^{" + m.group(0).translate(SUPERSCRIPT_MAP) + "}$", seg)
+        if primary_charmap is not None:
+            sym_fallbacks = {
+                "·": r"$\cdot$",
+                "⋅": r"$\cdot$",
+                "±": r"$\pm$",
+                "×": r"$\times$",
+                "μ": r"$\mu$",
+                "µ": r"$\mu$",
+                "ρ": r"$\rho$",
+                "α": r"$\alpha$",
+                "β": r"$\beta$",
+                "η": r"$\eta$",
+                "Δ": r"$\Delta$",
+                "≤": r"$\leq$",
+                "≥": r"$\geq$",
+                "°": r"$^\circ$",
+            }
+            out_chars: List[str] = []
+            # Walk outside newly inserted $...$ spans
+            for part in _MATH_SEG_RE.split(seg):
+                if part.startswith("$") and part.endswith("$"):
+                    out_chars.append(part)
+                else:
+                    for ch in part:
+                        if ch in sym_fallbacks and ord(ch) not in primary_charmap:
+                            out_chars.append(sym_fallbacks[ch])
+                        else:
+                            out_chars.append(ch)
+            seg = "".join(out_chars)
+        return seg
+
+    pieces = _MATH_SEG_RE.split(s)
+    out = []
+    for piece in pieces:
+        if piece.startswith("$") and piece.endswith("$"):
+            out.append(piece)
+        else:
+            out.append(_transform_plain(piece))
+    return "".join(out)
 
 CJK_FONT_PRIORITY = (
     "Noto Sans CJK SC",
@@ -70,11 +179,13 @@ def configure_matplotlib(
     language: str = "en",
 ) -> Dict[str, Any]:
     """Apply journal typography, vector font embedding, and CJK-safe font stack."""
+    ensure_writable_mplconfigdir()
     import matplotlib as mpl  # type: ignore
     from matplotlib import font_manager  # type: ignore
+    from matplotlib.ft2font import FT2Font  # type: ignore
 
     spec = load_journal_spec(preset)
-    available = {f.name for f in font_manager.fontManager.ttflist}
+    available = {f.name for f in font_manager.fontManager.ttflist if "lastresort" not in f.fname.lower()}
 
     chosen_cjk = [f for f in CJK_FONT_PRIORITY if f in available]
     chosen_latin = [f for f in LATIN_FONT_PRIORITY if f in available]
@@ -93,6 +204,8 @@ def configure_matplotlib(
         {
             "font.family": "sans-serif",
             "font.sans-serif": font_stack,
+            "mathtext.fontset": "dejavusans",
+            "mathtext.default": "regular",
             "axes.unicode_minus": False,
             "font.size": spec["body_font_pt"],
             "axes.titlesize": spec["title_pt"],
@@ -125,12 +238,22 @@ def configure_matplotlib(
         }
     )
 
+    primary_charmap: Set[int] = set()
+    if font_stack:
+        try:
+            pf = font_manager.findfont(font_manager.FontProperties(family=font_stack[0]), fallback_to_default=False)
+            if pf and Path(pf).exists() and "lastresort" not in pf.lower():
+                primary_charmap = set(FT2Font(pf).get_charmap().keys())
+        except Exception:
+            pass
+
     return {
         "preset": preset,
         "spec": spec,
         "font_stack": font_stack,
         "cjk_font_available": bool(chosen_cjk),
         "primary_cjk_font": chosen_cjk[0] if chosen_cjk else None,
+        "_primary_charmap": primary_charmap,
     }
 
 
@@ -177,33 +300,47 @@ def add_significance_bracket(
     )
 
 
-def audit_figure_glyphs(fig: Any, font_stack: Sequence[str]) -> Dict[str, Any]:
-    """Verify every non-whitespace character in rendered Matplotlib Text artists exists in resolved font cmaps."""
+def audit_figure_glyphs(
+    fig: Any,
+    font_stack: Sequence[str],
+    mpl_warnings: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Strictly verify every non-mathtext rendered character against primary/fallback TrueType fonts.
+
+    Never false-passes tofu boxes: flags missing codepoints in font_stack, Unicode sub/superscripts
+    or CJK characters missing from the primary font (which trigger LastResort fallback in PDF/PNG),
+    and any Matplotlib 'Glyph ... missing' runtime warnings captured during draw/savefig.
+    """
     from matplotlib import font_manager  # type: ignore
     from matplotlib.ft2font import FT2Font  # type: ignore
     from matplotlib.text import Text  # type: ignore
 
-    # Collect union of supported codepoints across the active sans-serif fallback stack
-    charmap_union = set()
+    resolved_fonts: List[Tuple[str, Any]] = []
     resolved_files: List[str] = []
+    lastresort_detected = False
+
     for fname in font_stack:
         try:
             prop = font_manager.FontProperties(family=fname)
             fpath = font_manager.findfont(prop, fallback_to_default=False)
-            if fpath and Path(fpath).exists():
+            if not fpath or not Path(fpath).exists():
+                continue
+            if "lastresort" in fpath.lower():
+                lastresort_detected = True
+                continue
+            if fpath not in resolved_files:
                 resolved_files.append(str(fpath))
-                ft = FT2Font(fpath)
-                charmap_union.update(ft.get_charmap().keys())
+                resolved_fonts.append((str(fpath), FT2Font(fpath)))
         except Exception:
             continue
 
-    # Always include default DejaVu Sans fallback
-    try:
-        def_path = font_manager.findfont(font_manager.FontProperties(family="DejaVu Sans"))
-        if def_path and Path(def_path).exists():
-            charmap_union.update(FT2Font(def_path).get_charmap().keys())
-    except Exception:
-        pass
+    primary_ft = resolved_fonts[0][1] if resolved_fonts else None
+
+    def _has_glyph(ft: Any, cp: int) -> bool:
+        try:
+            return int(ft.get_char_index(cp)) > 0
+        except Exception:
+            return cp in ft.get_charmap()
 
     missing: List[Dict[str, Any]] = []
     seen_missing = set()
@@ -218,24 +355,43 @@ def audit_figure_glyphs(fig: Any, font_stack: Sequence[str]) -> Dict[str, Any]:
         fs = float(artist.get_fontsize())
         if fs < min_fontsize_pt:
             min_fontsize_pt = fs
-        # Skip raw mathtext expressions parsed separately by Matplotlib TeX engine
-        clean_txt = txt
-        if clean_txt.count("$") >= 2:
-            continue
-        for ch in clean_txt:
+        # Strip only valid $...$ MathTeX spans (parsed by DejaVu Sans MathTeX); audit ALL surrounding text!
+        plain_txt = _MATH_SEG_RE.sub("", txt)
+        for ch in plain_txt:
             if ch.isspace() or ord(ch) < 32:
                 continue
             cp = ord(ch)
-            if cp not in charmap_union and cp not in seen_missing:
+            in_any = any(_has_glyph(ft, cp) for _, ft in resolved_fonts)
+            in_primary = _has_glyph(primary_ft, cp) if primary_ft is not None else False
+            # Sub/superscripts (U+2070..U+209F, U+00B2/B3/B9) or non-ASCII missing from primary font risk PDF LastResort tofu!
+            risky_primary_miss = (not in_primary) and (
+                (0x2070 <= cp <= 0x209F)
+                or cp in (0x00B2, 0x00B3, 0x00B9)
+                or (cp > 0x2E7F)
+            )
+            if (not in_any or risky_primary_miss) and cp not in seen_missing:
                 seen_missing.add(cp)
-                missing.append({"char": ch, "codepoint": f"U+{cp:04X}", "sample_text": txt[:60]})
+                missing.append(
+                    {
+                        "char": ch,
+                        "codepoint": f"U+{cp:04X}",
+                        "in_primary_font": in_primary,
+                        "in_fallback_stack": in_any,
+                        "sample_text": txt[:60],
+                    }
+                )
+
+    glyph_warns = [str(w) for w in (mpl_warnings or []) if "glyph" in str(w).lower() and "missing" in str(w).lower()]
+    failed = bool(missing or glyph_warns or lastresort_detected)
 
     return {
         "resolved_font_files": resolved_files[:4],
         "missing_glyphs": missing,
         "missing_glyph_count": len(missing),
+        "matplotlib_glyph_warnings": glyph_warns[:20],
+        "lastresort_font_detected": lastresort_detected,
         "min_rendered_font_pt": None if math.isinf(min_fontsize_pt) else round(min_fontsize_pt, 2),
-        "status": "fail" if missing else "pass",
+        "status": "fail" if failed else "pass",
     }
 
 

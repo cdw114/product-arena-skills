@@ -180,6 +180,41 @@ LINEAR_UNITS: Dict[str, Dict[str, Decimal]] = {
         "mmol": Decimal("1e-3"),
         "mol": Decimal("1"),
     },
+    # Electric current base unit: A
+    "electric_current": {
+        "pA": Decimal("1e-12"),
+        "nA": Decimal("1e-9"),
+        "μA": Decimal("1e-6"),
+        "mA": Decimal("1e-3"),
+        "A": Decimal("1"),
+        "kA": Decimal("1e3"),
+    },
+    # Electric potential / voltage base unit: V
+    "voltage": {
+        "μV": Decimal("1e-6"),
+        "mV": Decimal("1e-3"),
+        "V": Decimal("1"),
+        "kV": Decimal("1e3"),
+    },
+    # Electrochemical current density base unit: A/m^2
+    # Exact SI factors: 1 mA/cm^2 = 1e-3 A / 1e-4 m^2 = 10 A/m^2; 1 A/cm^2 = 1e4 A/m^2.
+    "current_density": {
+        "nA/cm^2": Decimal("1e-5"),
+        "μA/cm^2": Decimal("1e-2"),
+        "mA/m^2": Decimal("1e-3"),
+        "A/m^2": Decimal("1"),
+        "mA/cm^2": Decimal("10"),
+        "A/dm^2": Decimal("100"),
+        "kA/m^2": Decimal("1e3"),
+        "A/cm^2": Decimal("1e4"),
+    },
+    # Gravimetric current density / specific current base unit: A/g
+    "gravimetric_current": {
+        "mA/g": Decimal("1e-3"),
+        "A/kg": Decimal("1e-3"),
+        "A/g": Decimal("1"),
+        "mA/mg": Decimal("1"),
+    },
 }
 
 TEMPERATURE_UNITS = {"°C", "K", "°F"}
@@ -363,6 +398,18 @@ UNIT_ALIASES: Dict[str, str] = {
     "% w/w": "wt%",
     "%(w/w)": "wt%",
     "w/w%": "wt%",
+    "ppm (w/w)": "mg/kg",
+    "ppm w/w": "mg/kg",
+    "ppm_ww": "mg/kg",
+    "ppb (w/w)": "μg/kg",
+    "ppb w/w": "μg/kg",
+    "ppb_ww": "μg/kg",
+    "ppm (w/v)": "mg/L",
+    "ppm w/v": "mg/L",
+    "ppm_wv": "mg/L",
+    "ppb (w/v)": "μg/L",
+    "ppb w/v": "μg/L",
+    "ppb_wv": "μg/L",
     # Ratios
     "pct": "%",
     "percent": "%",
@@ -374,6 +421,51 @@ UNIT_ALIASES: Dict[str, str] = {
     "dimensionless": "fraction",
     # Amount
     "umol": "μmol",
+    # Electrochemical / Current density & electrical units
+    "ma/cm2": "mA/cm^2",
+    "ma/cm^2": "mA/cm^2",
+    "ma cm-2": "mA/cm^2",
+    "ma cm^-2": "mA/cm^2",
+    "ma*cm^-2": "mA/cm^2",
+    "a/m2": "A/m^2",
+    "a/m^2": "A/m^2",
+    "a m-2": "A/m^2",
+    "a m^-2": "A/m^2",
+    "a*m^-2": "A/m^2",
+    "ua/cm2": "μA/cm^2",
+    "μa/cm2": "μA/cm^2",
+    "ua/cm^2": "μA/cm^2",
+    "μa/cm^2": "μA/cm^2",
+    "ua cm-2": "μA/cm^2",
+    "μa cm-2": "μA/cm^2",
+    "ua cm^-2": "μA/cm^2",
+    "μa cm^-2": "μA/cm^2",
+    "na/cm2": "nA/cm^2",
+    "na/cm^2": "nA/cm^2",
+    "a/cm2": "A/cm^2",
+    "a/cm^2": "A/cm^2",
+    "a cm-2": "A/cm^2",
+    "a cm^-2": "A/cm^2",
+    "ma/m2": "mA/m^2",
+    "ma/m^2": "mA/m^2",
+    "ma m-2": "mA/m^2",
+    "ma m^-2": "mA/m^2",
+    "ka/m2": "kA/m^2",
+    "ka/m^2": "kA/m^2",
+    "a/dm2": "A/dm^2",
+    "a/dm^2": "A/dm^2",
+    "ma/g": "mA/g",
+    "ma g^-1": "mA/g",
+    "ma g-1": "mA/g",
+    "a/g": "A/g",
+    "a g^-1": "A/g",
+    "a g-1": "A/g",
+    "ma/mg": "mA/mg",
+    "a/kg": "A/kg",
+    "uv": "μV",
+    "μv": "μV",
+    "mv": "mV",
+    "kv": "kV",
 }
 
 # Case-sensitive aliases that must NOT be lowercased before checking (e.g. mM vs mm, uM vs um, MW vs mW, M vs m).
@@ -418,6 +510,20 @@ CASE_SENSITIVE_ALIASES: Dict[str, str] = {
     "us": "μs",
     "μs": "μs",
     "ns": "ns",
+    "A": "A",
+    "mA": "mA",
+    "uA": "μA",
+    "μA": "μA",
+    "µA": "μA",
+    "nA": "nA",
+    "pA": "pA",
+    "kA": "kA",
+    "V": "V",
+    "mV": "mV",
+    "uV": "μV",
+    "μV": "μV",
+    "µV": "μV",
+    "kV": "kV",
 }
 
 # Build reverse lookup: canonical_unit -> (dimension, factor)
@@ -523,10 +629,11 @@ def canonicalize_unit(raw_unit: Optional[str]) -> Dict[str, Any]:
             reasons.append("alias_normalized")
         return {"raw": raw_str, "canonical": canon, "changed": canon != raw_str, "reason": "+".join(reasons) or "unchanged"}
 
-    # Handle "mg L^-1" / "μg mL^-1" generic negative-exponent pattern.
-    m_neg = re.match(r"^([A-Za-zμ%]+)\s+([A-Za-zμ]+)\^-1$", s)
+    # Handle "mg L^-1", "mA cm^-2", "mA cm-2", "kg m^-3" generic negative-exponent patterns.
+    m_neg = re.match(r"^([A-Za-zμ%]+)\s+([A-Za-zμ]+)\^?-([123])$", s)
     if m_neg:
-        rewritten = f"{m_neg.group(1)}/{m_neg.group(2)}"
+        exp = m_neg.group(3)
+        rewritten = f"{m_neg.group(1)}/{m_neg.group(2)}" if exp == "1" else f"{m_neg.group(1)}/{m_neg.group(2)}^{exp}"
         sub = canonicalize_unit(rewritten)
         if sub["canonical"] in _UNIT_TO_DIM:
             reasons.append("negative_exponent_to_slash")
@@ -730,7 +837,53 @@ def convert_value(
                 "unit_spelling_normalized": src_info["changed"],
             }
 
-        # 3. Linear same-dimension conversions.
+        # 3. Medium-aware handling for bare ppm / ppb / ppt (aqueous mg/L vs solid mg/kg vs ratio).
+        if src.lower() in ("ppm", "ppb", "ppt"):
+            dst_entry_p = _UNIT_TO_DIM.get(dst)
+            if dst_entry_p:
+                dst_dim_p, dst_fac_p = dst_entry_p
+                scale_map = {"ppm": Decimal("1e-6"), "ppb": Decimal("1e-9"), "ppt": Decimal("1e-12")}
+                p_fac = scale_map[src.lower()]
+                if dst_dim_p in ("mass_fraction", "dimensionless_ratio"):
+                    factor = p_fac / dst_fac_p
+                    out = value * factor
+                    back = out / factor
+                    err = abs(back - value)
+                    tol = max(Decimal("1e-18"), abs(value) * Decimal("1e-15"))
+                    return {
+                        "ok": True,
+                        "status": "converted_linear" if factor != Decimal("1") else "equivalent_unit",
+                        "from_unit_raw": from_unit,
+                        "from_unit": src.lower(),
+                        "to_unit": dst,
+                        "dimension": dst_dim_p,
+                        "converted_decimal": out,
+                        "converted_str": format_decimal_clean(out, max_decimals=max_decimals),
+                        "factor": format_decimal_clean(factor),
+                        "formula": f"x * {format_decimal_clean(factor)} ({src.lower()} -> {dst}, {dst_dim_p})",
+                        "round_trip_ok": err <= tol,
+                        "round_trip_abs_err": format_decimal_clean(err),
+                        "unit_spelling_normalized": src_info["changed"],
+                    }
+                if dst_dim_p == "mass_concentration":
+                    return {
+                        "ok": False,
+                        "status": "ambiguous_unit_medium",
+                        "from_unit_raw": from_unit,
+                        "from_unit": src.lower(),
+                        "to_unit": dst,
+                        "converted_decimal": None,
+                        "converted_str": None,
+                        "formula": None,
+                        "round_trip_ok": False,
+                        "reason": (
+                            f"Bare '{src.lower()}' is medium-dependent: aqueous mass_concentration assumes density 1 kg/L "
+                            f"(1 ppm = 1 mg/L, 1 ppb = 1 μg/L), whereas solid mass_fraction means 1 ppm = 1 mg/kg. "
+                            f"Confirm via explicit custom_unit_factors in workorder or specify 'ppm (w/v)' / 'ppm (w/w)'."
+                        ),
+                    }
+
+        # 4. Linear same-dimension conversions.
         src_entry = _UNIT_TO_DIM.get(src)
         dst_entry = _UNIT_TO_DIM.get(dst)
 

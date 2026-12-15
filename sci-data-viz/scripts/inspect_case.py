@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import platform
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -23,10 +25,40 @@ if str(SCRIPT_DIR) not in sys.path:
 from data_io import (  # noqa: E402
     detect_encoding,
     inspect_sqlite_schema,
+    inspect_xlsx_sheets,
     load_tabular,
     profile_table,
     sha256_file,
 )
+
+
+def _ensure_writable_mplconfigdir() -> None:
+    cur = os.environ.get("MPLCONFIGDIR")
+    if cur:
+        try:
+            Path(cur).mkdir(parents=True, exist_ok=True)
+            probe = Path(cur) / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return
+        except OSError:
+            pass
+    candidates = [Path.home() / ".matplotlib"]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "matplotlib")
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+        except OSError:
+            fallback = Path(tempfile.gettempdir()) / "sci_data_viz_mplconfig"
+            fallback.mkdir(parents=True, exist_ok=True)
+            os.environ["MPLCONFIGDIR"] = str(fallback)
+            os.environ["XDG_CACHE_HOME"] = str(fallback)
+            return
 
 DATA_EXTENSIONS = {".csv", ".tsv", ".json", ".jsonl", ".db", ".sqlite", ".sqlite3", ".xlsx", ".xls"}
 CJK_FONT_CANDIDATES = (
@@ -46,6 +78,7 @@ CJK_FONT_CANDIDATES = (
 
 
 def probe_environment() -> Dict[str, Any]:
+    _ensure_writable_mplconfigdir()
     pkgs: Dict[str, Optional[str]] = {}
     for mod in ("numpy", "pandas", "scipy", "matplotlib", "seaborn", "PIL", "openpyxl", "sqlite3"):
         spec = importlib.util.find_spec(mod)
@@ -178,6 +211,7 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
     file_inventory: List[Dict[str, Any]] = []
     tabular_profiles: List[Dict[str, Any]] = []
     sqlite_databases: List[Dict[str, Any]] = []
+    excel_workbooks: List[Dict[str, Any]] = []
     inspection_warnings: List[str] = []
 
     for fpath in all_files:
@@ -222,6 +256,50 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
                 )
             except Exception as exc:
                 inspection_warnings.append(f"Failed to inspect SQLite database {fpath}: {exc}")
+        elif ext in (".xlsx", ".xls"):
+            try:
+                wb_info = inspect_xlsx_sheets(fpath)
+                sheet_profiles = []
+                for sh in wb_info["sheets"]:
+                    sname = sh["sheet"]
+                    loaded = load_tabular(fpath, fmt=ext.lstrip("."), table=sname)
+                    prof = profile_table(loaded["columns"], loaded["rows"])
+                    sheet_profiles.append(
+                        {
+                            "sheet": sname,
+                            "row_count": loaded["n_rows"],
+                            "columns": loaded["columns"],
+                            "warnings": loaded["warnings"],
+                            "sample_rows": loaded["rows"][:3],
+                            "profile": prof,
+                        }
+                    )
+                    tabular_profiles.append(
+                        {
+                            "path": str(fpath),
+                            "relative_path": f"{rel}::{sname}",
+                            "sha256": loaded["sha256"],
+                            "format": loaded["format"],
+                            "encoding": loaded["encoding"],
+                            "delimiter": None,
+                            "table": sname,
+                            "warnings": loaded["warnings"],
+                            "sample_rows": loaded["rows"][:3],
+                            "profile": prof,
+                        }
+                    )
+                excel_workbooks.append(
+                    {
+                        "path": str(fpath),
+                        "relative_path": rel,
+                        "sha256": wb_info["sha256"],
+                        "backend": wb_info["backend"],
+                        "sheet_names": wb_info["sheet_names"],
+                        "sheets": sheet_profiles,
+                    }
+                )
+            except Exception as exc:
+                inspection_warnings.append(f"Failed to inspect Excel workbook {fpath}: {exc}")
         elif ext in DATA_EXTENSIONS:
             try:
                 loaded = load_tabular(fpath)
@@ -264,6 +342,7 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
         "file_inventory": file_inventory,
         "tabular_datasets": tabular_profiles,
         "sqlite_databases": sqlite_databases,
+        "excel_workbooks": excel_workbooks,
         "environment": env_info,
         "inspection_warnings": inspection_warnings,
     }
@@ -288,9 +367,11 @@ def main() -> None:
         "output_contract_fields": profile["output_contract"]["required_result_json_fields"],
         "n_tabular_files": len(profile["tabular_datasets"]),
         "n_sqlite_dbs": len(profile["sqlite_databases"]),
+        "n_excel_workbooks": len(profile.get("excel_workbooks", [])),
         "tabular_summary": [
             {
                 "file": d["relative_path"],
+                "table": d.get("table"),
                 "rows": d["profile"]["n_rows"],
                 "cols": d["profile"]["n_cols"],
                 "numeric_cols": d["profile"]["numeric_columns"],
@@ -300,6 +381,23 @@ def main() -> None:
                 "anomaly_count": len(d["profile"]["anomalies"]),
             }
             for d in profile["tabular_datasets"]
+        ],
+        "excel_summary": [
+            {
+                "file": wb["relative_path"],
+                "backend": wb["backend"],
+                "sheets": [
+                    {
+                        "sheet": s["sheet"],
+                        "rows": s["row_count"],
+                        "cols": len(s["columns"]),
+                        "numeric_cols": s["profile"]["numeric_columns"],
+                        "categorical_cols": s["profile"]["categorical_columns"],
+                    }
+                    for s in wb["sheets"]
+                ],
+            }
+            for wb in profile.get("excel_workbooks", [])
         ],
         "sqlite_summary": [
             {

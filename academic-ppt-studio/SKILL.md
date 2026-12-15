@@ -14,8 +14,8 @@ description: 生成、局部编辑与迭代学术汇报 PPT（PPTX/POTX），保
 ```bash
 S=/skills/weekly-skill
 mkdir -p /app/work /app/output
-python3 "$S/scripts/ppt_studio.py" probe --input /input --out /app/work/probe.json
-python3 "$S/scripts/ppt_studio.py" extract --input /input --out /app/work/sources --extract-pdf-images
+python3 -B "$S/scripts/ppt_studio.py" probe --input /input --out /app/work/probe.json
+python3 -B "$S/scripts/ppt_studio.py" extract --input /input --out /app/work/sources --extract-pdf-images
 ```
 
 从 `case.json`、`task.md` 与 `probe.json` 提取并锁定硬约束清单：
@@ -29,16 +29,16 @@ python3 "$S/scripts/ppt_studio.py" extract --input /input --out /app/work/source
 
 ## 2. 事实核对与图表策略（先核证，再排页）
 
-1. **逐页通读真实材料**：读 `/app/work/sources/pdf/*_pages.txt`（保留物理页码 `=== PAGE N ===`）、DOCX 段落与表、CSV/TSV 表头与单位、起始稿 `*_inspect.json`。若 PDF 存在扫描低文本页（`low_text_pages_needing_ocr`），检查 OCR 输出并注明疑字。禁止按文件名或领域标签脑补数据。
+1. **逐页通读真实材料**：读 `/app/work/sources/pdf/*_pages.txt`（保留物理页码 `=== PAGE N ===`）、JATS XML 提取文本与表（`sources/xml/*`）、LaTeX 源码章节/图注/表（`sources/tex/*`）、DOCX 段落与表、CSV/TSV 表头与单位、起始稿 `*_inspect.json`。`--extract-pdf-images` 在缺 `pdfimages` CLI 时自动回退 `pymupdf` 提取内嵌图。若 PDF 存在扫描低文本页（`low_text_pages_needing_ocr`），检查 OCR 输出并注明疑字。禁止按文件名或领域标签脑补数据。
 2. **建立证据账本 `/app/work/evidence_ledger.json`**（结构见 `references/schemas.md`）：记录每条待上页主张的原文定位（文件、物理页、章节/图/表号）、原始数值与单位、不确定度/误差棒、适用条件与限制；任何派生换算（如百分比增幅、均值）须用 Python 复算并写入 `derived_calculations`（含公式、输入、舍入）。
-3. **执行图表三分类闸门（严禁占位图与凭空画曲线）**：
-   - `cite_original`（原图引用）：显微图、照片、定性示意图、复杂矢量图 → 复用起始稿原媒体（`"part": "ppt/media/..."`）、使用原始附图，或用 `crop` 从 PDF 高分辨率裁切（保留坐标轴、图例、比例尺与误差棒；严禁整页截图铺背景）：
+3. **执行图表三分类闸门（严禁占位图、凭空画曲线或向 `<p:pic>` 直塞矢量 PDF/SVG 原始字节）**：
+   - `cite_original`（原图引用）：显微图、照片、定性示意图、复杂矢量图 → 复用起始稿原媒体（`"part": "ppt/media/..."`）、使用原始 PNG/JPEG 附图（若为 LaTeX 矢量 `.pdf` 图件，脚本在有 `pymupdf`/`pdftoppm` 时自动 300 DPI 栅格化为 PNG 嵌入，否则显式报错拒绝塞入原始 `.pdf`），或用 `crop` 从 PDF 高分辨率裁切（保留坐标轴、图例、比例尺与误差棒；严禁整页截图铺背景）：
      ```bash
-     python3 "$S/scripts/ppt_studio.py" crop --pdf /input/paper.pdf --page 4 --bbox 0.08,0.12,0.92,0.52 --dpi 300 --out /app/work/figs/fig2.png
+     python3 -B "$S/scripts/ppt_studio.py" crop --pdf /input/paper.pdf --page 4 --bbox 0.08,0.12,0.92,0.52 --dpi 300 --out /app/work/figs/fig2.png
      ```
    - `redraw_from_data`（数据重绘）：**仅当**论文表格/CSV/正文给出精确原始数值时，在 `visuals[].chart` 填入精确数组（支持 `bar`/`grouped_bar`/`line`/`scatter` 与 `errors`），脚本用 `matplotlib` 300 DPI 重绘；若缺 `matplotlib` 自动降级为可编辑原生表并告警。
-   - `native_table`（原生可编辑表）：需在 PPT 中直接编辑的数据表，用 `visuals[].table` 生成原生 `<a:tbl>`。
-   - 正文/标题引用的图号、表号与图注必须一一对应，保留原编号、面板号（如 Fig. 2b）与单位。
+   - `native_table`（原生可编辑表）：需在 PPT 中直接编辑的数据表，用 `visuals[].table` 生成原生 `<a:tbl>`（自动按深浅母版背景适配 WCAG ≥ 4.5:1 表头与奇偶行配色，多行长图注自动估算并扩展框高）。
+   - 正文/标题引用的图号、表号与图注必须一一对应，保留原编号、面板号（如 Fig. 2b）与单位；跨页引用本册前序已正式展示的图/表受支持。
 
 ## 3. 路由选择：模板新建（build）或外科式局部编辑（edit）
 
@@ -84,7 +84,7 @@ python3 "$S/scripts/ppt_studio.py" audit  --rev-dir /app/work/rev001 \
 
 核验清单（任何 `error` 必须回改进入新版本目录 `rev002`，不得覆盖旧版）：
 1. **逐页目检 `preview-001.png` ...**：重点看长标题换行、正文溢出边界、文字与图片/页脚重叠、坐标轴与图例裁切、字体回退乱码、深浅底对比度及最后两页。若运行环境无视觉读图能力，用 `render_report.json` 与 PDF 文本/字体/图片计数核验，并在结果中如实注明未目检。
-2. **核查 `audit_report.json`**：确认无 `element_overlap`、`element_out_of_bounds`、`body_text_overflow`、`slide_count_mismatch`、`unbacked_figure_or_table_ref`、`unverified_numeric_tokens`、`master_modified` 或 `untouched_slide_modified`。
+2. **核查 `audit_report.json`**：确认无 `element_overlap`、`element_out_of_bounds`、`body_text_overflow`、`caption_overflow`、`low_table_contrast`、`slide_count_mismatch`、`unbacked_figure_or_table_ref`、`unverified_critical_metrics`、`metric_not_on_cited_page`、`unverified_numeric_tokens`、`unsupported_visual_format`、`master_modified` 或 `untouched_slide_modified`（审计自动规范化 Lancet 中圆点小数 `1·59` 并严格拦截 2 位关键百分比与 `p` 值篡改）。
 3. **核查 `render_report.json`**：确认 PDF 页数与 PPTX 页数一致、每页标题文本存活、嵌入图片未丢失、字体替代已记录。
 
 ## 5. 原子晋级与契约交付

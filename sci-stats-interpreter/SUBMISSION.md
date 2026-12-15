@@ -17,7 +17,7 @@
 
 ## 二、好作品：方案设计、核心创新与调用方式
 
-本作品交付的可复用 Skill 为 **`sci-stats-interpreter`**（共 19 个纯 UTF-8 文本文件，无任何二进制文件或凭据），核心架构由 6 个模块化引擎与 1 个统一 CLI 构成：
+本作品交付的可复用 Skill 为 **`sci-stats-interpreter` v1.2.0**（共 **20 个**纯 UTF-8 无 BOM LF 文本文件，含 `SKILL.md`、`SUBMISSION.md`、`GITHUB_URL.txt`、`scripts/__init__.py` 及全部引擎、规范、模板与示例，总计约 **347 KB**，无任何二进制文件或凭据），核心架构由 6 个模块化引擎与 1 个统一 CLI 构成：
 
 ### 1. 四项核心方法与工程创新
 
@@ -65,14 +65,18 @@ python -B "$SKILL_DIR/scripts/run_stat_audit.py" verify --out /app/output --case
 
 > **诚实声明**：官方 3 个正式固定案例的基准对照与最终打分由平台 Harbor 评测系统统一执行；本节汇报的均为我们在提交前自行构造的**本地合成验证集与教科书解析金标准实测证据**，不虚构任何平台评测分数。
 
-### 1. 四大本地自动化测试套件全部通过（双环境：Windows Python 3.14 + WSL Ubuntu 24.04 Python 3.12）
+### 1. 五大本地自动化测试套件全部通过
+
+> 注：v1.0.0 在 Windows Python 3.14.6 与 WSL Ubuntu 24.04 Python 3.12.3 双环境通过 Suite A–D；v1.1.0 针对首轮盲测加固契约解包、斜杠路径脱敏、Zero-Drift 硬阻断与包装键 JSON；v1.2.0 进一步完成 `scipy`/`statsmodels`/`matplotlib` 全栈与纯标准库双后端 56 项真值交叉核验（含小样本精确 Wilcoxon/Mann-Whitney 整数 DP、小 $p$ 值 6 位有效数字保留、2×2 卡方未校正与 Yates 双口径输出、跨平台 CJK 字体探测与 `FT2Font` 字形审计、`MPLCONFIGDIR` 自动兜底及极端哨兵图幅保护），在 `ppt_test_venv` 全栈科学环境与纯标准库 `D:\python\python.exe` 下均全量通过。
 
 | 验证套件 | 覆盖范围与测试内容 | 实测结果 |
 |---|---|---|
 | **Suite A：教科书数学金标准校验（8 项）** | Normal/t/F/$\chi^2$ CDF & PPF（精度 $<10^{-6}$）、Studentized Range $Q$（$<2\times 10^{-3}$）、2×2 Fisher 精确检验（`<10^{-7}`）、Holm/BH-FDR 校正、Shapiro-Wilk 正态/偏态判别、Welch/Student $t$ 与 Hedges' $g$、配对 $t$/Wilcoxon、多元 OLS+HC3+VIF(>10)、Wilson CI | **8/8 全部通过** |
-| **Suite B：4 类端到端真实形态科研场景** | ① 随附最小临床试点示例（25 行，去重 S016、SI 混合单位 `ug/L -> mg/L`、异常值敏感性、3 分析 + 3 PNG/SVG 图）；<br>② 150 行 3 物种植物形态 SQLite 库（检出 `REAL` 列混入文本 `typeof()` 异常、元数据表读单位 `cm`、自定义 `output_contract` 全满足、**运行生成的 `reproduce_analysis.py` 复算得逐字节一致的 `stats_summary.json`**）；<br>③ 178 行 3 品种化学指标表（异方差指标自动路由 Welch ANOVA + Games-Howell，右偏指标自动路由 Kruskal-Wallis + Dunn Holm/BH-FDR）；<br>④ 1030 行工程材料抗压强度 SQLite 库（多元 OLS 自动检出 Breusch-Pagan 异方差并启用 HC3 稳健 SE，自动执行无 ID 重复批次去重敏感性对比） | **4/4 全部通过**（单轮全套耗时约 11 秒） |
+| **Suite B：4 类端到端真实形态科研场景** | ① 随附最小临床试点示例（25 行，去重 S016、SI 混合单位 `ug/L -> mg/L`、异常值敏感性、3 分析 + 3 PNG/SVG 图）；<br>② 150 行 3 物种植物形态 SQLite 库（检出 `REAL` 列混入文本 `typeof()` 异常、元数据表读单位 `cm`、自定义 `output_contract` 全满足、**运行生成的 `reproduce_analysis.py` 复算得逐字节一致的 `stats_summary.json`**）；<br>③ 178 行 3 品种化学指标表（异方差指标自动路由 Welch ANOVA + Games-Howell，右偏指标自动路由 Kruskal-Wallis + Dunn Holm/BH-FDR）；<br>④ 1030 行工程材料抗压强度 SQLite 库（多元 OLS 自动检出 Breusch-Pagan 异方差并启用 HC3 稳健 SE，自动执行无 ID 重复批次去重敏感性对比） | **4/4 全部通过** |
 | **Suite C：10 类对抗边缘与异常场景压测** | ① 样本量不足（$n=1$）诚实阻断；② 零方差常数列安全切非参数无除零崩溃；③ >50% 与 100% 缺失严重级别告警；④ 未声明 `-999` 哨兵自动拦截标人工确认；⑤ 冲突主键重复 ID 不静默丢弃；⑥ 无单位数值列触发口径守卫；⑦ 跨量纲混合单位（`mg` vs `cm`）停止换算并告警；⑧ 稀疏 2×2 列联表自动切 Fisher 精确检验；⑨ 损坏/缺失 SQLite 库与非法 `DROP TABLE` 注入安全拦截；⑩ 篡改 `result.json` 删漏覆盖字段时 `verify` 门禁准确检出并失败退出（exit 2） | **10/10 全部通过** |
-| **Suite D：Harbor 提交包合规审计** | UTF-8 纯文本校验、零二进制/零软链/零 `__pycache__`/零敏感凭据、文件数 $\le 50$、单文件 $\le 500$ KB、总大小 $\le 2$ MB、`SKILL.md` YAML frontmatter 与 `SUBMISSION.md` 三要素检查 | **100% 合规**（19 文件，约 320 KB） |
+| **Suite E：首轮独立盲测问题回归套件（7 项）** | ① `output_contract.required_keys` 与 `expected_files` 正确解包、不再泄漏配置元键并强制校验 `expected_files` 磁盘存在性；② 含 `/` 与中文字符的列名（如 `产物浓度 (mg/L)`）自动文件名脱敏，图表扁平落在 `figures/` 下；③ 篡改 `report.md` 主检验 $p$ 值时 Zero-Drift Gate 硬阻断（`all_pass=false`, exit 2）；④ 支持 `records` 等常见包装键 JSON 与列式 JSON 的自动发现和读取；⑤ 支持 `_℃` 与全角中文括号单位（如 `产率（%）`）解析；⑥ 相对路径生成的 `reproduce_analysis.py` 跨目录执行仍逐字节复现 | **7/7 全部通过** |
+| **双后端真值交叉核验（`crossval_dual_backend.py`，56 项 + CJK SQLite 图表目检）** | 以 `scipy 1.18.1` + `statsmodels 0.15.0` 为独立真值，覆测 2×2 $\chi^2$（未校正 + Yates）、稀疏 Fisher、Welch/Student $t$、Mann-Whitney（含 ties 与小样本精确）、配对 $t$、Wilcoxon（含 0 差与内部 ties 精确 DP）、Classic/Welch ANOVA + Tukey、Kruskal-Wallis（含 ties）、Pearson/Spearman（含 ties）、多元 OLS+HC3+VIF；并在 `matplotlib 3.11.2` 下实渲中文催化 SQLite 图表（无外部 `MPLCONFIGDIR`）目检零豆腐块与 `-999` 哨兵主区间缩放提示 | **`scipy` 56/56 PASS + `stdlib_fallback` 56/56 PASS**（全部相对误差 `< 1e-3`，双后端完全一致；CJK 图 `font_audit_status="pass"`、0 缺字） |
+| **Suite D：Harbor 提交包合规审计** | UTF-8 无 BOM LF 纯文本校验、零二进制/零软链/零 `__pycache__`/零敏感凭据、文件数 $\le 50$、单文件 $\le 500$ KB、总大小 $\le 2$ MB、`SKILL.md` YAML frontmatter 与 `SUBMISSION.md` 三要素检查 | **100% 合规**（**20 个文件**，约 **347 KB**） |
 
 ### 2. 与无 Skill 通用脚本/基础 Agent 常见输出的结构化能力对照
 

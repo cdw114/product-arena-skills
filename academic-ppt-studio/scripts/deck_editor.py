@@ -23,6 +23,7 @@ from deck_builder import (
     _add_picture_shape,
     _add_table_shape,
     _add_text_shape,
+    _chart_spec_to_table,
     _choose_layout,
     _render_data_chart_png,
     _resolve_path,
@@ -41,15 +42,19 @@ from ooxml_core import (
     REL_TYPE_SLIDE,
     ensure_content_type_default,
     ensure_notes_master_in_parts,
+    ensure_sld_id_lst,
+    estimate_paragraphs_height_pt,
     extract_font_sizes_pt,
     extract_text_paragraphs,
     extract_xfrm_pt,
     fit_aspect_box,
     fit_font_size_for_paragraphs,
+    hex_luminance,
     inspect_pptx,
     minimal_notes_slide_xml,
     next_part_number,
     next_rel_id,
+    prepare_raster_image_bytes,
     prune_stale_slide_refs,
     pt_to_emu,
     qn,
@@ -59,6 +64,7 @@ from ooxml_core import (
     rels_path_for,
     remove_content_type_override,
     resolve_rel_target,
+    resolve_table_palette,
     serialize_xml,
     set_content_type_override,
     sha256_bytes,
@@ -382,8 +388,12 @@ def _build_single_slide_xml_for_insert(
         {"Id": "rId1", "Type": REL_TYPE_LAYOUT, "Target": relative_rel_target(slide_path, layout["path"])},
     )
 
-    fg = theme_colors.get("dk1", "1B2A4A")
+    slide_bg_hex = layout.get("bg_hex") or theme_colors.get("lt1", "FFFFFF")
+    is_dark = hex_luminance(slide_bg_hex) < 0.35
+    fg = "F8FAFC" if is_dark else theme_colors.get("dk1", "1B2A4A")
+    cap_fg = "CBD5E1" if is_dark else theme_colors.get("dk2", "475569")
     accent = theme_colors.get("accent1", "1D4ED8")
+    tbl_pal = resolve_table_palette(slide_bg_hex, theme_colors, accent, body_color_override=fg)
     lang = slide_spec.get("lang", "zh-CN")
     sid = 2
 
@@ -418,36 +428,43 @@ def _build_single_slide_xml_for_insert(
         vw = round(cw - margin_x - vx, 2)
         vis = visuals[0]
         caption = str(vis.get("caption") or "").strip()
-        cap_h = 26.0 if caption else 0.0
-        mbox = [vx, body_top, vw, max(40.0, avail_h - cap_h - (4.0 if caption else 0.0))]
+        if caption:
+            est_cap_h = estimate_paragraphs_height_pt([caption], vw, 12.0, line_spacing=1.22, space_after_pt=2.0, bullet_indent_pt=0.0) + 4.0
+            cap_h = round(max(26.0, min(max(30.0, avail_h * 0.36), est_cap_h)), 2)
+        else:
+            cap_h = 0.0
+        cap_gap = 6.0 if caption else 0.0
+        mbox = [vx, body_top, vw, max(40.0, avail_h - cap_h - cap_gap)]
         if vis.get("table"):
             _add_table_shape(
                 sp_tree, sid, "Table 1", mbox, [[str(c) for c in r] for r in vis["table"]],
-                14.0, accent, "FFFFFF", fg, theme_colors.get("lt2", "F1F5F9"), "CBD5E1", None, None, lang,
+                14.0, tbl_pal["header_fill"], tbl_pal["header_text"], tbl_pal["body_text"],
+                tbl_pal["even_fill"], tbl_pal["border_hex"], None, None, lang, odd_fill=tbl_pal["odd_fill"],
             )
             sid += 1
         elif vis.get("file"):
             ip = _resolve_path(spec_dir, vis["file"])
             if ip.exists():
-                ib = ip.read_bytes()
-                dims = read_image_dimensions(ib)
-                fitted = fit_aspect_box(mbox, dims)
-                ext = ip.suffix.lstrip(".").lower() or "png"
-                mnum = next_part_number(parts.keys(), r"^ppt/media/image(\d+)\.")
-                mp = f"ppt/media/image{mnum}.{ext}"
-                parts[mp] = ib
-                ensure_content_type_default(ct_root, ext, IMAGE_CONTENT_TYPES.get(ext, "application/octet-stream"))
-                rid = next_rel_id(sld_rels)
-                ET.SubElement(
-                    sld_rels, qn("rel", "Relationship"),
-                    {"Id": rid, "Type": REL_TYPE_IMAGE, "Target": relative_rel_target(slide_path, mp)},
-                )
-                _add_picture_shape(sp_tree, sid, "Figure 1", rid, fitted, descr=caption)
-                sid += 1
+                ib, ext, _, conv_err = prepare_raster_image_bytes(ip, out_dir / "raster_cache", dpi=300)
+                if ib is not None and not conv_err:
+                    dims = read_image_dimensions(ib)
+                    fitted = fit_aspect_box(mbox, dims)
+                    mnum = next_part_number(parts.keys(), r"^ppt/media/image(\d+)\.")
+                    mp = f"ppt/media/image{mnum}.{ext}"
+                    parts[mp] = ib
+                    ensure_content_type_default(ct_root, ext, IMAGE_CONTENT_TYPES.get(ext, "application/octet-stream"))
+                    rid = next_rel_id(sld_rels)
+                    ET.SubElement(
+                        sld_rels, qn("rel", "Relationship"),
+                        {"Id": rid, "Type": REL_TYPE_IMAGE, "Target": relative_rel_target(slide_path, mp)},
+                    )
+                    _add_picture_shape(sp_tree, sid, "Figure 1", rid, fitted, descr=caption)
+                    sid += 1
         if caption:
+            c_pt, _, _ = fit_font_size_for_paragraphs([caption], vw, cap_h, 12.0, 10.0, line_spacing=1.20, space_after_pt=0.0, bullet_indent_pt=0.0)
             _add_text_shape(
-                sp_tree, sid, "Caption 1", [vx, round(mbox[1] + mbox[3] + 4.0, 2), vw, cap_h],
-                [caption], 12.0, color_hex=theme_colors.get("dk2", "475569"), lang=lang, align="ctr",
+                sp_tree, sid, "Caption 1", [vx, round(mbox[1] + mbox[3] + cap_gap, 2), vw, cap_h],
+                [caption], c_pt, color_hex=cap_fg, lang=lang, align="ctr",
             )
             sid += 1
 
@@ -483,9 +500,7 @@ def edit_deck(
     set_content_type_override(ct_root, "ppt/presentation.xml", CT_PRESENTATION)
 
     # Current slide list mapped 1-based -> (slide_id, pres_rid, slide_path)
-    sld_id_lst = pres_root.find(qn("p", "sldIdLst"))
-    if sld_id_lst is None:
-        sld_id_lst = ET.SubElement(pres_root, qn("p", "sldIdLst"))
+    sld_id_lst = ensure_sld_id_lst(pres_root)
     pres_rel_by_id = {
         rel.attrib["Id"]: resolve_rel_target("ppt/presentation.xml", rel.attrib["Target"])
         for rel in pres_rels_root.findall(qn("rel", "Relationship"))
@@ -513,6 +528,10 @@ def edit_deck(
     dirty_slide_roots: Dict[str, ET.Element] = {}
     dirty_slide_rels: Dict[str, ET.Element] = {}
     dirty_notes_bytes: Dict[str, bytes] = {}
+    slide_visual_additions: Dict[str, List[Dict[str, Any]]] = {}
+    slide_visual_replacements: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    slide_source_additions: Dict[str, List[str]] = {}
+    added_slide_meta: Dict[str, Dict[str, Any]] = {}
     pres_dirty = False
     ct_dirty = False
 
@@ -664,9 +683,17 @@ def edit_deck(
                 log_entry["status"] = "error"
                 log_entry["details"].append(f"replacement image not found: {img_file}")
             else:
-                img_bytes = img_file.read_bytes()
+                img_bytes, ext, conv_note, conv_err = prepare_raster_image_bytes(
+                    img_file, out_dir / "raster_cache", dpi=300
+                )
+                if conv_note:
+                    log_entry["details"].append(conv_note)
+                if img_bytes is None or conv_err:
+                    log_entry["status"] = "error"
+                    log_entry["details"].append(conv_err or f"unsupported image format: {img_file}")
+                    op_logs.append(log_entry)
+                    continue
                 dims = read_image_dimensions(img_bytes)
-                ext = img_file.suffix.lstrip(".").lower() or "png"
                 for t_idx in targets:
                     if t_idx < 1 or t_idx > len(slide_order):
                         continue
@@ -730,6 +757,21 @@ def edit_deck(
                                 _replace_txbody_paragraphs_preserving_style(
                                     cap_sp, [cap_text], fit_font=True, min_pt=10.0, bullets=False
                                 )
+                    v_source = str(op.get("source") or "").strip()
+                    vis_upd: Dict[str, Any] = {
+                        "kind": "image",
+                        "policy": str(op.get("policy") or "cite_original"),
+                        "origin": str(img_file),
+                        "media_part": mp,
+                        "pixels": list(dims) if dims else None,
+                        "sha256": sha256_bytes(img_bytes),
+                    }
+                    if op.get("caption"):
+                        vis_upd["caption"] = str(op["caption"])
+                    if v_source:
+                        vis_upd["source"] = v_source
+                        slide_source_additions.setdefault(spath, []).append(v_source)
+                    slide_visual_replacements.setdefault(spath, []).append((pic_idx, vis_upd))
                     log_entry["details"].append(f"slide {t_idx}: swapped image -> {mp} ({dims})")
 
         elif action == "insert_visual":
@@ -746,19 +788,44 @@ def edit_deck(
                     continue
                 box = op.get("box") or [before_info["canvas_pt"][0] * 0.50, 110.0, before_info["canvas_pt"][0] * 0.45, before_info["canvas_pt"][1] * 0.68]
                 caption = str(op.get("caption") or "").strip()
-                cap_h = float(op.get("caption_h", 24.0 if caption else 0.0))
-                mbox = [box[0], box[1], box[2], max(40.0, box[3] - cap_h - (4.0 if caption else 0.0))]
+                v_source = str(op.get("source") or "").strip()
+                cap_pt_pref = float(op.get("caption_pt", 12.0))
+                if caption:
+                    if "caption_h" in op and op["caption_h"] is not None:
+                        cap_h = float(op["caption_h"])
+                    else:
+                        est_cap_h = estimate_paragraphs_height_pt([caption], box[2], cap_pt_pref, line_spacing=1.22, space_after_pt=2.0, bullet_indent_pt=0.0) + 4.0
+                        cap_h = round(max(24.0, min(max(30.0, box[3] * 0.36), est_cap_h)), 2)
+                else:
+                    cap_h = 0.0
+                cap_gap = 6.0 if caption else 0.0
+                mbox = [box[0], box[1], box[2], max(40.0, box[3] - cap_h - cap_gap)]
+                slide_bg_hex = slide_info_by_path.get(spath, {}).get("bg_hex") or theme_colors.get("lt1", "FFFFFF")
+                tbl_pal = resolve_table_palette(slide_bg_hex, theme_colors, theme_colors.get("accent1", "1D4ED8"))
+                cap_color_hex = "CBD5E1" if hex_luminance(slide_bg_hex) < 0.35 else theme_colors.get("dk2", "475569")
                 sid = _max_shape_id(sp_tree) + 1
+                inserted_vis: Optional[Dict[str, Any]] = None
                 if op.get("table"):
+                    trows = [[str(c) for c in r] for r in op["table"]]
                     _add_table_shape(
                         sp_tree, sid, f"Inserted Table {sid}", mbox,
-                        [[str(c) for c in r] for r in op["table"]],
+                        trows,
                         float(op.get("table_pt", 14.0)),
-                        theme_colors.get("accent1", "1D4ED8"), "FFFFFF",
-                        theme_colors.get("dk1", "1B2A4A"), theme_colors.get("lt2", "F1F5F9"),
-                        "CBD5E1", None, None, op.get("lang", "zh-CN"),
+                        tbl_pal["header_fill"], tbl_pal["header_text"],
+                        tbl_pal["body_text"], tbl_pal["even_fill"],
+                        tbl_pal["border_hex"], None, None, op.get("lang", "zh-CN"),
+                        odd_fill=tbl_pal["odd_fill"],
                     )
                     sid += 1
+                    inserted_vis = {
+                        "kind": "native_table",
+                        "policy": str(op.get("policy") or "native_table"),
+                        "rows": len(trows),
+                        "cols": len(trows[0]) if trows else 0,
+                        "caption": caption,
+                        "source": v_source,
+                        "box_pt": mbox,
+                    }
                     log_entry["details"].append(f"slide {t_idx}: inserted native table at {mbox}")
                 elif op.get("chart"):
                     c_png = out_dir / "charts" / f"patch{op_idx}_slide{t_idx}.png"
@@ -781,39 +848,89 @@ def edit_deck(
                         )
                         _add_picture_shape(sp_tree, sid, f"Inserted Chart {sid}", rid, fitted, descr=caption)
                         sid += 1
+                        inserted_vis = {
+                            "kind": "redraw_from_data",
+                            "policy": str(op.get("policy") or "redraw_from_data"),
+                            "media_part": mp,
+                            "pixels": list(dims) if dims else None,
+                            "sha256": sha256_bytes(ib),
+                            "caption": caption,
+                            "source": v_source,
+                            "box_pt": fitted,
+                        }
                         log_entry["details"].append(f"slide {t_idx}: inserted data chart -> {mp}")
                     else:
+                        fallback_rows = _chart_spec_to_table(op["chart"])
+                        _add_table_shape(
+                            sp_tree, sid, f"Inserted Data Table Fallback {sid}", mbox,
+                            fallback_rows,
+                            float(op.get("table_pt", 14.0)),
+                            tbl_pal["header_fill"], tbl_pal["header_text"],
+                            tbl_pal["body_text"], tbl_pal["even_fill"],
+                            tbl_pal["border_hex"], None, None, op.get("lang", "zh-CN"),
+                            odd_fill=tbl_pal["odd_fill"],
+                        )
+                        sid += 1
+                        inserted_vis = {
+                            "kind": "native_table_fallback",
+                            "policy": str(op.get("policy") or "redraw_from_data"),
+                            "reason": msg_c,
+                            "caption": caption,
+                            "source": v_source,
+                            "box_pt": mbox,
+                        }
                         log_entry["status"] = "warning"
-                        log_entry["details"].append(f"slide {t_idx}: chart render failed ({msg_c})")
+                        log_entry["details"].append(f"slide {t_idx}: chart render fell back to native table ({msg_c})")
                 elif op.get("file"):
                     ip = _resolve_path(patch_dir, str(op["file"]))
                     if ip.exists():
-                        ib = ip.read_bytes()
-                        dims = read_image_dimensions(ib)
-                        fitted = fit_aspect_box(mbox, dims)
-                        ext = ip.suffix.lstrip(".").lower() or "png"
-                        mnum = next_part_number(parts.keys(), r"^ppt/media/image(\d+)\.")
-                        mp = f"ppt/media/image{mnum}.{ext}"
-                        parts[mp] = ib
-                        ensure_content_type_default(ct_root, ext, IMAGE_CONTENT_TYPES.get(ext, "application/octet-stream"))
-                        ct_dirty = True
-                        rid = next_rel_id(srels)
-                        ET.SubElement(
-                            srels, qn("rel", "Relationship"),
-                            {"Id": rid, "Type": REL_TYPE_IMAGE, "Target": relative_rel_target(spath, mp)},
-                        )
-                        _add_picture_shape(sp_tree, sid, f"Inserted Figure {sid}", rid, fitted, descr=caption)
-                        sid += 1
-                        log_entry["details"].append(f"slide {t_idx}: inserted image -> {mp} ({dims})")
+                        ib, ext, conv_note, conv_err = prepare_raster_image_bytes(ip, out_dir / "raster_cache", dpi=300)
+                        if conv_note:
+                            log_entry["details"].append(f"slide {t_idx}: {conv_note}")
+                        if ib is not None and not conv_err:
+                            dims = read_image_dimensions(ib)
+                            fitted = fit_aspect_box(mbox, dims)
+                            mnum = next_part_number(parts.keys(), r"^ppt/media/image(\d+)\.")
+                            mp = f"ppt/media/image{mnum}.{ext}"
+                            parts[mp] = ib
+                            ensure_content_type_default(ct_root, ext, IMAGE_CONTENT_TYPES.get(ext, "application/octet-stream"))
+                            ct_dirty = True
+                            rid = next_rel_id(srels)
+                            ET.SubElement(
+                                srels, qn("rel", "Relationship"),
+                                {"Id": rid, "Type": REL_TYPE_IMAGE, "Target": relative_rel_target(spath, mp)},
+                            )
+                            _add_picture_shape(sp_tree, sid, f"Inserted Figure {sid}", rid, fitted, descr=caption)
+                            sid += 1
+                            inserted_vis = {
+                                "kind": "image",
+                                "policy": str(op.get("policy") or "cite_original"),
+                                "origin": str(ip),
+                                "media_part": mp,
+                                "pixels": list(dims) if dims else None,
+                                "sha256": sha256_bytes(ib),
+                                "caption": caption,
+                                "source": v_source,
+                                "box_pt": fitted,
+                            }
+                            log_entry["details"].append(f"slide {t_idx}: inserted image -> {mp} ({dims})")
+                        else:
+                            log_entry["status"] = "error"
+                            log_entry["details"].append(f"slide {t_idx}: {conv_err}")
                     else:
                         log_entry["status"] = "error"
                         log_entry["details"].append(f"slide {t_idx}: image file missing: {ip}")
+                if inserted_vis is not None:
+                    slide_visual_additions.setdefault(spath, []).append(inserted_vis)
+                if v_source:
+                    slide_source_additions.setdefault(spath, []).append(v_source)
                 if caption:
+                    c_pt, _, _ = fit_font_size_for_paragraphs([caption], box[2], cap_h, cap_pt_pref, 10.0, line_spacing=1.20, space_after_pt=0.0, bullet_indent_pt=0.0)
                     _add_text_shape(
                         sp_tree, sid, f"Inserted Caption {sid}",
-                        [box[0], round(mbox[1] + mbox[3] + 4.0, 2), box[2], cap_h],
-                        [caption], float(op.get("caption_pt", 12.0)),
-                        color_hex=theme_colors.get("dk2", "475569"), lang=op.get("lang", "zh-CN"), align="ctr",
+                        [box[0], round(mbox[1] + mbox[3] + cap_gap, 2), box[2], cap_h],
+                        [caption], c_pt,
+                        color_hex=cap_color_hex, lang=op.get("lang", "zh-CN"), align="ctr",
                     )
 
         elif action == "update_notes":
@@ -901,6 +1018,22 @@ def edit_deck(
             )
             max_sid = max((int(s["slide_id"]) for s in slide_order if s["slide_id"].isdigit()), default=256)
             slide_order.insert(pos - 1, {"slide_id": str(max_sid + 1), "rid": new_rid, "path": new_spath})
+            added_slide_meta[new_spath] = {
+                "role": spec_s.get("role", "content"),
+                "claim": spec_s.get("claim", spec_s.get("title", "")),
+                "seconds": spec_s.get("seconds", 0.0),
+                "sources": list(spec_s.get("sources") or []),
+                "visuals": [
+                    {
+                        "kind": "native_table" if v.get("table") else "image",
+                        "policy": v.get("policy") or ("native_table" if v.get("table") else "cite_original"),
+                        "caption": str(v.get("caption") or ""),
+                        "source": str(v.get("source") or ""),
+                    }
+                    for v in (spec_s.get("visuals") or [])
+                ],
+                "uncertainty": str(spec_s.get("uncertainty") or ""),
+            }
             pres_dirty = True
             structural_changed = True
             log_entry["details"].append(f"inserted {new_spath} at position {pos} using layout '{layout['name']}'")
@@ -956,6 +1089,7 @@ def edit_deck(
         parts[npath] = nbytes
 
     if pres_dirty:
+        sld_id_lst = ensure_sld_id_lst(pres_root)
         for ch in list(sld_id_lst):
             sld_id_lst.remove(ch)
         valid_ids = set()
@@ -1001,8 +1135,18 @@ def edit_deck(
             if spath not in intended_paths:
                 unexpected_modified_paths.append(spath)
         if xml_changed or notes_changed:
-            b_lines = ([s_before["title"]] if s_before["title"] else []) + s_before["body_paragraphs"]
-            a_lines = ([s_after["title"]] if s_after["title"] else []) + s_after["body_paragraphs"]
+            def _extract_diff_lines(sl: Dict[str, Any]) -> List[str]:
+                out_l: List[str] = []
+                if sl.get("title"):
+                    out_l.append(f"[Title] {sl['title']}")
+                out_l.extend(sl.get("body_paragraphs") or [])
+                for t_i, tbl in enumerate(sl.get("tables") or [], start=1):
+                    for r_i, row in enumerate(tbl.get("data") or []):
+                        out_l.append(f"[Table {t_i} Row {r_i}] " + " | ".join(str(c) for c in row))
+                return out_l
+
+            b_lines = _extract_diff_lines(s_before)
+            a_lines = _extract_diff_lines(s_after)
             text_diff = list(difflib.unified_diff(b_lines, a_lines, fromfile="before", tofile="after", lineterm=""))
             notes_diff = list(
                 difflib.unified_diff(
@@ -1107,11 +1251,32 @@ def edit_deck(
 
     merged_slides: List[Dict[str, Any]] = []
     for s in after_info["slides"]:
-        old_rec = copy.deepcopy(prev_slides_by_path.get(s["path"], {}))
+        spath = s["path"]
+        old_rec = copy.deepcopy(prev_slides_by_path.get(spath, added_slide_meta.get(spath, {})))
         upd = patch_meta_by_slide.get(s["index"], {})
+
+        # Merge visuals from previous evidence + replace_image + insert_visual unless explicitly replaced by slide_evidence_updates
+        if "visuals" in upd:
+            merged_visuals = upd["visuals"]
+        else:
+            merged_visuals = copy.deepcopy(old_rec.get("visuals", []))
+            for pic_idx, v_upd in slide_visual_replacements.get(spath, []):
+                if 0 <= pic_idx < len(merged_visuals):
+                    base_v = dict(merged_visuals[pic_idx])
+                    base_v.update({k: v for k, v in v_upd.items() if v not in (None, "")})
+                    merged_visuals[pic_idx] = base_v
+                else:
+                    merged_visuals.append(v_upd)
+            merged_visuals.extend(slide_visual_additions.get(spath, []))
+
+        merged_sources = list(upd["sources"]) if "sources" in upd else list(old_rec.get("sources", []))
+        for extra_src in slide_source_additions.get(spath, []):
+            if extra_src and extra_src not in merged_sources:
+                merged_sources.append(extra_src)
+
         rec = {
             "index": s["index"],
-            "slide_path": s["path"],
+            "slide_path": spath,
             "slide_sha256": s["sha256"],
             "role": upd.get("role", old_rec.get("role", "content")),
             "layout_path": s["layout_path"],
@@ -1120,13 +1285,13 @@ def edit_deck(
             "claim": upd.get("claim", old_rec.get("claim", s["title"])),
             "body": s["body_paragraphs"],
             "seconds": upd.get("seconds", old_rec.get("seconds", 0.0)),
-            "from_slides": upd.get("from", old_rec.get("from_slides", [before_slides_by_path[s["path"]]["index"]] if s["path"] in before_slides_by_path else [])),
-            "sources": upd.get("sources", old_rec.get("sources", [])),
-            "visuals": upd.get("visuals", old_rec.get("visuals", [])),
+            "from_slides": upd.get("from", old_rec.get("from_slides", [before_slides_by_path[spath]["index"]] if spath in before_slides_by_path else [])),
+            "sources": merged_sources,
+            "visuals": merged_visuals,
             "uncertainty": upd.get("uncertainty", old_rec.get("uncertainty", "")),
             "changes": upd.get("changes", patch.get("summary", old_rec.get("changes", ""))),
-            "modified_in_this_rev": s["path"] in actually_modified_paths or (s["notes_path"] in intended_notes_paths),
-            "flags": old_rec.get("flags", []) if s["path"] not in actually_modified_paths else [],
+            "modified_in_this_rev": spath in actually_modified_paths or (s["notes_path"] in intended_notes_paths),
+            "flags": old_rec.get("flags", []) if spath not in actually_modified_paths else [],
         }
         merged_slides.append(rec)
 

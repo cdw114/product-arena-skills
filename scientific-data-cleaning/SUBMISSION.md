@@ -63,17 +63,19 @@ python3 -B "$S/scripts/run_cleaning.py" run --rules /app/work/cleaning_rules.jso
 
 > **真实性声明**：本题 3 个正式隐藏案例及其与官方基础 Agent 的正式评分对比由 Harbor 评测平台统一运行；本节仅如实报告本地构造的合成测试场景、边界测试、防篡改负例测试及本地朴素基线对照的真实执行结果，不编造任何平台分数。
 
-### 1. 跨平台双环境测试矩阵（Windows Python 3.14.6 + WSL Ubuntu-24.04 Linux Python 3.12.3）
+### 1. 跨平台测试矩阵与独立盲测回归验证
 
-在纯标准库环境下（不依赖任何第三方包），双环境均通过全部 5 大功能/边界测试套件（退出码均为 `0`）：
+在纯标准库环境下（不依赖任何第三方包），原始核心 5 大测试套件（S1–S5）已通过 Windows Python 3.14.6 与 WSL Ubuntu-24.04 Linux Python 3.12.3 双环境实测；针对独立跨模型只读盲测暴露出的全部 P0/P1/P2 对抗场景（S7 及 4 组只读盲测输入），修复版已在 Windows Python 3.14.6 纯标准库沙箱完成全量 7 场景 + 4 盲测用例复验（退出码均为 `0`，零回归）：
 
-| 测试场景 | 覆盖内容 | Windows 3.14.6 | Linux (WSL) 3.12.3 |
-|---|---|---:|---:|
-| **S1 最小合成汇总表长表案例** (`examples/minimal_case`) | 表头前说明/表尾脚注剥离、`Âµg/mL`/`Â°C` 乱码修复、前导零 ID 保护、真值 `0` / `ND` / `<50 ug/L`（同步转 `<0.05 mg/L` 审计元数据）/ `-999` / 物理负值 QC 置空、MW 介导 `mg/dL→mmol/L` 与 `K→°C` 换算、单位等价去重、不同批次 `B1`/`B2` 保留、主键冲突隔离至 `conflicts.csv` | 通过（8/8 对账全通过，行守恒 `9+2+0+0+2=13`） | 通过（8/8 对账全通过） |
-| **S2 恶劣宽表 + GB18030 中文表** | UTF-8-SIG BOM、分号分隔、混杂 CRLF/LF、ragged overflow/trailing delimiter、全角数字、Unicode 负号、`1.5×10^-3`/`2.4×10⁻⁴`、Excel `#DIV/0!`、歧义日期 `03/04/2024` 标疑不瞎猜、`mean ± SD` 工单拆分、跨列 `CI_Low ≤ Estimate ≤ CI_High` 与 `N_Sub ≤ N_Total` 检验、互补近似重复合并、GB18030 中文表自动解码 | 通过（8/8 对账全通过，GB18030 解码准确） | 通过（8/8 对账全通过，GB18030 解码准确） |
-| **S3 多表主键对齐 + 未知单位/缺 MW/量纲冲突 + 提示性离群值** | 2 个异构列名分表合并、跨表单位等价去重、`mol/L→mg/L` 缺 MW 诚实标 `requires_molecular_weight`、`kPa→mg/L` 标 `dimension_mismatch`、未知单位标 `unknown_unit`、8 组有效值中 1 个极端高值触发去重后 `advisory_statistical_extreme` 且数值保持原样未篡改 | 通过（8/8 对账全通过） | 通过（8/8 对账全通过） |
-| **S4 异常边界、多格式与负例护栏测试（6 项子测）** | ① 0 字节空文件诚实返回 `status="partial"`；② 仅表头 0 行 CSV 零除零错误；③ 全空列准确标 `all_null_column: true, 100.0%`；④ 纯标准库 XLSX 与只读 SQLite 读取清洗；⑤ 擅自开启 `allow_imputation: true` 被规则校验器阻断（退出码 `2`）；⑥ 人工篡改清洗表单个单元格而不写日志，被 `verify_reconciliation.py` 精确捕获并阻断（退出码 `2`） | 6/6 全通过 | 6/6 全通过 |
-| **S5 字节级可复现性验证** | 同一 `cleaning_rules.json` 重复运行两次，比对 8 个核心产物文件字节内容 | 8/8 逐字节完全一致 | 8/8 逐字节完全一致 |
+| 测试场景 | 覆盖内容 | 实测结果 |
+|---|---|---|
+| **S1 最小合成汇总表长表案例** (`examples/minimal_case`) | 表头前说明/表尾脚注剥离、`Âµg/mL`/`Â°C` 乱码修复、前导零 ID 保护、真值 `0` / `ND` / `<50 ug/L`（同步转 `<0.05 mg/L` 审计元数据）/ `-999` / 物理负值 QC 置空、MW 介导 `mg/dL→mmol/L` 与 `K→°C` 换算、单位等价去重、不同批次 `B1`/`B2` 保留、主键冲突隔离至 `conflicts.csv` | 通过（8/8 对账全通过，行守恒 `9+2+0+0+2=13`；Win 3.14.6 & WSL 3.12.3） |
+| **S2 恶劣宽表 + GB18030 中文表** | UTF-8-SIG BOM、分号分隔、混杂 CRLF/LF、ragged overflow/trailing delimiter、全角数字、Unicode 负号、`1.5×10^-3`/`2.4×10⁻⁴`、Excel `#DIV/0!`、歧义日期 `03/04/2024` 标疑不瞎猜、`mean ± SD` 工单拆分、跨列 `CI_Low ≤ Estimate ≤ CI_High` 与 `N_Sub ≤ N_Total` 检验、互补近似重复合并、GB18030 中文表自动解码 | 通过（8/8 对账全通过，GB18030 解码准确；Win 3.14.6 & WSL 3.12.3） |
+| **S3 多表主键对齐 + 未知单位/缺 MW/量纲冲突 + 提示性离群值** | 2 个异构列名分表合并、跨表单位等价去重、`mol/L→mg/L` 缺 MW 诚实标 `requires_molecular_weight`、`kPa→mg/L` 标 `dimension_mismatch`、未知单位标 `unknown_unit`、8 组有效值中 1 个极端高值触发去重后 `advisory_statistical_extreme` 且数值保持原样未篡改 | 通过（8/8 对账全通过；Win 3.14.6 & WSL 3.12.3） |
+| **S4 异常边界、多格式与负例护栏测试（6 项子测）** | ① 0 字节空文件诚实返回 `status="partial"`；② 仅表头 0 行 CSV 零除零错误；③ 全空列准确标 `all_null_column: true, 100.0%`；④ 纯标准库 XLSX 与只读 SQLite 读取清洗；⑤ 擅自开启 `allow_imputation: true` 被规则校验器阻断（退出码 `2`）；⑥ 人工篡改清洗表单个单元格而不写日志，被 `verify_reconciliation.py` 精确捕获并阻断（退出码 `2`） | 6/6 全通过（Win 3.14.6 & WSL 3.12.3） |
+| **S5 字节级可复现性验证** | 同一 `cleaning_rules.json` 重复运行两次，比对 8 个核心产物文件字节内容 | 8/8 逐字节完全一致（Win 3.14.6 & WSL 3.12.3） |
+| **S7 盲测对抗回归套件（7A+7B+7C+负例校验）** | ① **7A**：CSV 字典 `field_dict.csv` 自动识别与主键/别名/哨兵解析、`output_contract.output_filename` 不再误入 `required_result_fields` 并自动生效、`<LOQ (0.05)` 正确归类 `below_lod` 并同步单位换算、`ppm` 按目标量纲区分固相 `mg/kg` 与水相 `ambiguous_unit_medium` 提示、宽表协变量列无多余 `missing_source_unit` 噪音；② **7B**：分号表 + BOM + 欧式小数逗号 `12,50` + ragged rows + `Footer:` 表尾准确嗅探 `;` 并正确切分 5 列（附带 `verify_reconciliation.py` 表头未切分纵深防线）；③ **7C**：`composite_splits` 支持 `target_columns` 与 `mean_plus_minus_sd` 别名、`cross_checks` 支持多列 `columns` 序链检查，非法规则在 `--validate` 阶段严格报错阻断（退出码 `2`） | 全部通过（8/8 对账全通过，负例阻断生效；`ppt_test_venv` & 纯标准库 3.14.6） |
+| **S8 真数据压测回归套件（多 Sheet `.xlsx` + *Lancet* 中圆点小数 + 电化学电流密度 + 万行规模）** | ① 纯标准库与 `openpyxl` 双路径解析绝对路径 `Target="/xl/worksheets/sheetN.xml"` 多 Sheet `.xlsx` 并自动发现/编译全部非空工作表；② 数字间 *Lancet* 中圆点小数（`1·59`/`0·0012`/`3·7`/`7·4`/`<0·05`）精准规范为标准小数且不误伤单位中点（`mA·cm⁻²`）；③ 电化学复合单位（`mA/cm² ↔ A/m²` 精确因子 `10`、`mV ↔ V`）使 `-2.90 mA/cm2` 与 `-29.0 A/m2` 识别为等价重复而非冲突；④ 对 `10,000` 行长表端到端清洗约 `3.4–3.6 s` 完成并精确拦截单单元格静默篡改（`exit 2`） | 全部通过（8/8 对账全通过，`ppt_test_venv` 与纯标准库 `D:\python\python.exe -B` 输出完全一致） |
 
 ### 2. 本地合成案例朴素基线 vs 本 Skill 对照观测（S1：13 条数据行 + 表头表尾）
 

@@ -214,8 +214,8 @@ Edits ONLY specified slides/notes; all untouched slides, masters, layouts, theme
 - `replace_text`: optional `slides` (defaults to all), `find`, `replace`, optional `regex: true`.
 - `patch_table_cells`: `slide`, `table_index` (0-based), `cells: [{"row": r, "col": c, "value": "..."}]`.
 - `replace_table`: `slide`, `table_index`, `rows: [[...], ...]`.
-- `replace_image`: `slide`, `file`, optional `image_index`/`shape_id`/`preserve_aspect`/`caption`.
-- `insert_visual`: `slide`, `box: [x,y,w,h]`, plus `file` or `table` or `chart`, optional `caption`.
+- `replace_image`: `slide`, `file`, optional `image_index`/`shape_id`/`preserve_aspect`/`caption`/`update_caption`/`source`/`policy` (syncs `evidence_map.json` `visuals[]` and sibling caption textbox automatically).
+- `insert_visual`: `slide`, `box: [x,y,w,h]`, plus `file` or `table` or `chart`, optional `caption`/`source`/`policy` (syncs `evidence_map.json` `visuals[]` and `sources[]` automatically).
 - `update_notes`: `slide`, `notes`, `mode: "replace" | "append"` (touches only `notesSlideN.xml` if it already exists).
 - `add_slide`: `insert_at` (1-based), `slide_spec: {layout, title, body, visuals, notes}`.
 - `delete_slides`: `slides: [4, 7]`.

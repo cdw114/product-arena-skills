@@ -18,9 +18,10 @@ import json
 import math
 import random
 import sys
+import warnings as _warnings
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -43,11 +44,13 @@ from pub_style import (  # noqa: E402
     audit_figure_layout,
     configure_matplotlib,
     despine,
+    ensure_writable_mplconfigdir,
     format_axis_label,
     format_p_value,
     load_journal_spec,
     load_palettes,
     mm_to_inches,
+    normalize_mpl_text,
 )
 from stats_engine import (  # noqa: E402
     compare_groups,
@@ -58,8 +61,9 @@ from stats_engine import (  # noqa: E402
     mann_kendall_trend,
     p_to_stars,
 )
-from stdlib_svg import render_svg_figure  # noqa: E402
+from stdlib_svg import audit_svg_text_layout, render_svg_figure  # noqa: E402
 
+ensure_writable_mplconfigdir()
 try:
     import matplotlib  # type: ignore
 
@@ -84,10 +88,40 @@ def _short_label(name: str, max_len: int = 20) -> str:
     return base[: max_len - 1].rstrip() + "…"
 
 
+def _cap_hue_groups(
+    group_labels: Sequence[str],
+    max_groups: int = 7,
+) -> Tuple[List[str], List[str], Optional[str]]:
+    """Cap categorical hue groups to <= max_groups (Top-(max_groups-1) + Other) to prevent palette wrap-around."""
+    counts = Counter(group_labels)
+    unique_sorted = sorted(counts.keys())
+    if len(unique_sorted) <= max_groups:
+        return list(group_labels), unique_sorted, None
+    top_k = max_groups - 1
+    kept = [k for k, _ in counts.most_common(top_k)]
+    kept_set = set(kept)
+    n_rest = len(unique_sorted) - top_k
+    other_label = f"Other ({n_rest})"
+    remapped = [g if g in kept_set else other_label for g in group_labels]
+    final_groups = sorted(kept) + [other_label]
+    warn = (
+        f"Hue column has {len(unique_sorted)} categories (> {max_groups} CVD-safe limit); "
+        f"collapsed {n_rest} tail categories into '{other_label}' to prevent palette wrap-around."
+    )
+    return remapped, final_groups, warn
+
+
 def _get_palette_items(palettes: Dict[str, Any], pal_key: str, n: int) -> Tuple[List[str], List[str], List[Any]]:
     cat = palettes["categorical"]
     entry = cat.get(pal_key, cat["okabe_ito"])
     base_colors = entry["colors"]
+    if n > len(base_colors):
+        # Automatically upgrade to an 8-color CVD-safe palette when group count exceeds chosen palette size
+        for fallback_key in ("okabe_ito", "tol_muted"):
+            cand = cat.get(fallback_key, {}).get("colors", [])
+            if len(cand) >= n:
+                base_colors = cand
+                break
     colors = [base_colors[i % len(base_colors)] for i in range(max(1, n))]
     raw_markers = palettes["redundant_channels"]["markers"]
     raw_ls = palettes["redundant_channels"]["linestyles"]
@@ -163,7 +197,31 @@ def _prepare_panel_data(
         ordered_groups = {g: grouped[g] for g in order if g in grouped and len(grouped[g]) > 0}
         stats = compare_groups(ordered_groups)
         gnames = stats["group_names"]
-        colors, markers, linestyles = _get_palette_items(palettes, pal_key, len(gnames))
+        if len(gnames) > 7:
+            # Groups are already unambiguously distinguished by x-axis position; avoid categorical hue wrap-around
+            single_color = "#0072B2"
+            plot_colors = [single_color] * len(gnames)
+            plot_markers = ["o"] * len(gnames)
+            active_colors = [single_color]
+            active_markers = ["o"]
+            active_linestyles = ["-"]
+            out["warnings"].append(
+                f"Panel {pid} (group_comparison): x column '{xcol}' has {len(gnames)} categories (> 7 CVD-safe hue limit); "
+                f"using cohesive single-color position encoding ({single_color}) instead of wrapped categorical hues."
+            )
+        else:
+            plot_colors, plot_markers, linestyles = _get_palette_items(palettes, pal_key, len(gnames))
+            active_colors = plot_colors
+            active_markers = plot_markers
+            active_linestyles = [str(ls) for ls in linestyles]
+
+        y_scale = panel.get("y_scale", "linear")
+        nonpos_y = sum(1 for vals in ordered_groups.values() for v in vals if v <= 0) if y_scale == "log" else 0
+        if nonpos_y > 0:
+            out["log_scale_excluded_nonpositive"] = {"x_le_0": 0, "y_le_0": nonpos_y, "total_rows_excluded_on_log_axis": nonpos_y}
+            out["warnings"].append(
+                f"Panel {pid}: y_scale='log' cannot display {nonpos_y} non-positive observation(s) (y <= 0); explicitly disclosed."
+            )
 
         eb_req = panel.get("error_bar_type", "auto")
         if eb_req == "auto":
@@ -183,13 +241,15 @@ def _prepare_panel_data(
                 "x_unit": xunit,
                 "y_label_rendered": ylab,
                 "y_unit": yunit,
-                "y_scale": panel.get("y_scale", "linear"),
+                "y_scale": y_scale,
                 "error_bar_mode": eb_mode,
                 "error_bar_definition": eb_def,
                 "show_significance": bool(panel.get("show_significance", True)),
-                "active_colors": colors,
-                "active_markers": markers,
-                "active_linestyles": [str(ls) for ls in linestyles],
+                "active_colors": active_colors,
+                "active_markers": active_markers,
+                "active_linestyles": active_linestyles,
+                "_plot_colors": plot_colors,
+                "_plot_markers": plot_markers,
                 "plotted_stats": stats,
                 "_ordered_groups": ordered_groups,
                 "svg_groups": [
@@ -197,8 +257,8 @@ def _prepare_panel_data(
                         "name": g,
                         "values": ordered_groups[g],
                         "stats": stats["descriptives"][g],
-                        "color": colors[i],
-                        "marker": markers[i],
+                        "color": plot_colors[i],
+                        "marker": plot_markers[i],
                     }
                     for i, g in enumerate(gnames)
                 ],
@@ -219,13 +279,39 @@ def _prepare_panel_data(
                 ys.append(fy)
                 hs.append(str(r.get(hcol)).strip() if (hcol and not is_missing_token(r.get(hcol))) else "All")
         stats = correlation_and_ols(xs, ys)
-        groups_unique = sorted(set(hs)) if hcol else ["All"]
+        hue_warn = None
+        if hcol:
+            hs, groups_unique, hue_warn = _cap_hue_groups(hs, max_groups=7)
+            if hue_warn:
+                out["warnings"].append(hue_warn)
+        else:
+            groups_unique = ["All"]
         colors, markers, linestyles = _get_palette_items(palettes, pal_key, len(groups_unique))
         gmap = {g: i for i, g in enumerate(groups_unique)}
+
+        x_scale = panel.get("x_scale", "linear")
+        y_scale = panel.get("y_scale", "linear")
+        nonpos_x = sum(1 for v in xs if v <= 0) if x_scale == "log" else 0
+        nonpos_y = sum(1 for v in ys if v <= 0) if y_scale == "log" else 0
+        nonpos_rows = sum(
+            1 for a, b in zip(xs, ys) if ((x_scale == "log" and a <= 0) or (y_scale == "log" and b <= 0))
+        )
+        if nonpos_rows > 0:
+            out["log_scale_excluded_nonpositive"] = {
+                "x_le_0": nonpos_x,
+                "y_le_0": nonpos_y,
+                "total_rows_excluded_on_log_axis": nonpos_rows,
+            }
+            out["warnings"].append(
+                f"Panel {pid}: log scale omits {nonpos_rows} non-positive observation(s) (x<=0: {nonpos_x}, y<=0: {nonpos_y}); "
+                f"summary statistics are computed on all n={len(xs)} cleaned rows and omission is disclosed on plot and caption."
+            )
 
         callout = ""
         if "pearson_r" in stats:
             callout = f"r = {stats['pearson_r']:.3f}, rho = {stats['spearman_rho']:.3f}, R² = {stats['ols']['r_squared']:.3f}, n = {stats['n']}"
+            if nonpos_rows > 0:
+                callout += f" ({nonpos_rows} <=0 omitted on log axis)"
 
         out.update(
             {
@@ -233,8 +319,8 @@ def _prepare_panel_data(
                 "x_unit": xunit,
                 "y_label_rendered": ylab,
                 "y_unit": yunit,
-                "x_scale": panel.get("x_scale", "linear"),
-                "y_scale": panel.get("y_scale", "linear"),
+                "x_scale": x_scale,
+                "y_scale": y_scale,
                 "variant": panel.get("variant", "hexbin_or_alpha_binned" if len(xs) > 500 else "scatter_ols_ci"),
                 "error_bar_definition": "Shaded band = 95% confidence interval of the OLS mean regression line",
                 "active_colors": colors,
@@ -345,7 +431,12 @@ def _prepare_panel_data(
                 aligned_mat.append([float(f) for f, _ in parsed])
                 aligned_groups.append(str(r.get(hcol)).strip() if (hcol and not is_missing_token(r.get(hcol))) else "All")
         pca = compute_pca(aligned_mat, feats, n_components=2)
-        groups_unique = sorted(set(aligned_groups)) if hcol else ["All"]
+        if hcol:
+            aligned_groups, groups_unique, hue_warn = _cap_hue_groups(aligned_groups, max_groups=7)
+            if hue_warn:
+                out["warnings"].append(hue_warn)
+        else:
+            groups_unique = ["All"]
         colors, markers, linestyles = _get_palette_items(palettes, pal_key, len(groups_unique))
         gmap = {g: i for i, g in enumerate(groups_unique)}
         evr = pca.get("explained_variance_ratio") or [0.0, 0.0]
@@ -450,7 +541,14 @@ def _prepare_panel_data(
             g = str(r.get(hcol)).strip() if (hcol and not is_missing_token(r.get(hcol))) else "Series"
             records.append({"x_num": x_num, "x_raw": x_raw, "dt": dt, "y": fy, "group": g})
         records.sort(key=lambda d: d["x_num"])
-        groups_unique = sorted(set(d["group"] for d in records)) or ["Series"]
+        if hcol and records:
+            remapped_g, groups_unique, hue_warn = _cap_hue_groups([d["group"] for d in records], max_groups=7)
+            if hue_warn:
+                out["warnings"].append(hue_warn)
+            for d, ng in zip(records, remapped_g):
+                d["group"] = ng
+        else:
+            groups_unique = sorted(set(d["group"] for d in records)) or ["Series"]
         colors, markers, linestyles = _get_palette_items(palettes, pal_key, len(groups_unique))
         gmap = {g: i for i, g in enumerate(groups_unique)}
         mk_all = mann_kendall_trend([d["y"] for d in records]) if len(groups_unique) == 1 else {}
@@ -579,7 +677,39 @@ def _prepare_panel_data(
     return out
 
 
-def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], palettes: Dict[str, Any]) -> Dict[str, Any]:
+def _weighted_text_len(text: str) -> float:
+    return sum(1.8 if ord(ch) > 127 else 1.0 for ch in str(text))
+
+
+def _place_external_legend(ax: Any, handles_count: int, fig_width_mm: float, ncols_layout: int, fontsize: float) -> None:
+    """Place multi-series legends outside the plot area so they never cover curves, points, or PCA loading labels."""
+    if handles_count <= 0:
+        return
+    ax.legend(
+        frameon=True,
+        facecolor="#FFFFFF",
+        framealpha=0.92,
+        edgecolor="#DDDDDD",
+        fontsize=max(5.8, fontsize - 0.3),
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        borderaxespad=0.0,
+        handlelength=1.6,
+        labelspacing=0.35,
+    )
+
+
+def _draw_panel_mpl(
+    ax: Any,
+    payload: Dict[str, Any],
+    jspec: Dict[str, Any],
+    palettes: Dict[str, Any],
+    *,
+    language: str = "en",
+    primary_charmap: Optional[Set[int]] = None,
+    fig_width_mm: float = 183.0,
+    ncols_layout: int = 1,
+) -> Dict[str, Any]:
     """Render one prepared panel payload onto a Matplotlib Axes and return axis metadata."""
     ctype = payload["chart_type"]
     rng = np.random.default_rng(42)
@@ -587,13 +717,16 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
     min_pt = jspec["min_font_pt"]
     ann_pt = max(min_pt, body_pt - 0.5)
 
+    def _txt(s: Any) -> str:
+        return normalize_mpl_text(s, primary_charmap)
+
     despine(ax)
 
     if ctype == "group_comparison":
         groups = payload["_ordered_groups"]
         gnames = list(groups.keys())
-        colors = payload["active_colors"]
-        markers = payload["active_markers"]
+        colors = payload.get("_plot_colors") or payload["active_colors"]
+        markers = payload.get("_plot_markers") or payload["active_markers"]
         stats = payload["plotted_stats"]
         eb_mode = payload["error_bar_mode"]
 
@@ -651,14 +784,22 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
         if payload.get("y_scale") == "log":
             ax.set_yscale("log")
         ax.set_xticks(positions)
-        tick_labels = [f"{_short_label(g, 14)}\n(n={stats['descriptives'][g]['n']})" for g in gnames]
-        ax.set_xticklabels(tick_labels)
-        ax.set_xlabel(payload["x_label_rendered"])
-        ax.set_ylabel(payload["y_label_rendered"])
+        short_gnames = [_short_label(g, 16) for g in gnames]
+        max_w = max((_weighted_text_len(sg) for sg in short_gnames), default=6.0)
+        panel_w_mm = fig_width_mm / max(1, ncols_layout)
+        rotate_x = (len(gnames) >= 5) or (max_w * len(gnames) > panel_w_mm * 0.46)
+        if rotate_x:
+            tick_labels = [_txt(f"{sg} (n={stats['descriptives'][g]['n']})") for sg, g in zip(short_gnames, gnames)]
+            ax.set_xticklabels(tick_labels, rotation=30, ha="right", rotation_mode="anchor")
+        else:
+            tick_labels = [_txt(f"{sg}\n(n={stats['descriptives'][g]['n']})") for sg, g in zip(short_gnames, gnames)]
+            ax.set_xticklabels(tick_labels)
+        ax.set_xlabel(_txt(payload["x_label_rendered"]))
+        ax.set_ylabel(_txt(payload["y_label_rendered"]))
         ax.yaxis.grid(True, linestyle="--", alpha=0.5)
         ax.set_axisbelow(True)
 
-        # Significance brackets (Holm-adjusted, top 3 pairs to stay uncluttered)
+        # Significance brackets (Holm-adjusted, top 3 pairs) with generous vertical headroom
         if payload.get("show_significance") and not stats["assumptions"]["small_sample_warning"]:
             sig_pairs = [
                 pw for pw in stats.get("pairwise", [])
@@ -667,36 +808,27 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
             if sig_pairs:
                 y_lo, y_hi = ax.get_ylim()
                 span = max(1e-6, y_hi - y_lo)
-                step = 0.09 * span
-                cur_y = y_hi + 0.02 * span
+                step = 0.095 * span
+                cur_y = y_hi + 0.025 * span
                 shown = sig_pairs[:3]
                 for pw in shown:
                     i1 = gnames.index(pw["group_a"])
                     i2 = gnames.index(pw["group_b"])
                     lbl = f"{pw['stars']} ({format_p_value(pw.get('p_adjusted_holm'))})" if len(shown) <= 2 else pw["stars"]
-                    add_significance_bracket(ax, min(i1, i2), max(i1, i2), cur_y, 0.025 * span, lbl, fontsize=ann_pt)
+                    add_significance_bracket(ax, min(i1, i2), max(i1, i2), cur_y, 0.024 * span, lbl, fontsize=ann_pt)
                     cur_y += step
-                ax.set_ylim(y_lo, cur_y + 0.06 * span)
+                ax.set_ylim(y_lo, cur_y + 0.08 * span)
 
-        # Omnibus test badge (incorporating Mean +/- 95% CI cue to prevent legend collisions with data points)
+        # Place omnibus test + Mean +/- 95% CI cue cleanly above the plot frame (right-aligned) -> ZERO bracket collision!
         omni = stats.get("omnibus") or {}
-        badge_lines = []
+        header_parts = []
         if omni.get("p_value") is not None:
             test_short = omni.get("primary_test", "").replace("_", " ")
-            badge_lines.append(f"{test_short}: {format_p_value(omni['p_value'])}")
+            header_parts.append(f"{test_short}: {format_p_value(omni['p_value'])}")
         if eb_mode == "mean_ci95":
-            badge_lines.append("Diamond + bar: Mean ± 95% CI")
-        if badge_lines:
-            ax.text(
-                0.02,
-                0.98,
-                "\n".join(badge_lines),
-                transform=ax.transAxes,
-                va="top",
-                ha="left",
-                fontsize=ann_pt,
-                bbox={"boxstyle": "round,pad=0.22", "facecolor": "#FFFFFF", "edgecolor": "#CCCCCC", "alpha": 0.90},
-            )
+            header_parts.append("Diamond: Mean ± 95% CI" if language != "zh" else "菱形误差棒: 均值 ± 95% CI")
+        if header_parts:
+            ax.set_title(_txt(" | ".join(header_parts)), loc="right", fontsize=ann_pt, pad=5, color="#333333")
 
     elif ctype == "scatter_regression":
         xs = np.asarray(payload["_xs"], dtype=float)
@@ -711,7 +843,7 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
         if len(groups) == 1 and variant == "hexbin_or_alpha_binned" and len(xs) > 500:
             hb = ax.hexbin(xs, ys, gridsize=26, cmap="cividis", mincnt=1, linewidths=0.15, alpha=0.88, zorder=1)
             cb = ax.figure.colorbar(hb, ax=ax, pad=0.02, shrink=0.82)
-            cb.set_label("Observation count", fontsize=ann_pt)
+            cb.set_label(_txt("观测频数" if language == "zh" else "Observation count"), fontsize=ann_pt)
             cb.ax.tick_params(labelsize=ann_pt)
         else:
             for gi, g in enumerate(groups):
@@ -729,7 +861,7 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                     alpha=alpha,
                     edgecolors="#FFFFFF",
                     linewidths=0.35,
-                    label=f"{_short_label(g, 14)} (n={len(gx)})" if len(groups) > 1 else None,
+                    label=_txt(f"{_short_label(g, 14)} (n={len(gx)})") if len(groups) > 1 else None,
                     zorder=2,
                 )
 
@@ -745,21 +877,37 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
             if sxx > 0:
                 se_line = s_err * np.sqrt(1.0 / len(xs) + ((x_grid - mx) ** 2) / sxx)
                 t_val = 1.96
-                ax.fill_between(x_grid, y_hat - t_val * se_line, y_hat + t_val * se_line, color="#D55E00", alpha=0.18, zorder=3)
-            ax.plot(x_grid, y_hat, color="#D55E00", linewidth=jspec["data_line_pt"] + 0.2, label="OLS fit ± 95% CI", zorder=4)
+                lo_band = y_hat - t_val * se_line
+                hi_band = y_hat + t_val * se_line
+                if payload.get("y_scale") == "log":
+                    pos_mask = (y_hat > 0) & (hi_band > 0)
+                    if np.any(pos_mask):
+                        ax.fill_between(
+                            x_grid[pos_mask],
+                            np.maximum(lo_band[pos_mask], 1e-6),
+                            hi_band[pos_mask],
+                            color="#D55E00",
+                            alpha=0.18,
+                            zorder=3,
+                        )
+                else:
+                    ax.fill_between(x_grid, lo_band, hi_band, color="#D55E00", alpha=0.18, zorder=3)
+            ax.plot(x_grid, y_hat, color="#D55E00", linewidth=jspec["data_line_pt"] + 0.2, label=_txt("OLS fit ± 95% CI"), zorder=4)
 
         if payload.get("x_scale") == "log":
             ax.set_xscale("log")
         if payload.get("y_scale") == "log":
             ax.set_yscale("log")
-        ax.set_xlabel(payload["x_label_rendered"])
-        ax.set_ylabel(payload["y_label_rendered"])
+        ax.set_xlabel(_txt(payload["x_label_rendered"]))
+        ax.set_ylabel(_txt(payload["y_label_rendered"]))
         ax.grid(True, linestyle="--", alpha=0.45)
         ax.set_axisbelow(True)
 
         if "pearson_r" in stats:
+            log_excl = (payload.get("log_scale_excluded_nonpositive") or {}).get("total_rows_excluded_on_log_axis", 0)
+            n_line = f"n = {stats['n']}" + (f" ({log_excl} <=0 omitted on log)" if log_excl > 0 else "")
             badge = (
-                f"n = {stats['n']}\n"
+                f"{n_line}\n"
                 f"Pearson r = {stats['pearson_r']:.3f} ({format_p_value(stats['pearson_p'])})\n"
                 f"Spearman ρ = {stats['spearman_rho']:.3f}\n"
                 f"R² = {stats['ols']['r_squared']:.3f}"
@@ -767,14 +915,16 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
             ax.text(
                 0.03,
                 0.97,
-                badge,
+                _txt(badge),
                 transform=ax.transAxes,
                 va="top",
                 ha="left",
                 fontsize=ann_pt,
                 bbox={"boxstyle": "round,pad=0.25", "facecolor": "#FFFFFF", "edgecolor": "#CCCCCC", "alpha": 0.90},
             )
-        if len(groups) > 1:
+        if len(groups) >= 4:
+            _place_external_legend(ax, len(groups) + 1, fig_width_mm, ncols_layout, ann_pt)
+        elif len(groups) > 1:
             ax.legend(frameon=True, facecolor="#FFFFFF", framealpha=0.88, edgecolor="#DDDDDD", loc="lower right")
 
     elif ctype == "distribution":
@@ -791,17 +941,24 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                 for gi, g in enumerate(groups):
                     gv = np.sort(np.asarray(by_grp[g], dtype=float))
                     yc = np.arange(1, len(gv) + 1) / len(gv)
-                    ax.step(gv, yc, where="post", color=colors[gi], linestyle=linestyles[gi], linewidth=jspec["data_line_pt"], label=f"{_short_label(g, 14)} (n={len(gv)})")
-                ax.legend(frameon=False, loc="lower right")
+                    ax.step(
+                        gv,
+                        yc,
+                        where="post",
+                        color=colors[gi],
+                        linestyle=linestyles[gi],
+                        linewidth=jspec["data_line_pt"],
+                        label=_txt(f"{_short_label(g, 16)} (n={len(gv)})"),
+                    )
+                _place_external_legend(ax, len(groups), fig_width_mm, ncols_layout, ann_pt)
             else:
                 sv = np.sort(vals)
                 yc = np.arange(1, len(sv) + 1) / len(sv)
                 ax.step(sv, yc, where="post", color=colors[0], linewidth=jspec["data_line_pt"])
             ax.set_ylim(0.0, 1.04)
-            ax.set_ylabel("Cumulative probability")
+            ax.set_ylabel(_txt("累积概率" if language == "zh" else "Cumulative probability"))
         else:
             ax.hist(vals, bins="auto", density=True, color=colors[0], alpha=0.38, edgecolor=colors[0], linewidth=0.7, zorder=2)
-            # Gaussian KDE if scipy available
             try:
                 from scipy.stats import gaussian_kde  # type: ignore
 
@@ -811,23 +968,23 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                     ax.plot(xg, kde(xg), color=colors[0], linewidth=jspec["data_line_pt"] + 0.2, zorder=3)
             except Exception:
                 pass
-            ax.axvspan(stats["q25"], stats["q75"], color="#E69F00", alpha=0.14, zorder=1, label="IQR (Q25–Q75)")
-            ax.axvline(stats["median"], color="#1A1A1A", linestyle="-", linewidth=1.2, zorder=4, label=f"Median = {stats['median']:.2f}")
-            ax.axvline(stats["mean"], color="#D55E00", linestyle="--", linewidth=1.1, zorder=4, label=f"Mean = {stats['mean']:.2f}")
+            ax.axvspan(stats["q25"], stats["q75"], color="#E69F00", alpha=0.14, zorder=1, label=_txt("IQR (Q25–Q75)"))
+            ax.axvline(stats["median"], color="#1A1A1A", linestyle="-", linewidth=1.2, zorder=4, label=_txt(f"Median = {stats['median']:.2f}"))
+            ax.axvline(stats["mean"], color="#D55E00", linestyle="--", linewidth=1.1, zorder=4, label=_txt(f"Mean = {stats['mean']:.2f}"))
             if len(vals) <= 300:
                 ax.plot(vals, np.zeros_like(vals), "|", color="#333333", alpha=0.45, markersize=5, zorder=5)
             ax.set_ylim(bottom=0.0)
-            ax.set_ylabel("Probability density")
+            ax.set_ylabel(_txt("概率密度" if language == "zh" else "Probability density"))
             ax.legend(frameon=True, facecolor="#FFFFFF", framealpha=0.88, edgecolor="#DDDDDD", loc="upper right")
 
-        ax.set_xlabel(payload["x_label_rendered"])
+        ax.set_xlabel(_txt(payload["x_label_rendered"]))
         ax.grid(True, axis="y", linestyle="--", alpha=0.45)
         ax.set_axisbelow(True)
 
     elif ctype == "correlation_heatmap":
         mat = np.asarray(payload["plotted_stats"]["matrix"], dtype=float)
         pmat = np.asarray(payload["plotted_stats"]["p_matrix"], dtype=float)
-        labels = payload["short_labels"]
+        labels = [_txt(lbl) for lbl in payload["short_labels"]]
         m = len(labels)
         im = ax.imshow(mat, cmap=payload["cmap"], vmin=-1.0, vmax=1.0, aspect="equal", interpolation="nearest")
         ax.set_xticks(np.arange(m))
@@ -849,9 +1006,8 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                         txt += "*"
                     ax.text(j, i, txt, ha="center", va="center", color=tc, fontsize=cell_fs)
         cb = ax.figure.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
-        cb.set_label(payload["colorbar_label"], fontsize=ann_pt)
+        cb.set_label(_txt(payload["colorbar_label"]), fontsize=ann_pt)
         cb.ax.tick_params(labelsize=ann_pt)
-        # Keep full box border around heatmap
         for sp in ax.spines.values():
             sp.set_visible(True)
             sp.set_linewidth(0.6)
@@ -877,7 +1033,7 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                 alpha=0.78,
                 edgecolors="#FFFFFF",
                 linewidths=0.35,
-                label=f"{_short_label(g, 14)} (n={len(pts)})" if len(groups) > 1 else None,
+                label=_txt(f"{_short_label(g, 14)} (n={len(pts)})") if len(groups) > 1 else None,
                 zorder=2,
             )
 
@@ -904,13 +1060,13 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                     arrowprops={"arrowstyle": "->", "color": "#222222", "lw": 0.9, "alpha": 0.8},
                     zorder=4,
                 )
-                label_coords.append([vx * 1.12, vy * 1.12])
-                label_texts.append(_short_label(used_feats[j], 13))
+                label_coords.append([vx * 1.15, vy * 1.15])
+                label_texts.append(_txt(_short_label(used_feats[j], 19)))
 
-            # Deterministic vertical repulsion so nearby loading vectors never overlap text
-            min_dy = 0.12 * y_span
-            min_dx = 0.34 * x_span
-            for _pass in range(12):
+            # Deterministic repulsion so nearby loading vectors never overlap text
+            min_dy = 0.14 * y_span
+            min_dx = 0.36 * x_span
+            for _pass in range(16):
                 moved = False
                 for a_i in range(len(label_coords)):
                     for b_i in range(a_i + 1, len(label_coords)):
@@ -937,26 +1093,25 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                     ha="center",
                     va="center",
                     color="#1A1A1A",
-                    bbox={"boxstyle": "round,pad=0.14", "facecolor": "#FFFFFF", "edgecolor": "#E0E0E0", "alpha": 0.86},
+                    bbox={"boxstyle": "round,pad=0.14", "facecolor": "#FFFFFF", "edgecolor": "#E0E0E0", "alpha": 0.88},
                     zorder=5,
                 )
-            # Ensure plot bounds cleanly encompass all repelled loading labels with padding
             cur_xl, cur_xh = ax.get_xlim()
             cur_yl, cur_yh = ax.get_ylim()
             all_lx = [c[0] for c in label_coords]
             all_ly = [c[1] for c in label_coords]
-            ax.set_xlim(min(cur_xl, min(all_lx) - 0.14 * x_span), max(cur_xh, max(all_lx) + 0.14 * x_span))
-            ax.set_ylim(min(cur_yl, min(all_ly) - 0.10 * y_span), max(cur_yh, max(all_ly) + 0.10 * y_span))
+            ax.set_xlim(min(cur_xl, min(all_lx) - 0.16 * x_span), max(cur_xh, max(all_lx) + 0.16 * x_span))
+            ax.set_ylim(min(cur_yl, min(all_ly) - 0.12 * y_span), max(cur_yh, max(all_ly) + 0.12 * y_span))
 
         ax.axhline(0, color="#BBBBBB", linestyle=":", linewidth=0.7, zorder=1)
         ax.axvline(0, color="#BBBBBB", linestyle=":", linewidth=0.7, zorder=1)
-        ax.set_xlabel(payload["x_label_rendered"])
-        ax.set_ylabel(payload["y_label_rendered"])
+        ax.set_xlabel(_txt(payload["x_label_rendered"]))
+        ax.set_ylabel(_txt(payload["y_label_rendered"]))
         if len(groups) > 1:
-            ax.legend(frameon=True, facecolor="#FFFFFF", framealpha=0.88, edgecolor="#DDDDDD", loc="best")
+            _place_external_legend(ax, len(groups), fig_width_mm, ncols_layout, ann_pt)
 
     elif ctype == "profile_standardized":
-        feats = payload["short_labels"]
+        feats = [_txt(f) for f in payload["short_labels"]]
         groups = payload["_groups"]
         profiles = payload["_profiles"]
         colors = payload["active_colors"]
@@ -979,12 +1134,12 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                 marker=markers[gi],
                 markersize=4.0,
                 linewidth=jspec["data_line_pt"],
-                label=f"{_short_label(g, 14)} (n={pr['n']})",
+                label=_txt(f"{_short_label(g, 14)} (n={pr['n']})"),
                 zorder=3,
             )
         ax.set_xticks(x_idx)
         ax.set_xticklabels(feats, rotation=38, ha="right", fontsize=max(min_pt, body_pt - 0.8))
-        ax.set_ylabel(payload["y_label_rendered"])
+        ax.set_ylabel(_txt(payload["y_label_rendered"]))
         ax.grid(True, axis="y", linestyle="--", alpha=0.45)
         ax.legend(frameon=True, facecolor="#FFFFFF", framealpha=0.88, edgecolor="#DDDDDD", loc="best")
 
@@ -1020,22 +1175,24 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
                 marker=markers[gi],
                 markersize=3.8,
                 linewidth=jspec["data_line_pt"],
-                label=f"{_short_label(g, 14)} (n={len(sub)})" if len(groups) > 1 else None,
+                label=_txt(f"{_short_label(g, 14)} (n={len(sub)})") if len(groups) > 1 else None,
             )
 
         if is_dt:
             ax.figure.autofmt_xdate(rotation=30)
         if payload.get("y_scale") == "log":
             ax.set_yscale("log")
-        ax.set_xlabel(payload["x_label_rendered"])
-        ax.set_ylabel(payload["y_label_rendered"])
+        ax.set_xlabel(_txt(payload["x_label_rendered"]))
+        ax.set_ylabel(_txt(payload["y_label_rendered"]))
         ax.grid(True, linestyle="--", alpha=0.45)
-        if len(groups) > 1:
+        if len(groups) >= 4:
+            _place_external_legend(ax, len(groups), fig_width_mm, ncols_layout, ann_pt)
+        elif len(groups) > 1:
             ax.legend(frameon=True, facecolor="#FFFFFF", framealpha=0.88, edgecolor="#DDDDDD", loc="best")
 
     elif ctype in ("ranked_dot", "bar_zero", "lollipop"):
         items = payload["_items"]
-        cats = [_short_label(k, 22) for k, _, _ in items][::-1]
+        cats = [_txt(_short_label(k, 22)) for k, _, _ in items][::-1]
         vals = [v for _, v, _ in items][::-1]
         y_pos = np.arange(len(cats))
         col = payload["active_colors"][0]
@@ -1052,8 +1209,8 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
         ax.set_xlim(right=max_v * 1.18 if max_v > 0 else 1.0)
         ax.set_yticks(y_pos)
         ax.set_yticklabels(cats)
-        ax.set_xlabel(payload["x_label_rendered"])
-        ax.set_ylabel(payload["y_label_rendered"])
+        ax.set_xlabel(_txt(payload["x_label_rendered"]))
+        ax.set_ylabel(_txt(payload["y_label_rendered"]))
         ax.xaxis.grid(True, linestyle="--", alpha=0.45)
         ax.set_axisbelow(True)
 
@@ -1065,8 +1222,8 @@ def _draw_panel_mpl(ax: Any, payload: Dict[str, Any], jspec: Dict[str, Any], pal
         lo = min(float(np.min(xs)), float(np.min(ys)))
         hi = max(float(np.max(xs)), float(np.max(ys)))
         ax.plot([lo, hi], [lo, hi], linestyle="--", color="#555555", linewidth=1.0, label="y = x")
-        ax.set_xlabel(payload["x_label_rendered"])
-        ax.set_ylabel(payload["y_label_rendered"])
+        ax.set_xlabel(_txt(payload["x_label_rendered"]))
+        ax.set_ylabel(_txt(payload["y_label_rendered"]))
         ax.grid(True, linestyle="--", alpha=0.45)
         ax.legend(frameon=False, loc="upper left")
 
@@ -1155,7 +1312,7 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
     raw = load_tabular(
         ds_cfg["path"],
         fmt=ds_cfg.get("format"),
-        table=ds_cfg.get("table"),
+        table=ds_cfg.get("table") or ds_cfg.get("sheet"),
         sql=ds_cfg.get("sql"),
     )
     cleaned = apply_cleaning_rules(raw["columns"], raw["rows"], ds_cfg.get("cleaning_rules") or {})
@@ -1182,6 +1339,7 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
 
     if HAS_MPL:
         style_meta = configure_matplotlib(preset=preset, language=lang)
+        primary_charmap = style_meta.get("_primary_charmap") or None
         fig = plt.figure(
             figsize=(mm_to_inches(width_mm), mm_to_inches(height_mm)),
             dpi=dpi,
@@ -1192,28 +1350,43 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
 
         for idx, payload in enumerate(prepared):
             ax = flat_axes[idx]
-            axis_meta = _draw_panel_mpl(ax, payload, jspec, palettes)
+            axis_meta = _draw_panel_mpl(
+                ax,
+                payload,
+                jspec,
+                palettes,
+                language=lang,
+                primary_charmap=primary_charmap,
+                fig_width_mm=width_mm,
+                ncols_layout=ncols,
+            )
             payload["rendered_axes"] = axis_meta
         for extra_idx in range(len(prepared), len(flat_axes)):
             flat_axes[extra_idx].set_visible(False)
 
         if spec.get("title"):
-            fig.suptitle(spec["title"], fontsize=jspec["title_pt"] + 0.5, fontweight="bold")
-
-        layout_audit = audit_figure_layout(fig)
-        font_audit = audit_figure_glyphs(fig, style_meta["font_stack"])
-        if font_audit.get("missing_glyph_count", 0) > 0:
-            warnings.append(
-                f"Detected {font_audit['missing_glyph_count']} missing font glyph(s) in rendered text; check CJK font availability."
-            )
+            fig.suptitle(normalize_mpl_text(spec["title"], primary_charmap), fontsize=jspec["title_pt"] + 0.5, fontweight="bold")
 
         png_path = out_dir / f"{fig_id}.png"
         pdf_path = out_dir / f"{fig_id}.pdf"
         svg_path = out_dir / f"{fig_id}.svg"
-        fig.savefig(png_path, dpi=dpi, facecolor="#FFFFFF")
-        fig.savefig(pdf_path, facecolor="#FFFFFF")
-        fig.savefig(svg_path, facecolor="#FFFFFF")
+
+        with _warnings.catch_warnings(record=True) as caught_warns:
+            _warnings.simplefilter("always")
+            layout_audit = audit_figure_layout(fig)
+            fig.savefig(png_path, dpi=dpi, facecolor="#FFFFFF")
+            fig.savefig(pdf_path, facecolor="#FFFFFF")
+            fig.savefig(svg_path, facecolor="#FFFFFF")
+
+        mpl_warn_msgs = [str(w.message) for w in caught_warns]
+        font_audit = audit_figure_glyphs(fig, style_meta["font_stack"], mpl_warnings=mpl_warn_msgs)
         plt.close(fig)
+        if font_audit.get("status") == "fail":
+            warnings.append(
+                f"Font glyph audit FAILED (missing_glyphs={font_audit.get('missing_glyph_count', 0)}, "
+                f"mpl_glyph_warnings={len(font_audit.get('matplotlib_glyph_warnings', []))}, "
+                f"lastresort={font_audit.get('lastresort_font_detected')})."
+            )
 
         exported_files["png"] = str(png_path)
         exported_files["pdf"] = str(pdf_path)
@@ -1235,8 +1408,13 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
         warnings.append(
             "Matplotlib is not installed in this Python environment; fell back to pure-stdlib editable vector SVG. PNG/PDF exports were skipped."
         )
-        font_audit = {"status": "warn", "note": "Stdlib SVG fallback; glyph check skipped."}
-        layout_audit = {"status": "warn", "note": "Stdlib SVG fallback; renderer bbox audit skipped."}
+        font_audit = {"status": "warn", "note": "Stdlib SVG fallback; TrueType cmap glyph check skipped (SVG uses sans-serif fallback stack)."}
+        layout_audit = audit_svg_text_layout(svg_path)
+
+    for p in prepared:
+        for pw in p.get("warnings", []):
+            if pw not in warnings:
+                warnings.append(pw)
 
     # Palette accessibility audit across panels
     panel_color_audits = {}

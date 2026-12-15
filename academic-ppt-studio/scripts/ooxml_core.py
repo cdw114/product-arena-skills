@@ -12,7 +12,9 @@ import math
 import os
 import posixpath
 import re
+import shutil
 import struct
+import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -246,6 +248,61 @@ def extract_fonts_used(tx_body: Optional[ET.Element]) -> List[str]:
             if tf and not tf.startswith("+") and tf not in fonts:
                 fonts.append(tf)
     return fonts
+
+
+def _extract_solid_fill_hex(el: Optional[ET.Element], theme_colors: Dict[str, str]) -> Optional[str]:
+    if el is None:
+        return None
+    sf = el.find(qn("a", "solidFill"))
+    if sf is None:
+        return None
+    srgb = sf.find(qn("a", "srgbClr"))
+    if srgb is not None and "val" in srgb.attrib:
+        return srgb.attrib["val"].upper()
+    scheme = sf.find(qn("a", "schemeClr"))
+    if scheme is not None:
+        val = scheme.attrib.get("val", "")
+        alias = {"bg1": "lt1", "bg2": "lt2", "tx1": "dk1", "tx2": "dk2"}.get(val, val)
+        return theme_colors.get(alias)
+    return None
+
+
+def _extract_text_colors_hex(tx_body: Optional[ET.Element], theme_colors: Dict[str, str]) -> List[str]:
+    if tx_body is None:
+        return []
+    colors: List[str] = []
+    for rpr in tx_body.findall(f".//{qn('a', 'rPr')}"):
+        c = _extract_solid_fill_hex(rpr, theme_colors)
+        if c and c not in colors:
+            colors.append(c)
+    return colors
+
+
+def _audit_table_contrast(tbl: ET.Element, slide_bg_hex: str, theme_colors: Dict[str, str]) -> Dict[str, Any]:
+    """Evaluate WCAG contrast across table cells using explicit cell fill (or slide background when unfilled)."""
+    min_cr: Optional[float] = None
+    low_cells: List[Dict[str, Any]] = []
+    for r_i, tr in enumerate(tbl.findall(qn("a", "tr"))):
+        for c_i, tc in enumerate(tr.findall(qn("a", "tc"))):
+            tx = tc.find(qn("a", "txBody"))
+            cell_txt = " ".join(extract_text_paragraphs(tx)).strip()
+            if not cell_txt:
+                continue
+            tcpr = tc.find(qn("a", "tcPr"))
+            cell_bg = _extract_solid_fill_hex(tcpr, theme_colors) or slide_bg_hex
+            tcolors = _extract_text_colors_hex(tx, theme_colors)
+            if not tcolors:
+                # Default theme tx1
+                tcolors = [theme_colors.get("dk1", "000000")]
+            for fg in tcolors:
+                cr = contrast_ratio(fg, cell_bg)
+                if min_cr is None or cr < min_cr:
+                    min_cr = cr
+                if cr < 4.5:
+                    low_cells.append(
+                        {"row": r_i, "col": c_i, "text_hex": fg, "bg_hex": cell_bg, "contrast": cr}
+                    )
+    return {"min_contrast": min_cr, "low_contrast_cells": low_cells[:16]}
 
 
 def extract_table_data(tbl: ET.Element) -> List[List[str]]:
@@ -644,6 +701,18 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
                 "",
             )
             layout_meta = layout_lookup.get(layout_path, {})
+            master_bg_map = {m["path"]: m.get("bg_hex") for m in result["masters"]}
+            master_theme_path = master_theme_lookup.get(layout_meta.get("master", ""), "")
+            slide_theme_colors = theme_map.get(master_theme_path, {}).get("colors", {})
+            if not slide_theme_colors and result["themes"]:
+                slide_theme_colors = result["themes"][0].get("colors", {})
+            slide_bg_hex = (
+                _extract_bg_hex(sroot, slide_theme_colors)
+                or layout_meta.get("bg_hex")
+                or master_bg_map.get(layout_meta.get("master", ""))
+                or slide_theme_colors.get("lt1")
+                or "FFFFFF"
+            )
             layout_ph_by_idx = {
                 str(p["idx"]): p["box_pt"] for p in layout_meta.get("placeholders", []) if p.get("idx") is not None
             }
@@ -696,6 +765,8 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
                                 "paragraphs": paras,
                                 "font_sizes_pt": sorted(set(fsizes)),
                                 "fonts": sfonts,
+                                "fill_hex": _extract_solid_fill_hex(child.find(qn("p", "spPr")), slide_theme_colors),
+                                "text_colors_hex": _extract_text_colors_hex(tx, slide_theme_colors),
                             }
                         )
                     elif tag == qn("p", "pic"):
@@ -721,6 +792,7 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
                         tbl = child.find(f".//{qn('a', 'tbl')}")
                         if tbl is not None:
                             tdata = extract_table_data(tbl)
+                            tcontrast = _audit_table_contrast(tbl, slide_bg_hex, slide_theme_colors)
                             tables.append(
                                 {
                                     "shape_id": cnv.attrib.get("id", "") if cnv is not None else "",
@@ -729,6 +801,8 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
                                     "rows": len(tdata),
                                     "cols": len(tdata[0]) if tdata else 0,
                                     "data": tdata,
+                                    "min_contrast": tcontrast["min_contrast"],
+                                    "low_contrast_cells": tcontrast["low_contrast_cells"],
                                 }
                             )
                         ch = child.find(f".//{qn('c', 'chart')}")
@@ -737,6 +811,50 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
                             cpath = srels.get(rid, {}).get("resolved", "")
                             if cpath:
                                 slide_charts.append(cpath)
+
+            # Fallback title detection for layouts without <p:ph type="title"/> or ctrTitle
+            if not title_text and shapes:
+                canvas_h_pt = result["canvas_pt"][1]
+                excluded_names = {"footer", "slide claim"}
+                named_title = next(
+                    (
+                        sh for sh in shapes
+                        if sh["paragraphs"]
+                        and (sh["name"].strip().lower() == "title" or sh["name"].strip().lower().startswith("title "))
+                    ),
+                    None,
+                )
+                chosen_title_sh = named_title
+                if chosen_title_sh is None:
+                    cands = []
+                    for sh in shapes:
+                        if not sh["paragraphs"]:
+                            continue
+                        if sh["ph_type"] in ("sldNum", "ftr", "dt"):
+                            continue
+                        sname_l = sh["name"].strip().lower()
+                        if sname_l in excluded_names or sname_l.startswith("caption") or sname_l.startswith("inserted caption"):
+                            continue
+                        box = sh.get("box_pt")
+                        y_pos = box[1] if box else 9999.0
+                        if y_pos > canvas_h_pt * 0.45:
+                            continue
+                        max_fs = max(sh["font_sizes_pt"]) if sh["font_sizes_pt"] else 0.0
+                        cands.append((-max_fs, y_pos, sh))
+                    if cands:
+                        cands.sort(key=lambda item: (item[0], item[1]))
+                        chosen_title_sh = cands[0][2]
+                if chosen_title_sh is not None:
+                    title_text = " ".join(chosen_title_sh["paragraphs"])
+                    # Remove chosen title paragraphs once from body_texts so title is not duplicated in body
+                    remaining_to_drop = list(chosen_title_sh["paragraphs"])
+                    dedup_body: List[str] = []
+                    for bp in body_texts:
+                        if remaining_to_drop and bp == remaining_to_drop[0]:
+                            remaining_to_drop.pop(0)
+                        else:
+                            dedup_body.append(bp)
+                    body_texts = dedup_body
 
             notes_text = ""
             notes_hash = ""
@@ -763,6 +881,7 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
                     "sha256": shash,
                     "layout_path": layout_path,
                     "layout_name": layout_meta.get("name", ""),
+                    "bg_hex": slide_bg_hex,
                     "title": title_text,
                     "body_paragraphs": body_texts,
                     "shapes": shapes,
@@ -1114,3 +1233,209 @@ def ensure_notes_master_in_parts(
         pres_root.insert(insert_at, nm_lst)
     ET.SubElement(nm_lst, qn("p", "notesMasterId"), {qn("r", "id"): rid})
     return nm_path
+
+
+# ECMA-376 CT_Presentation strict child element sequence
+_CT_PRESENTATION_BEFORE_SLDID = {
+    qn("p", "sldMasterIdLst"),
+    qn("p", "notesMasterIdLst"),
+    qn("p", "handoutMasterIdLst"),
+}
+_CT_PRESENTATION_AFTER_SLDID = {
+    qn("p", "sldSz"),
+    qn("p", "notesSz"),
+    qn("p", "smartTags"),
+    qn("p", "embeddedFontLst"),
+    qn("p", "custShowLst"),
+    qn("p", "photoAlbum"),
+    qn("p", "custDataLst"),
+    qn("p", "kinsoku"),
+    qn("p", "defaultTextStyle"),
+    qn("p", "modifyVerifier"),
+    qn("p", "extLst"),
+}
+
+
+def ensure_sld_id_lst(pres_root: ET.Element) -> ET.Element:
+    """Return <p:sldIdLst> positioned strictly per ECMA-376 CT_Presentation schema order.
+
+    Must sit after sldMasterIdLst/notesMasterIdLst/handoutMasterIdLst and strictly before
+    sldSz/notesSz/defaultTextStyle/extLst; otherwise Microsoft PowerPoint opens 0 slides.
+    """
+    existing = pres_root.find(qn("p", "sldIdLst"))
+    if existing is not None:
+        # Check whether existing sits after any post-sldIdLst element; reposition if misordered
+        children = list(pres_root)
+        cur_idx = children.index(existing)
+        first_after = next((i for i, ch in enumerate(children) if ch.tag in _CT_PRESENTATION_AFTER_SLDID), len(children))
+        if cur_idx < first_after:
+            return existing
+        pres_root.remove(existing)
+        sld_id_lst = existing
+    else:
+        sld_id_lst = ET.Element(qn("p", "sldIdLst"))
+
+    children = list(pres_root)
+    insert_at = 0
+    for i, ch in enumerate(children):
+        if ch.tag in _CT_PRESENTATION_BEFORE_SLDID:
+            insert_at = i + 1
+        elif ch.tag in _CT_PRESENTATION_AFTER_SLDID:
+            break
+    pres_root.insert(insert_at, sld_id_lst)
+    return sld_id_lst
+
+
+def resolve_table_palette(
+    bg_hex: str,
+    theme_colors: Dict[str, str],
+    accent_hex: str,
+    body_color_override: Optional[str] = None,
+) -> Dict[str, str]:
+    """Return WCAG AA (>=4.5:1) verified table colors adapted to dark or light slide backgrounds."""
+    is_dark = hex_luminance(bg_hex) < 0.35
+    accent = (accent_hex or "1D4ED8").strip().lstrip("#").upper()
+    if not re.fullmatch(r"[0-9A-F]{6}", accent):
+        accent = "1D4ED8"
+
+    # Choose header text color maximizing contrast against accent; fallback to safe high-contrast fill if <4.5:1
+    cr_white = contrast_ratio("FFFFFF", accent)
+    cr_dark = contrast_ratio("0F172A", accent)
+    if cr_white >= cr_dark and cr_white >= 4.5:
+        header_fill, header_text = accent, "FFFFFF"
+    elif cr_dark > cr_white and cr_dark >= 4.5:
+        header_fill, header_text = accent, "0F172A"
+    else:
+        header_fill, header_text = ("1E3A8A" if is_dark else "1D4ED8"), "FFFFFF"
+
+    if is_dark:
+        odd_fill = "162338"
+        lt2 = (theme_colors.get("lt2") or "").strip().lstrip("#").upper()
+        even_fill = lt2 if (re.fullmatch(r"[0-9A-F]{6}", lt2) and contrast_ratio("F8FAFC", lt2) >= 7.0) else "1E2E4A"
+        body_text = "F8FAFC"
+        if body_color_override and re.fullmatch(r"[0-9A-F]{6}", body_color_override):
+            if contrast_ratio(body_color_override, odd_fill) >= 4.5 and contrast_ratio(body_color_override, even_fill) >= 4.5:
+                body_text = body_color_override
+        border_hex = "334155"
+    else:
+        odd_fill = "FFFFFF"
+        lt2 = (theme_colors.get("lt2") or "").strip().lstrip("#").upper()
+        even_fill = lt2 if (re.fullmatch(r"[0-9A-F]{6}", lt2) and hex_luminance(lt2) > 0.72) else "F1F5F9"
+        body_text = "1B2A4A"
+        if body_color_override and re.fullmatch(r"[0-9A-F]{6}", body_color_override):
+            if contrast_ratio(body_color_override, odd_fill) >= 4.5 and contrast_ratio(body_color_override, even_fill) >= 4.5:
+                body_text = body_color_override
+        border_hex = "CBD5E1"
+
+    return {
+        "header_fill": header_fill,
+        "header_text": header_text,
+        "odd_fill": odd_fill,
+        "even_fill": even_fill,
+        "body_text": body_text,
+        "border_hex": border_hex,
+    }
+
+
+def import_pymupdf() -> Any:
+    """Import pymupdf without triggering deprecated fitz FutureWarning when pymupdf is installed."""
+    try:
+        import pymupdf  # type: ignore
+        return pymupdf
+    except ImportError:
+        import fitz  # type: ignore
+        return fitz
+
+
+NATIVE_PPTX_RASTER_EXTS = {"png", "jpg", "jpeg", "gif", "bmp"}
+
+
+def prepare_raster_image_bytes(
+    img_path: Path,
+    cache_dir: Path,
+    dpi: int = 300,
+) -> Tuple[Optional[bytes], str, Optional[str], Optional[str]]:
+    """Validate/convert visual file into PowerPoint-renderable raster bytes (PNG/JPEG/GIF/BMP).
+
+    Returns (img_bytes, ext, note_or_info, error_message).
+    Never allows raw .pdf/.svg/.eps bytes into <p:pic>.
+    """
+    ext = img_path.suffix.lstrip(".").lower()
+    raw = img_path.read_bytes()
+
+    # 1) Native raster formats verified by actual magic bytes
+    if ext in NATIVE_PPTX_RASTER_EXTS:
+        if read_image_dimensions(raw) is not None:
+            return (raw, ext, None, None)
+        return (None, ext, None, f"File '{img_path}' has .{ext} suffix but invalid raster image header.")
+
+    # 2) Vector PDF figure -> automatically rasterize page 1 at 300 DPI to PNG
+    if ext == "pdf" or raw[:5] == b"%PDF-":
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out_png = cache_dir / f"pdf_fig_{sha256_bytes(raw)[:12]}.png"
+        if not out_png.exists():
+            # Try pymupdf first
+            rasterized = False
+            try:
+                fitz_mod = import_pymupdf()
+                doc = fitz_mod.open(str(img_path))
+                if len(doc) > 0:
+                    pg = doc[0]
+                    mat = fitz_mod.Matrix(dpi / 72.0, dpi / 72.0)
+                    pg.get_pixmap(matrix=mat, alpha=False).save(str(out_png))
+                    rasterized = out_png.exists() and out_png.stat().st_size > 0
+                doc.close()
+            except Exception:
+                pass
+            if not rasterized:
+                pdftoppm = shutil.which("pdftoppm")
+                if pdftoppm:
+                    prefix = cache_dir / f"pdf_fig_{sha256_bytes(raw)[:12]}"
+                    proc = subprocess.run(
+                        [pdftoppm, "-png", "-r", str(dpi), "-f", "1", "-l", "1", "-singlefile", str(img_path), str(prefix)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=60,
+                    )
+                    rasterized = proc.returncode == 0 and out_png.exists() and out_png.stat().st_size > 0
+            if not rasterized:
+                return (
+                    None,
+                    "pdf",
+                    None,
+                    f"Vector PDF figure '{img_path.name}' cannot be embedded directly in <p:pic> and neither pymupdf nor pdftoppm is available to rasterize it to PNG.",
+                )
+        png_bytes = out_png.read_bytes()
+        dims = read_image_dimensions(png_bytes)
+        return (
+            png_bytes,
+            "png",
+            f"Rasterized vector PDF '{img_path.name}' to 300 DPI PNG ({dims}) for PPTX compatibility.",
+            None,
+        )
+
+    # 3) Other raster formats (e.g. webp, tif/tiff) -> convert via PIL if available
+    if ext in ("webp", "tif", "tiff"):
+        try:
+            from PIL import Image  # type: ignore
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            out_png = cache_dir / f"conv_{sha256_bytes(raw)[:12]}.png"
+            with Image.open(img_path) as im:
+                im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(out_png, "PNG")
+            png_bytes = out_png.read_bytes()
+            return (png_bytes, "png", f"Converted .{ext} '{img_path.name}' to PNG via Pillow.", None)
+        except Exception as exc:
+            return (
+                None,
+                ext,
+                None,
+                f"Format '.{ext}' ('{img_path.name}') requires conversion to PNG before embedding in <p:pic> (Pillow failed: {exc}).",
+            )
+
+    # 4) Reject SVG/EPS/unknown non-raster formats cleanly
+    return (
+        None,
+        ext or "unknown",
+        None,
+        f"Unsupported visual format '.{ext}' ('{img_path.name}') for PPTX <p:pic>; provide PNG/JPEG (or PDF with pymupdf/pdftoppm available).",
+    )

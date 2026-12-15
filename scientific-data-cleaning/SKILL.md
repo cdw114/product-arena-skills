@@ -61,7 +61,8 @@ Inspect `/app/work/cleaning_rules.json` line-by-line against `/input/task.md` an
 - `io_options.output_schema_mode` (`strict_canonical_with_sidecar_audit` when exact canonical columns are required; `clean_plus_flags` when inline flag columns are requested);
 - `columns.<name>` (`aliases`, `dtype`, `target_unit`, `unit_column`, `min_value`, `max_value`, `allowed_values`, `sentinels`, `date_format`, `decimal_mark`, `strip_footnote_markers`, `on_qc_fail`, `on_invalid`);
 - `long_schema` & `metrics.<name>` (`aliases`, `target_unit`, `molecular_weight_g_mol`, `min_value`, `max_value`, `non_negative`, `on_qc_fail`, `on_unit_error`, `max_decimals`);
-- `custom_unit_factors`, `composite_splits` (e.g., splitting `"12.3 ± 1.4"` ONLY when explicitly ordered), and `cross_checks` (`order`, `subset_count`, `sum_check`);
+- `custom_unit_factors` (e.g. confirming aqueous `ppm -> mg/L`), `composite_splits` (`source_column`, `primary_target`/`secondary_target` or `target_columns`, `pattern: "pm"|"paren"|"auto"` ONLY when explicitly ordered), and `cross_checks` (`order` with `left`/`right` or `columns` chain, `subset_count`, `sum_check`);
+- Note: `.csv`/`.tsv` dictionaries (e.g. `field_dict.csv`) and `output_contract.output_filename` are auto-ingested during Stage 0–1; prose `.md` rules/workorders must still be transcribed into `cleaning_rules.json` during this review step;
 - `deduplication` (`primary_key`, `unique_pk_required`, `on_conflict`, `pk_normalization`);
 - Confirm `guardrails.allow_imputation` remains `false` and `guardrails.allow_population_inference` remains `false` for published aggregate tables.
 

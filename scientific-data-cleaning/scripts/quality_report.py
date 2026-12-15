@@ -360,9 +360,11 @@ def render_markdown_report(rep: Dict[str, Any]) -> str:
     for sd in rep["storage_and_encoding"]:
         enc = sd["encoding_info"].get("detected_encoding")
         bom = sd["encoding_info"].get("bom")
+        sheet_used = sd["encoding_info"].get("sheet_used")
+        sheet_note = f", sheet=`{sheet_used}`" if sheet_used else ""
         delim = repr(sd["delimiter_info"].get("delimiter"))
         lines.append(
-            f"- Table `{sd['table_id']}` (`{sd['source_path']}`): encoding=`{enc}`, bom=`{bom}`, delimiter=`{delim}`, "
+            f"- Table `{sd['table_id']}` (`{sd['source_path']}`{sheet_note}): encoding=`{enc}`, bom=`{bom}`, delimiter=`{delim}`, "
             f"line_endings=`{sd['line_endings']}`, mojibake_repairs=`{sd['mojibake_repair_count']}`, "
             f"ragged_rows=`{len(sd['ragged_rows'])}`, preamble=`{len(sd['preamble_lines'])}`, footers=`{len(sd['footer_lines'])}`"
         )

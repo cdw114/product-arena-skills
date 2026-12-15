@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ooxml_core import inspect_pptx, read_image_file_dimensions, sha256_file
+from ooxml_core import import_pymupdf, inspect_pptx, read_image_dimensions, read_image_file_dimensions, sha256_file
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -146,7 +146,7 @@ def extract_pdf(pdf_path: Path, out_dir: Path, extract_images: bool = False) -> 
 
     if not pages_text:
         try:
-            import fitz  # PyMuPDF
+            fitz = import_pymupdf()
             doc = fitz.open(str(pdf_path))
             pages_text = [page.get_text("text") for page in doc]
             doc.close()
@@ -216,6 +216,52 @@ def extract_pdf(pdf_path: Path, out_dir: Path, extract_images: bool = False) -> 
                         extracted_figs.append(
                             {"path": str(p), "pixels": list(dims), "sha256": sha256_file(p)}
                         )
+        # Fallback to PyMuPDF embedded image extraction when pdfimages CLI is absent or yielded none
+        if not extracted_figs:
+            try:
+                fitz = import_pymupdf()
+                doc = fitz.open(str(pdf_path))
+                seen_xrefs = set()
+                for pno, page in enumerate(doc, start=1):
+                    for im_idx, info in enumerate(page.get_images(full=True), start=1):
+                        xref = info[0]
+                        if xref in seen_xrefs:
+                            continue
+                        seen_xrefs.add(xref)
+                        try:
+                            base = doc.extract_image(xref)
+                        except Exception:
+                            continue
+                        if not base or not base.get("image"):
+                            continue
+                        img_bytes = base["image"]
+                        w = int(base.get("width") or 0)
+                        h = int(base.get("height") or 0)
+                        if not (w and h):
+                            d = read_image_dimensions(img_bytes)
+                            if d:
+                                w, h = d
+                        if w < 120 or h < 80:
+                            continue
+                        ext_im = str(base.get("ext") or "png").lower()
+                        out_im = fig_dir / f"p{pno:03d}_img{im_idx:02d}_x{xref}.{ext_im}"
+                        out_im.write_bytes(img_bytes)
+                        extracted_figs.append(
+                            {
+                                "path": str(out_im),
+                                "page": pno,
+                                "pixels": [w, h],
+                                "sha256": sha256_file(out_im),
+                                "method": "pymupdf",
+                            }
+                        )
+                        if len(extracted_figs) >= 40:
+                            break
+                    if len(extracted_figs) >= 40:
+                        break
+                doc.close()
+            except Exception as exc:
+                warnings.append(f"pymupdf image extraction fallback unavailable: {exc}")
 
     return {
         "status": "ok",
@@ -244,7 +290,7 @@ def crop_pdf_region(
 
     # Prefer PyMuPDF for exact vector-coordinate cropping
     try:
-        import fitz  # type: ignore
+        fitz = import_pymupdf()
         doc = fitz.open(str(pdf_path))
         if page < 1 or page > len(doc):
             doc.close()
@@ -334,6 +380,296 @@ def crop_pdf_region(
             leftover.unlink(missing_ok=True)
 
 
+def _local_tag(tag: Any) -> str:
+    s = str(tag)
+    return s.split("}", 1)[-1] if "}" in s else s
+
+
+def _itertext_clean(el: Optional[ET.Element]) -> str:
+    if el is None:
+        return ""
+    return " ".join("".join(el.itertext()).split())
+
+
+def _parse_jats_html_table(tbl_el: ET.Element) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for tr in tbl_el.iter():
+        if _local_tag(tr.tag) != "tr":
+            continue
+        row: List[str] = []
+        for cell in tr:
+            lt = _local_tag(cell.tag)
+            if lt in ("th", "td"):
+                txt = _itertext_clean(cell)
+                span = int(cell.attrib.get("colspan", "1") or "1") if str(cell.attrib.get("colspan", "")).isdigit() else 1
+                row.append(txt)
+                for _ in range(max(0, span - 1)):
+                    row.append("")
+        if any(c.strip() for c in row):
+            rows.append(row)
+    return rows
+
+
+def extract_jats_xml(xml_path: Path, out_dir: Path) -> Dict[str, Any]:
+    """Pure-stdlib JATS/PubMed XML extractor: title, abstract, nested sections/list-items, figs, and tables."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", xml_path.stem)
+    try:
+        raw = _read_text_with_fallback(xml_path)
+        root = ET.fromstring(raw)
+    except Exception as exc:
+        return {"status": "failed", "method": "stdlib-jats-xml", "error": f"XML parse error: {exc}"}
+
+    blocks: List[str] = []
+    captions: List[Dict[str, Any]] = []
+    tables_out: List[Dict[str, Any]] = []
+    figures_out: List[Dict[str, Any]] = []
+    section_count = 0
+    paragraph_count = 0
+
+    # Title
+    for el in root.iter():
+        if _local_tag(el.tag) == "article-title":
+            t = _itertext_clean(el)
+            if t:
+                blocks.append(f"# {t}")
+                break
+
+    # Abstract
+    for el in root.iter():
+        if _local_tag(el.tag) == "abstract":
+            abs_paras = [_itertext_clean(p) for p in el.iter() if _local_tag(p.tag) == "p"]
+            abs_paras = [p for p in abs_paras if p]
+            if abs_paras:
+                blocks.append("## Abstract")
+                blocks.extend(abs_paras)
+                paragraph_count += len(abs_paras)
+            break
+
+    fig_seq = 0
+    tbl_seq = 0
+
+    def _walk_container(node: ET.Element, depth: int = 2) -> None:
+        nonlocal section_count, paragraph_count, fig_seq, tbl_seq
+        for child in node:
+            lt = _local_tag(child.tag)
+            if lt == "sec":
+                section_count += 1
+                sec_title = ""
+                for sub in child:
+                    if _local_tag(sub.tag) == "title":
+                        sec_title = _itertext_clean(sub)
+                        break
+                if sec_title:
+                    blocks.append(f"{'#' * min(6, depth)} {sec_title}")
+                _walk_container(child, depth + 1)
+            elif lt == "p":
+                txt = _itertext_clean(child)
+                if txt:
+                    blocks.append(txt)
+                    paragraph_count += 1
+                # Also inspect inline fig/table-wrap embedded inside <p>
+                for sub in child:
+                    slt = _local_tag(sub.tag)
+                    if slt in ("fig", "table-wrap", "list"):
+                        _walk_container(child, depth)
+                        break
+            elif lt in ("list", "list-item", "boxed-text", "disp-quote", "statement", "def-list", "def-item", "def"):
+                _walk_container(child, depth)
+            elif lt == "fig":
+                fig_seq += 1
+                lbl = ""
+                cap = ""
+                href = ""
+                for sub in child:
+                    slt = _local_tag(sub.tag)
+                    if slt == "label":
+                        lbl = _itertext_clean(sub)
+                    elif slt == "caption":
+                        cap = _itertext_clean(sub)
+                    elif slt == "graphic":
+                        for ak, av in sub.attrib.items():
+                            if ak.endswith("href"):
+                                href = av
+                lbl = lbl or f"Fig. {fig_seq}"
+                full_cap = f"{lbl}: {cap}".strip(": ")
+                figures_out.append({"label": lbl, "caption": cap, "href": href})
+                captions.append({"kind": "figure", "label": lbl, "caption": full_cap})
+                blocks.append(f"[FIGURE] {full_cap}")
+            elif lt == "table-wrap":
+                tbl_seq += 1
+                lbl = ""
+                cap = ""
+                trows: List[List[str]] = []
+                for sub in child:
+                    slt = _local_tag(sub.tag)
+                    if slt == "label":
+                        lbl = _itertext_clean(sub)
+                    elif slt == "caption":
+                        cap = _itertext_clean(sub)
+                for sub in child.iter():
+                    if _local_tag(sub.tag) == "table":
+                        trows = _parse_jats_html_table(sub)
+                        break
+                lbl = lbl or f"Table {tbl_seq}"
+                full_cap = f"{lbl}: {cap}".strip(": ")
+                captions.append({"kind": "table", "label": lbl, "caption": full_cap})
+                tables_out.append({"label": lbl, "caption": cap, "rows": len(trows), "cols": len(trows[0]) if trows else 0, "data": trows})
+                blocks.append(f"[TABLE] {full_cap}")
+                if trows:
+                    blocks.append("\n".join(" | ".join(r) for r in trows))
+
+    body_el = next((el for el in root.iter() if _local_tag(el.tag) == "body"), None)
+    if body_el is not None:
+        _walk_container(body_el, depth=2)
+    else:
+        _walk_container(root, depth=2)
+
+    # Also capture floating figs/tables in <floats-group> or <back>
+    for container_name in ("floats-group", "back"):
+        c_el = next((el for el in root.iter() if _local_tag(el.tag) == container_name), None)
+        if c_el is not None:
+            for sub in c_el.iter():
+                slt = _local_tag(sub.tag)
+                if slt in ("fig", "table-wrap"):
+                    # Avoid duplicating already captured labels
+                    lbl = next((_itertext_clean(x) for x in sub if _local_tag(x.tag) == "label"), "")
+                    existing_lbls = {f["label"] for f in figures_out} | {t["label"] for t in tables_out}
+                    if lbl and lbl in existing_lbls:
+                        continue
+                    wrap = ET.Element("tmp")
+                    wrap.append(sub)
+                    _walk_container(wrap, depth=2)
+
+    out_txt = out_dir / f"{stem}.txt"
+    out_txt.write_text("\n\n".join(blocks), encoding="utf-8")
+    out_tbl = out_dir / f"{stem}_tables.json"
+    out_tbl.write_text(json.dumps({"file": str(xml_path), "tables": tables_out, "figures": figures_out}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "status": "ok",
+        "method": "stdlib-jats-xml",
+        "text_path": str(out_txt),
+        "tables_path": str(out_tbl),
+        "section_count": section_count,
+        "paragraph_count": paragraph_count,
+        "figure_count": len(figures_out),
+        "table_count": len(tables_out),
+        "captions_detected": captions[:60],
+    }
+
+
+def _extract_balanced_brace(text: str, start_idx: int) -> Tuple[str, int]:
+    """Extract content inside balanced {...} starting at start_idx ('{')."""
+    if start_idx >= len(text) or text[start_idx] != "{":
+        return ("", start_idx)
+    depth = 0
+    buf: List[str] = []
+    i = start_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("{", "}"):
+            buf.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+            if depth > 1:
+                buf.append(ch)
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return ("".join(buf), i + 1)
+            buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    return ("".join(buf), n)
+
+
+def _strip_latex_formatting(s: str) -> str:
+    s = re.sub(r"\\(?:textbf|textit|emph|textrm|texttt|mathrm|mathbf|underline)\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\(?:cite|ref|label|footnote)\{[^}]*\}", "", s)
+    s = re.sub(r"\\(?:hline|toprule|midrule|bottomrule|cline\{[^}]*\}|multicolumn\{\d+\}\{[^}]*\}\{([^}]*)\})", r"\1", s)
+    s = s.replace("\\%", "%").replace("\\_", "_").replace("\\&", "&")
+    return " ".join(s.split())
+
+
+def extract_tex(tex_path: Path, out_dir: Path) -> Dict[str, Any]:
+    """Extract sections, \\caption{}, \\includegraphics{}, and \\begin{tabular} tables from a LaTeX .tex file."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tex_path.stem)
+    raw = _read_text_with_fallback(tex_path)
+    # Strip % comments while keeping \%
+    cleaned_lines = [re.sub(r"(?<!\\)%.*$", "", ln) for ln in raw.splitlines()]
+    cleaned = "\n".join(cleaned_lines)
+
+    sections: List[str] = []
+    for m in re.finditer(r"\\(?:sub)*section\*?\s*\{", cleaned):
+        arg, _ = _extract_balanced_brace(cleaned, m.end() - 1)
+        sec = _strip_latex_formatting(arg)
+        if sec:
+            sections.append(sec)
+
+    captions: List[Dict[str, Any]] = []
+    for m in re.finditer(r"\\caption(?:\[[^\]]*\])?\s*\{", cleaned):
+        arg, _ = _extract_balanced_brace(cleaned, m.end() - 1)
+        cap_txt = _strip_latex_formatting(arg)
+        if not cap_txt:
+            continue
+        ctx_before = cleaned[max(0, m.start() - 600) : m.start()]
+        env_kind = "table" if ctx_before.rfind("\\begin{table") > ctx_before.rfind("\\begin{figure") else "figure"
+        lbl_m = re.search(r"\\label\{([^}]+)\}", cleaned[m.end() : m.end() + 200])
+        captions.append({"kind": env_kind, "label": lbl_m.group(1) if lbl_m else "", "caption": cap_txt})
+
+    graphics: List[str] = []
+    for m in re.finditer(r"\\includegraphics(?:\[[^\]]*\])?\s*\{([^}]+)\}", cleaned):
+        g = m.group(1).strip()
+        if g and g not in graphics:
+            graphics.append(g)
+
+    tables_out: List[List[List[str]]] = []
+    for m in re.finditer(r"\\begin\{tabular\*?\}(?:\{[^}]*\})?(?:\[[^\]]*\])?\{[^}]*\}(.*?)\\end\{tabular\*?\}", cleaned, re.DOTALL):
+        body = m.group(1)
+        trows: List[List[str]] = []
+        for raw_row in re.split(r"\\\\", body):
+            row_clean = re.sub(r"\\(?:hline|toprule|midrule|bottomrule|vspace\{[^}]*\}|cline\{[^}]*\})", "", raw_row).strip()
+            if not row_clean:
+                continue
+            cells = [_strip_latex_formatting(c) for c in re.split(r"(?<!\\)&", row_clean)]
+            if any(cells):
+                trows.append(cells)
+        if trows:
+            tables_out.append(trows)
+
+    summary_blocks = [f"# LaTeX Source: {tex_path.name}"]
+    if sections:
+        summary_blocks.append("## Sections\n" + "\n".join(f"- {s}" for s in sections))
+    if captions:
+        summary_blocks.append("## Captions\n" + "\n".join(f"- [{c['kind']}] {c['caption']}" for c in captions))
+    if graphics:
+        summary_blocks.append("## Graphics Referenced\n" + "\n".join(f"- {g}" for g in graphics))
+    for ti, trows in enumerate(tables_out, start=1):
+        summary_blocks.append(f"## Table {ti}\n" + "\n".join(" | ".join(r) for r in trows))
+    summary_blocks.append("## Cleaned Source Text\n" + cleaned)
+
+    out_txt = out_dir / f"{stem}.txt"
+    out_txt.write_text("\n\n".join(summary_blocks), encoding="utf-8")
+    return {
+        "status": "ok",
+        "kind": "latex",
+        "method": "stdlib-latex",
+        "text_path": str(out_txt),
+        "char_count": len(raw),
+        "line_count": len(raw.splitlines()),
+        "sections": sections[:40],
+        "captions_detected": captions[:60],
+        "graphics_referenced": graphics[:60],
+        "table_count": len(tables_out),
+        "tables_preview": tables_out[:5],
+    }
+
+
 def extract_sources(paths: Sequence[str | Path], out_dir: str | Path, extract_pdf_images: bool = False) -> Dict[str, Any]:
     """Index and extract all input materials (files or directories) into out_dir/source_index.json."""
     out_dir = Path(out_dir).resolve()
@@ -380,10 +716,14 @@ def extract_sources(paths: Sequence[str | Path], out_dir: str | Path, extract_pd
                 "media_count": len(info["media"]),
                 "chart_count": len(info["charts"]),
             }
+        elif ext == ".xml":
+            rec["extracted"] = extract_jats_xml(f, out_dir / "xml")
+        elif ext == ".tex":
+            rec["extracted"] = extract_tex(f, out_dir / "tex")
         elif ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp"):
             dims = read_image_file_dimensions(f)
             rec["extracted"] = {"status": "ok", "kind": "raster_image", "pixels": list(dims) if dims else None}
-        elif ext in (".txt", ".md", ".json", ".yaml", ".yml", ".tex"):
+        elif ext in (".txt", ".md", ".json", ".yaml", ".yml"):
             txt = _read_text_with_fallback(f)
             rec["extracted"] = {
                 "status": "ok",

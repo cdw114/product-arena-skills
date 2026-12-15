@@ -31,71 +31,144 @@ def extract_contract_fields(case_obj: Dict[str, Any]) -> Dict[str, Any]:
     field_specs: Dict[str, Any] = {}
     expected_files: List[str] = []
 
-    if isinstance(contract, dict):
-        # JSON-schema style: {"required": [...], "properties": {...}}
-        if isinstance(contract.get("required"), list):
-            required_keys.extend(str(k) for k in contract["required"])
-        if isinstance(contract.get("required_fields"), list):
-            required_keys.extend(str(k) for k in contract["required_fields"])
-        if isinstance(contract.get("fields"), list):
-            for item in contract["fields"]:
-                if isinstance(item, str):
-                    required_keys.append(item)
-                elif isinstance(item, dict) and item.get("name"):
-                    name = str(item["name"])
+    def _add_key_list(items: Any) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                required_keys.append(item.strip())
+            elif isinstance(item, dict) and item.get("name"):
+                name = str(item["name"]).strip()
+                if name:
                     required_keys.append(name)
                     field_specs[name] = item
+
+    def _add_file_list(items: Any) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                expected_files.append(item.strip())
+            elif isinstance(item, dict):
+                fpath = item.get("path") or item.get("file") or item.get("filename") or item.get("name")
+                if fpath and str(fpath).strip():
+                    expected_files.append(str(fpath).strip())
+
+    if isinstance(contract, dict):
+        # Structured schema keys (JSON-schema & Harbor custom variants)
+        for req_list_key in ("required", "required_keys", "required_fields"):
+            _add_key_list(contract.get(req_list_key))
+        if isinstance(contract.get("fields"), list):
+            _add_key_list(contract["fields"])
         elif isinstance(contract.get("fields"), dict):
             for k, v in contract["fields"].items():
                 required_keys.append(str(k))
                 field_specs[str(k)] = v
         if isinstance(contract.get("properties"), dict):
+            has_explicit_req = any(
+                isinstance(contract.get(k), list)
+                for k in ("required", "required_keys", "required_fields")
+            )
             for k, v in contract["properties"].items():
                 field_specs[str(k)] = v
-                if k not in required_keys and not contract.get("required"):
+                if k not in required_keys and not has_explicit_req:
                     required_keys.append(str(k))
-        if isinstance(contract.get("artifacts"), list):
-            for a in contract["artifacts"]:
-                expected_files.append(str(a["path"] if isinstance(a, dict) and "path" in a else a))
-        if isinstance(contract.get("files"), list):
-            for a in contract["files"]:
-                expected_files.append(str(a["path"] if isinstance(a, dict) and "path" in a else a))
-        # Flat mapping style: {"field_a": "string", ...}
+        for file_list_key in ("expected_files", "expected_artifacts", "output_files", "artifacts", "files"):
+            _add_file_list(contract.get(file_list_key))
+        # Flat mapping style: {"field_a": "string", ...} — exclude all schema/meta keys
         meta_keys = {
+            "$schema",
             "required",
+            "required_keys",
             "required_fields",
+            "optional",
+            "optional_keys",
+            "optional_fields",
             "fields",
             "properties",
+            "expected_files",
+            "expected_artifacts",
+            "output_files",
             "artifacts",
             "files",
             "type",
+            "title",
+            "version",
             "description",
+            "notes",
             "schema",
             "result_file",
+            "result_filename",
+            "output_filename",
+            "allowed_top_level_keys",
+            "additionalProperties",
+            "status_enum",
         }
         for k, v in contract.items():
             if k not in meta_keys:
                 required_keys.append(str(k))
                 field_specs[str(k)] = v
     elif isinstance(contract, list):
-        for item in contract:
-            if isinstance(item, str):
-                required_keys.append(item)
-            elif isinstance(item, dict) and item.get("name"):
-                required_keys.append(str(item["name"]))
-                field_specs[str(item["name"])] = item
+        _add_key_list(contract)
 
     # Deduplicate preserving order
     dedup_req: List[str] = []
     for k in required_keys:
         if k not in dedup_req:
             dedup_req.append(k)
+    dedup_files: List[str] = []
+    for f in expected_files:
+        if f not in dedup_files:
+            dedup_files.append(f)
     return {
         "raw_contract": contract,
         "required_keys": dedup_req,
         "field_specs": field_specs,
-        "expected_files": expected_files,
+        "expected_files": dedup_files,
     }
+
+
+_JSON_TABLE_WRAPPER_KEYS = (
+    "data",
+    "rows",
+    "records",
+    "items",
+    "results",
+    "dataset",
+    "entries",
+    "table",
+    "observations",
+    "samples",
+)
+
+
+def _peek_json_table(path: Path) -> Optional[Dict[str, Any]]:
+    """Return metadata if a JSON file represents tabular records, else None."""
+    try:
+        if path.stat().st_size > 20 * 1024 * 1024:
+            return None
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    if isinstance(obj, list) and (not obj or isinstance(obj[0], dict)):
+        return {"format": "json", "json_wrapper_key": None, "row_count_preview": len(obj)}
+    if isinstance(obj, dict):
+        for wk in _JSON_TABLE_WRAPPER_KEYS:
+            val = obj.get(wk)
+            if isinstance(val, list) and val and isinstance(val[0], dict):
+                return {"format": "json", "json_wrapper_key": wk, "row_count_preview": len(val)}
+        list_of_dict_keys = [
+            k for k, v in obj.items() if isinstance(v, list) and v and all(isinstance(it, dict) for it in v[:5])
+        ]
+        if len(list_of_dict_keys) == 1:
+            wk = list_of_dict_keys[0]
+            return {"format": "json", "json_wrapper_key": wk, "row_count_preview": len(obj[wk])}
+        # Columnar dict of equal-length lists
+        if obj and all(isinstance(v, list) for v in obj.values()):
+            lens = {len(v) for v in obj.values()}
+            if len(lens) == 1 and next(iter(lens)) > 0:
+                return {"format": "json_columnar", "json_wrapper_key": None, "row_count_preview": next(iter(lens))}
+    return None
 
 
 def inspect_case_directory(input_dir: str | Path, case_json_path: Optional[str | Path] = None) -> Dict[str, Any]:
@@ -159,7 +232,12 @@ def inspect_case_directory(input_dir: str | Path, case_json_path: Optional[str |
         elif suf in (".csv", ".tsv"):
             manifest["tabular_files"].append(entry)
         elif suf == ".json" and low != "case.json":
-            manifest["other_files"].append(entry)
+            jtab = _peek_json_table(p)
+            if jtab is not None:
+                entry.update(jtab)
+                manifest["tabular_files"].append(entry)
+            else:
+                manifest["other_files"].append(entry)
         elif low != "case.json":
             manifest["other_files"].append(entry)
 
@@ -178,7 +256,9 @@ def generate_reproduce_script(
     """Write a self-contained reproducible runner script capturing exact parameters."""
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    args_json = json.dumps(command_args, ensure_ascii=False, indent=2)
+    payload = dict(command_args)
+    payload.setdefault("cwd", str(Path.cwd().resolve()))
+    args_json = json.dumps(payload, ensure_ascii=False, indent=2)
     code = f'''#!/usr/bin/env python3
 """Auto-generated reproducible analysis runner for {SKILL_NAME} v{__version__}.
 
@@ -188,6 +268,7 @@ Re-runs the exact statistical audit with recorded parameters and random seed.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -200,9 +281,11 @@ def main() -> int:
     if not skill_script.exists():
         print(f"ERROR: skill script not found at {{skill_script}}", file=sys.stderr)
         return 2
+    orig_cwd = PARAMS.get("cwd")
+    run_cwd = orig_cwd if (orig_cwd and Path(orig_cwd).is_dir()) else None
     cmd = [sys.executable, "-B", str(skill_script)] + list(PARAMS["cli_argv"])
     print("Executing:", " ".join(cmd))
-    return subprocess.call(cmd)
+    return subprocess.call(cmd, cwd=run_cwd)
 
 
 if __name__ == "__main__":
@@ -496,6 +579,8 @@ def assemble_result_json(
         "chart_selection": {
             "checked": True,
             "charts": [c.get("chart_selection") for c in charts],
+            "font_audits": [c.get("font_audit") for c in charts if c.get("font_audit")],
+            "axis_zoom_notes": [c.get("axis_zoom_note") for c in charts if c.get("axis_zoom_note")],
             "rendered_files": [f["path"] for c in charts for f in c.get("rendered_files", [])],
         },
         "code_execution": {
@@ -549,6 +634,10 @@ def assemble_result_json(
             analysis_warnings.append(
                 f"Analysis '{aname}' sensitivity divergence ({sens_a.get('robustness_verdict')}): {sens_a.get('disagreeing_scenarios')}"
             )
+    for c in charts:
+        fa = c.get("font_audit") or {}
+        for fw in fa.get("warnings", []):
+            analysis_warnings.append(f"Chart font audit warning: {fw}")
 
     result: Dict[str, Any] = {
         "case_id": case_id or "unspecified_case_id",
@@ -628,10 +717,14 @@ def assemble_result_json(
         else:
             missing_contract.append(rk)
 
+    if missing_contract and result.get("status") == "completed":
+        result["status"] = "partial"
+
     result["output_contract_audit"] = {
         "required_keys": req_keys,
         "satisfied_keys": satisfied,
         "missing_custom_keys": missing_contract,
+        "expected_files": output_contract.get("expected_files", []),
         "all_contract_keys_satisfied": len(missing_contract) == 0,
     }
     return _sanitize_json(result)
@@ -690,7 +783,7 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
         checks["all_pass"] = False
         checks["errors"].append(f"Incomplete 7-scenario coverage: {missing_seven}")
 
-    # 2. Check contract keys against actual case.json if supplied
+    # 2. Check contract keys & expected files against actual case.json if supplied
     if case_json_path and Path(case_json_path).exists():
         case_obj = json.loads(Path(case_json_path).read_text(encoding="utf-8-sig"))
         ec = extract_contract_fields(case_obj)
@@ -699,6 +792,23 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
         if miss_c:
             checks["all_pass"] = False
             checks["errors"].append(f"Missing case.json output_contract fields: {miss_c}")
+        expected_files = ec.get("expected_files") or []
+        if expected_files:
+            miss_files: List[str] = []
+            for ef in expected_files:
+                ef_clean = ef.lstrip("/\\")
+                if any(ch in ef_clean for ch in ("*", "?", "[")):
+                    matches = [p for p in root.glob(ef_clean) if p.is_file() and p.stat().st_size > 0]
+                    if not matches:
+                        miss_files.append(ef)
+                else:
+                    cand = root / ef_clean
+                    if not cand.exists() or (cand.is_file() and cand.stat().st_size == 0):
+                        miss_files.append(ef)
+            checks["checks"]["expected_files_present"] = len(miss_files) == 0
+            if miss_files:
+                checks["all_pass"] = False
+                checks["errors"].append(f"Missing or empty expected_files from output_contract: {miss_files}")
         if case_obj.get("case_id") and res.get("case_id") != case_obj.get("case_id"):
             checks["all_pass"] = False
             checks["errors"].append(
@@ -720,7 +830,7 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
         checks["all_pass"] = False
         checks["errors"].extend(art_errors)
 
-    # 4. Zero-drift check between result.json and report.md
+    # 4. Zero-drift check between result.json and report.md (hard gate)
     report_p = root / "report.md"
     if report_p.exists():
         rep_txt = report_p.read_text(encoding="utf-8")
@@ -735,7 +845,8 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
                 drift_issues.append(f"Primary p_value={pv} for '{item.get('name')}' not found verbatim in report.md")
         checks["checks"]["report_zero_drift"] = len(drift_issues) == 0
         if drift_issues:
-            checks["warnings"].extend(drift_issues)
+            checks["all_pass"] = False
+            checks["errors"].extend(drift_issues)
     else:
         checks["warnings"].append("report.md not found in output directory.")
 

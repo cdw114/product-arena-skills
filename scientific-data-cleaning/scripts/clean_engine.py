@@ -36,11 +36,28 @@ from encoding_io import (
     write_json_utf8,
     write_jsonl_utf8,
 )
-from rule_compiler import DEFAULT_GLOBAL_SENTINELS, validate_rules
+from rule_compiler import (
+    DEFAULT_GLOBAL_SENTINELS,
+    normalize_composite_split,
+    normalize_cross_check,
+    validate_rules,
+)
 from units import canonicalize_unit, convert_value, format_decimal_clean
 
 _UNICODE_MINUS_CHARS = ("\u2212", "\u2013", "\u2014", "\uff0d")
 _ZW_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]")
+# Lancet / UK-journal raised decimal middle dot between digits (e.g. 1·59 -> 1.59),
+# guarded against scientific multiplication like 1.2·10^-3 and never matching unit dots like mA·cm⁻².
+_MIDDLE_DOT_DECIMAL_RE = re.compile(
+    r"(?<=\d)[\u00b7\u22c5\u2027\u30fb](?=\d)(?!10(?:\^|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]|[-+]\d))"
+)
+
+
+def _normalize_middle_dot_decimal(text: str) -> Tuple[str, bool]:
+    if not text or not any(ch in text for ch in ("\u00b7", "\u22c5", "\u2027", "\u30fb")):
+        return text, False
+    out, n = _MIDDLE_DOT_DECIMAL_RE.subn(".", text)
+    return out, n > 0
 
 _CENSOR_LEFT_RE = re.compile(
     r"^(<=|≤|<)\s*([-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*)$"
@@ -48,14 +65,22 @@ _CENSOR_LEFT_RE = re.compile(
 _CENSOR_RIGHT_RE = re.compile(
     r"^(>=|≥|>)\s*([-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*)$"
 )
+_CENSOR_TOKEN_LEFT_RE = re.compile(
+    r"^(?:<\s*(?:LOD|LOQ|LLQ|DL)|BDL|BLQ|below\s+(?:LOD|LOQ|DL))\s*[\(\[:=]\s*([-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*([^\)\]]*?)\s*[\)\]]?\s*$",
+    re.IGNORECASE,
+)
+_CENSOR_TOKEN_RIGHT_RE = re.compile(
+    r"^(?:>\s*(?:ULQ|ULOQ)|above\s+(?:ULQ|ULOQ))\s*[\(\[:=]\s*([-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*([^\)\]]*?)\s*[\)\]]?\s*$",
+    re.IGNORECASE,
+)
 _SCI_NOTATION_RE = re.compile(
     r"^([-+]?\d+(?:\.\d+)?)\s*(?:×|x|X|\*)\s*10\s*(?:\^)?\s*([-+]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+)\s*(.*)$"
 )
 _COMPOSITE_PM_RE = re.compile(
-    r"^\s*([-+]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:±|\+/-)\s*([-+]?\d+(?:,\d{3})*(?:\.\d+)?)\s*$"
+    r"^\s*([-+−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*(?:±|\+/-)\s*([-+−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*$"
 )
 _COMPOSITE_PAREN_RE = re.compile(
-    r"^\s*([-+]?\d+(?:,\d{3})*(?:\.\d+)?)\s*\(\s*([-+]?\d+(?:,\d{3})*(?:\.\d+)?)\s*\)\s*$"
+    r"^\s*([-+−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*\(\s*([-+−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*\)\s*$"
 )
 _FOOTNOTE_SUFFIX_RE = re.compile(
     r"^([-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)([*†‡§#]+|[ᵃᵇᶜᵈᵉ]+|[a-e])$"
@@ -140,6 +165,12 @@ def _parse_numeric_decimal(
             s = "-" + s[1:]
             notes.append("unicode_minus_normalized")
             break
+
+    # Normalize Lancet/journal middle-dot decimals between digits (e.g. 1·59 -> 1.59).
+    s_md, md_changed = _normalize_middle_dot_decimal(s)
+    if md_changed:
+        s = s_md
+        notes.append("middle_dot_decimal_normalized")
 
     # Check scientific notation variants like "1.23 × 10^-4" or "1.23×10⁻⁴".
     m_sci = _SCI_NOTATION_RE.match(s)
@@ -387,8 +418,8 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
     long_schema = rules.get("long_schema", {})
     dedup_cfg = rules.get("deduplication", {})
     custom_unit_factors = rules.get("custom_unit_factors", [])
-    composite_splits = rules.get("composite_splits", [])
-    cross_checks = rules.get("cross_checks", [])
+    composite_splits = [normalize_composite_split(x) for x in (rules.get("composite_splits") or [])]
+    cross_checks = [normalize_cross_check(x) for x in (rules.get("cross_checks") or [])]
 
     # Build canonical column alias lookup.
     alias_to_canon: Dict[str, str] = {}
@@ -480,6 +511,7 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
             {
                 "table_id": table_id,
                 "path": str(tpath),
+                "sheet": loaded["encoding_info"].get("sheet_used") if loaded["format"] in ("xlsx", "xlsm") else inp.get("sheet"),
                 "sha256": loaded["file_sha256"],
                 "size_bytes": loaded["file_size_bytes"],
                 "format": loaded["format"],
@@ -711,16 +743,23 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
         pat = split_rule.get("pattern", "pm")
         if not src_col or not p_col or not s_col or src_col not in canonical_headers_ordered:
             continue
-        regex = _COMPOSITE_PM_RE if pat == "pm" else _COMPOSITE_PAREN_RE
         for row in all_rows:
             if row["disposition"] != "kept":
                 continue
             val_s, _ = _clean_text_hygiene(row["cells"].get(src_col, ""))
-            m = regex.match(val_s)
+            val_s, _ = _normalize_middle_dot_decimal(val_s)
+            if pat == "pm":
+                m = _COMPOSITE_PM_RE.match(val_s)
+            elif pat == "paren":
+                m = _COMPOSITE_PAREN_RE.match(val_s)
+            else:
+                m = _COMPOSITE_PM_RE.match(val_s) or _COMPOSITE_PAREN_RE.match(val_s)
             if m:
-                row["cells"][p_col] = m.group(1)
-                row["cells"][s_col] = m.group(2)
-                for tgt_c, tgt_v in ((p_col, m.group(1)), (s_col, m.group(2))):
+                v1 = m.group(1).replace("\u2212", "-")
+                v2 = m.group(2).replace("\u2212", "-")
+                row["cells"][p_col] = v1
+                row["cells"][s_col] = v2
+                for tgt_c, tgt_v in ((p_col, v1), (s_col, v2)):
                     log_event(
                         raw_row_id=row["raw_row_id"],
                         source_line_number=row["source_line_number"],
@@ -1059,14 +1098,24 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
                     )
                     continue
 
-                m_cleft = _CENSOR_LEFT_RE.match(cleaned_txt)
-                m_cright = _CENSOR_RIGHT_RE.match(cleaned_txt)
-                if m_cleft or m_cright:
-                    m_c = m_cleft or m_cright
-                    status_name = "below_lod" if m_cleft else "above_ulq"
-                    op = m_c.group(1)
-                    lim_dec = Decimal(m_c.group(2).replace(",", ""))
-                    lim_unit = m_c.group(3).strip() or None
+                censor_probe, _ = _normalize_middle_dot_decimal(cleaned_txt)
+                m_cleft = _CENSOR_LEFT_RE.match(censor_probe)
+                m_cright = _CENSOR_RIGHT_RE.match(censor_probe)
+                m_tok_left = _CENSOR_TOKEN_LEFT_RE.match(censor_probe)
+                m_tok_right = _CENSOR_TOKEN_RIGHT_RE.match(censor_probe)
+                if m_cleft or m_cright or m_tok_left or m_tok_right:
+                    if m_cleft or m_cright:
+                        m_c = m_cleft or m_cright
+                        status_name = "below_lod" if m_cleft else "above_ulq"
+                        op = m_c.group(1)
+                        lim_dec = Decimal(m_c.group(2).replace(",", ""))
+                        lim_unit = m_c.group(3).strip() or None
+                    else:
+                        m_c = m_tok_left or m_tok_right
+                        status_name = "below_lod" if m_tok_left else "above_ulq"
+                        op = "<" if m_tok_left else ">"
+                        lim_dec = Decimal(m_c.group(1).replace(",", ""))
+                        lim_unit = m_c.group(2).strip() or None
                     # Convert censoring limit to target unit if target unit is specified!
                     src_u = lim_unit or (row["cells"].get(unit_col) if (is_long_value_col and unit_col) else cspec.get("source_unit"))
                     tgt_u = (row_metric_spec.get("target_unit") if (is_long_value_col and row_metric_spec) else cspec.get("target_unit"))
@@ -1148,10 +1197,11 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
                     )
                     continue
 
-                # Step 4.6: Footnote markers on numeric values (e.g., "12.3*", "45.6†").
+                # Step 4.6: Footnote markers on numeric values (e.g., "12.3*", "45.6†", "1·59*").
                 footnote_marker = None
                 parse_candidate = cleaned_txt
-                m_fn = _FOOTNOTE_SUFFIX_RE.match(cleaned_txt)
+                fn_probe, _ = _normalize_middle_dot_decimal(cleaned_txt)
+                m_fn = _FOOTNOTE_SUFFIX_RE.match(fn_probe)
                 if m_fn:
                     footnote_marker = m_fn.group(2)
                     if cspec.get("strip_footnote_markers", False):
@@ -1416,19 +1466,26 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
                             )
                             continue
                 elif target_unit and not source_unit:
-                    # Unit missing when target unit expected -> flag ambiguity honestly.
-                    row["flags"].append(f"{col}:missing_source_unit")
-                    manual_review_queue.append(
-                        {
-                            "raw_row_id": rid,
-                            "source_table": tid,
-                            "source_line_number": ln,
-                            "column": col,
-                            "issue": "missing_source_unit",
-                            "raw_value": orig_raw,
-                            "detail": f"Target unit '{target_unit}' configured, but source unit is blank/missing; numeric value left unconverted.",
-                        }
+                    # If a unit_column is explicitly configured (e.g. long layout) or bare-unit assumption is disabled,
+                    # a blank unit cell is a genuine missing_source_unit ambiguity; otherwise for a wide covariate column
+                    # whose dictionary already assigns target_unit as its canonical unit, bare numbers without embedded
+                    # unit suffixes are safely treated as already in target_unit.
+                    expect_row_unit = bool(col_unit_col and col_unit_col in row["cells"]) or (
+                        cspec.get("assume_target_unit_when_bare", True) is False
                     )
+                    if expect_row_unit:
+                        row["flags"].append(f"{col}:missing_source_unit")
+                        manual_review_queue.append(
+                            {
+                                "raw_row_id": rid,
+                                "source_table": tid,
+                                "source_line_number": ln,
+                                "column": col,
+                                "issue": "missing_source_unit",
+                                "raw_value": orig_raw,
+                                "detail": f"Target unit '{target_unit}' configured, but source unit is blank/missing; numeric value left unconverted.",
+                            }
+                        )
 
                 formatted_num = format_decimal_clean(final_dec, max_decimals=max_dec)
                 row["parsed_decimals"][col] = final_dec
@@ -1689,24 +1746,30 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
             if row["disposition"] != "kept":
                 continue
             if ctype == "order":
-                lcol, rcol = chk.get("left"), chk.get("right")
                 op = chk.get("op", "<=")
-                if lcol in row["parsed_decimals"] and rcol in row["parsed_decimals"]:
-                    lv, rv = row["parsed_decimals"][lcol], row["parsed_decimals"][rcol]
-                    ok = (lv <= rv) if op == "<=" else (lv < rv)
-                    if not ok:
-                        msg = f"{lcol}({lv}) fails {op} {rcol}({rv})"
-                        row["flags"].append(f"cross_check:{chk_id}:{msg}")
-                        manual_review_queue.append(
-                            {
-                                "raw_row_id": row["raw_row_id"],
-                                "source_table": row["source_table"],
-                                "source_line_number": row["source_line_number"],
-                                "column": f"{lcol},{rcol}",
-                                "issue": "cross_column_order_violation",
-                                "detail": msg,
-                            }
-                        )
+                pairs: List[Tuple[str, str]] = []
+                if chk.get("left") and chk.get("right"):
+                    pairs.append((str(chk["left"]), str(chk["right"])))
+                elif isinstance(chk.get("columns"), list) and len(chk["columns"]) >= 2:
+                    chain = [str(c) for c in chk["columns"]]
+                    pairs.extend(zip(chain[:-1], chain[1:]))
+                for lcol, rcol in pairs:
+                    if lcol in row["parsed_decimals"] and rcol in row["parsed_decimals"]:
+                        lv, rv = row["parsed_decimals"][lcol], row["parsed_decimals"][rcol]
+                        ok = (lv <= rv) if op == "<=" else (lv < rv)
+                        if not ok:
+                            msg = f"{lcol}({lv}) fails {op} {rcol}({rv})"
+                            row["flags"].append(f"cross_check:{chk_id}:{msg}")
+                            manual_review_queue.append(
+                                {
+                                    "raw_row_id": row["raw_row_id"],
+                                    "source_table": row["source_table"],
+                                    "source_line_number": row["source_line_number"],
+                                    "column": f"{lcol},{rcol}",
+                                    "issue": "cross_column_order_violation",
+                                    "detail": msg,
+                                }
+                            )
             elif ctype == "subset_count":
                 pcol, wcol = chk.get("part"), chk.get("whole")
                 if pcol in row["parsed_decimals"] and wcol in row["parsed_decimals"]:

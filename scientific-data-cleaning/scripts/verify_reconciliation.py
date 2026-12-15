@@ -178,6 +178,18 @@ def verify_output_dir(
     )
     if part_sum != raw_count_disk:
         c1_issues.append(f"Partition sum ({part_sum}) != raw_data_rows ({raw_count_disk}).")
+
+    # Defense-in-depth: detect suspected delimiter mis-split (e.g. header cell containing multiple ';' or '\t').
+    for sd in run_manifest.get("storage_diagnostics", []):
+        d_info = sd.get("delimiter_info", {})
+        if d_info.get("suspected_delimiter_mismatch"):
+            c1_issues.append(
+                f"Table '{sd.get('table_id')}' has suspected delimiter mismatch "
+                f"(used {d_info.get('delimiter')!r}, header contains {d_info.get('suspected_delimiter_mismatch')!r})."
+            )
+    if len(cleaned_headers) <= 2 and any(h.count(";") >= 2 or h.count("\t") >= 2 for h in cleaned_headers):
+        c1_issues.append(f"Cleaned table headers appear unsplit by ';' or '\\t': {cleaned_headers}")
+
     checks["row_partition_conservation"] = {
         "pass": len(c1_issues) == 0,
         "raw_data_rows": raw_count_disk,

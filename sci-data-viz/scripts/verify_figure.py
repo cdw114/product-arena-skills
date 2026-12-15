@@ -39,6 +39,7 @@ from stats_engine import (  # noqa: E402
     correlation_matrix,
     describe_numeric,
 )
+from stdlib_svg import audit_svg_text_layout  # noqa: E402
 
 
 def inspect_png_header(png_path: Path) -> Dict[str, Any]:
@@ -99,10 +100,12 @@ def inspect_pdf_vector(pdf_path: Path) -> Dict[str, Any]:
     raw = pdf_path.read_bytes()
     valid = raw.startswith(b"%PDF-")
     has_type3 = b"/Subtype /Type3" in raw or b"/Subtype/Type3" in raw
+    has_lastresort = b"LastResort" in raw
     return {
         "valid_pdf": valid,
         "size_bytes": len(raw),
         "type3_bitmap_font_detected": has_type3,
+        "lastresort_font_detected": has_lastresort,
     }
 
 
@@ -153,7 +156,7 @@ def verify_manifest(
         else:
             _record("data_source_sha256", "pass", f"Source file SHA-256 verified ({actual_sha[:12]}).")
 
-        raw = load_tabular(src_path, fmt=ds.get("format"), table=ds.get("table"), sql=ds.get("sql"))
+        raw = load_tabular(src_path, fmt=ds.get("format"), table=ds.get("table") or ds.get("sheet"), sql=ds.get("sql"))
         cleaned = apply_cleaning_rules(raw["columns"], raw["rows"], ds.get("cleaning_rules") or {})
         cleaned_rows = cleaned["rows"]
         if cleaned["n_raw"] != ds.get("n_raw") or cleaned["n_clean"] != ds.get("n_clean"):
@@ -344,12 +347,14 @@ def verify_manifest(
     else:
         _record("png_export_spec", "fail", "Expected PNG export file is missing.")
 
+    pdf_lastresort = False
     if exp_files.get("pdf") and Path(exp_files["pdf"]).exists():
         pdf_info = inspect_pdf_vector(Path(exp_files["pdf"]))
-        if not pdf_info["valid_pdf"] or pdf_info["type3_bitmap_font_detected"]:
+        pdf_lastresort = bool(pdf_info.get("lastresort_font_detected"))
+        if not pdf_info["valid_pdf"] or pdf_info["type3_bitmap_font_detected"] or pdf_lastresort:
             _record("pdf_vector_fonts", "fail", f"PDF export issue: {pdf_info}", pdf_info)
         else:
-            _record("pdf_vector_fonts", "pass", f"PDF vector export valid ({pdf_info['size_bytes']} bytes, zero Type3 bitmap fonts).", pdf_info)
+            _record("pdf_vector_fonts", "pass", f"PDF vector export valid ({pdf_info['size_bytes']} bytes, zero Type3/LastResort fonts).", pdf_info)
     elif manifest.get("render_backend") == "stdlib_svg_fallback":
         _record("pdf_vector_fonts", "warn", "PDF skipped in stdlib_svg_fallback mode.")
 
@@ -376,23 +381,36 @@ def verify_manifest(
 
     # 5. Font Glyph & Layout Overlap Gate
     fa = manifest.get("font_audit") or {}
-    if fa.get("missing_glyph_count", 0) > 0:
-        _record("font_glyph_coverage", "fail", f"Missing {fa['missing_glyph_count']} glyph(s) (tofu risk): {fa.get('missing_glyphs', [])[:5]}", fa)
+    mpl_gwarns = fa.get("matplotlib_glyph_warnings") or []
+    if fa.get("missing_glyph_count", 0) > 0 or mpl_gwarns or fa.get("lastresort_font_detected") or pdf_lastresort:
+        _record(
+            "font_glyph_coverage",
+            "fail",
+            f"Glyph failure detected (missing={fa.get('missing_glyph_count', 0)}, mpl_warnings={len(mpl_gwarns)}, lastresort_pdf={pdf_lastresort}): {fa.get('missing_glyphs', [])[:5]}",
+            fa,
+        )
     elif fa.get("min_rendered_font_pt") is not None and fa["min_rendered_font_pt"] < j_ref["min_font_pt"] - 0.5:
         _record("font_glyph_coverage", "warn", f"Minimum rendered font size {fa['min_rendered_font_pt']} pt < journal floor {j_ref['min_font_pt']} pt.", fa)
     else:
         _record("font_glyph_coverage", fa.get("status", "pass"), f"Font glyph audit status={fa.get('status')}, min_font={fa.get('min_rendered_font_pt')} pt.", fa)
 
     la = manifest.get("layout_audit") or {}
+    if manifest.get("render_backend") == "stdlib_svg_fallback" and exp_files.get("svg") and Path(exp_files["svg"]).exists():
+        la = audit_svg_text_layout(Path(exp_files["svg"]))
     if la.get("clipped_texts") or la.get("overlapping_pairs"):
         _record(
             "layout_overlap_clipping",
             "warn",
-            f"Layout audit flagged {len(la.get('clipped_texts', []))} clipped text(s) and {len(la.get('overlapping_pairs', []))} overlapping pair(s).",
+            f"Layout audit ({la.get('audit_mode', 'matplotlib_renderer')}) flagged {len(la.get('clipped_texts', []))} clipped text(s) and {len(la.get('overlapping_pairs', []))} overlapping pair(s) across {la.get('text_elements_checked', 0)} text element(s).",
             la,
         )
     else:
-        _record("layout_overlap_clipping", la.get("status", "pass"), f"Zero clipped texts and zero colliding text boxes across {la.get('text_elements_checked', 0)} text artists.", la)
+        _record(
+            "layout_overlap_clipping",
+            la.get("status", "pass"),
+            f"Zero clipped texts and zero colliding text boxes across {la.get('text_elements_checked', 0)} text element(s) ({la.get('audit_mode', 'matplotlib_renderer')}).",
+            la,
+        )
 
     # 6. Caption & Standalone Script Verification
     cap_path = Path(exp_files["caption"]) if exp_files.get("caption") else None

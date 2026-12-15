@@ -44,7 +44,7 @@ Never collapse distinct scientific states into a single undifferentiated missing
 - **Reversible mojibake repair**: Fixes confirmed double-encoded UTF-8-in-Latin1/CP1252 scientific symbols (`Âµ` -> `μ`, `Î¼` -> `μ`, `Â±` -> `±`, `Â°` -> `°`, `âˆ’` -> `−`, `â‰¤` -> `≤`, `â‰¥` -> `≥`, `Ã—` -> `×`, `â€°` -> `‰`, `ï»¿` -> `""`) and records exact `{before, after, mechanism}` in `change_log.jsonl`.
 - **Table framing**: Separates preamble titles/comments (`#`, `Table 1...`, `Source:`) and trailing footnote/legend rows (`Note:`, `Abbreviations:`, `* p < 0.05`) without corrupting header or row counts.
 - **Ragged rows**: Trims harmless trailing empty delimiters (`trailing_empty_delimiter_trimmed`), pads short rows (`ragged_short`), and preserves extra overflow cells (`ragged_overflow`) in `manual_review_queue` (or quarantines when `quarantine_ragged_overflow: true`).
-- **Format hygiene**: Normalizes Unicode minus (`−`, `–`, `—`), full-width digits/punctuation (`０-９`, `．`, `％`), zero-width spaces, NBSP, scientific notation (`1.23 × 10^-4`), and thousands separators (`1,234.56`). Never guesses ambiguous `MM/DD/YYYY` vs `DD/MM/YYYY` dates or undeclared European decimal commas (`12,34`); flags them honestly.
+- **Format hygiene**: Normalizes Unicode minus (`−`, `–`, `—`), *Lancet*/journal middle-dot decimals between digits (`1·59` -> `1.59`, `0·0012` -> `0.0012`, guarded against unit dots like `mA·cm⁻²`), full-width digits/punctuation (`０-９`, `．`, `％`), zero-width spaces, NBSP, scientific notation (`1.23 × 10^-4`), and thousands separators (`1,234.56`). Multi-sheet `.xlsx` workbooks are enumerated across all non-empty worksheets (both via `openpyxl` and pure-stdlib XML fallback supporting `/xl/...` absolute relationship targets). Never guesses ambiguous `MM/DD/YYYY` vs `DD/MM/YYYY` dates or undeclared European decimal commas (`12,34`); flags them honestly.
 
 ---
 
@@ -52,7 +52,7 @@ Never collapse distinct scientific states into a single undifferentiated missing
 
 `scripts/units.py` performs all arithmetic in 28-digit `decimal.Decimal` and checks exact round-trip reversibility (`reverse(convert(x)) == x` within `max(1e-18, |x|*1e-15)`):
 - **Spelling canonicalization**: Unifies micro sign (`\u00b5`) -> Greek mu (`μ` `\u03bc`), `℃` -> `°C`, `ug/mL` -> `μg/mL`, `mg L^-1` / `mg·L⁻¹` -> `mg/L`, while keeping case-sensitive distinctions (`mM` molar vs `mm` millimeter, `uM` vs `um`, `MW` vs `mW`).
-- **Equivalence examples**: `1 mg/L == 1 μg/mL`, `1 μg/L == 1 ng/mL`, `1 mg/mL == 1 g/L == 1 kg/m^3`, `1 mg/kg == 1 μg/g`.
+- **Equivalence examples**: `1 mg/L == 1 μg/mL`, `1 μg/L == 1 ng/mL`, `1 mg/mL == 1 g/L == 1 kg/m^3`, `1 mg/kg == 1 μg/g`, `1 mA/cm^2 == 10 A/m^2` (electrochemical current density), `1000 mV == 1 V`.
 - **Temperature (affine)**: Exact conversions among `°C`, `K` (`+ 273.15`), and `°F`.
 - **Molar <-> Mass concentration**: Executed **ONLY** when `molecular_weight_g_mol` is explicitly supplied in the dictionary or per-metric rules (`g/L = (mol/L) * MW`). Otherwise flagged `requires_molecular_weight` without fabricating a conversion.
 - **Unknown or incompatible units**: Flagged `unknown_unit` or `dimension_mismatch`, logged in `unit_mapping.json` and `manual_review_queue`, and left unconverted (or nulled/quarantined only if workorder rule explicitly sets `on_unit_error`).

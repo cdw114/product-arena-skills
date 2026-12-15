@@ -36,6 +36,8 @@ from ooxml_core import (
     contrast_ratio,
     ensure_content_type_default,
     ensure_notes_master_in_parts,
+    ensure_sld_id_lst,
+    estimate_paragraphs_height_pt,
     fit_aspect_box,
     fit_font_size_for_paragraphs,
     hex_luminance,
@@ -44,6 +46,7 @@ from ooxml_core import (
     next_part_number,
     next_rel_id,
     parse_rels,
+    prepare_raster_image_bytes,
     prune_stale_slide_refs,
     pt_to_emu,
     qn,
@@ -51,6 +54,7 @@ from ooxml_core import (
     register_xml_namespaces_from_bytes,
     relative_rel_target,
     remove_content_type_override,
+    resolve_table_palette,
     serialize_xml,
     set_content_type_override,
     sha256_bytes,
@@ -439,6 +443,7 @@ def _add_table_shape(
     latin: Optional[str],
     ea: Optional[str],
     lang: str,
+    odd_fill: Optional[str] = "FFFFFF",
 ) -> ET.Element:
     gf = ET.SubElement(sp_tree, qn("p", "graphicFrame"))
     nv = ET.SubElement(gf, qn("p", "nvGraphicFramePr"))
@@ -522,6 +527,9 @@ def _add_table_shape(
             elif r_idx % 2 == 0:
                 sf = ET.SubElement(tcpr, qn("a", "solidFill"))
                 ET.SubElement(sf, qn("a", "srgbClr"), {"val": zebra_fill})
+            elif odd_fill:
+                sf = ET.SubElement(tcpr, qn("a", "solidFill"))
+                ET.SubElement(sf, qn("a", "srgbClr"), {"val": odd_fill})
     return gf
 
 
@@ -770,14 +778,13 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
         if rel.attrib.get("Type") == REL_TYPE_SLIDE:
             pres_rels_root.remove(rel)
 
-    sld_id_lst = pres_root.find(qn("p", "sldIdLst"))
-    if sld_id_lst is None:
-        sld_id_lst = ET.SubElement(pres_root, qn("p", "sldIdLst"))
-    else:
-        for ch in list(sld_id_lst):
-            sld_id_lst.remove(ch)
+    sld_id_lst = ensure_sld_id_lst(pres_root)
+    for ch in list(sld_id_lst):
+        sld_id_lst.remove(ch)
 
     notes_master_path = ensure_notes_master_in_parts(parts, pres_root, pres_rels_root, ct_root)
+    # Re-confirm ECMA-376 child ordering after notesMasterIdLst insertion
+    sld_id_lst = ensure_sld_id_lst(pres_root)
 
     # Pre-open starting deck if media reuse via {"part": "ppt/media/..."} is requested
     starting_zip = zipfile.ZipFile(starting_path, "r") if starting_path else None
@@ -1124,9 +1131,22 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
                     caption = str(vis.get("caption") or "").strip()
                     v_source = str(vis.get("source") or "").strip()
                     v_policy = str(vis.get("policy") or "").strip()
-                    cap_h = float(vis.get("caption_h", 26.0 if caption else 0.0))
-                    media_box = [vbox[0], vbox[1], vbox[2], max(40.0, round(vbox[3] - cap_h - (4.0 if caption else 0.0), 2))]
-                    cap_box = [vbox[0], round(media_box[1] + media_box[3] + 4.0, 2), vbox[2], cap_h] if caption else None
+                    min_caption_pt = float(style.get("min_caption", 10.0))
+                    if caption:
+                        if "caption_h" in vis and vis["caption_h"] is not None:
+                            cap_h = float(vis["caption_h"])
+                        else:
+                            est_cap_h = estimate_paragraphs_height_pt(
+                                [caption], vbox[2], caption_pt, line_spacing=1.22, space_after_pt=2.0, bullet_indent_pt=0.0
+                            ) + 4.0
+                            max_cap_h = max(30.0, round(vbox[3] * 0.36, 2))
+                            cap_h = round(max(26.0, min(max_cap_h, est_cap_h)), 2)
+                    else:
+                        cap_h = 0.0
+                    cap_gap = 6.0 if caption else 0.0
+                    media_box = [vbox[0], vbox[1], vbox[2], max(40.0, round(vbox[3] - cap_h - cap_gap, 2))]
+                    cap_box = [vbox[0], round(media_box[1] + media_box[3] + cap_gap, 2), vbox[2], cap_h] if caption else None
+                    tbl_pal = resolve_table_palette(bg_hex, theme_colors, accent1, body_color_override=body_color)
 
                     if not v_source:
                         slide_flags.append(
@@ -1151,14 +1171,15 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
                             box_pt=media_box,
                             rows=table_rows,
                             font_pt=t_pt,
-                            header_fill=accent1,
-                            header_text="FFFFFF",
-                            body_text=body_color if not is_dark else "1B2A4A",
-                            zebra_fill=theme_colors.get("lt2") or "F1F5F9",
-                            border_hex="CBD5E1",
+                            header_fill=tbl_pal["header_fill"],
+                            header_text=tbl_pal["header_text"],
+                            body_text=tbl_pal["body_text"],
+                            zebra_fill=tbl_pal["even_fill"],
+                            border_hex=tbl_pal["border_hex"],
                             latin=latin_font,
                             ea=ea_font,
                             lang=lang,
+                            odd_fill=tbl_pal["odd_fill"],
                         )
                         placed_elements.append({"kind": "table", "box_pt": media_box, "font_pt": t_pt})
                         shape_id += 1
@@ -1219,14 +1240,15 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
                                 box_pt=media_box,
                                 rows=fallback_rows,
                                 font_pt=pref_table_pt,
-                                header_fill=accent1,
-                                header_text="FFFFFF",
-                                body_text=body_color if not is_dark else "1B2A4A",
-                                zebra_fill=theme_colors.get("lt2") or "F1F5F9",
-                                border_hex="CBD5E1",
+                                header_fill=tbl_pal["header_fill"],
+                                header_text=tbl_pal["header_text"],
+                                body_text=tbl_pal["body_text"],
+                                zebra_fill=tbl_pal["even_fill"],
+                                border_hex=tbl_pal["border_hex"],
                                 latin=latin_font,
                                 ea=ea_font,
                                 lang=lang,
+                                odd_fill=tbl_pal["odd_fill"],
                             )
                             placed_elements.append({"kind": "table_fallback", "box_pt": media_box, "font_pt": pref_table_pt})
                             shape_id += 1
@@ -1257,8 +1279,17 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
                             img_path = _resolve_path(spec_dir, vis["file"])
                             origin_ref = str(img_path)
                             if img_path.exists():
-                                img_bytes = img_path.read_bytes()
-                                ext = img_path.suffix.lstrip(".").lower() or "png"
+                                img_bytes, ext, conv_note, conv_err = prepare_raster_image_bytes(
+                                    img_path, out_dir / "raster_cache", dpi=300
+                                )
+                                if conv_note:
+                                    slide_flags.append(
+                                        {"severity": "info", "code": "visual_rasterized", "detail": conv_note}
+                                    )
+                                if conv_err:
+                                    slide_flags.append(
+                                        {"severity": "error", "code": "unsupported_visual_format", "detail": conv_err}
+                                    )
                             else:
                                 slide_flags.append(
                                     {
@@ -1271,8 +1302,18 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
                             part_ref = vis["part"].lstrip("/")
                             origin_ref = f"starting:{part_ref}"
                             if part_ref in starting_zip.namelist():
-                                img_bytes = starting_zip.read(part_ref)
+                                cand_bytes = starting_zip.read(part_ref)
                                 ext = posixpath.splitext(part_ref)[1].lstrip(".").lower() or "png"
+                                if read_image_dimensions(cand_bytes) is not None:
+                                    img_bytes = cand_bytes
+                                else:
+                                    slide_flags.append(
+                                        {
+                                            "severity": "error",
+                                            "code": "unsupported_visual_format",
+                                            "detail": f"Starting media part '{part_ref}' is not a valid raster image.",
+                                        }
+                                    )
                             else:
                                 slide_flags.append(
                                     {
@@ -1333,13 +1374,31 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
                             )
 
                     if caption and cap_box is not None:
+                        chosen_cap_pt, cap_ovf, cap_est_h = fit_font_size_for_paragraphs(
+                            [caption],
+                            cap_box[2],
+                            cap_box[3],
+                            caption_pt,
+                            min_caption_pt,
+                            line_spacing=1.20,
+                            space_after_pt=0.0,
+                            bullet_indent_pt=0.0,
+                        )
+                        if cap_ovf:
+                            slide_flags.append(
+                                {
+                                    "severity": "warning",
+                                    "code": "caption_overflow",
+                                    "detail": f"Caption #{v_idx + 1} estimated height {cap_est_h}pt exceeds box {cap_box[3]}pt even at {min_caption_pt}pt.",
+                                }
+                            )
                         _add_text_shape(
                             sp_tree,
                             shape_id=shape_id,
                             name=f"Caption {v_idx + 1}",
                             box_pt=cap_box,
                             paragraphs=[caption],
-                            font_pt=caption_pt,
+                            font_pt=chosen_cap_pt,
                             italic=False,
                             color_hex=caption_color,
                             latin=latin_font,
@@ -1347,10 +1406,10 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
                             lang=lang,
                             align="ctr",
                             bullets=False,
-                            line_spacing_pct=112000,
+                            line_spacing_pct=116000,
                             space_after_pt=0.0,
                         )
-                        placed_elements.append({"kind": "caption", "box_pt": cap_box, "font_pt": caption_pt})
+                        placed_elements.append({"kind": "caption", "box_pt": cap_box, "font_pt": chosen_cap_pt})
                         shape_id += 1
 
             # 5) Optional Footer (respects template footer when style.footer == "")

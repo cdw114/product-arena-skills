@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import html
 import math
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -256,8 +258,12 @@ def render_svg_figure(
                         if m <= 10:
                             parts.append(f'<text x="{hx0 + (j+0.5)*cell:.1f}" y="{hy0 + (i+0.5)*cell + 3:.1f}" text-anchor="middle" font-size="{max(6.5, min(8.5, cell*0.32)):.1f}" fill="{tc}">{val:.2f}</text>')
                     lbl = cols[i][:10]
-                    parts.append(f'<text x="{hx0 - 4:.1f}" y="{hy0 + (i+0.5)*cell + 3:.1f}" text-anchor="end" font-size="7.5">{_esc(lbl)}</text>')
-                    parts.append(f'<text x="{hx0 + (i+0.5)*cell:.1f}" y="{hy0 + side + 11:.1f}" text-anchor="middle" font-size="7.2">{_esc(lbl)}</text>')
+                    parts.append(f'<text x="{hx0 - 4:.1f}" y="{hy0 + (i+0.5)*cell + 3:.1f}" text-anchor="end" font-size="7.2">{_esc(lbl)}</text>')
+                    tx_c = hx0 + (i + 0.5) * cell
+                    ty_c = hy0 + side + 8.0
+                    parts.append(
+                        f'<text x="{tx_c:.1f}" y="{ty_c:.1f}" text-anchor="end" font-size="6.8" transform="rotate(-40 {tx_c:.1f} {ty_c:.1f})">{_esc(lbl)}</text>'
+                    )
 
         else:
             # Generic horizontal ranked dot / distribution bars (strict zero baseline)
@@ -287,3 +293,119 @@ def render_svg_figure(
     parts.append("</svg>")
     svg_path.parent.mkdir(parents=True, exist_ok=True)
     svg_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+
+
+def _estimate_text_width(text: str, font_size: float) -> float:
+    w = 0.0
+    for ch in text:
+        if ord(ch) > 127:
+            w += font_size * 0.96
+        elif ch in "ilI1.,|:;!' ":
+            w += font_size * 0.34
+        elif ch in "MWmw@#%&":
+            w += font_size * 0.78
+        else:
+            w += font_size * 0.56
+    return max(font_size * 0.5, w)
+
+
+def audit_svg_text_layout(svg_path: Path) -> Dict[str, Any]:
+    """Static pure-Python XML audit of SVG <text> canvas bounds and pairwise overlaps."""
+    try:
+        root = ET.parse(svg_path).getroot()
+    except Exception as exc:
+        return {"status": "warn", "text_elements_checked": 0, "clipped_texts": [], "overlapping_pairs": [], "error": str(exc)}
+
+    vb = root.attrib.get("viewBox", "")
+    parts = [float(p) for p in re.split(r"[\s,]+", vb.strip()) if p] if vb.strip() else []
+    if len(parts) == 4:
+        vx0, vy0, vw, vh = parts
+    else:
+        vx0, vy0, vw, vh = 0.0, 0.0, 800.0, 600.0
+
+    boxes: List[Tuple[str, Tuple[float, float, float, float]]] = []
+    clipped: List[Dict[str, Any]] = []
+
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1]
+        if tag != "text":
+            continue
+        txt = "".join(elem.itertext()).strip()
+        if not txt:
+            continue
+        try:
+            x = float(elem.attrib.get("x", "0"))
+            y = float(elem.attrib.get("y", "0"))
+            fs = float(re.sub(r"[^0-9.]", "", elem.attrib.get("font-size", "9")) or "9")
+        except ValueError:
+            continue
+        anchor = elem.attrib.get("text-anchor", "start").strip().lower()
+        transform = elem.attrib.get("transform", "")
+        tw = _estimate_text_width(txt, fs)
+        th = fs * 1.12
+
+        rot_match = re.search(r"rotate\(\s*([+-]?\d+(?:\.\d+)?)", transform)
+        rot_deg = float(rot_match.group(1)) if rot_match else 0.0
+        if abs(rot_deg) >= 80.0:
+            # Vertical axis label centered at (x, y)
+            x0, x1 = x - th * 0.65, x + th * 0.45
+            y0, y1 = y - tw * 0.5, y + tw * 0.5
+        elif abs(rot_deg) >= 15.0:
+            # Oblique rotated tick label anchored at (x, y)
+            rad = math.radians(abs(rot_deg))
+            dx_proj = tw * math.cos(rad)
+            dy_proj = tw * math.sin(rad)
+            if anchor == "end":
+                x0, x1 = x - dx_proj, x + fs * 0.3
+                y0, y1 = y - fs * 0.5, y + dy_proj
+            else:
+                x0, x1 = x - fs * 0.3, x + dx_proj
+                y0, y1 = y - fs * 0.5, y + dy_proj
+        else:
+            if anchor == "middle":
+                x0, x1 = x - tw * 0.5, x + tw * 0.5
+            elif anchor == "end":
+                x0, x1 = x - tw, x
+            else:
+                x0, x1 = x, x + tw
+            y0, y1 = y - fs * 0.88, y + fs * 0.24
+
+        if x0 < vx0 - 4.0 or x1 > vx0 + vw + 4.0 or y0 < vy0 - 4.0 or y1 > vy0 + vh + 4.0:
+            clipped.append(
+                {
+                    "text": txt[:50],
+                    "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)],
+                    "canvas": [round(vx0, 1), round(vy0, 1), round(vx0 + vw, 1), round(vy0 + vh, 1)],
+                }
+            )
+        boxes.append((txt[:40], (x0, y0, x1, y1), rot_deg, x, y, fs))
+
+    overlaps: List[Dict[str, Any]] = []
+    for i in range(len(boxes)):
+        t1, (ax0, ay0, ax1, ay1), r1, x1_a, y1_a, fs1 = boxes[i]
+        area1 = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+        for j in range(i + 1, len(boxes)):
+            t2, (bx0, by0, bx1, by1), r2, x2_a, y2_a, fs2 = boxes[j]
+            # Parallel oblique ticks along the same horizontal baseline are separated perpendicularly
+            if 15.0 <= abs(r1) < 80.0 and abs(r1 - r2) < 1.0 and abs(y1_a - y2_a) < 2.0:
+                perp = abs(x1_a - x2_a) * math.sin(math.radians(abs(r1)))
+                if perp >= max(fs1, fs2) * 0.9:
+                    continue
+            ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+            ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            inter = (ix1 - ix0) * (iy1 - iy0)
+            min_area = min(area1, max(1e-6, (bx1 - bx0) * (by1 - by0)))
+            ratio = inter / min_area
+            if ratio >= 0.22:
+                overlaps.append({"text_a": t1, "text_b": t2, "overlap_ratio": round(ratio, 3)})
+
+    status = "warn" if (clipped or overlaps) else "pass"
+    return {
+        "status": status,
+        "audit_mode": "static_svg_xml_bbox",
+        "text_elements_checked": len(boxes),
+        "clipped_texts": clipped[:20],
+        "overlapping_pairs": overlaps[:20],
+    }

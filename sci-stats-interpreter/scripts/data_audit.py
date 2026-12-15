@@ -103,9 +103,11 @@ UNIT_CONVERSION_MAP: Dict[str, Tuple[str, str, float]] = {
 _INLINE_NUM_UNIT_RE = re.compile(
     r"^\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*([a-zA-Zμµ%/][a-zA-Z0-9μµ%/^._-]*)\s*$"
 )
-_HEADER_UNIT_BRACKET_RE = re.compile(r"[\(\[\{]\s*([^()\[\]{}]+?)\s*[\)\]\}]\s*$")
+_HEADER_UNIT_BRACKET_RE = re.compile(r"[\(\[\{（【]\s*([^()\[\]{}（）【】]+?)\s*[\)\]\}）】]\s*$")
 _HEADER_UNIT_SUFFIX_RE = re.compile(
-    r"_(kg_m3|kg_per_m3|mpa|kpa|pa|cm|mm|um|m|kg|g|mg|ug|ng|ml|ul|l|days?|hrs?|min|sec|s|pct|percent|ratio|degc|c|k)$",
+    r"_(kg_m3|kg_per_m3|mpa|kpa|pa|cm|mm|um|μm|m|kg|g|mg|ug|μg|ng|ml|ul|μl|l|"
+    r"mg_l|ug_l|μg_l|g_l|mmol_l|mol_l|mmhg|kj_mol|rpm|wt_pct|"
+    r"days?|hrs?|min|sec|s|pct|percent|ratio|degc|°c|℃|c|k)$",
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?)?$")
@@ -131,9 +133,20 @@ def parse_header_unit(col_name: str) -> Optional[str]:
             "mpa": "MPa",
             "kpa": "kPa",
             "pa": "Pa",
+            "mg_l": "mg/L",
+            "ug_l": "ug/L",
+            "μg_l": "μg/L",
+            "g_l": "g/L",
+            "mmol_l": "mmol/L",
+            "mol_l": "mol/L",
+            "mmhg": "mmHg",
+            "kj_mol": "kJ/mol",
+            "wt_pct": "wt%",
             "pct": "%",
             "percent": "%",
             "degc": "°C",
+            "°c": "°C",
+            "℃": "°C",
         }
         return mapping.get(raw.lower(), raw)
     return None
@@ -262,16 +275,37 @@ def load_tabular_source(
     if suffix == ".json":
         meta["format"] = "json"
         raw_obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        wrapper_key: Optional[str] = None
+        rows = None
         if isinstance(raw_obj, list):
             rows = [dict(r) for r in raw_obj if isinstance(r, dict)]
-        elif isinstance(raw_obj, dict) and isinstance(raw_obj.get("data"), list):
-            rows = [dict(r) for r in raw_obj["data"] if isinstance(r, dict)]
-        elif isinstance(raw_obj, dict) and isinstance(raw_obj.get("rows"), list):
-            rows = [dict(r) for r in raw_obj["rows"] if isinstance(r, dict)]
-        else:
+        elif isinstance(raw_obj, dict):
+            for wk in ("data", "rows", "records", "items", "results", "dataset", "entries", "table", "observations", "samples"):
+                val = raw_obj.get(wk)
+                if isinstance(val, list) and (not val or isinstance(val[0], dict)):
+                    rows = [dict(r) for r in val if isinstance(r, dict)]
+                    wrapper_key = wk
+                    break
+            if rows is None:
+                list_dict_keys = [
+                    k for k, v in raw_obj.items()
+                    if isinstance(v, list) and v and all(isinstance(it, dict) for it in v[:5])
+                ]
+                if len(list_dict_keys) == 1:
+                    wrapper_key = list_dict_keys[0]
+                    rows = [dict(r) for r in raw_obj[wrapper_key] if isinstance(r, dict)]
+            if rows is None and raw_obj and all(isinstance(v, list) for v in raw_obj.values()):
+                lens = {len(v) for v in raw_obj.values()}
+                if len(lens) == 1:
+                    n_col_rows = next(iter(lens))
+                    col_keys = list(raw_obj.keys())
+                    rows = [{ck: raw_obj[ck][i] for ck in col_keys} for i in range(n_col_rows)]
+                    wrapper_key = "<columnar_dict>"
+        if rows is None:
             meta["status"] = "failed"
-            meta["error"] = "Unsupported JSON table layout (expected list of objects)."
+            meta["error"] = "Unsupported JSON table layout (expected list of objects, wrapped records list, or columnar dict)."
             return [], [], meta
+        meta["json_wrapper_key"] = wrapper_key
         cols_seen: List[str] = []
         for r in rows:
             for k in r.keys():

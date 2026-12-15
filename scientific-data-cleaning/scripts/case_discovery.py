@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from __init__ import SKILL_NAME, SKILL_VERSION
-from encoding_io import load_table, read_yaml_or_json, sha256_file, write_json_utf8
+from encoding_io import list_xlsx_sheets, load_table, read_yaml_or_json, sha256_file, write_json_utf8
 
 _SUSPECT_SENTINEL_RE = re.compile(
     r"^(?:-9999|-999|-99|99999|9999|-888|8888|n/?a|nan|null|none|nr|nd|n\.d\.|bdl|blq|<lod|<loq|#[a-z/!?]+|-|--|—|\?|未检出|未检测|缺失|未报告)$",
@@ -67,12 +67,46 @@ def _classify_file(rel_path: str, path: Path) -> str:
     # Keyword-based role classification for rules/dictionary/workorder.
     if any(k in rel_low for k in ("workorder", "work_order", "cleaning_order", "cleaning_plan", "instructions")):
         return "workorder"
-    if any(k in rel_low for k in ("dictionary", "data_dict", "schema", "glossary", "field_def", "column_def")):
+    if (
+        any(
+            k in rel_low
+            for k in (
+                "dictionary",
+                "data_dict",
+                "field_dict",
+                "col_dict",
+                "column_dict",
+                "var_dict",
+                "schema",
+                "glossary",
+                "field_def",
+                "column_def",
+            )
+        )
+        or re.search(r"(?:^|[_\-/])dict(?:ionary)?(?:[_\-.]|$)", rel_low)
+    ):
         return "dictionary"
     if any(k in rel_low for k in ("qc_rule", "unit_rule", "metric_rule", "rules", "validation_rule", "bounds", "qc_spec")):
         return "qc_rules"
 
-    if suffix in (".csv", ".tsv", ".xlsx", ".xlsm", ".jsonl", ".ndjson"):
+    if suffix in (".csv", ".tsv"):
+        # Inspect header row to distinguish CSV/TSV dictionary or QC-rule tables from data tables.
+        try:
+            tbl = load_table(path, detect_footers=False)
+            hdrs = {h.strip().lower() for h in tbl.get("headers", [])}
+            has_col_key = bool(hdrs & {"column", "column_name", "canonical_name", "field", "field_name", "col_name"})
+            has_dict_meta = bool(hdrs & {"dtype", "data_type", "type", "aliases", "synonyms", "is_pk", "primary_key", "role"})
+            if has_col_key and has_dict_meta and len(tbl.get("rows", [])) <= 500:
+                return "dictionary"
+            has_metric_key = bool(hdrs & {"metric", "metric_name", "canonical_metric", "analyte", "parameter"})
+            has_rule_meta = bool(hdrs & {"target_unit", "min_value", "max_value", "on_qc_fail", "molecular_weight_g_mol"})
+            if has_metric_key and has_rule_meta and not (hdrs & {"value", "reported_value", "raw_value"}):
+                return "qc_rules"
+        except Exception:
+            pass
+        return "data_table"
+
+    if suffix in (".xlsx", ".xlsm", ".jsonl", ".ndjson"):
         return "data_table"
 
     if suffix in (".json", ".yaml", ".yml"):
@@ -221,11 +255,15 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
     oc = case_data.get("output_contract")
     required_fields: List[str] = []
     required_files: List[str] = []
+    preferred_output_filename: Optional[str] = None
 
     if isinstance(oc, dict):
+        has_explicit_field_container = False
         # Collect field names from common schema encodings.
-        for key in ("required_fields", "fields", "required", "result_fields"):
+        for key in ("required_fields", "fields", "required", "result_fields", "required_keys"):
             val = oc.get(key)
+            if val is not None:
+                has_explicit_field_container = True
             if isinstance(val, list):
                 for item in val:
                     if isinstance(item, str):
@@ -236,9 +274,10 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
                 required_fields.extend(str(k) for k in val.keys())
 
         if isinstance(oc.get("properties"), dict):
+            has_explicit_field_container = True
             required_fields.extend(str(k) for k in oc["properties"].keys())
 
-        for key in ("required_files", "files", "artifacts", "deliverables", "output_files"):
+        for key in ("required_files", "expected_files", "expected_artifacts", "files", "artifacts", "deliverables", "output_files"):
             val = oc.get(key)
             if isinstance(val, list):
                 for item in val:
@@ -255,33 +294,65 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
                     else:
                         required_files.append(str(k))
 
-        # If output_contract itself is a flat mapping of field_name -> type/description.
-        meta_keys = {
-            "required_fields",
-            "fields",
-            "required",
-            "result_fields",
-            "properties",
-            "required_files",
-            "files",
-            "artifacts",
-            "deliverables",
-            "output_files",
-            "description",
-            "version",
-            "result_json",
-            "schema",
-        }
-        for k in oc.keys():
-            if k not in meta_keys:
-                required_fields.append(str(k))
+        for fn_key in ("output_filename", "cleaned_filename", "cleaned_table_filename"):
+            if isinstance(oc.get(fn_key), str) and oc[fn_key].strip():
+                preferred_output_filename = oc[fn_key].strip()
+                if preferred_output_filename not in required_files:
+                    required_files.append(preferred_output_filename)
+                break
 
         if isinstance(oc.get("schema"), dict):
+            has_explicit_field_container = True
             sch = oc["schema"]
             if isinstance(sch.get("required"), list):
                 required_fields.extend(str(x) for x in sch["required"])
             if isinstance(sch.get("properties"), dict):
                 required_fields.extend(str(k) for k in sch["properties"].keys())
+
+        # Only treat remaining top-level keys as a flat field-name map if NO explicit field container exists
+        # AND the key is not a contract configuration/meta key.
+        meta_keys = {
+            "required_fields",
+            "fields",
+            "required",
+            "result_fields",
+            "required_keys",
+            "properties",
+            "required_files",
+            "expected_files",
+            "expected_artifacts",
+            "files",
+            "artifacts",
+            "deliverables",
+            "output_files",
+            "output_filename",
+            "cleaned_filename",
+            "cleaned_table_filename",
+            "output_file",
+            "cleaned_file",
+            "schema_mode",
+            "output_schema_mode",
+            "description",
+            "notes",
+            "note",
+            "version",
+            "format",
+            "encoding",
+            "delimiter",
+            "result_json",
+            "schema",
+            "type",
+            "title",
+            "strict",
+            "additionalProperties",
+            "additional_properties",
+            "status_enum",
+            "allowed_status",
+        }
+        if not has_explicit_field_container:
+            for k in oc.keys():
+                if k not in meta_keys:
+                    required_fields.append(str(k))
 
     elif isinstance(oc, list):
         for item in oc:
@@ -299,6 +370,7 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
         "raw_output_contract": oc,
         "required_result_fields": dedup_fields,
         "required_output_files": dedup_files,
+        "preferred_output_filename": preferred_output_filename,
     }
 
 
@@ -378,19 +450,51 @@ def discover_case(
             role_index.setdefault(role, []).append(str(p))
 
             if role in ("data_table", "database"):
-                try:
-                    tbl = load_table(p)
-                    table_profiles.append(_profile_loaded_table(tbl))
-                except Exception as exc:
-                    warnings.append(f"Failed to profile table {p}: {exc}")
-                    table_profiles.append(
-                        {
-                            "source_path": str(p),
-                            "file_sha256": sha,
-                            "file_size_bytes": size,
-                            "load_error": str(exc),
-                        }
-                    )
+                if p.suffix.lower() in (".xlsx", ".xlsm"):
+                    try:
+                        sheet_names = list_xlsx_sheets(p)
+                        if not sheet_names:
+                            sheet_names = [None]  # type: ignore[list-item]
+                        sheets_summary: List[Dict[str, Any]] = []
+                        for sname in sheet_names:
+                            tbl = load_table(p, sheet=sname)
+                            prof = _profile_loaded_table(tbl)
+                            used_sheet = tbl["encoding_info"].get("sheet_used") or sname
+                            prof["sheet_name"] = used_sheet
+                            table_profiles.append(prof)
+                            sheets_summary.append(
+                                {
+                                    "sheet": used_sheet,
+                                    "raw_data_row_count": tbl["raw_data_row_count"],
+                                    "headers": tbl["headers"],
+                                    "empty_status": tbl["empty_status"],
+                                }
+                            )
+                        entry["sheets_summary"] = sheets_summary
+                    except Exception as exc:
+                        warnings.append(f"Failed to profile workbook {p}: {exc}")
+                        table_profiles.append(
+                            {
+                                "source_path": str(p),
+                                "file_sha256": sha,
+                                "file_size_bytes": size,
+                                "load_error": str(exc),
+                            }
+                        )
+                else:
+                    try:
+                        tbl = load_table(p)
+                        table_profiles.append(_profile_loaded_table(tbl))
+                    except Exception as exc:
+                        warnings.append(f"Failed to profile table {p}: {exc}")
+                        table_profiles.append(
+                            {
+                                "source_path": str(p),
+                                "file_sha256": sha,
+                                "file_size_bytes": size,
+                                "load_error": str(exc),
+                            }
+                        )
     else:
         warnings.append(f"Input directory does not exist: {input_dir}")
 

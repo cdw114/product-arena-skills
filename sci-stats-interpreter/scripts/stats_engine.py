@@ -34,6 +34,7 @@ from .math_core import (
     fisher_exact_2x2,
     is_finite,
     mad_raw,
+    mann_whitney_exact_two_sided_p,
     mat_invert,
     mat_mul,
     mat_transpose,
@@ -52,6 +53,7 @@ from .math_core import (
     t_ppf,
     t_sf_two_sided,
     variance,
+    wilcoxon_exact_two_sided_p,
     wilson_ci,
 )
 
@@ -70,6 +72,18 @@ def _round_opt(x: Optional[float], digits: int = 6) -> Optional[float]:
     if x is None or not is_finite(x):
         return None
     return round(float(x), digits)
+
+
+def _round_p(p: Optional[float]) -> Optional[float]:
+    """Round p-values without collapsing small p < 1e-4 to 0.0 or losing precision."""
+    if p is None or not is_finite(p):
+        return None
+    pf = float(p)
+    if pf <= 0.0:
+        return 0.0
+    if pf >= 1e-4:
+        return round(pf, 8)
+    return float(f"{pf:.6e}")
 
 
 def _format_p(p: Optional[float]) -> str:
@@ -249,7 +263,7 @@ def describe_vector(
             "normality": {
                 "test": "Shapiro-Wilk" if 3 <= n_valid <= 5000 else "not_applicable",
                 "W": _round_opt(sw_w),
-                "p_value": _round_opt(sw_p, 8),
+                "p_value": _round_p(sw_p),
                 "practically_normal": norm_ok,
                 "note": norm_note,
             },
@@ -314,7 +328,7 @@ def levene_brown_forsythe(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
         "F": _round_opt(f_val),
         "df1": df1,
         "df2": df2,
-        "p_value": _round_opt(p_val, 8),
+        "p_value": _round_p(p_val),
     }
 
 
@@ -343,7 +357,7 @@ def check_group_assumptions(
         normality_by_group[g] = {
             "n": n,
             "W": _round_opt(sw_w),
-            "p_value": _round_opt(sw_p, 8),
+            "p_value": _round_p(sw_p),
             "skewness_g1": _round_opt(skew),
             "excess_kurtosis_g2": _round_opt(kurt),
             "practically_normal": ok,
@@ -461,13 +475,26 @@ def _mann_whitney_u_core(x1: Sequence[float], x2: Sequence[float]) -> Dict[str, 
                 "status": "ok",
                 "U1": _round_opt(float(res.statistic)),
                 "U_min": _round_opt(min(u1, u2)),
-                "p_value": _round_opt(float(res.pvalue), 8),
+                "p_value": _round_p(float(res.pvalue)),
                 "rank_biserial_r": _round_opt(r_rb),
                 "ties_present": bool(ties),
                 "method": "scipy.stats.mannwhitneyu",
             }
         except Exception:
             pass
+
+    # Exact DP for small untied samples (matches scipy.stats.mannwhitneyu method='auto')
+    if not ties and n1 <= 8 and n2 <= 8:
+        p_ex = mann_whitney_exact_two_sided_p(n1, n2, int(round(min(u1, u2))))
+        return {
+            "status": "ok",
+            "U1": _round_opt(u1),
+            "U_min": _round_opt(min(u1, u2)),
+            "p_value": _round_p(p_ex),
+            "rank_biserial_r": _round_opt(r_rb),
+            "ties_present": False,
+            "method": "exact_dp",
+        }
 
     n = n1 + n2
     tie_corr = math.fsum(t ** 3 - t for t in ties)
@@ -494,7 +521,7 @@ def _mann_whitney_u_core(x1: Sequence[float], x2: Sequence[float]) -> Dict[str, 
         "U1": _round_opt(u1),
         "U_min": _round_opt(min(u1, u2)),
         "z": _round_opt((u1 - mu_u) / sd_u),
-        "p_value": _round_opt(min(1.0, max(0.0, p)), 8),
+        "p_value": _round_p(min(1.0, max(0.0, p))),
         "rank_biserial_r": _round_opt(r_rb),
         "ties_present": bool(ties),
         "method": "asymptotic_tie_corrected_continuity",
@@ -592,7 +619,7 @@ def compare_two_groups(
             "status": "ok",
             "t": _round_opt(t_w),
             "df": _round_opt(df_w, 4),
-            "p_value": _round_opt(p_w, 8),
+            "p_value": _round_p(p_w),
             "mean_diff": _round_opt(diff),
             "se_diff": _round_opt(se_w),
             "mean_diff_ci": [_round_opt(diff - tc_w * se_w), _round_opt(diff + tc_w * se_w)],
@@ -610,7 +637,7 @@ def compare_two_groups(
             "status": "ok",
             "t": _round_opt(t_s),
             "df": float(df_s),
-            "p_value": _round_opt(p_s, 8),
+            "p_value": _round_p(p_s),
             "mean_diff": _round_opt(diff),
             "se_diff": _round_opt(se_s),
             "mean_diff_ci": [_round_opt(diff - tc_s * se_s), _round_opt(diff + tc_s * se_s)],
@@ -785,13 +812,29 @@ def _wilcoxon_signed_rank(diffs: Sequence[float]) -> Dict[str, Any]:
                 "n_zeros_excluded": n_zeros,
                 "W_plus": _round_opt(w_plus),
                 "W_min": _round_opt(float(res.statistic)),
-                "p_value": _round_opt(float(res.pvalue), 8),
+                "p_value": _round_p(float(res.pvalue)),
                 "matched_rank_biserial_r": _round_opt(r_rb),
                 "ties_present": bool(ties),
                 "method": "scipy.stats.wilcoxon",
             }
         except Exception:
             pass
+
+    w_min = min(w_plus, w_minus)
+    if n <= 25:
+        p_ex = wilcoxon_exact_two_sided_p(ranks, w_min)
+        return {
+            "test": "Wilcoxon signed-rank test",
+            "status": "ok",
+            "n_nonzero": n,
+            "n_zeros_excluded": n_zeros,
+            "W_plus": _round_opt(w_plus),
+            "W_min": _round_opt(w_min),
+            "p_value": _round_p(p_ex),
+            "matched_rank_biserial_r": _round_opt(r_rb),
+            "ties_present": bool(ties),
+            "method": "exact_dp_signed_rank",
+        }
 
     mu = n * (n + 1) / 4.0
     tie_corr = math.fsum(t ** 3 - t for t in ties)
@@ -803,23 +846,24 @@ def _wilcoxon_signed_rank(diffs: Sequence[float]) -> Dict[str, Any]:
             "n_nonzero": n,
             "n_zeros_excluded": n_zeros,
             "W_plus": _round_opt(w_plus),
+            "W_min": _round_opt(w_min),
             "p_value": 1.0,
             "matched_rank_biserial_r": _round_opt(r_rb),
         }
-    z = max(0.0, abs(w_plus - mu) - 0.5) / math.sqrt(var_w)
-    p = 2.0 * norm_sf(z)
+    z_signed = (w_plus - mu) / math.sqrt(var_w)
+    p = 2.0 * norm_sf(abs(z_signed))
     return {
         "test": "Wilcoxon signed-rank test",
         "status": "ok",
         "n_nonzero": n,
         "n_zeros_excluded": n_zeros,
         "W_plus": _round_opt(w_plus),
-        "W_min": _round_opt(min(w_plus, w_minus)),
-        "z": _round_opt((w_plus - mu) / math.sqrt(var_w)),
-        "p_value": _round_opt(min(1.0, max(0.0, p)), 8),
+        "W_min": _round_opt(w_min),
+        "z": _round_opt(z_signed),
+        "p_value": _round_p(min(1.0, max(0.0, p))),
         "matched_rank_biserial_r": _round_opt(r_rb),
         "ties_present": bool(ties),
-        "method": "asymptotic_tie_corrected_continuity",
+        "method": "asymptotic_tie_corrected",
     }
 
 
@@ -913,7 +957,7 @@ def compare_paired(
             "status": "ok",
             "t": _round_opt(t_val),
             "df": n_pairs - 1,
-            "p_value": _round_opt(p_t, 8),
+            "p_value": _round_p(p_t),
             "mean_diff": _round_opt(md),
             "se_diff": _round_opt(se_d),
             "mean_diff_ci": [_round_opt(md - tc * se_d), _round_opt(md + tc * se_d)],
@@ -978,7 +1022,7 @@ def compare_paired(
             "difference_normality": {
                 "test": "Shapiro-Wilk on paired differences (d_i = x1_i - x2_i)",
                 "W": _round_opt(sw_w),
-                "p_value": _round_opt(sw_p, 8),
+                "p_value": _round_p(sw_p),
                 "skewness_g1": _round_opt(skew_d),
                 "excess_kurtosis_g2": _round_opt(kurt_d),
                 "practically_normal": diff_norm,
@@ -1052,7 +1096,7 @@ def _one_way_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
         "F": _round_opt(f_val),
         "df1": df1,
         "df2": df2,
-        "p_value": _round_opt(p_val, 8),
+        "p_value": _round_p(p_val),
         "ss_between": _round_opt(ss_b),
         "ss_within": _round_opt(ss_w),
         "ss_total": _round_opt(ss_t),
@@ -1097,7 +1141,7 @@ def _welch_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
         "F": _round_opt(f_w),
         "df1": df1,
         "df2": _round_opt(df2, 4),
-        "p_value": _round_opt(p_w, 8),
+        "p_value": _round_p(p_w),
     }
 
 
@@ -1137,7 +1181,7 @@ def _kruskal_wallis_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
         "status": "ok",
         "H": _round_opt(h_val),
         "df": df,
-        "p_value": _round_opt(p_val, 8),
+        "p_value": _round_p(p_val),
         "epsilon_squared": _round_opt(eps2),
         "eta_squared_H": _round_opt(eta2_h),
         "ties_present": bool(ties),
@@ -1164,7 +1208,7 @@ def _posthoc_tukey(names: Sequence[str], groups: Sequence[Sequence[float]], ms_w
                     "se": _round_opt(se_tukey),
                     "q_statistic": _round_opt(q_stat),
                     "df": df_w,
-                    "p_adjusted": _round_opt(p_adj, 8),
+                    "p_adjusted": _round_p(p_adj),
                     "ci95_simultaneous": [_round_opt(diff - half), _round_opt(diff + half)],
                     "hedges_g": _round_opt(hg),
                     "significant": bool(is_finite(p_adj) and p_adj < alpha),
@@ -1209,7 +1253,7 @@ def _posthoc_games_howell(names: Sequence[str], groups: Sequence[Sequence[float]
                     "se": _round_opt(se_pair),
                     "q_statistic": _round_opt(q_stat),
                     "df": _round_opt(df_ij, 4),
-                    "p_adjusted": _round_opt(p_adj, 8),
+                    "p_adjusted": _round_p(p_adj),
                     "ci95_simultaneous": [_round_opt(diff - half), _round_opt(diff + half)],
                     "hedges_g_welch": _round_opt(hg),
                     "significant": bool(is_finite(p_adj) and p_adj < alpha),
@@ -1251,7 +1295,7 @@ def _posthoc_dunn(names: Sequence[str], groups: Sequence[Sequence[float]], alpha
                     "pair": f"{names[i]} - {names[j]}",
                     "mean_rank_diff": _round_opt(r_diff, 4),
                     "z_statistic": _round_opt(z, 4),
-                    "p_unadjusted": _round_opt(p_raw, 8),
+                    "p_unadjusted": _round_p(p_raw),
                     "cliffs_delta": _round_opt(cd),
                     "hodges_lehmann_shift": _round_opt(hl),
                     "method": "Dunn's test (tie-adjusted)",
@@ -1260,8 +1304,8 @@ def _posthoc_dunn(names: Sequence[str], groups: Sequence[Sequence[float]], alpha
     p_holm = adjust_pvalues(p_raw_list, method="holm")
     p_bh = adjust_pvalues(p_raw_list, method="bh")
     for entry, ph, pbh in zip(raw_pairs, p_holm, p_bh):
-        entry["p_adjusted_holm"] = _round_opt(ph, 8)
-        entry["p_adjusted_bh_fdr"] = _round_opt(pbh, 8)
+        entry["p_adjusted_holm"] = _round_p(ph)
+        entry["p_adjusted_bh_fdr"] = _round_p(pbh)
         entry["p_adjusted"] = entry["p_adjusted_holm"]
         entry["significant_holm"] = bool(is_finite(ph) and ph < alpha)
         entry["significant_bh_fdr"] = bool(is_finite(pbh) and pbh < alpha)
@@ -1473,10 +1517,11 @@ def _pearson_core(x: Sequence[float], y: Sequence[float], alpha: float = 0.05) -
         "status": "ok",
         "n": n,
         "r": _round_opt(r),
+        "statistic": _round_opt(r),
         "r_squared": _round_opt(r * r),
         "t": _round_opt(t_val) if math.isfinite(t_val) else None,
         "df": df,
-        "p_value": _round_opt(p_val, 8),
+        "p_value": _round_p(p_val),
         "ci95_fisher_z": [_round_opt(ci[0]), _round_opt(ci[1])],
         "magnitude": _effect_label_r(abs(r)),
         "ci_p_consistency": _ci_p_consistency(ci[0], ci[1], p_val, 0.0, alpha),
@@ -1491,7 +1536,7 @@ def _spearman_core(x: Sequence[float], y: Sequence[float], alpha: float = 0.05, 
     ry, _ = rankdata(y)
     pr = _pearson_core(rx, ry, alpha=alpha)
     if pr.get("status") != "ok":
-        return {"test": "Spearman rank correlation", "status": pr.get("status"), "n": n, "rho": None, "p_value": None}
+        return {"test": "Spearman rank correlation", "status": pr.get("status"), "n": n, "rho": None, "statistic": None, "p_value": None}
     rho = float(pr["r"])
     p_val = float(pr["p_value"])
     if sp_stats is not None:
@@ -1515,8 +1560,9 @@ def _spearman_core(x: Sequence[float], y: Sequence[float], alpha: float = 0.05, 
         "status": "ok",
         "n": n,
         "rho": _round_opt(rho),
+        "statistic": _round_opt(rho),
         "df": n - 2,
-        "p_value": _round_opt(p_val, 8),
+        "p_value": _round_p(p_val),
         "ci95_bootstrap": [_round_opt(lo), _round_opt(hi)],
         "magnitude": _effect_label_r(abs(rho)),
         "ci_p_consistency": _ci_p_consistency(lo, hi, p_val, 0.0, alpha),
@@ -1535,7 +1581,8 @@ def _kendall_tau_b(x: Sequence[float], y: Sequence[float]) -> Dict[str, Any]:
                 "status": "ok",
                 "n": n,
                 "tau_b": _round_opt(float(res.statistic)),
-                "p_value": _round_opt(float(res.pvalue), 8),
+                "statistic": _round_opt(float(res.statistic)),
+                "p_value": _round_p(float(res.pvalue)),
             }
         except Exception:
             pass
@@ -1564,7 +1611,7 @@ def _kendall_tau_b(x: Sequence[float], y: Sequence[float]) -> Dict[str, Any]:
     v0 = n * (n - 1) * (2 * n + 5) / 18.0
     z = (conc - disc) / math.sqrt(max(1e-18, v0))
     p = 2.0 * norm_sf(abs(z))
-    return {"test": "Kendall tau-b", "status": "ok", "n": n, "tau_b": _round_opt(tau), "p_value": _round_opt(p, 8)}
+    return {"test": "Kendall tau-b", "status": "ok", "n": n, "tau_b": _round_opt(tau), "statistic": _round_opt(tau), "p_value": _round_p(p)}
 
 
 def correlation_analysis(
@@ -1831,12 +1878,12 @@ def ols_regression(
                 "standardized_beta": _round_opt(std_beta),
                 "se_ols": _round_opt(se_ols),
                 "t_ols": _round_opt(t_ols),
-                "p_ols": _round_opt(p_ols, 8),
+                "p_ols": _round_p(p_ols),
                 "se_hc3_robust": _round_opt(se_hc3),
                 "t_hc3_robust": _round_opt(t_hc3),
-                "p_hc3_robust": _round_opt(p_hc3, 8),
+                "p_hc3_robust": _round_p(p_hc3),
                 "recommended_se_type": "HC3_robust" if heteroscedastic else "OLS_classical",
-                "recommended_p": _round_opt(p_rec, 8),
+                "recommended_p": _round_p(p_rec),
                 "recommended_ci95": [_round_opt(ci_rec[0]), _round_opt(ci_rec[1])],
                 "vif": _round_opt(vif_val, 4) if (vif_val is not None and is_finite(vif_val)) else None,
                 "ci_p_consistency": _ci_p_consistency(ci_rec[0], ci_rec[1], p_rec, 0.0, alpha),
@@ -1862,7 +1909,7 @@ def ols_regression(
             "f_statistic": _round_opt(f_stat) if math.isfinite(f_stat) else None,
             "df_model": df_model,
             "df_resid": df_resid,
-            "p_value": _round_opt(f_p, 8),
+            "p_value": _round_p(f_p),
             "residual_se_rmse": _round_opt(rmse),
             "ss_model": _round_opt(ss_reg),
             "ss_residual": _round_opt(ss_res),
@@ -1871,7 +1918,7 @@ def ols_regression(
         "diagnostics": {
             "residual_normality": {
                 "W": _round_opt(res_sw_w),
-                "p_value": _round_opt(res_sw_p, 8),
+                "p_value": _round_p(res_sw_p),
                 "skewness_g1": _round_opt(res_skew),
                 "excess_kurtosis_g2": _round_opt(res_kurt),
                 "practically_normal": res_norm_ok,
@@ -1880,7 +1927,7 @@ def ols_regression(
             "heteroscedasticity_breusch_pagan": {
                 "LM_chi2": _round_opt(bp_lm),
                 "df": p,
-                "p_value": _round_opt(bp_p, 8),
+                "p_value": _round_p(bp_p),
                 "heteroscedasticity_detected": heteroscedastic,
                 "action": "Recommended HC3 heteroscedasticity-robust SEs and CIs." if heteroscedastic else "Classical OLS SEs adequate; HC3 also reported.",
             },
@@ -1913,6 +1960,7 @@ def contingency_analysis(
     alpha: float = 0.05,
     seed: int = 42,
     n_boot: int = 1000,
+    yates_correction: bool = False,
 ) -> Dict[str, Any]:
     """R x C contingency table analysis with expected-count guard, Fisher 2x2, Cramer's V, OR."""
     pairs = []
@@ -1955,14 +2003,29 @@ def contingency_analysis(
     low_exp_lt1 = sum(1 for i in range(r_cnt) for j in range(c_cnt) if expected[i][j] < 1.0)
     chi2_valid = (low_exp_lt1 == 0) and (low_exp_lt5 / n_cells <= 0.20)
 
-    chi2_stat = math.fsum(
+    chi2_pearson = math.fsum(
         ((counts[i][j] - expected[i][j]) ** 2) / expected[i][j]
         for i in range(r_cnt)
         for j in range(c_cnt)
         if expected[i][j] > 0
     )
     df = (r_cnt - 1) * (c_cnt - 1)
-    p_chi2 = chi2_sf(chi2_stat, df)
+    p_chi2_pearson = chi2_sf(chi2_pearson, df)
+
+    chi2_yates = None
+    p_chi2_yates = None
+    if r_cnt == 2 and c_cnt == 2:
+        chi2_yates = math.fsum(
+            (max(0.0, abs(counts[i][j] - expected[i][j]) - 0.5) ** 2) / expected[i][j]
+            for i in range(2)
+            for j in range(2)
+            if expected[i][j] > 0
+        )
+        p_chi2_yates = chi2_sf(chi2_yates, 1)
+
+    use_yates = bool(yates_correction and r_cnt == 2 and c_cnt == 2 and chi2_yates is not None)
+    chi2_stat = chi2_yates if use_yates else chi2_pearson
+    p_chi2 = p_chi2_yates if use_yates else p_chi2_pearson
 
     # Cramer's V and Bergsma bias-corrected Cramer's V
     min_dim = min(r_cnt - 1, c_cnt - 1)
@@ -2003,7 +2066,7 @@ def contingency_analysis(
             "test": "Fisher's exact test (2x2 two-sided)",
             "status": "ok",
             "odds_ratio": _round_opt(or_val) if is_finite(or_val) else "inf",
-            "p_value": _round_opt(p_fish, 8),
+            "p_value": _round_p(p_fish),
         }
         # Woolf CI (with Haldane-Anscombe 0.5 continuity correction if any cell == 0)
         aa, bb, cc, dd = float(a), float(b), float(c), float(d)
@@ -2062,12 +2125,18 @@ def contingency_analysis(
             decision_trace.append("Expected cell counts satisfy chi-square assumptions -> routing to Pearson chi-square test.")
 
     chi2_res = {
-        "test": "Pearson chi-square test of independence",
+        "test": "Pearson chi-square test of independence (Yates-corrected)" if use_yates else "Pearson chi-square test of independence",
         "status": "ok" if chi2_valid else "caution_sparse_expected_counts",
         "chi2": _round_opt(chi2_stat),
         "df": df,
-        "p_value": _round_opt(p_chi2, 8),
+        "p_value": _round_p(p_chi2),
+        "yates_correction": use_yates,
     }
+    if r_cnt == 2 and c_cnt == 2:
+        chi2_res["chi2_uncorrected"] = _round_opt(chi2_pearson)
+        chi2_res["p_value_uncorrected"] = _round_p(p_chi2_pearson)
+        chi2_res["chi2_yates"] = _round_opt(chi2_yates)
+        chi2_res["p_value_yates"] = _round_p(p_chi2_yates)
     tests_map: Dict[str, Any] = {"pearson_chi2": chi2_res}
     if fisher_res is not None:
         tests_map["fisher_exact"] = fisher_res

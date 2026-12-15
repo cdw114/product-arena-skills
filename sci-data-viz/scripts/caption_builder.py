@@ -29,6 +29,18 @@ def _fmt_p(p: Any) -> str:
     return f"= {pf:.3f}"
 
 
+def _fmt_num(val: Any, decimals: int = 3) -> str:
+    if val is None:
+        return "n/a"
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if abs(fv) >= 1000 or (0 < abs(fv) < 0.001):
+        return f"{fv:.3g}"
+    return f"{fv:.{decimals}f}".rstrip("0").rstrip(".") if decimals > 2 else f"{fv:.{decimals}f}"
+
+
 def build_caption(manifest: Dict[str, Any], language: str | None = None) -> str:
     lang = language or manifest.get("language", "en")
     fig_id = manifest.get("figure_id", "Figure")
@@ -83,22 +95,25 @@ def build_caption(manifest: Dict[str, Any], language: str | None = None) -> str:
             sp = _fmt_p(stats.get("spearman_p"))
             r2_val = (stats.get("ols") or {}).get("r_squared")
             r2 = f"{float(r2_val):.3f}" if r2_val is not None else "n/a"
+            log_excl = (p.get("log_scale_excluded_nonpositive") or {}).get("total_rows_excluded_on_log_axis", 0)
+            log_note_zh = f"；注：对数坐标轴无法显示 {log_excl} 条非正值（≤0）观测，统计量仍基于全部 n = {n_pts} 计算" if log_excl > 0 else ""
+            log_note_en = f"; note: {log_excl} non-positive observation(s) (<= 0) are omitted on the log axis while statistics use all n = {n_pts}" if log_excl > 0 else ""
             if lang == "zh":
                 panel_sentences.append(
-                    f"**({pid})** 「{xlab}」与「{ylab}」的关系散点/密度图（n = {n_pts}），叠加最小二乘（OLS）线性回归线及 95% 均值置信带（Pearson r = {pr}, p {pp}; Spearman ρ = {sr}, p {sp}; R² = {r2}）。"
+                    f"**({pid})** 「{xlab}」与「{ylab}」的关系散点/密度图（n = {n_pts}），叠加最小二乘（OLS）线性回归线及 95% 均值置信带（Pearson r = {pr}, p {pp}; Spearman ρ = {sr}, p {sp}; R² = {r2}{log_note_zh}）。"
                 )
             else:
                 panel_sentences.append(
-                    f"**({pid})** Relationship between {xlab} and {ylab} (n = {n_pts}) with ordinary least-squares (OLS) fit and 95% mean confidence band (Pearson r = {pr}, p {pp}; Spearman rho = {sr}, p {sp}; R^2 = {r2})."
+                    f"**({pid})** Relationship between {xlab} and {ylab} (n = {n_pts}) with ordinary least-squares (OLS) fit and 95% mean confidence band (Pearson r = {pr}, p {pp}; Spearman rho = {sr}, p {sp}; R^2 = {r2}{log_note_en})."
                 )
 
         elif ctype == "distribution":
             variant = p.get("variant", "hist_kde_rug")
             n_pts = stats.get("n")
-            med = stats.get("median")
-            iqr = stats.get("iqr")
-            mean_v = stats.get("mean")
-            sd_v = stats.get("sd")
+            med = _fmt_num(stats.get("median"), 2)
+            iqr = _fmt_num(stats.get("iqr"), 2)
+            mean_v = _fmt_num(stats.get("mean"), 2)
+            sd_v = _fmt_num(stats.get("sd"), 2)
             if lang == "zh":
                 panel_sentences.append(
                     f"**({pid})** 「{xlab}」分布图（模式：{variant}，n = {n_pts}），标示中位数（{med}，IQR = {iqr}）与均值（{mean_v} ± {sd_v} SD）。"
@@ -175,8 +190,8 @@ def build_caption(manifest: Dict[str, Any], language: str | None = None) -> str:
                 )
 
         elif ctype == "residual_diagnostic":
-            r2 = stats.get("r_squared")
-            rmse = stats.get("rmse")
+            r2 = _fmt_num(stats.get("r_squared"), 3)
+            rmse = _fmt_num(stats.get("rmse"), 3)
             if lang == "zh":
                 panel_sentences.append(
                     f"**({pid})** 模型拟合诊断图（R² = {r2}, RMSE = {rmse}），虚线标示参考基准。"
