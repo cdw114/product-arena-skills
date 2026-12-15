@@ -670,10 +670,13 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
         "font_families": [],
         "font_sizes": [],
         "stroke_widths": [],
+        "corner_radii": [],
+        "css_blocks": 0,
         "texts": [],
         "symbols": [],
         "asset_instances": [],
         "nodes": [],
+        "stage_groups": [],
         "embedded_images": 0,
         "declared_orientation": None,
         "inferred_orientation": None,
@@ -708,13 +711,42 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
     fonts: Counter = Counter()
     fsizes: Counter = Counter()
     swidths: Counter = Counter()
+    radii: Counter = Counter()
     texts: List[str] = []
     symbols: List[str] = []
     asset_instances: List[Dict[str, Any]] = []
     nodes: List[Dict[str, Any]] = []
+    stage_groups: List[Dict[str, Any]] = []
+    canvas_w = info["width"] or 0.0
+    canvas_h = info["height"] or 0.0
 
     for elem in root.iter():
         tag = _local_tag(elem.tag)
+        if tag == "style" and (elem.text or "").strip():
+            info["css_blocks"] += 1
+            css_txt = elem.text or ""
+            for decl in re.findall(r"([a-zA-Z-]+)\s*:\s*([^;{}]+)", css_txt):
+                dk, dv = decl[0].strip().lower(), decl[1].strip()
+                if dk == "fill":
+                    c = normalize_color(dv)
+                    if c:
+                        fills[c] += 1
+                elif dk == "stroke":
+                    c = normalize_color(dv)
+                    if c:
+                        strokes[c] += 1
+                elif dk == "font-family":
+                    fonts[dv.strip().strip("'\"")] += 1
+                elif dk == "font-size":
+                    fv = _parse_float(dv)
+                    if fv is not None:
+                        fsizes[round(fv, 2)] += 1
+                elif dk == "stroke-width":
+                    sv = _parse_float(dv)
+                    if sv is not None:
+                        swidths[round(sv, 2)] += 1
+            continue
+
         style_map = _parse_style_attr(elem.attrib.get("style", ""))
 
         fill_raw = style_map.get("fill") or elem.attrib.get("fill")
@@ -735,6 +767,13 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
         sw = _parse_float(style_map.get("stroke-width") or elem.attrib.get("stroke-width"))
         if sw is not None:
             swidths[round(sw, 2)] += 1
+        if tag == "rect":
+            rw = _parse_float(elem.attrib.get("width")) or 0.0
+            rh = _parse_float(elem.attrib.get("height")) or 0.0
+            is_bg = canvas_w > 0 and canvas_h > 0 and rw >= canvas_w * 0.95 and rh >= canvas_h * 0.95
+            rx = _parse_float(elem.attrib.get("rx"))
+            if rx is not None and not is_bg:
+                radii[round(rx, 2)] += 1
 
         if tag == "symbol" and elem.attrib.get("id"):
             symbols.append(elem.attrib["id"])
@@ -749,8 +788,9 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
                 {
                     "asset_id": elem.attrib["data-asset-id"],
                     "node_id": elem.attrib.get("data-node-id"),
-                    "stage_id": elem.attrib.get("data-stage-id"),
+                    "stage_id": elem.attrib.get("data-stage-id") or elem.attrib.get("data-stage"),
                     "instance": elem.attrib.get("data-instance"),
+                    "href": elem.attrib.get("href") or elem.attrib.get(f"{{{SVG_NS}}}href"),
                     "tag": tag,
                 }
             )
@@ -760,12 +800,39 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
             nodes.append(
                 {
                     "node_id": elem.attrib["data-node-id"],
-                    "stage_id": elem.attrib.get("data-stage-id"),
+                    "stage_id": elem.attrib.get("data-stage-id") or elem.attrib.get("data-stage"),
                     "cx": cx,
                     "cy": cy,
                     "bbox": elem.attrib.get("data-bbox"),
                 }
             )
+        elif tag == "g" and (elem.attrib.get("data-stage") or elem.attrib.get("id")) and not elem.attrib.get("data-asset-id"):
+            # Fallback structural group detection for native/restyled SVGs
+            rects = [ch for ch in elem if _local_tag(ch.tag) == "rect"]
+            gtexts = [" ".join("".join(ch.itertext()).split()) for ch in elem if _local_tag(ch.tag) == "text"]
+            gtexts = [t for t in gtexts if t]
+            if rects and gtexts:
+                r0 = rects[0]
+                rx0 = _parse_float(r0.attrib.get("x")) or 0.0
+                ry0 = _parse_float(r0.attrib.get("y")) or 0.0
+                rw0 = _parse_float(r0.attrib.get("width")) or 0.0
+                rh0 = _parse_float(r0.attrib.get("height")) or 0.0
+                stage_groups.append(
+                    {
+                        "node_id": elem.attrib.get("id") or f"group-{len(stage_groups)+1}",
+                        "stage_id": elem.attrib.get("data-stage") or elem.attrib.get("data-stage-id"),
+                        "cx": round(rx0 + rw0 / 2.0, 2),
+                        "cy": round(ry0 + rh0 / 2.0, 2),
+                        "bbox": f"{rx0:.1f},{ry0:.1f},{rw0:.1f},{rh0:.1f}",
+                        "texts": gtexts,
+                    }
+                )
+
+    if not nodes and stage_groups:
+        nodes = [
+            {k: g[k] for k in ("node_id", "stage_id", "cx", "cy", "bbox")}
+            for g in stage_groups
+        ]
 
     all_colors = Counter()
     all_colors.update(fills)
@@ -777,10 +844,12 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
     info["font_families"] = [f for f, _ in fonts.most_common()]
     info["font_sizes"] = sorted(fsizes.keys())
     info["stroke_widths"] = sorted(swidths.keys())
+    info["corner_radii"] = sorted(radii.keys())
     info["texts"] = texts
     info["symbols"] = symbols
     info["asset_instances"] = asset_instances
     info["nodes"] = nodes
+    info["stage_groups"] = stage_groups
 
     # Infer orientation from node centers if present, otherwise from aspect ratio
     pts = [(n["cx"], n["cy"]) for n in nodes if n["cx"] is not None and n["cy"] is not None]
@@ -829,6 +898,21 @@ def probe_svg_renderers() -> Dict[str, Any]:
 
     for tool in ("rsvg-convert", "resvg", "inkscape", "magick", "convert", "chromium", "google-chrome", "chromium-browser", "msedge"):
         found = shutil.which(tool)
+        if not found and os.name == "nt":
+            win_cands = {
+                "msedge": [
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                ],
+                "google-chrome": [
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                ],
+            }.get(tool, [])
+            for wc in win_cands:
+                if Path(wc).exists():
+                    found = wc
+                    break
         if not found:
             continue
         # Guard against Windows System32/convert.exe (NTFS utility, not ImageMagick)
@@ -893,3 +977,105 @@ def resolve_input_path(raw: str, search_roots: Sequence[Path]) -> Optional[Path]
             if cand.exists():
                 return cand.resolve()
     return None
+
+
+# ---------------------------------------------------------------------------
+# Terminology CSV/TSV loading and idempotent boundary-safe normalization
+# ---------------------------------------------------------------------------
+
+def _compile_term_pattern(term: str) -> re.Pattern:
+    esc = re.escape(term)
+    prefix = r"(?<![A-Za-z0-9_])" if term and re.match(r"[A-Za-z0-9_]", term[0]) else ""
+    suffix = r"(?![A-Za-z0-9_])" if term and re.match(r"[A-Za-z0-9_]", term[-1]) else ""
+    return re.compile(f"{prefix}{esc}{suffix}")
+
+
+def load_terms_csv(path: Path | str) -> List[Dict[str, str]]:
+    """Load alias -> canonical scientific terminology rules from CSV/TSV."""
+    import csv as _csv
+
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Terminology file not found: {p}")
+    raw = p.read_text(encoding="utf-8-sig")
+    sample = raw[:2048]
+    delim = "\t" if p.suffix.lower() == ".tsv" or ("\t" in sample and "," not in sample) else ","
+    reader = _csv.DictReader(raw.splitlines(), delimiter=delim)
+    rules: List[Dict[str, str]] = []
+    if reader.fieldnames:
+        fmap = {f.strip().lower(): f for f in reader.fieldnames if f}
+        alias_col = next(
+            (fmap[k] for k in ("alias", "from", "source", "variant", "non_canonical", "raw", "old", "wrong", "input", "term") if k in fmap),
+            reader.fieldnames[0],
+        )
+        canon_col = next(
+            (fmap[k] for k in ("canonical", "to", "target", "standard", "preferred", "normalized", "new", "correct", "replacement") if k in fmap),
+            reader.fieldnames[1] if len(reader.fieldnames) > 1 else None,
+        )
+        notes_col = next((fmap[k] for k in ("notes", "note", "reason", "comment", "scope") if k in fmap), None)
+        if canon_col:
+            for row in reader:
+                alias = (row.get(alias_col) or "").strip()
+                canon = (row.get(canon_col) or "").strip()
+                if alias and canon and alias != canon:
+                    rules.append({
+                        "alias": alias,
+                        "canonical": canon,
+                        "notes": (row.get(notes_col) or "").strip() if notes_col else "",
+                    })
+    # Sort by descending alias length so longer phrases replace before shorter tokens
+    rules.sort(key=lambda r: len(r["alias"]), reverse=True)
+    return rules
+
+
+def normalize_terms_text(text: str, term_rules: Sequence[Dict[str, str]]) -> Tuple[str, int]:
+    """
+    Idempotently replace non-canonical aliases with canonical terms.
+    Protects already-canonical occurrences first (e.g., 'RT-qPCR' is never turned into 'RT-RT-qPCR'
+    when applying 'qPCR' -> 'RT-qPCR').
+    Returns (normalized_text, replacement_count).
+    """
+    if not text or not term_rules:
+        return text, 0
+
+    canonicals = sorted({r["canonical"] for r in term_rules if r.get("canonical")}, key=len, reverse=True)
+    protected: List[str] = []
+
+    def _mask_canon(m: re.Match) -> str:
+        idx = len(protected)
+        protected.append(m.group(0))
+        return f"\x00CANON{idx}\x00"
+
+    work = text
+    for c in canonicals:
+        work = _compile_term_pattern(c).sub(_mask_canon, work)
+
+    total_repl = 0
+    for rule in term_rules:
+        alias = rule["alias"]
+        canon = rule["canonical"]
+        pat = _compile_term_pattern(alias)
+        work, n = pat.subn(lambda _m, _c=canon: _c, work)
+        total_repl += n
+
+    for idx, orig in enumerate(protected):
+        work = work.replace(f"\x00CANON{idx}\x00", orig)
+
+    return work, total_repl
+
+
+def find_remaining_term_aliases(text: str, term_rules: Sequence[Dict[str, str]]) -> Dict[str, int]:
+    """Return {alias: count} of standalone non-canonical aliases still present in text."""
+    if not text or not term_rules:
+        return {}
+    canonicals = sorted({r["canonical"] for r in term_rules if r.get("canonical")}, key=len, reverse=True)
+    work = text
+    for idx, c in enumerate(canonicals):
+        work = _compile_term_pattern(c).sub(f" __CANON_{idx}__ ", work)
+    found: Dict[str, int] = {}
+    for rule in term_rules:
+        alias = rule["alias"]
+        cnt = len(_compile_term_pattern(alias).findall(work))
+        if cnt > 0:
+            found[alias] = cnt
+    return found

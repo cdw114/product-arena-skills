@@ -43,7 +43,9 @@ from common import (
     inspect_image_file,
     inspect_svg_file,
     is_neutral_color,
+    load_terms_csv,
     normalize_color,
+    normalize_terms_text,
     probe_svg_renderers,
     read_json,
     wrap_text_lines,
@@ -119,7 +121,7 @@ def _build_asset_symbol_xml(
     if asset_entry.get("inline_svg_symbol"):
         return sym_id, str(asset_entry["inline_svg_symbol"])
 
-    raw_src = asset_entry.get("source_path")
+    raw_src = asset_entry.get("source_path") or asset_entry.get("file") or asset_entry.get("path")
     resolved: Optional[Path] = None
     if raw_src:
         p = Path(raw_src)
@@ -127,6 +129,13 @@ def _build_asset_symbol_xml(
             resolved = p
         elif base_dir and (base_dir / raw_src).exists():
             resolved = base_dir / raw_src
+        elif base_dir and (base_dir / Path(raw_src).name).exists():
+            resolved = base_dir / Path(raw_src).name
+        if resolved is None:
+            raise FileNotFoundError(
+                f"Asset '{asset_id}' source file not found: '{raw_src}' (base_dir={base_dir}). "
+                "Refusing silent fallback to placeholder icon."
+            )
 
     if resolved and resolved.exists():
         ext = resolved.suffix.lower()
@@ -290,23 +299,24 @@ def _render_icon_tray(
 def _pick_node_colors(node: Dict[str, Any], idx: int, style: Dict[str, Any]) -> Tuple[str, str, str]:
     """Return (fill_hex, stroke_hex, badge_hex) strictly from locked palette tokens."""
     pal = style["palette"]
+    strict = bool(pal.get("strict_palette", False))
     cats = pal.get("category_colors") or [pal["primary"]]
     role = str(node.get("color_role") or "").lower()
     if role in ("primary", "secondary", "accent", "highlight"):
         stroke = pal.get(role, pal["primary"])
-        fill = blend_with_white(stroke, 0.88)
+        fill = pal.get("node_fill", pal["background"]) if strict else blend_with_white(stroke, 0.88)
         badge = stroke
     elif isinstance(node.get("category_index"), int):
         stroke = cats[node["category_index"] % len(cats)]
-        fill = blend_with_white(stroke, 0.88)
+        fill = pal.get("node_fill", pal["background"]) if strict else blend_with_white(stroke, 0.88)
         badge = stroke
     elif node.get("highlight"):
         stroke = pal["accent"]
-        fill = blend_with_white(stroke, 0.88)
+        fill = pal.get("node_fill", pal["background"]) if strict else blend_with_white(stroke, 0.88)
         badge = stroke
     else:
         stroke = pal.get("node_stroke", pal["primary"])
-        fill = pal.get("node_fill", blend_with_white(stroke, 0.88))
+        fill = pal.get("node_fill", pal["background"] if strict else blend_with_white(stroke, 0.88))
         badge = pal.get("badge_fill", stroke)
     return fill, stroke, badge
 
@@ -882,11 +892,12 @@ def compose_figure_svg(
             f'      <rect x="{nx:.1f}" y="{ny:.1f}" width="{nw:.1f}" height="{nh:.1f}" '
             f'rx="{r_node}" fill="{n_fill}" stroke="{n_stroke}" stroke-width="{sw_node}"/>'
         )
-        # Top accent stripe inside card
-        svg_parts.append(
-            f'      <rect x="{nx + sw_node / 2:.1f}" y="{ny + sw_node / 2:.1f}" '
-            f'width="{nw - sw_node:.1f}" height="5" rx="2" fill="{n_stroke}"/>'
-        )
+        # Top accent stripe inside card (skip rx mismatch under strict style)
+        if not pal.get("strict_palette", False):
+            svg_parts.append(
+                f'      <rect x="{nx + sw_node / 2:.1f}" y="{ny + sw_node / 2:.1f}" '
+                f'width="{nw - sw_node:.1f}" height="5" rx="{min(2, r_node)}" fill="{n_stroke}"/>'
+            )
 
         # Optional stage badge pill
         content_top = ny + 14.0
@@ -1035,24 +1046,85 @@ def compose_figure_svg(
 # In-Place SVG Style & Asset Restyler (preserves original SVG geometry & text)
 # ---------------------------------------------------------------------------
 
+def _parse_svg_css_rules(root: ET.Element) -> Dict[str, Dict[str, str]]:
+    """Parse simple selector rules (.class, #id, tag) from <style> blocks inside an SVG."""
+    rules: Dict[str, Dict[str, str]] = {}
+    for elem in list(root.iter()):
+        if elem.tag.split("}", 1)[-1] != "style":
+            continue
+        css_text = re.sub(r"/\*.*?\*/", "", elem.text or "", flags=re.S)
+        for sel_group, body in re.findall(r"([^{}]+)\{([^{}]+)\}", css_text):
+            decls: Dict[str, str] = {}
+            for item in body.split(";"):
+                if ":" not in item:
+                    continue
+                k, v = item.split(":", 1)
+                decls[k.strip().lower()] = v.strip()
+            if not decls:
+                continue
+            for sel in sel_group.split(","):
+                s = sel.strip()
+                if s:
+                    rules.setdefault(s, {}).update(decls)
+    return rules
+
+
+def _apply_terms_to_elem(elem: ET.Element, term_rules: List[Dict[str, str]]) -> int:
+    total = 0
+    if elem.text:
+        new_t, n = normalize_terms_text(elem.text, term_rules)
+        if n:
+            elem.text = new_t
+            total += n
+    if elem.tail:
+        new_t, n = normalize_terms_text(elem.tail, term_rules)
+        if n:
+            elem.tail = new_t
+            total += n
+    return total
+
+
 def restyle_existing_svg(
     src_svg: Path,
     dst_svg: Path,
     style_config: Dict[str, Any],
-    asset_mapping: Dict[str, Any],
+    asset_mapping: Optional[Dict[str, Any]] = None,
     base_dir: Optional[Path] = None,
+    term_rules: Optional[List[Dict[str, str]]] = None,
+    figure_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Unify palette, font-family, font-size tiers, stroke widths, and tagged assets in an existing SVG."""
+    """
+    Unify palette, <style> CSS, font-family, font-size tiers, stroke widths, corner radii,
+    terminology aliases (terms.csv), and mapped SVG assets in an existing SVG while preserving
+    original layout geometry and scientific content.
+    """
     ET.register_namespace("", SVG_NS)
+    asset_mapping = asset_mapping or {"assets": {}, "stage_to_asset": {}}
+    fig_key = figure_id or src_svg.stem
+    pre_info = inspect_svg_file(src_svg)
+
     tree = ET.parse(src_svg)
     root = tree.getroot()
+
+    # Canvas size
+    vb = root.attrib.get("viewBox")
+    if vb:
+        vb_parts = [float(x) for x in re.split(r"[\s,]+", vb.strip())[:4]]
+        canvas_w, canvas_h = vb_parts[2], vb_parts[3]
+    else:
+        canvas_w = float(re.sub(r"[^\d.]", "", root.attrib.get("width", "1200")) or 1200)
+        canvas_h = float(re.sub(r"[^\d.]", "", root.attrib.get("height", "600")) or 600)
 
     pal = style_config["palette"]
     typo = style_config["typography"]
     geom = style_config["geometry"]
-    allowed_colors = pal.get("allowed_hex_set") or [pal["primary"], pal["secondary"], pal["accent"], pal["node_fill"], pal["node_stroke"], pal["text_primary"], "#FFFFFF"]
-    chromatic_targets = [c for c in [pal["primary"], pal["secondary"], pal["accent"], pal["highlight"]] if c]
-    exempt = {normalize_color(c) for c in style_config.get("rendering_rules", {}).get("svg_asset_exempt_colors", ["#FFFFFF"])}
+    strict = bool(pal.get("strict_palette", False))
+    allowed_colors = set(pal.get("allowed_hex_set") or [pal["primary"], pal["secondary"], pal["accent"], pal["node_fill"], pal["node_stroke"], pal["text_primary"], pal["background"], "#FFFFFF"])
+    chromatic_targets = list(dict.fromkeys(
+        c for c in ([pal["primary"], pal["secondary"], pal["accent"]] + ([] if strict else [pal.get("highlight")]))
+        if c
+    ))
+    exempt = {normalize_color(c) for c in (["#FFFFFF"] if strict else style_config.get("rendering_rules", {}).get("svg_asset_exempt_colors", ["#FFFFFF"]))}
 
     size_tiers = sorted(
         {
@@ -1064,26 +1136,34 @@ def restyle_existing_svg(
         }
     )
 
-    def map_to_palette(raw: Optional[str], is_stroke: bool) -> Optional[str]:
+    def map_to_palette(raw: Optional[str], is_stroke: bool, tag: str = "", is_bg: bool = False) -> Optional[str]:
+        if raw and raw.strip().lower() == "none":
+            return "none"
         nc = normalize_color(raw)
-        if not nc or nc in exempt or nc in allowed_colors:
+        if not nc:
+            return raw
+        if is_bg:
+            return pal["background"]
+        if tag in ("text", "tspan"):
+            return pal["text_primary"]
+        if tag in ("line", "polyline") and is_stroke:
+            return pal["arrow_color"]
+        if nc in exempt or nc in allowed_colors:
             return nc
         if is_neutral_color(nc):
             r = int(nc[1:3], 16)
             if r > 238:
                 return pal["background"]
-            if r > 200:
+            if r > 180:
                 return pal["panel_stroke"] if is_stroke else pal["node_fill"]
-            if r > 120:
+            if r > 110:
                 return pal["text_secondary"]
             return pal["text_primary"]
-        # Map chromatic color to nearest locked palette chromatic token (or its light tint if very bright)
         r, g, b = int(nc[1:3], 16), int(nc[3:5], 16), int(nc[5:7], 16)
         lum = (r + g + b) / 3.0
-        nearest = min(chromatic_targets, key=lambda t: color_distance(nc, t))
-        if not is_stroke and lum > 205:
-            return blend_with_white(nearest, 0.88)
-        return nearest
+        if not is_stroke and lum > 200:
+            return pal["node_fill"] if strict else blend_with_white(min(chromatic_targets, key=lambda t: color_distance(nc, t)), 0.88)
+        return min(chromatic_targets, key=lambda t: color_distance(nc, t))
 
     def snap_font_size(raw: Optional[str]) -> Optional[str]:
         if not raw:
@@ -1095,7 +1175,15 @@ def restyle_existing_svg(
         nearest = min(size_tiers, key=lambda t: abs(t - val))
         return f"{nearest:g}"
 
-    # Inject shared <defs> symbols if any element requests data-replace-asset
+    # 1. Parse and inline <style> CSS rules, then strip <style> blocks so zero legacy CSS leaks
+    css_rules = _parse_svg_css_rules(root)
+    if css_rules:
+        for parent in root.iter():
+            for ch in list(parent):
+                if ch.tag.split("}", 1)[-1] == "style":
+                    parent.remove(ch)
+
+    # 2. Ensure <defs> exists for injected asset symbols
     defs_elem = None
     for child in list(root):
         if child.tag.endswith("defs"):
@@ -1105,25 +1193,69 @@ def restyle_existing_svg(
         defs_elem = ET.Element(f"{{{SVG_NS}}}defs")
         root.insert(0, defs_elem)
 
+    # 3. Restyle all elements (inline CSS first, then remap palette, fonts, strokes, corner radii, terms)
     assets_reg = asset_mapping.get("assets", {})
+    s2a = asset_mapping.get("stage_to_asset", {})
+    req_counts_map = (asset_mapping.get("required_counts") or {}).get(fig_key, {})
     injected_symbols = set()
+    terms_replaced = 0
 
     for elem in root.iter():
         tag = elem.tag.split("}", 1)[-1]
+        if tag in ("defs", "symbol", "marker"):
+            continue
+
+        # Merge matching CSS rules from removed <style> blocks
+        merged_css: Dict[str, str] = {}
+        if tag in css_rules:
+            merged_css.update(css_rules[tag])
+        cls_attr = elem.attrib.pop("class", "")
+        if cls_attr:
+            for cls_name in cls_attr.split():
+                if f".{cls_name}" in css_rules:
+                    merged_css.update(css_rules[f".{cls_name}"])
+                if f"{tag}.{cls_name}" in css_rules:
+                    merged_css.update(css_rules[f"{tag}.{cls_name}"])
+        el_id = elem.attrib.get("id")
+        if el_id and f"#{el_id}" in css_rules:
+            merged_css.update(css_rules[f"#{el_id}"])
+        for ck, cv in merged_css.items():
+            if ck not in elem.attrib and ck in ("fill", "stroke", "stroke-width", "font-family", "font-size", "font-weight"):
+                elem.attrib[ck] = cv
+
+        # Detect full-canvas background rect
+        is_bg_rect = False
+        if tag == "rect":
+            rw = float(re.match(r"^\s*([0-9.]+)", elem.attrib.get("width", "0")).group(1)) if re.match(r"^\s*([0-9.]+)", elem.attrib.get("width", "0")) else 0.0
+            rh = float(re.match(r"^\s*([0-9.]+)", elem.attrib.get("height", "0")).group(1)) if re.match(r"^\s*([0-9.]+)", elem.attrib.get("height", "0")) else 0.0
+            is_bg_rect = canvas_w > 0 and canvas_h > 0 and rw >= canvas_w * 0.95 and rh >= canvas_h * 0.95
+            if not is_bg_rect and geom.get("node_corner_radius") is not None:
+                cr_str = f"{float(geom['node_corner_radius']):g}"
+                elem.attrib["rx"] = cr_str
+                if "ry" in elem.attrib:
+                    elem.attrib["ry"] = cr_str
+
         if "fill" in elem.attrib:
-            mapped = map_to_palette(elem.attrib["fill"], is_stroke=False)
+            mapped = map_to_palette(elem.attrib["fill"], is_stroke=False, tag=tag, is_bg=is_bg_rect)
             if mapped:
                 elem.attrib["fill"] = mapped
         if "stroke" in elem.attrib:
-            mapped = map_to_palette(elem.attrib["stroke"], is_stroke=True)
+            mapped = map_to_palette(elem.attrib["stroke"], is_stroke=True, tag=tag, is_bg=is_bg_rect)
             if mapped:
                 elem.attrib["stroke"] = mapped
         if "stroke-width" in elem.attrib and tag in ("rect", "path", "line", "polyline", "polygon", "circle", "ellipse"):
-            elem.attrib["stroke-width"] = str(geom["node_stroke_width"])
+            sw_val = geom["arrow_stroke_width"] if tag in ("line", "polyline") else geom["node_stroke_width"]
+            elem.attrib["stroke-width"] = f"{float(sw_val):g}"
         if tag in ("text", "tspan"):
             elem.attrib["font-family"] = typo["font_family"]
             if "font-size" in elem.attrib:
                 elem.attrib["font-size"] = snap_font_size(elem.attrib["font-size"]) or elem.attrib["font-size"]
+            elif tag == "text":
+                elem.attrib["font-size"] = f"{float(typo['node_body_size']):g}"
+            if "fill" not in elem.attrib:
+                elem.attrib["fill"] = pal["text_primary"]
+            if term_rules:
+                terms_replaced += _apply_terms_to_elem(elem, term_rules)
         if "style" in elem.attrib:
             parts = []
             for p in elem.attrib["style"].split(";"):
@@ -1133,9 +1265,11 @@ def restyle_existing_svg(
                 kl = k.strip().lower()
                 vs = v.strip()
                 if kl == "fill":
-                    vs = map_to_palette(vs, is_stroke=False) or vs
+                    vs = map_to_palette(vs, is_stroke=False, tag=tag, is_bg=is_bg_rect) or vs
                 elif kl == "stroke":
-                    vs = map_to_palette(vs, is_stroke=True) or vs
+                    vs = map_to_palette(vs, is_stroke=True, tag=tag, is_bg=is_bg_rect) or vs
+                elif kl == "stroke-width":
+                    vs = f"{float(geom['node_stroke_width']):g}"
                 elif kl == "font-family":
                     vs = typo["font_family"]
                 elif kl == "font-size":
@@ -1143,7 +1277,7 @@ def restyle_existing_svg(
                 parts.append(f"{k.strip()}:{vs}")
             elem.attrib["style"] = ";".join(parts)
 
-        # Swap tagged asset placeholders
+        # Swap explicit data-replace-asset placeholders
         rep_aid = elem.attrib.get("data-replace-asset")
         if rep_aid and rep_aid in assets_reg:
             entry = assets_reg[rep_aid]
@@ -1157,7 +1291,7 @@ def restyle_existing_svg(
             h = elem.attrib.get("data-h", str(geom["icon_box_size"]))
             for ch in list(elem):
                 elem.remove(ch)
-            use_el = ET.SubElement(
+            ET.SubElement(
                 elem,
                 f"{{{SVG_NS}}}use",
                 {
@@ -1169,12 +1303,159 @@ def restyle_existing_svg(
                     "data-asset-id": rep_aid,
                 },
             )
-            _ = use_el
+
+    # 4. Annotate node groups & inject mapped SVG assets per stage_to_asset + required_counts
+    usage_records: List[Dict[str, Any]] = []
+    node_groups: List[ET.Element] = []
+    for elem in root.iter():
+        if elem.tag.split("}", 1)[-1] == "g" and (elem.attrib.get("data-stage") or elem.attrib.get("data-stage-id") or elem.attrib.get("id")):
+            rects = [ch for ch in elem if ch.tag.split("}", 1)[-1] == "rect"]
+            texts = [ch for ch in elem if ch.tag.split("}", 1)[-1] == "text"]
+            if rects and texts:
+                node_groups.append(elem)
+
+    # Count how many node groups match each asset_id so required_counts distributes accurately
+    stage_matches_by_asset: Dict[str, List[ET.Element]] = {}
+    for idx, grp in enumerate(node_groups):
+        r0 = next(ch for ch in grp if ch.tag.split("}", 1)[-1] == "rect")
+        rx0 = float(r0.attrib.get("x", 0))
+        ry0 = float(r0.attrib.get("y", 0))
+        rw0 = float(r0.attrib.get("width", 0))
+        rh0 = float(r0.attrib.get("height", 0))
+        nid = grp.attrib.get("data-node-id") or grp.attrib.get("id") or f"node-{idx+1}"
+        stage_id = grp.attrib.get("data-stage") or grp.attrib.get("data-stage-id")
+        # Enforce cross-series visual unity on every workflow node card container
+        if pal.get("node_fill"):
+            r0.attrib["fill"] = pal["node_fill"]
+        if pal.get("node_stroke"):
+            r0.attrib["stroke"] = pal["node_stroke"]
+        r0.attrib["stroke-width"] = f"{float(geom['node_stroke_width']):g}"
+        if geom.get("node_corner_radius") is not None:
+            r0.attrib["rx"] = f"{float(geom['node_corner_radius']):g}"
+        grp.attrib["data-node-id"] = nid
+        if stage_id:
+            grp.attrib["data-stage-id"] = stage_id
+        grp.attrib["data-cx"] = f"{rx0 + rw0 / 2.0:.1f}"
+        grp.attrib["data-cy"] = f"{ry0 + rh0 / 2.0:.1f}"
+        grp.attrib["data-bbox"] = f"{rx0:.1f},{ry0:.1f},{rw0:.1f},{rh0:.1f}"
+
+        if stage_id and stage_id in s2a:
+            val = s2a[stage_id]
+            aid = val.get("asset_id") if isinstance(val, dict) else (val if isinstance(val, str) else None)
+            if aid and aid in assets_reg:
+                stage_matches_by_asset.setdefault(aid, []).append(grp)
+
+    for aid, grps in stage_matches_by_asset.items():
+        total_req = int(req_counts_map.get(aid, len(grps)))
+        entry = assets_reg[aid]
+        sym_id, sym_xml = _build_asset_symbol_xml(aid, entry, style_config, base_dir=base_dir)
+        if sym_id not in injected_symbols:
+            defs_elem.append(ET.fromstring(sym_xml))
+            injected_symbols.add(sym_id)
+
+        # Distribute required_counts across matching stage groups (first group gets remainder)
+        base_cnt = total_req // len(grps)
+        rem = total_req % len(grps)
+        for g_idx, grp in enumerate(grps):
+            cnt = base_cnt + (1 if g_idx < rem else 0)
+            if cnt <= 0:
+                continue
+            r0 = next(ch for ch in grp if ch.tag.split("}", 1)[-1] == "rect")
+            rx0 = float(r0.attrib.get("x", 0))
+            ry0 = float(r0.attrib.get("y", 0))
+            rw0 = float(r0.attrib.get("width", 0))
+            rh0 = float(r0.attrib.get("height", 0))
+            nid = grp.attrib["data-node-id"]
+            stage_id = grp.attrib.get("data-stage-id") or grp.attrib.get("data-stage") or ""
+
+            # Place icons neatly along top-inside or left-inside margin without overlapping texts
+            texts = [ch for ch in grp if ch.tag.split("}", 1)[-1] == "text"]
+            min_ty = min((float(t.attrib.get("y", ry0 + rh0)) for t in texts), default=ry0 + rh0)
+            top_avail = max(0.0, (min_ty - 14.0) - (ry0 + 6.0))
+            icon_sz = min(32.0, max(20.0, top_avail if top_avail >= 20.0 else min(28.0, rh0 * 0.28)))
+            gap = 4.0
+            if top_avail >= 20.0:
+                total_w = cnt * icon_sz + (cnt - 1) * gap
+                start_x = rx0 + (rw0 - total_w) / 2.0
+                iy = ry0 + 6.0
+                for inst in range(cnt):
+                    ET.SubElement(
+                        grp,
+                        f"{{{SVG_NS}}}use",
+                        {
+                            "href": f"#{sym_id}",
+                            "x": f"{start_x + inst * (icon_sz + gap):.1f}",
+                            "y": f"{iy:.1f}",
+                            "width": f"{icon_sz:.1f}",
+                            "height": f"{icon_sz:.1f}",
+                            "data-asset-id": aid,
+                            "data-node-id": nid,
+                            "data-stage-id": stage_id,
+                            "data-instance": str(inst + 1),
+                        },
+                    )
+            else:
+                # Shift texts slightly downward if top space is tight, or place along left margin
+                shift_y = max(0.0, (ry0 + 6.0 + icon_sz + 14.0) - min_ty)
+                max_ty = max((float(t.attrib.get("y", ry0)) for t in texts), default=ry0)
+                if shift_y > 0 and max_ty + shift_y <= ry0 + rh0 - 8.0:
+                    for t in texts:
+                        t.attrib["y"] = f"{float(t.attrib.get('y', 0)) + shift_y:.1f}"
+                    total_w = cnt * icon_sz + (cnt - 1) * gap
+                    start_x = rx0 + (rw0 - total_w) / 2.0
+                    iy = ry0 + 6.0
+                    for inst in range(cnt):
+                        ET.SubElement(
+                            grp,
+                            f"{{{SVG_NS}}}use",
+                            {
+                                "href": f"#{sym_id}",
+                                "x": f"{start_x + inst * (icon_sz + gap):.1f}",
+                                "y": f"{iy:.1f}",
+                                "width": f"{icon_sz:.1f}",
+                                "height": f"{icon_sz:.1f}",
+                                "data-asset-id": aid,
+                                "data-node-id": nid,
+                                "data-stage-id": stage_id,
+                                "data-instance": str(inst + 1),
+                            },
+                        )
+                else:
+                    # Place stacked neatly on the left side inside card
+                    ix = rx0 + 8.0
+                    total_h = cnt * icon_sz + (cnt - 1) * gap
+                    start_y = ry0 + max(6.0, (rh0 - total_h) / 2.0)
+                    for inst in range(cnt):
+                        ET.SubElement(
+                            grp,
+                            f"{{{SVG_NS}}}use",
+                            {
+                                "href": f"#{sym_id}",
+                                "x": f"{ix:.1f}",
+                                "y": f"{start_y + inst * (icon_sz + gap):.1f}",
+                                "width": f"{icon_sz:.1f}",
+                                "height": f"{icon_sz:.1f}",
+                                "data-asset-id": aid,
+                                "data-node-id": nid,
+                                "data-stage-id": stage_id,
+                                "data-instance": str(inst + 1),
+                            },
+                        )
+            usage_records.append({"node_id": nid, "stage_id": stage_id, "asset_id": aid, "count": cnt})
+
+    # Record orientation on root <svg>
+    orient = pre_info.get("inferred_orientation") or pre_info.get("declared_orientation") or "horizontal"
+    root.attrib["data-orientation"] = orient
+    root.attrib["data-series-id"] = str(style_config.get("series_id", "scientific-series"))
 
     dst_svg.parent.mkdir(parents=True, exist_ok=True)
     xml_out = ET.tostring(root, encoding="unicode")
     write_text(dst_svg, '<?xml version="1.0" encoding="UTF-8"?>\n' + xml_out + "\n")
-    return inspect_svg_file(dst_svg)
+    post_info = inspect_svg_file(dst_svg)
+    post_info["terms_replaced"] = terms_replaced
+    post_info["assets_used"] = usage_records
+    post_info["orientation"] = orient
+    return post_info
 
 
 # ---------------------------------------------------------------------------
@@ -1579,6 +1860,45 @@ def rasterize_svg_to_png(svg_path: Path, png_path: Path, dpi: int = 200) -> Dict
         return {"ok": True, "backend": msg, "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
     errors.append(msg)
 
+    # 7. Headless Chromium / Edge browser screenshot fallback
+    probed = probe_svg_renderers().get("details", {})
+    for bname in ("chromium", "google-chrome", "chromium-browser", "msedge"):
+        bpath = probed.get(bname)
+        if not bpath:
+            continue
+        try:
+            sinfo = inspect_svg_file(svg_path)
+            vw = int(math.ceil(sinfo.get("width") or 1200))
+            vh = int(math.ceil(sinfo.get("height") or 600))
+            with tempfile.TemporaryDirectory(prefix="svg2png_") as td:
+                tdp = Path(td)
+                html_path = tdp / "render.html"
+                svg_content = svg_path.read_text(encoding="utf-8")
+                html_path.write_text(
+                    f"<!doctype html><html><head><meta charset='utf-8'>"
+                    f"<style>html,body{{margin:0;padding:0;width:{vw}px;height:{vh}px;overflow:hidden;background:#fff;}}"
+                    f"svg{{display:block;width:{vw}px;height:{vh}px;}}</style></head>"
+                    f"<body>{svg_content}</body></html>",
+                    encoding="utf-8",
+                )
+                cmd = [
+                    bpath,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--hide-scrollbars",
+                    f"--force-device-scale-factor={min(2.0, round(scale, 2))}",
+                    f"--window-size={vw},{vh}",
+                    f"--screenshot={png_path.resolve()}",
+                    html_path.resolve().as_uri(),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+                if proc.returncode == 0 and png_path.exists() and png_path.stat().st_size > 0:
+                    return {"ok": True, "backend": f"headless:{bname}", "png_path": str(png_path), "image_info": inspect_image_file(png_path)}
+                errors.append(f"{bname}: {(proc.stderr or proc.stdout).strip()[:200]}")
+        except Exception as exc:
+            errors.append(f"{bname}: {exc}")
+
     return {"ok": False, "backend": None, "png_path": str(png_path), "errors": errors}
 
 
@@ -1586,14 +1906,47 @@ def rasterize_svg_to_png(svg_path: Path, png_path: Path, dpi: int = 200) -> Dict
 # CLI
 # ---------------------------------------------------------------------------
 
+def _apply_terms_to_plan(plan: Dict[str, Any], term_rules: List[Dict[str, str]]) -> None:
+    if not term_rules:
+        return
+    for fig in plan.get("figures", []):
+        for k in ("title", "subtitle"):
+            if isinstance(fig.get(k), str):
+                fig[k], _ = normalize_terms_text(fig[k], term_rules)
+        for n in fig.get("nodes", []):
+            for k in ("label", "sublabel", "badge"):
+                if isinstance(n.get(k), str):
+                    n[k], _ = normalize_terms_text(n[k], term_rules)
+        for e in fig.get("edges", []):
+            if isinstance(e.get("label"), str):
+                e["label"], _ = normalize_terms_text(e["label"], term_rules)
+        if isinstance(fig.get("preserved_elements"), list):
+            fig["preserved_elements"] = [
+                normalize_terms_text(str(x), term_rules)[0] for x in fig["preserved_elements"]
+            ]
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Render unified scientific figure series SVGs and PNG previews.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    p_uni = sub.add_parser("unify-series", help="Unify a batch of existing input SVGs in-place, emit series_plan.json + render_manifest.json + PNG previews.")
+    p_uni.add_argument("--inputs", nargs="+", required=True, help="Input figure SVG paths (e.g., series_a.svg series_b.svg)")
+    p_uni.add_argument("--style", required=True, help="Path to style_config.json")
+    p_uni.add_argument("--mapping", default=None, help="Optional path to asset_mapping.json")
+    p_uni.add_argument("--terms", default=None, help="Optional path to terms.csv for terminology normalization")
+    p_uni.add_argument("--out", required=True, help="Output directory (default SVGs placed at <out>/figures/<stem>.svg or <out>/<stem>.svg with --flat-out)")
+    p_uni.add_argument("--work", required=True, help="Work directory to write series_plan.json and render_manifest.json")
+    p_uni.add_argument("--base-dir", default=None, help="Base directory for relative asset paths")
+    p_uni.add_argument("--flat-out", action="store_true", help="Write <stem>.svg / <stem>.png directly under --out root instead of --out/figures/")
+    p_uni.add_argument("--png", action="store_true", help="Also rasterize PNG previews")
+    p_uni.add_argument("--dpi", type=int, default=200)
+
     p_comp = sub.add_parser("compose", help="Compose all figures in series_plan.json.")
     p_comp.add_argument("--plan", required=True, help="Path to series_plan.json")
     p_comp.add_argument("--style", required=True, help="Path to style_config.json")
-    p_comp.add_argument("--mapping", required=True, help="Path to asset_mapping.json")
+    p_comp.add_argument("--mapping", default=None, help="Optional path to asset_mapping.json")
+    p_comp.add_argument("--terms", default=None, help="Optional path to terms.csv")
     p_comp.add_argument("--out", required=True, help="Output directory for generated SVGs & PNGs")
     p_comp.add_argument("--work", default=None, help="Optional work directory to write render_manifest.json")
     p_comp.add_argument("--base-dir", default=None, help="Base directory for relative asset paths")
@@ -1604,7 +1957,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_re.add_argument("--src", required=True)
     p_re.add_argument("--dst", required=True)
     p_re.add_argument("--style", required=True)
-    p_re.add_argument("--mapping", required=True)
+    p_re.add_argument("--mapping", default=None)
+    p_re.add_argument("--terms", default=None)
+    p_re.add_argument("--base-dir", default=None)
+    p_re.add_argument("--figure-id", default=None)
     p_re.add_argument("--png", default=None, help="Optional output PNG preview path")
     p_re.add_argument("--dpi", type=int, default=200)
 
@@ -1615,10 +1971,146 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = ap.parse_args(argv)
 
+    if args.cmd == "unify-series":
+        style = read_json(args.style)
+        mapping = read_json(args.mapping) if args.mapping and Path(args.mapping).exists() else {
+            "schema_version": "series-asset-mapping/v1",
+            "series_id": style.get("series_id", "scientific-series"),
+            "locked": True,
+            "assets": {},
+            "stage_to_asset": {},
+            "figure_asset_usage": {},
+        }
+        term_rules = load_terms_csv(args.terms) if args.terms else []
+        out_dir = Path(args.out)
+        work_dir = Path(args.work)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        base_dir = Path(args.base_dir) if args.base_dir else Path(args.inputs[0]).resolve().parent
+
+        figures_out: List[Dict[str, Any]] = []
+        plan_figures: List[Dict[str, Any]] = []
+        mapping.setdefault("figure_asset_usage", {})
+
+        for raw_in in args.inputs:
+            src_svg = Path(raw_in)
+            fid = src_svg.stem
+            svg_rel = f"{fid}.svg" if args.flat_out else f"figures/{fid}.svg"
+            png_rel = f"{fid}.png" if args.flat_out else f"figures/{fid}.png"
+            svg_path = out_dir / svg_rel
+            png_path = out_dir / png_rel
+
+            pre = inspect_svg_file(src_svg)
+            post = restyle_existing_svg(
+                src_svg,
+                svg_path,
+                style,
+                mapping,
+                base_dir=base_dir,
+                term_rules=term_rules,
+                figure_id=fid,
+            )
+            mapping["figure_asset_usage"][fid] = post.get("assets_used", [])
+
+            # Build accurate ground-truth plan entry for audit_series.py
+            preserved = [normalize_terms_text(t, term_rules)[0] if term_rules else t for t in pre.get("texts", [])]
+            plan_nodes = []
+            for g in pre.get("stage_groups", []):
+                lbls = [normalize_terms_text(t, term_rules)[0] if term_rules else t for t in g.get("texts", [])]
+                node_entry: Dict[str, Any] = {
+                    "id": g["node_id"],
+                    "stage_id": g.get("stage_id"),
+                    "label": lbls[0] if lbls else g["node_id"],
+                }
+                if len(lbls) > 1:
+                    node_entry["sublabel"] = " ".join(lbls[1:])
+                # Record exact asset count injected on this node
+                node_assets = [
+                    {"asset_id": u["asset_id"], "count": u["count"]}
+                    for u in post.get("assets_used", [])
+                    if u.get("node_id") == g["node_id"]
+                ]
+                if node_assets:
+                    node_entry["assets"] = node_assets
+                plan_nodes.append(node_entry)
+
+            plan_figures.append({
+                "figure_id": fid,
+                "role": "unified",
+                "source_svg": str(src_svg),
+                "orientation": post.get("orientation", "horizontal"),
+                "layout": "in_place_svg",
+                "expected_node_count": len(pre.get("nodes", [])),
+                "nodes": plan_nodes,
+                "preserved_elements": preserved,
+                "output_svg": svg_rel,
+                "output_png": png_rel,
+                "render_png": bool(args.png),
+            })
+
+            rec: Dict[str, Any] = {
+                "figure_id": fid,
+                "role": "unified",
+                "orientation": post.get("orientation", "horizontal"),
+                "layout": "in_place_svg",
+                "node_count": len(post.get("nodes", [])),
+                "width": int(round(post.get("width") or 0)),
+                "height": int(round(post.get("height") or 0)),
+                "assets_used": post.get("assets_used", []),
+                "preserved_elements": preserved,
+                "terms_replaced": post.get("terms_replaced", 0),
+                "svg_path": svg_rel,
+                "svg_abs_path": str(svg_path.resolve()),
+                "png_path": None,
+                "png_status": "not_requested",
+                "rasterizer": None,
+            }
+            if args.png:
+                ras = rasterize_svg_to_png(svg_path, png_path, dpi=args.dpi)
+                if ras["ok"]:
+                    rec["png_path"] = png_rel
+                    rec["png_abs_path"] = str(png_path.resolve())
+                    rec["png_status"] = "rendered"
+                    rec["rasterizer"] = ras["backend"]
+                    rec["png_info"] = ras.get("image_info")
+                else:
+                    rec["png_status"] = "failed"
+                    rec["png_errors"] = ras.get("errors", [])
+            figures_out.append(rec)
+            print(
+                f"[render_series:unify] {fid}: svg={svg_rel} nodes={rec['node_count']} "
+                f"orientation={rec['orientation']} terms_fixed={rec['terms_replaced']} "
+                f"assets={len(rec['assets_used'])} png={rec['png_status']}({rec['rasterizer']})"
+            )
+
+        if args.mapping:
+            write_json(args.mapping, mapping)
+        else:
+            write_json(work_dir / "asset_mapping.json", mapping)
+
+        write_json(work_dir / "series_plan.json", {"series_id": style.get("series_id"), "figures": plan_figures})
+        write_json(work_dir / "render_manifest.json", {
+            "schema_version": "series-render-manifest/v1",
+            "series_id": style.get("series_id"),
+            "figures": figures_out,
+            "renderers_probed": probe_svg_renderers(),
+        })
+        return 0
+
     if args.cmd == "compose":
         plan = read_json(args.plan)
         style = read_json(args.style)
-        mapping = read_json(args.mapping)
+        term_rules = load_terms_csv(args.terms) if args.terms else []
+        if term_rules:
+            _apply_terms_to_plan(plan, term_rules)
+        mapping = read_json(args.mapping) if args.mapping and Path(args.mapping).exists() else {
+            "schema_version": "series-asset-mapping/v1",
+            "series_id": style.get("series_id", "scientific-series"),
+            "locked": True,
+            "assets": {},
+            "stage_to_asset": {},
+            "figure_asset_usage": {},
+        }
         out_dir = Path(args.out)
         out_dir.mkdir(parents=True, exist_ok=True)
         base_dir = Path(args.base_dir) if args.base_dir else Path(args.plan).resolve().parent
@@ -1664,7 +2156,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
         # Persist updated asset usage back into asset_mapping.json
-        write_json(args.mapping, mapping)
+        if args.mapping:
+            write_json(args.mapping, mapping)
+        elif args.work:
+            write_json(Path(args.work) / "asset_mapping.json", mapping)
 
         manifest = {
             "schema_version": "series-render-manifest/v1",
@@ -1680,8 +2175,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "restyle-svg":
         style = read_json(args.style)
-        mapping = read_json(args.mapping)
-        info = restyle_existing_svg(Path(args.src), Path(args.dst), style, mapping)
+        mapping = read_json(args.mapping) if args.mapping and Path(args.mapping).exists() else {"assets": {}, "stage_to_asset": {}}
+        term_rules = load_terms_csv(args.terms) if args.terms else []
+        base_dir = Path(args.base_dir) if args.base_dir else Path(args.src).resolve().parent
+        info = restyle_existing_svg(
+            Path(args.src), Path(args.dst), style, mapping,
+            base_dir=base_dir, term_rules=term_rules, figure_id=args.figure_id,
+        )
         out = {"svg": info}
         if args.png:
             out["png"] = rasterize_svg_to_png(Path(args.dst), Path(args.png), dpi=args.dpi)

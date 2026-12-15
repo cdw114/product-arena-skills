@@ -28,8 +28,10 @@ if str(HERE) not in sys.path:
 from asset_unifier import compute_allowed_hex_set
 from common import (
     color_distance,
+    find_remaining_term_aliases,
     inspect_image_file,
     inspect_svg_file,
+    load_terms_csv,
     normalize_color,
     read_json,
     write_json,
@@ -77,12 +79,16 @@ def _check_orientation(nodes: List[Dict[str, Any]], expected: str) -> Tuple[bool
 def audit_series(
     plan: Dict[str, Any],
     style_config: Dict[str, Any],
-    asset_mapping: Dict[str, Any],
+    asset_mapping: Optional[Dict[str, Any]],
     out_dir: Path,
     require_png: bool = False,
+    term_rules: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
+    asset_mapping = asset_mapping or {"assets": {}, "stage_to_asset": {}}
     pal = style_config.get("palette", {})
     typo = style_config.get("typography", {})
+    geom = style_config.get("geometry", {})
+    strict_pal = bool(pal.get("strict_palette", False))
     allowed_hex = set(pal.get("allowed_hex_set") or compute_allowed_hex_set(style_config))
     # Also allow any colors explicitly declared in svg asset color_map values
     for aentry in asset_mapping.get("assets", {}).values():
@@ -96,6 +102,7 @@ def audit_series(
         for k in ("title_size", "subtitle_size", "panel_title_size", "node_title_size", "node_body_size", "edge_label_size", "badge_size", "legend_size")
         if isinstance(typo.get(k), (int, float))
     }
+    req_counts_all = asset_mapping.get("required_counts") or {}
 
     errors: List[str] = []
     warnings: List[str] = []
@@ -153,24 +160,36 @@ def audit_series(
         if not ori_ok:
             fig_errors.append(f"{fid}: orientation mismatch ({ori_note})")
 
-        # 3. Asset mapping & exact counts check
+        # 3. Asset mapping & exact counts check (honor required_counts if present)
         expected_asset_counts: Counter = Counter()
-        for n in expected_nodes:
-            for item in _resolve_node_assets(n, asset_mapping):
-                expected_asset_counts[item["asset_id"]] += int(item["count"])
+        if fid in req_counts_all and isinstance(req_counts_all[fid], dict):
+            for aid, cnt in req_counts_all[fid].items():
+                expected_asset_counts[str(aid)] += int(cnt)
+        else:
+            for n in expected_nodes:
+                for item in _resolve_node_assets(n, asset_mapping):
+                    expected_asset_counts[item["asset_id"]] += int(item["count"])
         actual_asset_counts: Counter = Counter(inst["asset_id"] for inst in sinfo["asset_instances"])
-        assets_ok = (expected_asset_counts == actual_asset_counts)
+        symbols_set = set(sinfo.get("symbols", []))
+        broken_refs = [
+            inst.get("href") for inst in sinfo["asset_instances"]
+            if inst.get("href") and inst["href"].lstrip("#") not in symbols_set
+        ]
+        assets_ok = (expected_asset_counts == actual_asset_counts) and not broken_refs
         frep["checks"]["asset_counts"] = {
             "expected": dict(expected_asset_counts),
             "actual": dict(actual_asset_counts),
+            "broken_symbol_refs": broken_refs,
             "ok": assets_ok,
         }
-        if not assets_ok:
+        if expected_asset_counts != actual_asset_counts:
             fig_errors.append(
                 f"{fid}: asset count mismatch (expected={dict(expected_asset_counts)}, actual={dict(actual_asset_counts)})"
             )
+        if broken_refs:
+            fig_errors.append(f"{fid}: broken <use> symbol references: {broken_refs}")
 
-        # 4. Scientific content & preserved elements check
+        # 4. Scientific content, preserved elements & terminology check
         joined_text = _norm_ws(" ".join(sinfo["texts"]))
         missing_labels: List[str] = []
         for n in expected_nodes:
@@ -182,23 +201,30 @@ def audit_series(
             ps = _norm_ws(str(pres))
             if ps and ps not in joined_text:
                 missing_preserved.append(ps)
-        content_ok = not missing_labels and not missing_preserved
+        remaining_aliases = find_remaining_term_aliases(joined_text, term_rules) if term_rules else {}
+        content_ok = not missing_labels and not missing_preserved and not remaining_aliases
         frep["checks"]["scientific_content"] = {
             "missing_labels": missing_labels,
             "missing_preserved": missing_preserved,
+            "remaining_term_aliases": remaining_aliases,
             "ok": content_ok,
         }
         if missing_labels:
             fig_errors.append(f"{fid}: missing node labels: {missing_labels}")
         if missing_preserved:
             fig_errors.append(f"{fid}: missing preserved scientific elements: {missing_preserved}")
+        if remaining_aliases:
+            fig_errors.append(f"{fid}: unnormalized terminology aliases remain: {remaining_aliases}")
 
-        # 5. Palette consistency check (non-exempt colors must match locked palette)
+        # 5. Palette consistency check (hard error when strict_palette is locked)
         off_palette = [c for c in sinfo["colors"] if c not in allowed_hex]
         palette_ok = len(off_palette) == 0
-        frep["checks"]["palette"] = {"colors_used": sinfo["colors"], "off_palette": off_palette, "ok": palette_ok}
+        frep["checks"]["palette"] = {"colors_used": sinfo["colors"], "off_palette": off_palette, "strict": strict_pal, "ok": palette_ok}
         if not palette_ok:
-            fig_warnings.append(f"{fid}: off-palette colors found (check if from preserved multi-color asset): {off_palette}")
+            if strict_pal:
+                fig_errors.append(f"{fid}: off-palette colors violate locked style.json palette: {off_palette}")
+            else:
+                fig_warnings.append(f"{fid}: off-palette colors found (check if from preserved multi-color asset): {off_palette}")
 
         # 6. Typography consistency check
         fonts_used = sinfo["font_families"]
@@ -325,10 +351,11 @@ def audit_series(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Audit generated figure series for asset, style, and content compliance.")
+    ap = argparse.ArgumentParser(description="Audit generated figure series for asset, style, terminology, and content compliance.")
     ap.add_argument("--plan", required=True, help="Path to series_plan.json")
     ap.add_argument("--style", required=True, help="Path to style_config.json")
-    ap.add_argument("--mapping", required=True, help="Path to asset_mapping.json")
+    ap.add_argument("--mapping", default=None, help="Optional path to asset_mapping.json")
+    ap.add_argument("--terms", default=None, help="Optional path to terms.csv to verify zero residual aliases")
     ap.add_argument("--out", required=True, help="Directory containing generated outputs")
     ap.add_argument("--report", required=True, help="Destination audit_report.json path")
     ap.add_argument("--require-png", action="store_true", help="Fail if PNG previews are missing")
@@ -336,8 +363,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     plan = read_json(args.plan)
     style = read_json(args.style)
-    mapping = read_json(args.mapping)
-    report = audit_series(plan, style, mapping, Path(args.out), require_png=args.require_png)
+    mapping = read_json(args.mapping) if args.mapping and Path(args.mapping).exists() else {"assets": {}, "stage_to_asset": {}}
+    term_rules = load_terms_csv(args.terms) if args.terms else []
+    report = audit_series(plan, style, mapping, Path(args.out), require_png=args.require_png, term_rules=term_rules)
     write_json(args.report, report)
 
     print(

@@ -161,8 +161,6 @@ def build_result_payload(
             png_files.append(f["png_path"])
 
     limitations: List[str] = []
-    if not image_ledger:
-        limitations.append("No external image-generation model calls were executed in this run; figures were rendered via editable vector SVG composition and asset reuse.")
     for f in render_manifest.get("figures", []):
         if f.get("png_status") == "failed":
             limitations.append(f"{f['figure_id']}: PNG preview rasterization failed ({f.get('png_errors')}).")
@@ -287,13 +285,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  ERROR: {e}")
         return 0 if not errs else 1
 
-    for req_arg, label in ((args.style, "--style"), (args.mapping, "--mapping"), (args.manifest, "--manifest"), (args.audit, "--audit")):
+    for req_arg, label in ((args.style, "--style"), (args.manifest, "--manifest"), (args.audit, "--audit")):
         if not req_arg or not Path(req_arg).exists():
             print(f"[finalize_result] ERROR: missing required input {label}: {req_arg}", file=sys.stderr)
             return 2
 
     style = read_json(args.style)
-    mapping = read_json(args.mapping)
+    if args.mapping and Path(args.mapping).exists():
+        mapping = read_json(args.mapping)
+    else:
+        mapping = {
+            "schema_version": "series-asset-mapping/v1",
+            "series_id": style.get("series_id", "scientific-series"),
+            "locked": True,
+            "assets": {},
+            "stage_to_asset": {},
+            "figure_asset_usage": {},
+        }
     manifest = read_json(args.manifest)
     audit = read_json(args.audit)
     ledger = read_json(args.ledger) if args.ledger and Path(args.ledger).exists() else None

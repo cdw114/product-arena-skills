@@ -34,6 +34,7 @@ from common import (
     discover_system_fonts,
     inspect_image_file,
     inspect_svg_file,
+    load_terms_csv,
     probe_svg_renderers,
     read_json,
     read_text,
@@ -139,23 +140,44 @@ def locate_resources_yaml(explicit: Optional[str], input_dir: Path) -> Optional[
     return None
 
 
-def classify_file_role(rel_path: str, case_hints: Dict[str, str]) -> str:
+def classify_file_role(
+    rel_path: str,
+    case_hints: Dict[str, str],
+    asset_basenames: Optional[set] = None,
+) -> str:
     norm = rel_path.replace("\\", "/").lower()
+    basename = Path(norm).name
+    ext = Path(norm).suffix.lower()
+
+    if basename in ("case.json", "task.md", "resources.yaml", "input_manifest.json"):
+        return "case_meta"
+    if asset_basenames and (norm in asset_basenames or basename in asset_basenames):
+        return "asset"
+    if ext in (".csv", ".tsv") and any(k in basename for k in ("term", "glossary", "vocab", "lexicon", "alias", "dict")):
+        return "terminology"
+    if any(k in basename for k in ("assets_map", "asset_mapping", "asset_spec", "mapping.json")):
+        return "asset_map"
+    if any(k in basename for k in ("style.json", "style_config", "series_config", "style.yaml", "style.yml")):
+        return "style_spec"
     if norm in case_hints:
         return case_hints[norm]
-    basename = Path(norm).name
     if basename in case_hints:
         return case_hints[basename]
+    # Check basename BEFORE directory name to avoid misclassifying files under inputs/series/
+    if any(k in basename for k in ("ref", "reference", "style_ref", "template", "exemplar", "参考")):
+        return "reference_style"
+    if any(k in basename for k in ("asset", "icon", "motif", "symbol", "material", "sprite", "素材", "图标")):
+        return "asset"
+    if any(k in basename for k in ("fig", "panel", "draft", "series", "diagram", "scheme", "chart", "图")) and ext in (SVG_EXTS | IMAGE_EXTS):
+        return "figure_input"
+    if ext in (".csv", ".tsv"):
+        return "terminology"
     if any(k in norm for k in ("ref", "reference", "style_ref", "template", "exemplar", "参考")):
         return "reference_style"
     if any(k in norm for k in ("asset", "icon", "motif", "symbol", "material", "sprite", "素材", "图标")):
         return "asset"
-    if any(k in norm for k in ("style_config", "asset_mapping", "series_config", "style.json", "mapping.json")):
-        return "existing_config"
-    if any(k in norm for k in ("fig", "panel", "draft", "series", "diagram", "scheme", "chart", "图")):
+    if ext in (SVG_EXTS | IMAGE_EXTS):
         return "figure_input"
-    if basename in ("case.json", "task.md", "resources.yaml"):
-        return "case_meta"
     return "unclassified"
 
 
@@ -294,16 +316,46 @@ def inspect_image_gen_environment(resources_data: Any) -> Dict[str, Any]:
     }
 
 
+def _collect_asset_refs_from_maps(input_dir: Path) -> set:
+    refs = set()
+    if not input_dir.exists():
+        return refs
+    for p in sorted(input_dir.rglob("*.json")):
+        bn = p.name.lower()
+        if not any(k in bn for k in ("assets_map", "asset_mapping", "asset_spec", "mapping")):
+            continue
+        try:
+            data = read_json(p)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw_assets = data.get("assets")
+        items = raw_assets.values() if isinstance(raw_assets, dict) else (raw_assets if isinstance(raw_assets, list) else [])
+        for it in items:
+            if isinstance(it, str):
+                refs.add(Path(it).name.lower())
+                refs.add(it.replace("\\", "/").lstrip("/").lower())
+            elif isinstance(it, dict):
+                for fk in ("file", "source_path", "path"):
+                    fv = it.get(fk)
+                    if isinstance(fv, str) and fv.strip():
+                        refs.add(Path(fv).name.lower())
+                        refs.add(fv.replace("\\", "/").lstrip("/").lower())
+    return refs
+
+
 def scan_input_files(input_dir: Path, case_hints: Dict[str, str]) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     if not input_dir.exists():
         return records
+    asset_basenames = _collect_asset_refs_from_maps(input_dir)
     for p in sorted(input_dir.rglob("*")):
         if not p.is_file():
             continue
         rel = p.relative_to(input_dir).as_posix()
         ext = p.suffix.lower()
-        role = classify_file_role(rel, case_hints)
+        role = classify_file_role(rel, case_hints, asset_basenames=asset_basenames)
         rec: Dict[str, Any] = {
             "rel_path": rel,
             "abs_path": str(p.resolve()),
@@ -315,6 +367,13 @@ def scan_input_files(input_dir: Path, case_hints: Dict[str, str]) -> List[Dict[s
             rec["svg_info"] = inspect_svg_file(p)
         elif ext in IMAGE_EXTS:
             rec["image_info"] = inspect_image_file(p)
+        elif role == "terminology" and ext in (".csv", ".tsv") and rec["size_bytes"] <= 200_000:
+            try:
+                rules = load_terms_csv(p)
+                rec["term_rule_count"] = len(rules)
+                rec["term_rules_preview"] = rules[:20]
+            except Exception as exc:
+                rec["parse_error"] = str(exc)
         elif ext in DATA_EXTS and rec["size_bytes"] <= 200_000:
             try:
                 parsed = read_yaml_or_json(p)
@@ -376,6 +435,15 @@ def build_case_brief(
     else:
         recommended_mode = "vector_svg_unification_plus_png_preview"
 
+    detected_inputs = {
+        "style_spec": (by_role.get("style_spec") or [None])[0],
+        "asset_map": (by_role.get("asset_map") or [None])[0],
+        "terminology": (by_role.get("terminology") or [None])[0],
+        "figure_inputs": by_role.get("figure_input", []),
+        "assets": by_role.get("asset", []),
+        "reference_styles": by_role.get("reference_style", []),
+    }
+
     return {
         "schema_version": "series-case-brief/v1",
         "case_id": case_id,
@@ -387,6 +455,7 @@ def build_case_brief(
         },
         "task_signals": signals,
         "recommended_mode": recommended_mode,
+        "detected_inputs": detected_inputs,
         "output_contract": contract_specs,
         "files_by_role": by_role,
         "input_files": files,
