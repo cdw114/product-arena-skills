@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Step 2: Data-driven chart recommendation, anti-pattern rejection, encoding & journal preset planner.
+
+Reads a case profile (from inspect_case.py) or direct data file, inspects actual variable types,
+cardinality, skewness, sample size, and dimensionality, and produces:
+  1. Ranked chart recommendations with explicit visual channel mapping
+  2. Explicit rejected chart types with data-specific reasons (anti-pattern defense)
+  3. Audited CVD+grayscale-safe color palette + redundant marker/linestyle pairings
+  4. Ready-to-run (and customizable) figure_spec.json draft for render_figure.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REF_DIR = SCRIPT_DIR.parent / "references"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from color_audit import audit_palette  # noqa: E402
+from data_io import load_tabular, profile_table  # noqa: E402
+
+
+def _load_ref(name: str) -> Dict[str, Any]:
+    return json.loads((REF_DIR / name).read_text(encoding="utf-8"))
+
+
+def _pick_primary_dataset(profile: Dict[str, Any], dataset_index: int = 0, table_name: Optional[str] = None) -> Dict[str, Any]:
+    """Select primary dataset metadata + profile from case_profile.json."""
+    if table_name:
+        for db in profile.get("sqlite_databases", []):
+            for t in db.get("tables", []):
+                if t["table"] == table_name:
+                    return {
+                        "path": db["path"],
+                        "format": "sqlite",
+                        "table": t["table"],
+                        "sha256": db["sha256"],
+                        "profile": t["profile"],
+                    }
+    tabs = profile.get("tabular_datasets", [])
+    if tabs and dataset_index < len(tabs):
+        d = tabs[dataset_index]
+        return {
+            "path": d["path"],
+            "format": d["format"],
+            "table": None,
+            "sha256": d["sha256"],
+            "profile": d["profile"],
+        }
+    dbs = profile.get("sqlite_databases", [])
+    if dbs:
+        db = dbs[0]
+        t = db["tables"][0]
+        return {
+            "path": db["path"],
+            "format": "sqlite",
+            "table": t["table"],
+            "sha256": db["sha256"],
+            "profile": t["profile"],
+        }
+    raise ValueError("No tabular datasets or SQLite tables found in case profile.")
+
+
+def _col_meta(prof: Dict[str, Any], col_name: str) -> Dict[str, Any]:
+    for c in prof.get("columns", []):
+        if c["name"] == col_name:
+            return c
+    return {"name": col_name, "base_name": col_name, "detected_unit": None, "inferred_type": "unknown"}
+
+
+def recommend_for_profile(
+    ds: Dict[str, Any],
+    *,
+    goal: str = "auto",
+    x_col: Optional[str] = None,
+    y_col: Optional[str] = None,
+    hue_col: Optional[str] = None,
+    journal: str = "auto",
+    language: str = "en",
+    figure_id: str = "fig1_main",
+) -> Dict[str, Any]:
+    matrix = _load_ref("chart_decision_matrix.json")
+    journal_specs = _load_ref("journal_specs.json")["presets"]
+    palettes = _load_ref("palettes.json")
+
+    prof = ds["profile"]
+    n_rows = prof["n_rows"]
+    num_cols = list(prof["numeric_columns"])
+    cat_cols = list(prof["categorical_columns"])
+    dt_cols = list(prof["datetime_columns"])
+
+    # Filter out obvious ID-like columns from numeric predictors
+    feature_num_cols = [
+        c for c in num_cols
+        if c.lower() not in ("id", "row_id", "index", "sample_id", "record_id")
+    ] or num_cols
+
+    # Determine grouping column if present (low-to-moderate cardinality categorical)
+    group_candidates = []
+    for c in cat_cols:
+        cm = _col_meta(prof, c)
+        if 2 <= cm.get("n_distinct", 0) <= 12:
+            group_candidates.append(c)
+
+    chosen_hue = hue_col if (hue_col and hue_col in [c["name"] for c in prof["columns"]]) else (group_candidates[0] if group_candidates else None)
+
+    # Infer analytical archetype when goal == "auto"
+    inferred_goal = goal
+    if goal == "auto":
+        if dt_cols and feature_num_cols:
+            inferred_goal = "trend"
+        elif chosen_hue and len(feature_num_cols) >= 4:
+            inferred_goal = "multivariate_grouped"
+        elif chosen_hue and len(feature_num_cols) >= 1:
+            inferred_goal = "comparison"
+        elif len(feature_num_cols) >= 4:
+            inferred_goal = "multivariate_regression"
+        elif len(feature_num_cols) >= 2:
+            inferred_goal = "correlation_or_regression"
+        elif len(feature_num_cols) == 1:
+            inferred_goal = "distribution"
+        else:
+            inferred_goal = "ranking_or_composition"
+
+    recommendations: List[Dict[str, Any]] = []
+    rejections: List[Dict[str, Any]] = []
+    panels: List[Dict[str, Any]] = []
+
+    def _rule_by_id(rid: str) -> Dict[str, Any]:
+        for r in matrix["decision_rules"]:
+            if r["id"] == rid:
+                return r
+        return {}
+
+    def _axis_scale_hint(col: str) -> str:
+        cm = _col_meta(prof, col)
+        if (
+            cm.get("orders_of_magnitude_positive", 0.0) >= 2.0
+            and not cm.get("has_negative", False)
+            and not cm.get("has_zero", False)
+            and abs(cm.get("skewness", 0.0)) >= 1.5
+        ):
+            return "log"
+        return "linear"
+
+    # Determine palette & redundant channels
+    n_groups = _col_meta(prof, chosen_hue).get("n_distinct", 1) if chosen_hue else 1
+    if n_groups <= 3:
+        pal_key = "high_contrast_3"
+    elif n_groups <= 7:
+        pal_key = "okabe_ito"
+    else:
+        pal_key = "tol_muted"
+    active_colors = palettes["categorical"][pal_key]["colors"][: max(1, min(n_groups, 8))]
+    active_markers = palettes["redundant_channels"]["markers"][: max(1, min(n_groups, 8))]
+    active_linestyles = palettes["redundant_channels"]["linestyles"][: max(1, min(n_groups, 8))]
+    pal_audit = audit_palette(active_colors, markers=active_markers, linestyles=active_linestyles)
+
+    # Build panels & rationale per inferred goal
+    if inferred_goal == "trend":
+        rule = _rule_by_id("time_series_or_ordered_trend")
+        tx = x_col or dt_cols[0]
+        ty = y_col or feature_num_cols[0]
+        recommendations.append({"goal": "trend", "rule_id": rule["id"], "recommended": rule["recommended"]})
+        rejections.extend(rule["rejected"])
+        panels.append(
+            {
+                "panel_id": "A",
+                "chart_type": "time_series",
+                "x": tx,
+                "y": ty,
+                "hue": chosen_hue,
+                "x_label": _col_meta(prof, tx)["base_name"],
+                "x_unit": _col_meta(prof, tx).get("detected_unit"),
+                "y_label": _col_meta(prof, ty)["base_name"],
+                "y_unit": _col_meta(prof, ty).get("detected_unit"),
+                "y_scale": _axis_scale_hint(ty),
+                "gap_break": True,
+                "palette": pal_key,
+            }
+        )
+        if len(feature_num_cols) >= 2:
+            ty2 = feature_num_cols[1]
+            panels.append(
+                {
+                    "panel_id": "B",
+                    "chart_type": "distribution",
+                    "variant": "hist_kde_rug",
+                    "x": ty,
+                    "hue": chosen_hue,
+                    "x_label": _col_meta(prof, ty)["base_name"],
+                    "x_unit": _col_meta(prof, ty).get("detected_unit"),
+                    "palette": pal_key,
+                }
+            )
+            _ = ty2
+
+    elif inferred_goal == "multivariate_grouped":
+        # Ideal for Iris(4 features, 3 classes) or Wine(13 features, 3 classes) or general grouped multi-feature data
+        r_grp = _rule_by_id("group_comparison_continuous")
+        r_mv = _rule_by_id("multivariate_correlation_structure")
+        recommendations.extend(
+            [
+                {"goal": "group_comparison", "rule_id": r_grp["id"], "recommended": r_grp["recommended"]},
+                {"goal": "multivariate_structure", "rule_id": r_mv["id"], "recommended": r_mv["recommended"]},
+            ]
+        )
+        rejections.extend(r_grp["rejected"])
+        rejections.extend(r_mv["rejected"])
+
+        primary_y = y_col or feature_num_cols[0]
+        # Panel A: PCA biplot (shows all features jointly with group separation + top loadings)
+        panels.append(
+            {
+                "panel_id": "A",
+                "chart_type": "pca_biplot",
+                "features": feature_num_cols,
+                "hue": chosen_hue,
+                "top_loadings": min(6, len(feature_num_cols)),
+                "palette": pal_key,
+            }
+        )
+        # Panel B: Group comparison with raw points, IQR/CI, n, and Holm-adjusted significance
+        panels.append(
+            {
+                "panel_id": "B",
+                "chart_type": "group_comparison",
+                "x": chosen_hue,
+                "y": primary_y,
+                "x_label": _col_meta(prof, chosen_hue)["base_name"],
+                "y_label": _col_meta(prof, primary_y)["base_name"],
+                "y_unit": _col_meta(prof, primary_y).get("detected_unit"),
+                "y_scale": _axis_scale_hint(primary_y),
+                "error_bar_type": "auto",
+                "show_significance": True,
+                "palette": pal_key,
+            }
+        )
+        # Panel C: Standardized multi-feature group profile OR correlation heatmap
+        if len(feature_num_cols) >= 6:
+            panels.append(
+                {
+                    "panel_id": "C",
+                    "chart_type": "profile_standardized",
+                    "features": feature_num_cols[:13],
+                    "hue": chosen_hue,
+                    "palette": pal_key,
+                }
+            )
+            panels.append(
+                {
+                    "panel_id": "D",
+                    "chart_type": "correlation_heatmap",
+                    "features": feature_num_cols[:13],
+                    "method": "spearman",
+                    "cmap": "RdBu_r",
+                }
+            )
+        else:
+            second_y = feature_num_cols[1] if len(feature_num_cols) > 1 else primary_y
+            panels.append(
+                {
+                    "panel_id": "C",
+                    "chart_type": "scatter_regression",
+                    "x": primary_y,
+                    "y": second_y,
+                    "hue": chosen_hue,
+                    "x_label": _col_meta(prof, primary_y)["base_name"],
+                    "x_unit": _col_meta(prof, primary_y).get("detected_unit"),
+                    "y_label": _col_meta(prof, second_y)["base_name"],
+                    "y_unit": _col_meta(prof, second_y).get("detected_unit"),
+                    "palette": pal_key,
+                }
+            )
+            panels.append(
+                {
+                    "panel_id": "D",
+                    "chart_type": "correlation_heatmap",
+                    "features": feature_num_cols,
+                    "method": "pearson",
+                    "cmap": "RdBu_r",
+                }
+            )
+
+    elif inferred_goal == "multivariate_regression":
+        # Ideal for continuous multivariate regression datasets (e.g., Concrete compressive strength, n=1030, 9 numeric cols)
+        r_rel = _rule_by_id("continuous_relationship_regression")
+        r_mv = _rule_by_id("multivariate_correlation_structure")
+        r_dist = _rule_by_id("single_variable_distribution")
+        recommendations.extend(
+            [
+                {"goal": "correlation_or_regression", "rule_id": r_rel["id"], "recommended": r_rel["recommended"]},
+                {"goal": "multivariate_correlation", "rule_id": r_mv["id"], "recommended": r_mv["recommended"]},
+                {"goal": "distribution", "rule_id": r_dist["id"], "recommended": r_dist["recommended"]},
+            ]
+        )
+        rejections.extend(r_rel["rejected"])
+        rejections.extend(r_mv["rejected"])
+
+        target_y = y_col or feature_num_cols[-1]
+        predictor_x = x_col or feature_num_cols[0]
+        if predictor_x == target_y and len(feature_num_cols) >= 2:
+            predictor_x = feature_num_cols[0]
+
+        panels.append(
+            {
+                "panel_id": "A",
+                "chart_type": "correlation_heatmap",
+                "features": feature_num_cols[:12],
+                "method": "spearman",
+                "cmap": "RdBu_r",
+            }
+        )
+        panels.append(
+            {
+                "panel_id": "B",
+                "chart_type": "scatter_regression",
+                "variant": "hexbin_or_alpha_binned" if n_rows > 500 else "scatter_ols_ci",
+                "x": predictor_x,
+                "y": target_y,
+                "x_label": _col_meta(prof, predictor_x)["base_name"],
+                "x_unit": _col_meta(prof, predictor_x).get("detected_unit"),
+                "y_label": _col_meta(prof, target_y)["base_name"],
+                "y_unit": _col_meta(prof, target_y).get("detected_unit"),
+                "x_scale": _axis_scale_hint(predictor_x),
+                "y_scale": _axis_scale_hint(target_y),
+                "palette": pal_key,
+            }
+        )
+        panels.append(
+            {
+                "panel_id": "C",
+                "chart_type": "distribution",
+                "variant": "hist_kde_rug",
+                "x": target_y,
+                "x_label": _col_meta(prof, target_y)["base_name"],
+                "x_unit": _col_meta(prof, target_y).get("detected_unit"),
+                "palette": pal_key,
+            }
+        )
+        # Panel D: Second predictor relationship (or ranked correlations)
+        other_predictors = [c for c in feature_num_cols if c not in (target_y, predictor_x)]
+        if other_predictors:
+            pred2 = other_predictors[0]
+            panels.append(
+                {
+                    "panel_id": "D",
+                    "chart_type": "scatter_regression",
+                    "variant": "hexbin_or_alpha_binned" if n_rows > 500 else "scatter_ols_ci",
+                    "x": pred2,
+                    "y": target_y,
+                    "x_label": _col_meta(prof, pred2)["base_name"],
+                    "x_unit": _col_meta(prof, pred2).get("detected_unit"),
+                    "y_label": _col_meta(prof, target_y)["base_name"],
+                    "y_unit": _col_meta(prof, target_y).get("detected_unit"),
+                    "x_scale": _axis_scale_hint(pred2),
+                    "y_scale": _axis_scale_hint(target_y),
+                    "palette": pal_key,
+                }
+            )
+
+    elif inferred_goal == "comparison":
+        rule = _rule_by_id("group_comparison_continuous")
+        gx = x_col or chosen_hue or cat_cols[0]
+        gy = y_col or feature_num_cols[0]
+        recommendations.append({"goal": "comparison", "rule_id": rule["id"], "recommended": rule["recommended"]})
+        rejections.extend(rule["rejected"])
+        panels.append(
+            {
+                "panel_id": "A",
+                "chart_type": "group_comparison",
+                "x": gx,
+                "y": gy,
+                "x_label": _col_meta(prof, gx)["base_name"],
+                "y_label": _col_meta(prof, gy)["base_name"],
+                "y_unit": _col_meta(prof, gy).get("detected_unit"),
+                "y_scale": _axis_scale_hint(gy),
+                "error_bar_type": "auto",
+                "show_significance": True,
+                "palette": pal_key,
+            }
+        )
+        panels.append(
+            {
+                "panel_id": "B",
+                "chart_type": "distribution",
+                "variant": "ecdf",
+                "x": gy,
+                "hue": gx,
+                "x_label": _col_meta(prof, gy)["base_name"],
+                "x_unit": _col_meta(prof, gy).get("detected_unit"),
+                "palette": pal_key,
+            }
+        )
+
+    elif inferred_goal == "correlation_or_regression":
+        rule = _rule_by_id("continuous_relationship_regression")
+        rx = x_col or feature_num_cols[0]
+        ry = y_col or feature_num_cols[1]
+        recommendations.append({"goal": "correlation_or_regression", "rule_id": rule["id"], "recommended": rule["recommended"]})
+        rejections.extend(rule["rejected"])
+        panels.append(
+            {
+                "panel_id": "A",
+                "chart_type": "scatter_regression",
+                "variant": "hexbin_or_alpha_binned" if n_rows > 500 else "scatter_ols_ci",
+                "x": rx,
+                "y": ry,
+                "hue": chosen_hue,
+                "x_label": _col_meta(prof, rx)["base_name"],
+                "x_unit": _col_meta(prof, rx).get("detected_unit"),
+                "y_label": _col_meta(prof, ry)["base_name"],
+                "y_unit": _col_meta(prof, ry).get("detected_unit"),
+                "x_scale": _axis_scale_hint(rx),
+                "y_scale": _axis_scale_hint(ry),
+                "palette": pal_key,
+            }
+        )
+
+    elif inferred_goal == "distribution":
+        rule = _rule_by_id("single_variable_distribution")
+        dx = x_col or feature_num_cols[0]
+        recommendations.append({"goal": "distribution", "rule_id": rule["id"], "recommended": rule["recommended"]})
+        rejections.extend(rule["rejected"])
+        panels.append(
+            {
+                "panel_id": "A",
+                "chart_type": "distribution",
+                "variant": "hist_kde_rug",
+                "x": dx,
+                "x_label": _col_meta(prof, dx)["base_name"],
+                "x_unit": _col_meta(prof, dx).get("detected_unit"),
+                "palette": pal_key,
+            }
+        )
+    else:
+        rule = _rule_by_id("ranked_categorical_or_composition")
+        cx = x_col or (cat_cols[0] if cat_cols else prof["columns"][0]["name"])
+        recommendations.append({"goal": "ranking_or_composition", "rule_id": rule["id"], "recommended": rule["recommended"]})
+        rejections.extend(rule["rejected"])
+        panels.append(
+            {
+                "panel_id": "A",
+                "chart_type": "ranked_dot",
+                "x": cx,
+                "y": y_col,
+                "x_label": _col_meta(prof, cx)["base_name"],
+                "include_zero_baseline": True,
+                "top_k": 10,
+                "palette": pal_key,
+            }
+        )
+
+    # Deduplicate rejection list by chart_type
+    seen_rej = set()
+    unique_rejections = []
+    for item in rejections:
+        if item["chart_type"] not in seen_rej:
+            seen_rej.add(item["chart_type"])
+            unique_rejections.append(item)
+
+    # Choose layout and journal preset
+    n_panels = len(panels)
+    if journal == "auto":
+        journal_preset = "nature_single" if n_panels == 1 else "nature_double"
+    else:
+        journal_preset = journal if journal in journal_specs else "nature_double"
+
+    j_spec = journal_specs[journal_preset]
+    if n_panels == 1:
+        nrows, ncols = 1, 1
+        height_mm = j_spec["default_height_mm"]
+    elif n_panels == 2:
+        nrows, ncols = 1, 2
+        height_mm = round(j_spec["width_mm"] * 0.46, 1)
+    elif n_panels == 3:
+        nrows, ncols = 1, 3
+        height_mm = round(j_spec["width_mm"] * 0.38, 1)
+    else:
+        nrows, ncols = 2, 2
+        height_mm = round(j_spec["width_mm"] * 0.82, 1)
+
+    figure_spec = {
+        "figure_id": figure_id,
+        "title": (
+            f"科研数据分析（{Path(ds['path']).stem}）"
+            if language == "zh"
+            else f"Scientific Data Analysis ({Path(ds['path']).stem})"
+        ),
+        "language": language,
+        "journal_preset": journal_preset,
+        "width_mm": j_spec["width_mm"],
+        "height_mm": min(height_mm, j_spec["max_height_mm"]),
+        "dpi": j_spec["dpi"],
+        "data_source": {
+            "path": ds["path"],
+            "format": ds["format"],
+            "table": ds.get("table"),
+            "sql": None,
+            "cleaning_rules": {
+                "drop_exact_duplicates": False,
+                "drop_missing_cols": [],
+            },
+        },
+        "layout": {
+            "nrows": nrows,
+            "ncols": ncols,
+            "panel_labels": [p["panel_id"] for p in panels],
+        },
+        "panels": panels,
+        "caption_context": {
+            "research_question": (
+                f"对 {Path(ds['path']).name} 的定量分析与可视化（分析目标：{inferred_goal}）。"
+                if language == "zh"
+                else f"Quantitative analysis of {Path(ds['path']).name} ({inferred_goal})."
+            ),
+            "source_attribution": Path(ds["path"]).name + (f" [table: {ds['table']}]" if ds.get("table") else ""),
+            "cleaning_summary": (
+                "保留全部原始观测记录，未静默删除重复或异常值；已显式审计缺失值、重复记录与离群点。"
+                if language == "zh"
+                else "Raw observations preserved without silent deletion; missing/duplicate/outlier counts audited."
+            ),
+        },
+    }
+
+    return {
+        "schema_version": "1.0.0",
+        "inferred_goal": inferred_goal,
+        "dataset_summary": {
+            "path": ds["path"],
+            "format": ds["format"],
+            "table": ds.get("table"),
+            "n_rows": n_rows,
+            "numeric_columns": num_cols,
+            "categorical_columns": cat_cols,
+            "datetime_columns": dt_cols,
+            "exact_duplicates": prof["exact_duplicate_rows"],
+            "anomalies_count": len(prof["anomalies"]),
+        },
+        "recommendations": recommendations,
+        "rejected_antipatterns": unique_rejections,
+        "journal_spec": {"preset": journal_preset, **j_spec},
+        "palette_plan": {
+            "palette_key": pal_key,
+            "active_colors": active_colors,
+            "redundant_markers": active_markers,
+            "redundant_linestyles": active_linestyles,
+            "accessibility_audit": pal_audit,
+        },
+        "figure_spec_draft": figure_spec,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Recommend chart types, reject anti-patterns, and draft figure_spec.json.")
+    parser.add_argument("--profile", default=None, help="Path to case_profile.json from inspect_case.py")
+    parser.add_argument("--data", default=None, help="Direct path to CSV/TSV/JSON/SQLite data file (alternative to --profile)")
+    parser.add_argument("--table", default=None, help="Optional SQLite table name")
+    parser.add_argument("--dataset-index", type=int, default=0, help="Tabular dataset index in case_profile.json")
+    parser.add_argument("--goal", default="auto", help="Analysis goal: auto|comparison|correlation_or_regression|distribution|trend|multivariate_grouped|multivariate_regression|ranking_or_composition")
+    parser.add_argument("--x", default=None, help="Optional x column override")
+    parser.add_argument("--y", default=None, help="Optional y column override")
+    parser.add_argument("--hue", default=None, help="Optional hue/group column override")
+    parser.add_argument("--journal", default="auto", help="Journal preset (auto|nature_single|nature_double|science_single|science_double|ieee_double|acs_single|report_wide)")
+    parser.add_argument("--language", default=None, help="Language override: zh or en")
+    parser.add_argument("--figure-id", default="fig1_main", help="Figure identifier")
+    parser.add_argument("--out", default="/app/work/viz_plan.json", help="Output viz plan JSON path")
+    parser.add_argument("--spec-out", default="/app/work/figure_spec.json", help="Output ready-to-render figure_spec JSON path")
+    args = parser.parse_args()
+
+    if args.profile:
+        prof_obj = json.loads(Path(args.profile).read_text(encoding="utf-8"))
+        ds = _pick_primary_dataset(prof_obj, dataset_index=args.dataset_index, table_name=args.table)
+        lang = args.language or prof_obj.get("detected_language", "en")
+    elif args.data:
+        loaded = load_tabular(args.data, table=args.table)
+        ds = {
+            "path": loaded["path"],
+            "format": loaded["format"],
+            "table": loaded.get("table"),
+            "sha256": loaded["sha256"],
+            "profile": profile_table(loaded["columns"], loaded["rows"]),
+        }
+        lang = args.language or "en"
+    else:
+        parser.error("Provide either --profile or --data.")
+
+    plan = recommend_for_profile(
+        ds,
+        goal=args.goal,
+        x_col=args.x,
+        y_col=args.y,
+        hue_col=args.hue,
+        journal=args.journal,
+        language=lang,
+        figure_id=args.figure_id,
+    )
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    spec_path = Path(args.spec_out)
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_path.write_text(json.dumps(plan["figure_spec_draft"], ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(
+        json.dumps(
+            {
+                "inferred_goal": plan["inferred_goal"],
+                "journal_preset": plan["journal_spec"]["preset"],
+                "n_panels": len(plan["figure_spec_draft"]["panels"]),
+                "panels": [
+                    {"panel_id": p["panel_id"], "chart_type": p["chart_type"], "x": p.get("x"), "y": p.get("y"), "hue": p.get("hue")}
+                    for p in plan["figure_spec_draft"]["panels"]
+                ],
+                "rejected_antipatterns": [r["chart_type"] for r in plan["rejected_antipatterns"]],
+                "palette_audit_status": plan["palette_plan"]["accessibility_audit"]["status"],
+                "viz_plan_path": str(out_path),
+                "figure_spec_path": str(spec_path),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,227 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Publication-grade journal and report figure export specifications (physical dimensions in mm, resolution, typography, line weights, and vector embedding).",
+  "presets": {
+    "nature_single": {
+      "label": "Nature Single Column",
+      "width_mm": 89.0,
+      "default_height_mm": 72.0,
+      "max_height_mm": 247.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 5.5,
+      "body_font_pt": 7.0,
+      "axis_label_pt": 7.5,
+      "title_pt": 8.0,
+      "panel_label_pt": 9.0,
+      "panel_label_style": "lowercase_bold_or_upper",
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.7,
+      "data_line_pt": 1.2,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "nature_1_5col": {
+      "label": "Nature 1.5 Column",
+      "width_mm": 120.0,
+      "default_height_mm": 90.0,
+      "max_height_mm": 247.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 6.0,
+      "body_font_pt": 7.5,
+      "axis_label_pt": 8.0,
+      "title_pt": 8.5,
+      "panel_label_pt": 9.5,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.75,
+      "data_line_pt": 1.3,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "nature_double": {
+      "label": "Nature Double Column (Full Width)",
+      "width_mm": 183.0,
+      "default_height_mm": 120.0,
+      "max_height_mm": 247.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 6.0,
+      "body_font_pt": 7.5,
+      "axis_label_pt": 8.5,
+      "title_pt": 9.0,
+      "panel_label_pt": 10.0,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.8,
+      "data_line_pt": 1.4,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "science_single": {
+      "label": "Science Single Column",
+      "width_mm": 85.0,
+      "default_height_mm": 70.0,
+      "max_height_mm": 230.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 6.0,
+      "body_font_pt": 7.0,
+      "axis_label_pt": 7.5,
+      "title_pt": 8.0,
+      "panel_label_pt": 9.0,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.7,
+      "data_line_pt": 1.2,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "science_double": {
+      "label": "Science Double Column",
+      "width_mm": 178.0,
+      "default_height_mm": 115.0,
+      "max_height_mm": 230.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 6.0,
+      "body_font_pt": 7.5,
+      "axis_label_pt": 8.5,
+      "title_pt": 9.0,
+      "panel_label_pt": 10.0,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.8,
+      "data_line_pt": 1.4,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "cell_double": {
+      "label": "Cell Double Column",
+      "width_mm": 174.0,
+      "default_height_mm": 118.0,
+      "max_height_mm": 234.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 6.0,
+      "body_font_pt": 7.5,
+      "axis_label_pt": 8.5,
+      "title_pt": 9.0,
+      "panel_label_pt": 10.0,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.8,
+      "data_line_pt": 1.4,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "ieee_single": {
+      "label": "IEEE Single Column",
+      "width_mm": 88.9,
+      "default_height_mm": 68.0,
+      "max_height_mm": 228.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 6.5,
+      "body_font_pt": 7.5,
+      "axis_label_pt": 8.0,
+      "title_pt": 8.5,
+      "panel_label_pt": 9.0,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.75,
+      "data_line_pt": 1.25,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "ieee_double": {
+      "label": "IEEE Double Column",
+      "width_mm": 181.8,
+      "default_height_mm": 115.0,
+      "max_height_mm": 228.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 7.0,
+      "body_font_pt": 8.0,
+      "axis_label_pt": 8.5,
+      "title_pt": 9.0,
+      "panel_label_pt": 10.0,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.8,
+      "data_line_pt": 1.4,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "acs_single": {
+      "label": "ACS Single Column",
+      "width_mm": 84.6,
+      "default_height_mm": 68.0,
+      "max_height_mm": 240.0,
+      "dpi": 600,
+      "min_dpi": 300,
+      "min_font_pt": 6.0,
+      "body_font_pt": 7.0,
+      "axis_label_pt": 7.5,
+      "title_pt": 8.0,
+      "panel_label_pt": 9.0,
+      "min_line_pt": 0.5,
+      "axis_spine_pt": 0.75,
+      "data_line_pt": 1.2,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    },
+    "report_wide": {
+      "label": "Technical Report / Manuscript Full Width",
+      "width_mm": 170.0,
+      "default_height_mm": 110.0,
+      "max_height_mm": 240.0,
+      "dpi": 300,
+      "min_dpi": 300,
+      "min_font_pt": 7.0,
+      "body_font_pt": 8.0,
+      "axis_label_pt": 9.0,
+      "title_pt": 9.5,
+      "panel_label_pt": 10.5,
+      "min_line_pt": 0.6,
+      "axis_spine_pt": 0.8,
+      "data_line_pt": 1.5,
+      "formats": ["png", "pdf", "svg"],
+      "font_embedding": {
+        "pdf_fonttype": 42,
+        "ps_fonttype": 42,
+        "svg_fonttype": "none"
+      }
+    }
+  }
+}

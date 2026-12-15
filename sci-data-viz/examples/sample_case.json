@@ -1,0 +1,25 @@
+{
+  "case_id": "synthetic-demo-catalysis-001",
+  "title": "Illustrative Synthetic Catalyst Yield Comparison (Demo Only)",
+  "note": "ILLUSTRATIVE MINIMAL EXAMPLE ONLY — NOT A FORMAL BENCHMARK CASE.",
+  "output_contract": {
+    "required_fields": [
+      "case_id",
+      "status",
+      "sources",
+      "analysis_results",
+      "reproducibility",
+      "verification",
+      "uncertainty",
+      "change_log"
+    ],
+    "expected_files": [
+      "result.json",
+      "demo_fig1.png",
+      "demo_fig1.pdf",
+      "demo_fig1.svg",
+      "demo_fig1_caption.md",
+      "plot_demo_fig1.py"
+    ]
+  }
+}
