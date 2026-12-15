@@ -27,6 +27,7 @@ from common_io import (
     extract_unit_from_header,
     is_missing_value,
     list_sqlite_objects,
+    list_xlsx_sheets,
     load_tabular_file,
     normalize_col_name,
     read_json,
@@ -278,12 +279,8 @@ def profile_table(
     }
 
 
-def reconcile_dictionary(
-    table_prof: Dict[str, Any],
-    dict_payload: Any,
-    rows: Sequence[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Reconcile actual columns, types, units, and value bounds against a field dictionary."""
+def _extract_dictionary_fields(dict_payload: Any) -> List[Dict[str, Any]]:
+    """Normalize supported JSON field-dictionary shapes into a list of field dicts."""
     expected_fields: List[Dict[str, Any]] = []
     if isinstance(dict_payload, dict):
         if isinstance(dict_payload.get("fields"), list):
@@ -303,6 +300,68 @@ def reconcile_dictionary(
                     expected_fields.append(item)
     elif isinstance(dict_payload, list):
         expected_fields = [f for f in dict_payload if isinstance(f, dict)]
+    return expected_fields
+
+
+def build_dictionary_alias_map(dict_payload: Any) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """
+    Build (exact_to_canonical, norm_to_canonical) maps from a field dictionary so
+    cross-source comparison aligns aliased columns (e.g., 'FE_CO (%)' <-> 'fe_co_pct').
+    """
+    exact_map: Dict[str, str] = {}
+    norm_buckets: Dict[str, set] = {}
+    for ef in _extract_dictionary_fields(dict_payload):
+        canon = str(ef.get("name") or ef.get("field") or ef.get("column") or "").strip()
+        if not canon:
+            continue
+        aliases = [canon] + [str(a).strip() for a in ef.get("aliases", []) if a]
+        for cand in aliases:
+            exact_map[cand] = canon
+            exact_map[cand.lower()] = canon
+            nc = normalize_col_name(cand)
+            if nc:
+                norm_buckets.setdefault(nc, set()).add(canon)
+    # Only include unambiguous normalized mappings
+    norm_map = {nc: next(iter(canons)) for nc, canons in norm_buckets.items() if len(canons) == 1}
+    return exact_map, norm_map
+
+
+def _canonicalize_source_columns(
+    columns: Sequence[str],
+    dict_payload: Any = None,
+) -> Dict[str, Dict[str, str]]:
+    """Map source columns to canonical comparison keys using dictionary aliases when provided."""
+    exact_map, norm_map = build_dictionary_alias_map(dict_payload) if dict_payload is not None else ({}, {})
+    mapped: Dict[str, Dict[str, str]] = {}
+    for col in columns:
+        key = None
+        mode = "normalized_header"
+        if col in exact_map:
+            key = exact_map[col]
+            mode = "dictionary_exact"
+        elif col.lower() in exact_map:
+            key = exact_map[col.lower()]
+            mode = "dictionary_casefold"
+        else:
+            nc = normalize_col_name(col)
+            if nc in norm_map:
+                key = norm_map[nc]
+                mode = "dictionary_normalized"
+            else:
+                key = nc
+                mode = "normalized_header"
+        if key and key not in mapped:
+            mapped[key] = {"raw": col, "match_mode": mode}
+    return mapped
+
+
+def reconcile_dictionary(
+    table_prof: Dict[str, Any],
+    dict_payload: Any,
+    rows: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Reconcile actual columns, types, units, and value bounds against a field dictionary."""
+    expected_fields = _extract_dictionary_fields(dict_payload)
 
     actual_by_exact = {cp["column"]: cp for cp in table_prof["column_profiles"]}
     actual_by_norm = {cp["normalized_name"]: cp for cp in table_prof["column_profiles"]}
@@ -357,6 +416,12 @@ def reconcile_dictionary(
         invalid_cat = 0
         valid_min = ef.get("min")
         valid_max = ef.get("max")
+        vr = ef.get("valid_range") or ef.get("range")
+        if isinstance(vr, (list, tuple)) and len(vr) >= 2:
+            if valid_min is None:
+                valid_min = vr[0]
+            if valid_max is None:
+                valid_max = vr[1]
         allowed_vals = ef.get("allowed_values") or ef.get("enum")
         allowed_set = set(str(x) for x in allowed_vals) if isinstance(allowed_vals, list) else None
 
@@ -403,13 +468,30 @@ def compare_two_sources(
     left_loaded: Dict[str, Any],
     right_label: str,
     right_loaded: Dict[str, Any],
+    dict_payload: Any = None,
 ) -> Dict[str, Any]:
-    """Compare two tables (e.g., CSV snapshot vs SQLite table) for schema & value parity."""
+    """Compare two tables (e.g., CSV snapshot vs SQLite table) for schema & value parity.
+
+    When `dict_payload` is supplied, aligns left and right headers to dictionary canonical
+    field names via `aliases` before checking multiset and positional row parity.
+    """
     l_cols = left_loaded["columns"]
     r_cols = right_loaded["columns"]
-    l_norm = {normalize_col_name(c): c for c in l_cols}
-    r_norm = {normalize_col_name(c): c for c in r_cols}
-    shared_norms = [k for k in l_norm.keys() if k in r_norm]
+    l_canon = _canonicalize_source_columns(l_cols, dict_payload)
+    r_canon = _canonicalize_source_columns(r_cols, dict_payload)
+    shared_keys = [k for k in l_canon.keys() if k in r_canon]
+
+    aligned_columns = [
+        {
+            "canonical": k,
+            "left": l_canon[k]["raw"],
+            "right": r_canon[k]["raw"],
+            "left_match_mode": l_canon[k]["match_mode"],
+            "right_match_mode": r_canon[k]["match_mode"],
+            "header_identical": (l_canon[k]["raw"] == r_canon[k]["raw"]),
+        }
+        for k in shared_keys
+    ]
 
     comp: Dict[str, Any] = {
         "left_source": left_label,
@@ -418,14 +500,17 @@ def compare_two_sources(
         "right_rows": len(right_loaded["rows"]),
         "row_count_match": (len(left_loaded["rows"]) == len(right_loaded["rows"])),
         "exact_columns_match": (l_cols == r_cols),
+        "dictionary_alias_alignment_used": bool(dict_payload is not None),
+        "aligned_columns": aligned_columns,
         "shared_normalized_columns": [
-            {"normalized": k, "left": l_norm[k], "right": r_norm[k]} for k in shared_norms
+            {"normalized": k, "left": l_canon[k]["raw"], "right": r_canon[k]["raw"]}
+            for k in shared_keys
         ],
-        "left_only_columns": [c for k, c in l_norm.items() if k not in r_norm],
-        "right_only_columns": [c for k, c in r_norm.items() if k not in l_norm],
+        "left_only_columns": [v["raw"] for k, v in l_canon.items() if k not in r_canon],
+        "right_only_columns": [v["raw"] for k, v in r_canon.items() if k not in l_canon],
     }
 
-    if shared_norms and left_loaded["rows"] and right_loaded["rows"]:
+    if shared_keys and left_loaded["rows"] and right_loaded["rows"]:
         def _canon_val(v: Any) -> str:
             if is_missing_value(v):
                 return ""
@@ -435,11 +520,11 @@ def compare_two_sources(
             return str(v).strip()
 
         l_rows_sig = [
-            tuple(_canon_val(r.get(l_norm[k])) for k in shared_norms)
+            tuple(_canon_val(r.get(l_canon[k]["raw"])) for k in shared_keys)
             for r in left_loaded["rows"]
         ]
         r_rows_sig = [
-            tuple(_canon_val(r.get(r_norm[k])) for k in shared_norms)
+            tuple(_canon_val(r.get(r_canon[k]["raw"])) for k in shared_keys)
             for r in right_loaded["rows"]
         ]
         l_counter = Counter(l_rows_sig)
@@ -458,11 +543,13 @@ def compare_two_sources(
                 if ls != rs:
                     changed_cols = [
                         {
-                            "column": shared_norms[j],
+                            "column": shared_keys[j],
+                            "left_column": l_canon[shared_keys[j]]["raw"],
+                            "right_column": r_canon[shared_keys[j]]["raw"],
                             "left_value": ls[j],
                             "right_value": rs[j],
                         }
-                        for j in range(len(shared_norms))
+                        for j in range(len(shared_keys))
                         if ls[j] != rs[j]
                     ]
                     pos_diffs.append({"row_index": idx, "differences": changed_cols})
@@ -496,6 +583,14 @@ def expand_inputs(raw_specs: Sequence[str]) -> List[Tuple[str, Path, Optional[st
                 if names:
                     for tname in names:
                         targets.append((f"{p.name}::{tname}", p, tname))
+                else:
+                    targets.append((p.name, p, None))
+            elif p.suffix.lower() == ".xlsx" and p.exists():
+                x_info = list_xlsx_sheets(p)
+                sheets = x_info.get("sheets", [])
+                if sheets:
+                    for sname in sheets:
+                        targets.append((f"{p.name}::{sname}", p, sname))
                 else:
                     targets.append((p.name, p, None))
             else:
@@ -543,10 +638,13 @@ def render_profile_markdown(report: Dict[str, Any]) -> str:
         lines.append("")
         for c in report["cross_source_comparisons"]:
             mp = c.get("multiset_parity", {})
+            pc = c.get("positional_comparison", {})
             lines.append(
                 f"- `{c['left_source']}` ({c['left_rows']} rows) vs `{c['right_source']}` "
-                f"({c['right_rows']} rows): row_count_match=`{c['row_count_match']}`, "
-                f"exact_multiset_match=`{mp.get('exact_multiset_match')}`"
+                f"({c['right_rows']} rows): aligned_cols=`{len(c.get('aligned_columns', []))}`, "
+                f"row_count_match=`{c['row_count_match']}`, "
+                f"exact_multiset_match=`{mp.get('exact_multiset_match')}`, "
+                f"differing_row_count=`{pc.get('differing_row_count', 'N/A')}`"
             )
         lines.append("")
 
@@ -607,16 +705,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         all_warnings.extend(prof["warnings"])
         all_exceptions.extend(prof["exceptions"])
 
-    # Cross-source comparisons for any pairs sharing >= 2 normalized columns
+    # Cross-source comparisons for any pairs sharing >= 2 canonicalized columns
     comparisons: List[Dict[str, Any]] = []
     for i in range(len(loaded_items)):
         for j in range(i + 1, len(loaded_items)):
             l_lab, l_data = loaded_items[i]
             r_lab, r_data = loaded_items[j]
-            l_set = {normalize_col_name(c) for c in l_data["columns"]}
-            r_set = {normalize_col_name(c) for c in r_data["columns"]}
+            l_set = set(_canonicalize_source_columns(l_data["columns"], dict_payload).keys())
+            r_set = set(_canonicalize_source_columns(r_data["columns"], dict_payload).keys())
             if len(l_set & r_set) >= 2:
-                comparisons.append(compare_two_sources(l_lab, l_data, r_lab, r_data))
+                comparisons.append(
+                    compare_two_sources(l_lab, l_data, r_lab, r_data, dict_payload=dict_payload)
+                )
 
     report = {
         "stage": "stage1_profile",

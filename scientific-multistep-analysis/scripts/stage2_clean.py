@@ -35,6 +35,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from common_io import (
     DEFAULT_MISSING_TOKENS,
+    extract_unit_from_header,
     is_missing_value,
     load_tabular_file,
     open_sqlite_readonly,
@@ -219,6 +220,13 @@ def run_cleaning_pipeline(
         if vs:
             pre_numeric_stats[c] = numeric_summary(vs)
 
+    # Track effective physical units per column (header units -> renamed -> converted)
+    column_units: Dict[str, Dict[str, Any]] = {}
+    for c in raw_cols:
+        u = extract_unit_from_header(c)
+        if u:
+            column_units[c] = {"unit": u, "from_unit": u, "converted": False}
+
     # ------------------------------------------------------------------
     # Step 2.1 — Column alignment (renaming) & explicit unit conversions
     # ------------------------------------------------------------------
@@ -241,6 +249,8 @@ def run_cleaning_pipeline(
             cols = [dst if c == src else c for c in cols]
             for r in work_rows:
                 r[dst] = r.pop(src, None)
+            if src in column_units:
+                column_units[dst] = column_units.pop(src)
             renamed.append({"from": src, "to": dst})
         step_log.append({
             "step": "2.1_column_mapping",
@@ -274,10 +284,20 @@ def run_cleaning_pipeline(
                     converted += 1
                 elif not is_missing_value(r.get(col), mtoks):
                     failed += 1
+            to_unit = uc.get("to_unit")
+            from_unit = uc.get("from_unit")
+            if to_unit:
+                column_units[col] = {
+                    "unit": str(to_unit),
+                    "from_unit": str(from_unit) if from_unit else column_units.get(col, {}).get("unit"),
+                    "factor": factor,
+                    "offset": offset,
+                    "converted": True,
+                }
             conv_details.append({
                 "column": col,
-                "from_unit": uc.get("from_unit"),
-                "to_unit": uc.get("to_unit"),
+                "from_unit": from_unit,
+                "to_unit": to_unit,
                 "factor": factor,
                 "offset": offset,
                 "cells_converted": converted,
@@ -815,6 +835,7 @@ def run_cleaning_pipeline(
             "total_rows_dropped": len(raw_rows) - len(clean_rows),
             "retention_pct": round((len(clean_rows) / len(raw_rows)) * 100.0, 4) if raw_rows else 0.0,
             "rules_applied": rules,
+            "column_units": column_units,
             "step_log": step_log,
             "pre_cleaning_numeric_summary": pre_numeric_stats,
             "post_cleaning_numeric_summary": post_numeric_stats,
@@ -882,6 +903,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.sqlite_db and sql_queries:
         sql_out = Path(args.sql_out_dir) if args.sql_out_dir else Path(args.out_audit).parent / "sql_results"
         logs, sql_excs = execute_readonly_sql_queries(Path(args.sqlite_db), sql_queries, sql_out)
+        audit_payload["sqlite_db_path"] = str(args.sqlite_db)
         audit_payload["sql_query_audit"] = logs
         audit_payload.setdefault("exceptions", []).extend(sql_excs)
 

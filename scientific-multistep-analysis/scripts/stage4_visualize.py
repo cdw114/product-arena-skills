@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import html
 import math
+import os
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -47,14 +49,122 @@ OKABE_ITO = [
     "#CC79A7", "#56B4E9", "#F0E442", "#333333",
 ]
 
+def _ensure_writable_mplconfigdir() -> None:
+    """Guarantee a writable MPLCONFIGDIR before importing matplotlib in restricted environments."""
+    cur = os.environ.get("MPLCONFIGDIR")
+    if cur:
+        try:
+            p = Path(cur)
+            p.mkdir(parents=True, exist_ok=True)
+            probe = p / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return
+        except OSError:
+            pass
+    fallback = Path(tempfile.gettempdir()) / "mplconfig_sci_multistep"
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+        os.environ["MPLCONFIGDIR"] = str(fallback)
+    except OSError:
+        pass
+
+
+_ensure_writable_mplconfigdir()
+
 try:
     import matplotlib  # type: ignore
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt  # type: ignore
+    from matplotlib import font_manager as _mpl_fm  # type: ignore
     _HAS_MPL = True
+    try:
+        _avail = {f.name for f in _mpl_fm.fontManager.ttflist}
+        _pref_fonts = [
+            f for f in (
+                "Microsoft YaHei", "SimHei", "Noto Sans CJK SC",
+                "WenQuanYi Micro Hei", "DejaVu Sans", "Arial",
+            )
+            if f in _avail
+        ]
+        if _pref_fonts:
+            if "DejaVu Sans" not in _pref_fonts:
+                _pref_fonts.append("DejaVu Sans")
+            plt.rcParams["font.sans-serif"] = _pref_fonts
+        plt.rcParams["axes.unicode_minus"] = False
+    except Exception:
+        pass
 except Exception:
     plt = None
     _HAS_MPL = False
+
+
+def extract_column_units(cleaning_audit: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Extract effective post-cleaning physical units per column from stage2_cleaning_audit.json."""
+    units: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(cleaning_audit, dict):
+        return units
+    cu = cleaning_audit.get("column_units")
+    if isinstance(cu, dict):
+        for col, meta in cu.items():
+            if isinstance(meta, dict) and meta.get("unit"):
+                units[str(col)] = dict(meta)
+    # Backward-compatible extraction from step_log / rules_applied.unit_conversions
+    for st in cleaning_audit.get("step_log", []):
+        if isinstance(st, dict) and isinstance(st.get("conversions"), list):
+            for cv in st["conversions"]:
+                col = cv.get("column")
+                to_u = cv.get("to_unit")
+                if col and to_u:
+                    units[str(col)] = {
+                        "unit": str(to_u),
+                        "from_unit": str(cv.get("from_unit")) if cv.get("from_unit") else None,
+                        "factor": cv.get("factor"),
+                        "offset": cv.get("offset"),
+                        "converted": True,
+                    }
+    rules = cleaning_audit.get("rules_applied")
+    if isinstance(rules, dict) and isinstance(rules.get("unit_conversions"), list):
+        for uc in rules["unit_conversions"]:
+            col = uc.get("column")
+            to_u = uc.get("to_unit")
+            if col and to_u and str(col) not in units:
+                units[str(col)] = {
+                    "unit": str(to_u),
+                    "from_unit": str(uc.get("from_unit")) if uc.get("from_unit") else None,
+                    "factor": uc.get("factor"),
+                    "offset": uc.get("offset"),
+                    "converted": True,
+                }
+    return units
+
+
+def format_axis_label(col: str, column_units: Dict[str, Dict[str, Any]]) -> str:
+    """Format an axis/title label that reflects post-cleaning converted units unambiguously."""
+    meta = column_units.get(col)
+    if not isinstance(meta, dict):
+        return col
+    unit = str(meta.get("unit") or "").strip()
+    if not unit:
+        return col
+    converted = bool(meta.get("converted", False))
+    from_unit = str(meta.get("from_unit") or "").strip()
+    low_col = col.lower()
+    low_unit = unit.lower()
+    if converted:
+        # If column name carries an outdated unit suffix (e.g., eta_mv converted mV -> V),
+        # flag the converted target unit explicitly so values and label never contradict.
+        if from_unit and from_unit.lower() != low_unit and (
+            low_col.endswith("_" + from_unit.lower())
+            or f"({from_unit.lower()})" in low_col
+        ):
+            return f"{col} [converted: {unit}]"
+        if f"({low_unit})" in low_col or f"[{low_unit}]" in low_col:
+            return col
+        return f"{col} ({unit})"
+    if f"({low_unit})" in low_col or f"[{low_unit}]" in low_col:
+        return col
+    return f"{col} ({unit})"
 
 
 def _fmt_p(p: Optional[float]) -> str:
@@ -331,7 +441,7 @@ def _render_mpl_group_box(
     ax.set_xticklabels(labels, fontsize=9)
     ax.set_xlabel(xlabel, fontsize=10, fontweight="bold")
     ax.set_ylabel(ylabel, fontsize=10, fontweight="bold")
-    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=10)
+    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -368,7 +478,7 @@ def _render_mpl_scatter(
         ax.legend(frameon=False, fontsize=9)
     ax.set_xlabel(xlabel, fontsize=10, fontweight="bold")
     ax.set_ylabel(ylabel, fontsize=10, fontweight="bold")
-    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=10)
+    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
     ax.grid(True, linestyle="--", alpha=0.3)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -402,7 +512,7 @@ def _render_mpl_heatmap(
             v = matrix[i][j]
             ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=8.5,
                     color="white" if abs(v) > 0.55 else "#111827", fontweight="bold")
-    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=10)
+    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
     fig.text(0.02, 0.01, footnote, fontsize=8, color="#4B5563")
     fig.tight_layout(rect=[0, 0.04, 1, 1])
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -416,9 +526,11 @@ def generate_figures(
     stats_report: Dict[str, Any],
     out_dir: Path,
     max_figures: int = 4,
+    cleaning_audit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = loaded["rows"]
+    column_units = extract_column_units(cleaning_audit)
     figures: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
     renderer = "matplotlib" if _HAS_MPL else "stdlib_svg_fallback"
@@ -435,6 +547,8 @@ def generate_figures(
         if len(figures) >= max_figures:
             break
         gcol, vcol = gc["group_col"], gc["value_col"]
+        g_label = format_axis_label(gcol, column_units)
+        v_label = format_axis_label(vcol, column_units)
         grouped: Dict[str, List[float]] = defaultdict(list)
         for r in rows:
             gv, vv = r.get(gcol), r.get(vcol)
@@ -447,7 +561,7 @@ def generate_figures(
         if len(ordered) < 2:
             continue
         fig_id = f"fig_group_{_safe_filename(vcol)}_by_{_safe_filename(gcol)}"
-        title = f"{vcol} by {gcol}"
+        title = f"{v_label} by {g_label}"
         eff = gc.get("primary_effect_size") or {}
         stat_v = gc.get("primary_statistic")
         eff_v = eff.get("value")
@@ -462,9 +576,9 @@ def generate_figures(
         svg_p = out_dir / f"{fig_id}.svg"
         png_p = out_dir / f"{fig_id}.png" if _HAS_MPL else None
         if _HAS_MPL and png_p is not None:
-            _render_mpl_group_box(ordered, title, subtitle, gcol, vcol, footnote, png_p, svg_p)
+            _render_mpl_group_box(ordered, title, subtitle, g_label, v_label, footnote, png_p, svg_p)
         else:
-            _render_svg_group_box(ordered, title, subtitle, gcol, vcol, footnote, svg_p)
+            _render_svg_group_box(ordered, title, subtitle, g_label, v_label, footnote, svg_p)
         gk, vk = normalize_col_name(gcol), normalize_col_name(vcol)
         figures.append({
             "figure_id": fig_id,
@@ -478,6 +592,8 @@ def generate_figures(
             "source_dataset": loaded["source_path"],
             "source_sha256": loaded["sha256"],
             "columns_used": [gcol, vcol],
+            "axis_labels": {"x": g_label, "y": v_label},
+            "unit_annotations": {c: column_units[c] for c in (gcol, vcol) if c in column_units},
             "n_plotted": sum(len(vs) for _, vs in ordered),
             "error_bar_definition": "IQR box (Q25-Q75), 1.5*IQR whiskers, median line, mean diamond",
             "bound_metric_ids": [
@@ -500,6 +616,8 @@ def generate_figures(
     if ok_corrs and len(figures) < max_figures:
         top_c = ok_corrs[0]
         cx, cy = top_c["col_x"], top_c["col_y"]
+        x_label = format_axis_label(cx, column_units)
+        y_label = format_axis_label(cy, column_units)
         xs, ys = [], []
         for r in rows:
             fx, okx = try_parse_float(r.get(cx))
@@ -509,7 +627,7 @@ def generate_figures(
                 ys.append(fy)
         if len(xs) >= 3:
             fig_id = f"fig_scatter_{_safe_filename(cx)}_vs_{_safe_filename(cy)}"
-            title = f"{cy} vs {cx}"
+            title = f"{y_label} vs {x_label}"
             subtitle = (
                 f"n={len(xs)} | Pearson r={top_c['pearson_r']:.4f} ({_fmt_p(top_c['pearson_p'])}) | "
                 f"Spearman rho={top_c['spearman_rho']:.4f} ({_fmt_p(top_c['spearman_p'])})"
@@ -518,9 +636,9 @@ def generate_figures(
             svg_p = out_dir / f"{fig_id}.svg"
             png_p = out_dir / f"{fig_id}.png" if _HAS_MPL else None
             if _HAS_MPL and png_p is not None:
-                _render_mpl_scatter(xs, ys, title, subtitle, cx, cy, footnote, png_p, svg_p)
+                _render_mpl_scatter(xs, ys, title, subtitle, x_label, y_label, footnote, png_p, svg_p)
             else:
-                _render_svg_scatter(xs, ys, title, subtitle, cx, cy, footnote, svg_p)
+                _render_svg_scatter(xs, ys, title, subtitle, x_label, y_label, footnote, svg_p)
             xk, yk = normalize_col_name(cx), normalize_col_name(cy)
             figures.append({
                 "figure_id": fig_id,
@@ -534,6 +652,8 @@ def generate_figures(
                 "source_dataset": loaded["source_path"],
                 "source_sha256": loaded["sha256"],
                 "columns_used": [cx, cy],
+                "axis_labels": {"x": x_label, "y": y_label},
+                "unit_annotations": {c: column_units[c] for c in (cx, cy) if c in column_units},
                 "n_plotted": len(xs),
                 "error_bar_definition": "Individual observations + OLS linear trendline",
                 "bound_metric_ids": [
@@ -560,6 +680,7 @@ def generate_figures(
             pair_map[(c["col_x"], c["col_y"])] = c["spearman_rho"]
             pair_map[(c["col_y"], c["col_x"])] = c["spearman_rho"]
         if len(col_list) >= 3:
+            display_labels = [format_axis_label(c, column_units) for c in col_list]
             mat = [
                 [1.0 if i == j else pair_map.get((col_list[i], col_list[j]), 0.0) for j in range(len(col_list))]
                 for i in range(len(col_list))
@@ -571,9 +692,9 @@ def generate_figures(
             svg_p = out_dir / f"{fig_id}.svg"
             png_p = out_dir / f"{fig_id}.png" if _HAS_MPL else None
             if _HAS_MPL and png_p is not None:
-                _render_mpl_heatmap(col_list, mat, title, subtitle, footnote, png_p, svg_p)
+                _render_mpl_heatmap(display_labels, mat, title, subtitle, footnote, png_p, svg_p)
             else:
-                _render_svg_heatmap(col_list, mat, title, subtitle, footnote, svg_p)
+                _render_svg_heatmap(display_labels, mat, title, subtitle, footnote, svg_p)
             figures.append({
                 "figure_id": fig_id,
                 "chart_type": "correlation_heatmap",
@@ -586,6 +707,8 @@ def generate_figures(
                 "source_dataset": loaded["source_path"],
                 "source_sha256": loaded["sha256"],
                 "columns_used": col_list,
+                "axis_labels": {"variables": display_labels},
+                "unit_annotations": {c: column_units[c] for c in col_list if c in column_units},
                 "n_plotted": len(rows),
                 "error_bar_definition": "Spearman rank correlation matrix [-1, 1]",
                 "bound_metric_ids": ["dataset.analyzed_rows"],
@@ -600,11 +723,38 @@ def generate_figures(
         "stage": "stage4_visualize",
         "generated_at": utc_now_iso(),
         "renderer": renderer,
+        "column_units_applied": column_units,
         "figure_count": len(figures),
         "figures": figures,
         "warnings": warnings,
         "exceptions": [],
     }
+
+
+def _auto_discover_cleaning_audit(
+    input_path: str,
+    stats_path: str,
+    loaded_sha256: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Auto-locate sibling Stage 2 cleaning audit only when its clean_csv_sha256 matches loaded input."""
+    if not loaded_sha256:
+        return None
+    dirs = []
+    for p_str in (stats_path, input_path.split("::", 1)[0]):
+        parent = Path(p_str).resolve().parent
+        if parent not in dirs:
+            dirs.append(parent)
+    for d in dirs:
+        for fname in ("stage2_cleaning_audit.json", "stage2_audit.json"):
+            cand = d / fname
+            if cand.exists() and cand.is_file():
+                try:
+                    data = read_json(cand)
+                    if isinstance(data, dict) and data.get("clean_csv_sha256") == loaded_sha256:
+                        return data
+                except Exception:
+                    continue
+    return None
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -613,6 +763,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--input", required=True, help="Cleaned dataset path")
     parser.add_argument("--stats", required=True, help="Stage 3 stats JSON path")
+    parser.add_argument(
+        "--cleaning-audit",
+        default=None,
+        help="Optional Stage 2 stage2_cleaning_audit.json to reflect converted physical units on axis labels",
+    )
     parser.add_argument("--out-dir", required=True, help="Output directory for generated figure files")
     parser.add_argument("--out-manifest", required=True, help="Output JSON path for figure_manifest.json")
     parser.add_argument("--max-figures", type=int, default=4, help="Maximum auto-generated figures")
@@ -625,12 +780,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         loaded = load_tabular_file(args.input)
 
     stats_report = read_json(args.stats)
-    manifest = generate_figures(loaded, stats_report, Path(args.out_dir), max_figures=args.max_figures)
+    cleaning_audit = None
+    if args.cleaning_audit and Path(args.cleaning_audit).exists():
+        cleaning_audit = read_json(args.cleaning_audit)
+    else:
+        cleaning_audit = _auto_discover_cleaning_audit(args.input, args.stats, loaded.get("sha256"))
+
+    manifest = generate_figures(
+        loaded,
+        stats_report,
+        Path(args.out_dir),
+        max_figures=args.max_figures,
+        cleaning_audit=cleaning_audit,
+    )
     write_json(args.out_manifest, manifest)
 
     print(
         f"[stage4_visualize] renderer={manifest['renderer']} "
-        f"figures={manifest['figure_count']} warnings={len(manifest['warnings'])}"
+        f"figures={manifest['figure_count']} "
+        f"unit_cols={len(manifest.get('column_units_applied', {}))} "
+        f"warnings={len(manifest['warnings'])}"
     )
     return 0
 

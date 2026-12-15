@@ -54,6 +54,9 @@ If `--plan` is omitted, `stage3_stats.py` infers a sensible default plan from co
 
 ## 4. Raw-vs-Cleaned Sensitivity Check
 
-Always pass `--raw-input <original_file>` to `stage3_stats.py` whenever Stage 2 dropped rows, imputed missing values, or clipped outliers. Stage 3 re-runs primary group comparisons and top correlations on the uncleaned raw data and emits `sensitivity_checks`:
+Always pass `--raw-input <original_file>` AND `--cleaning-audit /app/work/stage2_cleaning_audit.json` to `stage3_stats.py` whenever Stage 2 renamed columns, converted units, dropped rows, imputed missing values, or clipped outliers. Stage 3 automatically reverse-maps renamed Stage 2 columns (`column_mapping`) back to their raw column names (with unambiguous normalized-name fallback), re-runs primary group comparisons and top correlations on the uncleaned raw data, and emits `sensitivity_checks`:
 - `conclusion_stable: true` confirms cleaning did not reverse significance at `alpha = 0.05` or correlation direction.
 - `conclusion_stable: false` MUST be highlighted prominently in the report's Uncertainty & Limitations section so the researcher knows whether raw anomalies or cleaning decisions drove the result.
+- If a clean column (such as a newly derived column) cannot be mapped to raw input, Stage 3 explicitly logs a `SENSITIVITY_COLUMN_UNMAPPED` warning rather than silently skipping.
+
+Note on OLS predictors: `analyze_ols_regression` automatically screens out zero-variance/constant predictors before inverting `X^T X`, logs a `ZERO_VARIANCE_COLUMN` warning with `excluded_constant_features`, and fits the remaining non-constant predictors cleanly.

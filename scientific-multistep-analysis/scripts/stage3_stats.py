@@ -892,31 +892,99 @@ def analyze_ols_regression(
     feature_cols: Sequence[str],
     alpha: float = 0.05,
 ) -> Dict[str, Any]:
-    """Multiple OLS linear regression with diagnostics (R^2, adj-R^2, F, RMSE, MAE, VIF, Cook's D)."""
-    x_rows: List[List[float]] = []
-    y_vals: List[float] = []
+    """Multiple OLS linear regression with diagnostics (R^2, adj-R^2, F, RMSE, MAE, VIF, Cook's D).
+
+    Automatically detects and excludes zero-variance (constant) predictors before
+    building X^T X to avoid degenerate singular design matrices, recording every
+    excluded column transparently in `excluded_constant_features`.
+    """
+    requested_features = list(feature_cols)
+    excluded_constant_features: List[str] = []
+
+    # Step 1: Screen out predictors that are constant (or have < 2 valid values)
+    # on rows where target_col is valid.
+    valid_target_rows: List[Tuple[float, Dict[str, Any]]] = []
     for r in rows:
         yv, yok = try_parse_float(r.get(target_col))
-        if not yok or yv is None:
-            continue
-        feats = []
-        ok_all = True
-        for fc in feature_cols:
+        if yok and yv is not None:
+            valid_target_rows.append((yv, r))
+
+    active_features: List[str] = []
+    for fc in requested_features:
+        fvals: List[float] = []
+        for _, r in valid_target_rows:
             fv, fok = try_parse_float(r.get(fc))
-            if not fok or fv is None:
-                ok_all = False
-                break
-            feats.append(fv)
-        if ok_all:
-            x_rows.append([1.0] + feats)
-            y_vals.append(yv)
+            if fok and fv is not None:
+                fvals.append(fv)
+        if len(fvals) < 2 or min(fvals) == max(fvals):
+            excluded_constant_features.append(fc)
+        else:
+            active_features.append(fc)
+
+    if not active_features:
+        return {
+            "target": target_col,
+            "requested_features": requested_features,
+            "features": [],
+            "excluded_constant_features": excluded_constant_features,
+            "n": len(valid_target_rows),
+            "status": "all_features_zero_variance",
+            "note": (
+                "All candidate predictors have zero variance (constant) or fewer than 2 valid values; "
+                "OLS regression cannot be fitted."
+            ),
+        }
+
+    # Step 2: Build complete-case design matrix on active_features; iteratively drop
+    # any feature that becomes constant after listwise deletion.
+    while True:
+        x_rows: List[List[float]] = []
+        y_vals: List[float] = []
+        for yv, r in valid_target_rows:
+            feats = []
+            ok_all = True
+            for fc in active_features:
+                fv, fok = try_parse_float(r.get(fc))
+                if not fok or fv is None:
+                    ok_all = False
+                    break
+                feats.append(fv)
+            if ok_all:
+                x_rows.append([1.0] + feats)
+                y_vals.append(yv)
+
+        if not x_rows:
+            break
+        newly_const = []
+        for j, fc in enumerate(active_features):
+            col_vals = [row[j + 1] for row in x_rows]
+            if min(col_vals) == max(col_vals):
+                newly_const.append(fc)
+        if newly_const:
+            for fc in newly_const:
+                excluded_constant_features.append(fc)
+                active_features.remove(fc)
+            if not active_features:
+                return {
+                    "target": target_col,
+                    "requested_features": requested_features,
+                    "features": [],
+                    "excluded_constant_features": excluded_constant_features,
+                    "n": len(y_vals),
+                    "status": "all_features_zero_variance",
+                    "note": "All predictors became constant after listwise deletion; OLS cannot be fitted.",
+                }
+            continue
+        break
 
     n = len(y_vals)
-    p = len(feature_cols) + 1  # including intercept
+    p = len(active_features) + 1  # including intercept
     if n <= p + 1:
         return {
             "target": target_col,
-            "features": list(feature_cols),
+            "requested_features": requested_features,
+            "features": list(active_features),
+            "excluded_constant_features": excluded_constant_features,
             "n": n,
             "status": "insufficient_sample_size",
             "note": f"Need n > p + 1 ({p + 1}) complete observations; got {n}.",
@@ -936,10 +1004,12 @@ def analyze_ols_regression(
     if xtx_inv is None:
         return {
             "target": target_col,
-            "features": list(feature_cols),
+            "requested_features": requested_features,
+            "features": list(active_features),
+            "excluded_constant_features": excluded_constant_features,
             "n": n,
             "status": "singular_design_matrix",
-            "note": "Design matrix X^T X is singular (perfect collinearity or constant feature).",
+            "note": "Design matrix X^T X is singular (exact linear dependence among remaining predictors).",
         }
 
     betas = [sum(xtx_inv[i][j] * xty[j] for j in range(p)) for i in range(p)]
@@ -962,7 +1032,7 @@ def analyze_ols_regression(
     f_p = f_sf(f_stat, df_reg, df_res) if mse > 0 else (0.0 if ss_reg > 0 else 1.0)
     tc = t_crit_two_tailed(df_res, alpha)
 
-    names = ["(intercept)"] + list(feature_cols)
+    names = ["(intercept)"] + list(active_features)
     coef_table = []
     for i, nm in enumerate(names):
         var_b = mse * xtx_inv[i][i]
@@ -996,7 +1066,7 @@ def analyze_ols_regression(
 
     # VIF for multi-predictor models (via correlation matrix inversion)
     vifs: Dict[str, Optional[float]] = {}
-    k_feat = len(feature_cols)
+    k_feat = len(active_features)
     if k_feat >= 2:
         f_cols_data = [[row[j + 1] for row in x_rows] for j in range(k_feat)]
         corr_m = [[1.0] * k_feat for _ in range(k_feat)]
@@ -1011,16 +1081,18 @@ def analyze_ols_regression(
                 corr_m[b][a] = r_ab
         inv_c = _invert_matrix(corr_m)
         if inv_c is not None:
-            for idx, fc in enumerate(feature_cols):
+            for idx, fc in enumerate(active_features):
                 vifs[fc] = round(inv_c[idx][idx], 4)
         else:
-            for fc in feature_cols:
+            for fc in active_features:
                 vifs[fc] = None
 
     return {
         "status": "ok",
         "target": target_col,
-        "features": list(feature_cols),
+        "requested_features": requested_features,
+        "features": list(active_features),
+        "excluded_constant_features": excluded_constant_features,
         "n": n,
         "r_squared": round(r2, 6),
         "adj_r_squared": round(adj_r2, 6),
@@ -1311,10 +1383,29 @@ def build_metrics_ledger(
     }
 
 
+def _build_reverse_col_map(cleaning_audit: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Build {clean_col: raw_col} reverse mapping from Stage 2 cleaning audit."""
+    rev: Dict[str, str] = {}
+    if not isinstance(cleaning_audit, dict):
+        return rev
+    rules = cleaning_audit.get("rules_applied")
+    if isinstance(rules, dict) and isinstance(rules.get("column_mapping"), dict):
+        for raw_c, clean_c in rules["column_mapping"].items():
+            if raw_c and clean_c:
+                rev[str(clean_c)] = str(raw_c)
+    for st in cleaning_audit.get("step_log", []):
+        if isinstance(st, dict) and isinstance(st.get("renamed_columns"), list):
+            for item in st["renamed_columns"]:
+                if isinstance(item, dict) and item.get("from") and item.get("to"):
+                    rev[str(item["to"])] = str(item["from"])
+    return rev
+
+
 def run_stats_suite(
     loaded: Dict[str, Any],
     plan: Dict[str, Any],
     raw_loaded: Optional[Dict[str, Any]] = None,
+    cleaning_audit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     cols = loaded["columns"]
     rows = loaded["rows"]
@@ -1386,7 +1477,20 @@ def run_stats_suite(
                 "message": f"OLS regression column(s) missing: {missing_rc}",
             })
             continue
-        reg_results.append(analyze_ols_regression(rows, tgt, feats, alpha))
+        ols_res = analyze_ols_regression(rows, tgt, feats, alpha)
+        if ols_res.get("excluded_constant_features"):
+            warnings.append({
+                "code": "ZERO_VARIANCE_COLUMN",
+                "analysis": "ols_regression",
+                "target": tgt,
+                "excluded_features": ols_res["excluded_constant_features"],
+                "message": (
+                    f"Automatically excluded zero-variance/constant predictor(s) "
+                    f"{ols_res['excluded_constant_features']} from OLS model for '{tgt}' "
+                    "to prevent a singular X^T X design matrix."
+                ),
+            })
+        reg_results.append(ols_res)
 
     # Categorical tests
     cat_results: List[Dict[str, Any]] = []
@@ -1402,47 +1506,123 @@ def run_stats_suite(
             continue
         cat_results.append(analyze_categorical_contingency(rows, ca, cb, alpha))
 
-    # Optional Raw-vs-Cleaned Sensitivity Check
+    # Optional Raw-vs-Cleaned Sensitivity Check (supports Stage 2 column_mapping reverse lookup)
     sensitivity: List[Dict[str, Any]] = []
     if raw_loaded and raw_loaded.get("rows"):
         raw_cols = raw_loaded["columns"]
+        raw_col_set = set(raw_cols)
         raw_rows = raw_loaded["rows"]
+        clean_to_raw = _build_reverse_col_map(cleaning_audit)
+        # Normalized-name lookup (only unambiguous matches)
+        norm_buckets: Dict[str, List[str]] = defaultdict(list)
+        for rc in raw_cols:
+            norm_buckets[normalize_col_name(rc)].append(rc)
+
+        def _resolve_raw_col(clean_c: str) -> Optional[str]:
+            if clean_c in raw_col_set:
+                return clean_c
+            mapped = clean_to_raw.get(clean_c)
+            if mapped and mapped in raw_col_set:
+                return mapped
+            cands = norm_buckets.get(normalize_col_name(clean_c), [])
+            if len(cands) == 1:
+                return cands[0]
+            return None
+
         for gc in gc_results:
             if gc.get("status") != "ok":
                 continue
             gcol, vcol = gc["group_col"], gc["value_col"]
-            if gcol in raw_cols and vcol in raw_cols:
-                raw_gc = analyze_group_comparison(raw_rows, gcol, vcol, alpha)
-                if raw_gc.get("status") == "ok":
-                    stable = (raw_gc["significant_at_alpha"] == gc["significant_at_alpha"])
-                    sensitivity.append({
-                        "type": "group_comparison",
-                        "key": f"{vcol}_by_{gcol}",
-                        "raw_test": raw_gc["selected_primary_test"],
-                        "clean_test": gc["selected_primary_test"],
-                        "raw_p": raw_gc["primary_p_value"],
-                        "clean_p": gc["primary_p_value"],
-                        "raw_significant": raw_gc["significant_at_alpha"],
-                        "clean_significant": gc["significant_at_alpha"],
-                        "conclusion_stable": stable,
-                    })
+            rgcol = _resolve_raw_col(gcol)
+            rvcol = _resolve_raw_col(vcol)
+            if rgcol is None or rvcol is None:
+                unmapped = [c for c, r in ((gcol, rgcol), (vcol, rvcol)) if r is None]
+                warnings.append({
+                    "code": "SENSITIVITY_COLUMN_UNMAPPED",
+                    "analysis": "group_comparison",
+                    "clean_columns": [gcol, vcol],
+                    "unmapped_columns": unmapped,
+                    "message": (
+                        f"Skipped raw-vs-cleaned sensitivity check for '{vcol}' by '{gcol}': "
+                        f"column(s) {unmapped} could not be mapped to raw input columns "
+                        "(pass --cleaning-audit if columns were renamed in Stage 2)."
+                    ),
+                })
+                continue
+            raw_gc = analyze_group_comparison(raw_rows, rgcol, rvcol, alpha)
+            if raw_gc.get("status") == "ok":
+                stable = (raw_gc["significant_at_alpha"] == gc["significant_at_alpha"])
+                sensitivity.append({
+                    "type": "group_comparison",
+                    "key": f"{vcol}_by_{gcol}",
+                    "clean_columns": [gcol, vcol],
+                    "raw_columns": [rgcol, rvcol],
+                    "raw_test": raw_gc["selected_primary_test"],
+                    "clean_test": gc["selected_primary_test"],
+                    "raw_p": raw_gc["primary_p_value"],
+                    "clean_p": gc["primary_p_value"],
+                    "raw_significant": raw_gc["significant_at_alpha"],
+                    "clean_significant": gc["significant_at_alpha"],
+                    "conclusion_stable": stable,
+                })
+            else:
+                warnings.append({
+                    "code": "SENSITIVITY_RAW_INSUFFICIENT",
+                    "analysis": "group_comparison",
+                    "clean_columns": [gcol, vcol],
+                    "raw_columns": [rgcol, rvcol],
+                    "raw_status": raw_gc.get("status"),
+                    "message": (
+                        f"Raw-vs-cleaned sensitivity check for '{vcol}' by '{gcol}' could not run on raw data "
+                        f"(raw status='{raw_gc.get('status')}')."
+                    ),
+                })
+
         for corr in ok_corrs[:5]:
             cx, cy = corr["col_x"], corr["col_y"]
-            if cx in raw_cols and cy in raw_cols:
-                raw_c = analyze_correlation(raw_rows, cx, cy, alpha)
-                if raw_c.get("status") == "ok":
-                    clean_sig = (corr["spearman_p"] < alpha)
-                    raw_sig = (raw_c["spearman_p"] < alpha)
-                    same_sign = (corr["spearman_rho"] * raw_c["spearman_rho"] >= 0)
-                    sensitivity.append({
-                        "type": "correlation",
-                        "key": f"{cx}_vs_{cy}",
-                        "raw_spearman_rho": raw_c["spearman_rho"],
-                        "clean_spearman_rho": corr["spearman_rho"],
-                        "raw_spearman_p": raw_c["spearman_p"],
-                        "clean_spearman_p": corr["spearman_p"],
-                        "conclusion_stable": bool(clean_sig == raw_sig and same_sign),
-                    })
+            rcx = _resolve_raw_col(cx)
+            rcy = _resolve_raw_col(cy)
+            if rcx is None or rcy is None:
+                unmapped = [c for c, r in ((cx, rcx), (cy, rcy)) if r is None]
+                warnings.append({
+                    "code": "SENSITIVITY_COLUMN_UNMAPPED",
+                    "analysis": "correlation",
+                    "clean_columns": [cx, cy],
+                    "unmapped_columns": unmapped,
+                    "message": (
+                        f"Skipped raw-vs-cleaned sensitivity check for correlation '{cx}' vs '{cy}': "
+                        f"column(s) {unmapped} could not be mapped to raw input columns."
+                    ),
+                })
+                continue
+            raw_c = analyze_correlation(raw_rows, rcx, rcy, alpha)
+            if raw_c.get("status") == "ok":
+                clean_sig = (corr["spearman_p"] < alpha)
+                raw_sig = (raw_c["spearman_p"] < alpha)
+                same_sign = (corr["spearman_rho"] * raw_c["spearman_rho"] >= 0)
+                sensitivity.append({
+                    "type": "correlation",
+                    "key": f"{cx}_vs_{cy}",
+                    "clean_columns": [cx, cy],
+                    "raw_columns": [rcx, rcy],
+                    "raw_spearman_rho": raw_c["spearman_rho"],
+                    "clean_spearman_rho": corr["spearman_rho"],
+                    "raw_spearman_p": raw_c["spearman_p"],
+                    "clean_spearman_p": corr["spearman_p"],
+                    "conclusion_stable": bool(clean_sig == raw_sig and same_sign),
+                })
+            else:
+                warnings.append({
+                    "code": "SENSITIVITY_RAW_INSUFFICIENT",
+                    "analysis": "correlation",
+                    "clean_columns": [cx, cy],
+                    "raw_columns": [rcx, rcy],
+                    "raw_status": raw_c.get("status"),
+                    "message": (
+                        f"Raw-vs-cleaned sensitivity check for correlation '{cx}' vs '{cy}' could not run on raw data "
+                        f"(raw status='{raw_c.get('status')}')."
+                    ),
+                })
 
     return {
         "stage": "stage3_stats",
@@ -1492,7 +1672,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         plan = infer_default_plan(loaded["columns"], loaded["rows"])
 
     cleaning_audit = read_json(args.cleaning_audit) if (args.cleaning_audit and Path(args.cleaning_audit).exists()) else None
-    report = run_stats_suite(loaded, plan, raw_loaded=raw_loaded)
+    report = run_stats_suite(loaded, plan, raw_loaded=raw_loaded, cleaning_audit=cleaning_audit)
     ledger = build_metrics_ledger(report, cleaning_audit=cleaning_audit)
 
     write_json(args.out_stats, report)

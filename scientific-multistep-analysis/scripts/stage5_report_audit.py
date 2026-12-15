@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -223,6 +224,11 @@ def build_default_report_template(
                 f"Adj-R^2=`{{{{M:ols.{tk}.adj_r_squared}}}}`, RMSE=`{{{{M:ols.{tk}.rmse}}}}`, "
                 f"MAE=`{{{{M:ols.{tk}.mae}}}}`, F=`{{{{M:ols.{tk}.f_stat}}}}`, p=`{{{{M:ols.{tk}.f_p}}}}`)"
             )
+            if reg.get("excluded_constant_features"):
+                lines.append(
+                    f"  - Automatically excluded zero-variance/constant predictor(s): "
+                    f"`{', '.join(reg['excluded_constant_features'])}`"
+                )
             diag = reg.get("diagnostics", {})
             lines.append(
                 f"  - High-influence points (Cook's D > 4/n): `{diag.get('high_influence_count')}` "
@@ -364,8 +370,12 @@ def run_consistency_audit(
             })
 
         missing_arts = []
+        being_written = {"result.json", "stage5_audit_report.json"}
         for art in req_arts:
-            ap = output_dir / art
+            norm_art = art.replace("\\", "/").lstrip("./")
+            if norm_art in being_written:
+                continue
+            ap = output_dir / norm_art
             if not ap.exists() or ap.stat().st_size == 0:
                 missing_arts.append(art)
         ok_arts = (len(missing_arts) == 0)
@@ -377,10 +387,12 @@ def run_consistency_audit(
                 "message": f"Required output_contract artifact(s) not yet present in {output_dir}: {missing_arts}",
             })
 
+    audit_passed = (len(blocking_errors) == 0)
     return {
         "stage": "stage5_report_audit",
         "generated_at": utc_now_iso(),
-        "audit_passed": (len(blocking_errors) == 0),
+        "audit_passed": audit_passed,
+        "exit_code": 0 if audit_passed else 2,
         "blocking_error_count": len(blocking_errors),
         "warning_count": len(warnings),
         "checks": checks,
@@ -390,39 +402,364 @@ def run_consistency_audit(
 
 
 def generate_repro_script(
-    args_dict: Dict[str, Any],
+    config: Dict[str, Any],
     out_script: Path,
 ) -> None:
-    """Emit a self-contained replay script documenting exact pipeline parameters."""
-    script_body = f'''#!/usr/bin/env python3
+    """Emit an executable replay script supporting both provenance inspection and --execute end-to-end verification."""
+    config_json = json.dumps(config, ensure_ascii=False, indent=2)
+    script_body = '''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-reproduce_analysis.py — Auto-generated reproducible replay manifest for
-scientific-multistep-analysis (generated at {utc_now_iso()}).
+reproduce_analysis.py — Auto-generated executable reproducible replay script for
+scientific-multistep-analysis (generated at ''' + utc_now_iso() + ''').
+
+Usage:
+  # Inspect recorded provenance and replay parameters:
+  python3 -B reproduce_analysis.py
+
+  # Re-execute the full pipeline into an isolated directory and verify exact metric parity:
+  python3 -B reproduce_analysis.py --execute --replay-dir /tmp/replay_check
 """
+from __future__ import annotations
+
+import argparse
 import json
+import math
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-SKILL_SCRIPTS = Path(__file__).resolve().parent / "scripts_ref"
-CONFIG = {json.dumps(args_dict, ensure_ascii=False, indent=2)}
+CONFIG = json.loads(r"""''' + config_json.replace('"""', '\\"\\"\\"') + '''""")
 
-def main():
-    print("Recorded Pipeline Configuration:")
-    print(json.dumps(CONFIG, ensure_ascii=False, indent=2))
-    print("\\nTo replay each stage with /skills/weekly-skill/scripts:")
-    print("  1. stage0_discover.py --case <case.json> --out-manifest stage0_manifest.json")
-    print("  2. stage1_profile.py  --input <raw_sources> --out-json stage1_profile.json")
-    print("  3. stage2_clean.py    --input <raw_source> --rules <rules.json> --out-clean cleaned.csv --out-audit stage2_cleaning_audit.json")
-    print("  4. stage3_stats.py    --input cleaned.csv --raw-input <raw_source> --out-stats stage3_stats.json --out-ledger metrics_ledger.json")
-    print("  5. stage4_visualize.py --input cleaned.csv --stats stage3_stats.json --out-dir figures --out-manifest figure_manifest.json")
-    print("  6. stage5_report_audit.py --stats stage3_stats.json --ledger metrics_ledger.json --out-dir /app/output")
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\\n")
+
+
+def _find_scripts_dir(override: str | None) -> Path:
+    candidates = []
+    if override:
+        candidates.append(Path(override))
+    if CONFIG.get("skill_scripts_dir"):
+        candidates.append(Path(CONFIG["skill_scripts_dir"]))
+    candidates.extend([
+        Path("/skills/weekly-skill/scripts"),
+        Path(__file__).resolve().parent / "scripts",
+    ])
+    for c in candidates:
+        if (c / "stage3_stats.py").exists() and (c / "stage5_report_audit.py").exists():
+            return c
+    raise FileNotFoundError(
+        "Could not locate Skill scripts directory; pass --scripts-dir <path/to/scripts>."
+    )
+
+
+def _run(cmd: list[str], allow_codes=(0,)) -> int:
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
+    if proc.returncode not in allow_codes:
+        if proc.stderr.strip():
+            print(proc.stderr.strip(), file=sys.stderr)
+        raise RuntimeError(f"Command failed (exit={proc.returncode}): {' '.join(cmd)}")
+    return proc.returncode
+
+
+def execute_replay(replay_dir: Path, scripts_dir: Path) -> int:
+    work = replay_dir / "work"
+    out = replay_dir / "output"
+    work.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
+
+    manifest_path = None
+    case_path = CONFIG.get("case_path")
+    if case_path and Path(case_path).exists():
+        manifest_path = work / "stage0_manifest.json"
+        _run([
+            sys.executable, "-B", str(scripts_dir / "stage0_discover.py"),
+            "--case", str(case_path),
+            "--out-manifest", str(manifest_path),
+            "--init-result", str(out / "result.json"),
+        ])
+
+    raw_spec = CONFIG.get("raw_input_spec")
+    raw_file = raw_spec.split("::", 1)[0] if isinstance(raw_spec, str) else None
+    profile_path = None
+    cleaning_audit_path = None
+    analysis_input = CONFIG.get("analyzed_source_path")
+
+    if raw_spec and raw_file and Path(raw_file).exists():
+        profile_path = work / "stage1_profile.json"
+        _run([
+            sys.executable, "-B", str(scripts_dir / "stage1_profile.py"),
+            "--input", str(raw_spec),
+            "--out-json", str(profile_path),
+        ])
+
+        rules_path = work / "rules.json"
+        _write_json(rules_path, CONFIG.get("cleaning_rules") or {})
+        cleaned_csv = work / "cleaned_data.csv"
+        audited_csv = work / "cleaned_data_audited.csv"
+        cleaning_audit_path = work / "stage2_cleaning_audit.json"
+        cmd2 = [
+            sys.executable, "-B", str(scripts_dir / "stage2_clean.py"),
+            "--input", str(raw_spec),
+            "--rules", str(rules_path),
+            "--out-clean", str(cleaned_csv),
+            "--out-audited", str(audited_csv),
+            "--out-audit", str(cleaning_audit_path),
+        ]
+        sql_db = CONFIG.get("sqlite_db")
+        sql_queries = CONFIG.get("sql_queries") or []
+        if sql_db and Path(sql_db).exists() and sql_queries:
+            sql_spec_path = work / "sql_queries.json"
+            _write_json(sql_spec_path, sql_queries)
+            cmd2.extend([
+                "--sqlite-db", str(sql_db),
+                "--sql-spec", str(sql_spec_path),
+                "--sql-out-dir", str(work / "sql_results"),
+            ])
+        _run(cmd2)
+        analysis_input = str(cleaned_csv)
+
+    if not analysis_input or not Path(analysis_input.split("::", 1)[0]).exists():
+        raise FileNotFoundError(f"Replay input dataset not found: {analysis_input}")
+
+    plan_path = work / "analysis_plan.json"
+    _write_json(plan_path, CONFIG.get("analysis_plan") or {})
+    stats_path = work / "stage3_stats.json"
+    ledger_path = work / "metrics_ledger.json"
+    cmd3 = [
+        sys.executable, "-B", str(scripts_dir / "stage3_stats.py"),
+        "--input", str(analysis_input),
+        "--plan", str(plan_path),
+        "--out-stats", str(stats_path),
+        "--out-ledger", str(ledger_path),
+    ]
+    if raw_spec and raw_file and Path(raw_file).exists():
+        cmd3.extend(["--raw-input", str(raw_spec)])
+    if cleaning_audit_path:
+        cmd3.extend(["--cleaning-audit", str(cleaning_audit_path)])
+    _run(cmd3)
+
+    fig_manifest_path = work / "figure_manifest.json"
+    cmd4 = [
+        sys.executable, "-B", str(scripts_dir / "stage4_visualize.py"),
+        "--input", str(analysis_input),
+        "--stats", str(stats_path),
+        "--out-dir", str(out / "figures"),
+        "--out-manifest", str(fig_manifest_path),
+    ]
+    if cleaning_audit_path:
+        cmd4.extend(["--cleaning-audit", str(cleaning_audit_path)])
+    _run(cmd4)
+
+    cmd5 = [
+        sys.executable, "-B", str(scripts_dir / "stage5_report_audit.py"),
+        "--stats", str(stats_path),
+        "--ledger", str(ledger_path),
+        "--figures", str(fig_manifest_path),
+        "--out-dir", str(out),
+    ]
+    if manifest_path:
+        cmd5.extend(["--manifest", str(manifest_path)])
+    if profile_path:
+        cmd5.extend(["--profile", str(profile_path)])
+    if cleaning_audit_path:
+        cmd5.extend(["--cleaning", str(cleaning_audit_path)])
+    if CONFIG.get("template_path") and Path(CONFIG["template_path"]).exists():
+        cmd5.extend(["--template", str(CONFIG["template_path"])])
+    if CONFIG.get("extra_fields"):
+        ef_path = work / "extra_fields.json"
+        _write_json(ef_path, CONFIG["extra_fields"])
+        cmd5.extend(["--extra-fields", str(ef_path)])
+    _run(cmd5, allow_codes=(0, 2))
+
+    # Numeric parity check against original metrics_ledger snapshot
+    replayed_ledger = json.loads(ledger_path.read_text(encoding="utf-8")).get("metrics", {})
+    expected_metrics = CONFIG.get("expected_metrics") or {}
+    mismatches = []
+    compared = 0
+    for mid, exp_val in expected_metrics.items():
+        if mid not in replayed_ledger:
+            mismatches.append({"metric_id": mid, "expected": exp_val, "replayed": "<MISSING>"})
+            continue
+        got_val = replayed_ledger[mid].get("value")
+        compared += 1
+        if isinstance(exp_val, (int, float)) and isinstance(got_val, (int, float)):
+            if not math.isclose(float(exp_val), float(got_val), rel_tol=1e-7, abs_tol=1e-9):
+                mismatches.append({"metric_id": mid, "expected": exp_val, "replayed": got_val})
+        elif exp_val != got_val:
+            mismatches.append({"metric_id": mid, "expected": exp_val, "replayed": got_val})
+
+    passed = (len(mismatches) == 0)
+    print(
+        f"[reproduce_analysis] replay_passed={passed} compared_metrics={compared} "
+        f"mismatches={len(mismatches)} replay_dir={replay_dir}"
+    )
+    if mismatches:
+        print(json.dumps(mismatches[:10], ensure_ascii=False, indent=2), file=sys.stderr)
+    return 0 if passed else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect or re-execute the recorded multi-step scientific analysis.")
+    parser.add_argument("--execute", action="store_true", help="Re-run Stages 0-5 and verify metric parity.")
+    parser.add_argument("--replay-dir", default=None, help="Directory for replay outputs (default: temporary directory).")
+    parser.add_argument("--scripts-dir", default=None, help="Override path to Skill scripts/ directory.")
+    args = parser.parse_args()
+
+    if not args.execute:
+        summary = {k: v for k, v in CONFIG.items() if k != "expected_metrics"}
+        summary["expected_metric_count"] = len(CONFIG.get("expected_metrics") or {})
+        print("Recorded Pipeline Configuration:")
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print("\\nRun with --execute [--replay-dir <dir>] to re-execute Stages 0-5 and verify numeric parity.")
+        return 0
+
+    scripts_dir = _find_scripts_dir(args.scripts_dir)
+    if args.replay_dir:
+        replay_dir = Path(args.replay_dir)
+        return execute_replay(replay_dir, scripts_dir)
+    with tempfile.TemporaryDirectory(prefix="sci_replay_") as tmp:
+        return execute_replay(Path(tmp), scripts_dir)
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 '''
     write_text(out_script, script_body)
+
+
+def _safe_copy_file(src: Optional[str | Path], dst: Path) -> Optional[str]:
+    if not src:
+        return None
+    sp = Path(src)
+    if not sp.exists() or not sp.is_file() or sp.stat().st_size == 0:
+        return None
+    try:
+        if dst.exists() and sp.resolve() == dst.resolve():
+            return str(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sp, dst)
+        return str(dst)
+    except OSError:
+        return None
+
+
+def bundle_evidence_to_output(
+    out_dir: Path,
+    profile_path: Optional[str],
+    cleaning_path: Optional[str],
+    cleaning: Optional[Dict[str, Any]],
+    stats_path: str,
+    ledger_path: str,
+    figures_path: Optional[str],
+) -> Dict[str, Any]:
+    """Automatically copy verified audit & reproducibility artifacts into out_dir."""
+    bundled: Dict[str, Any] = {"tables": [], "sql_csvs": []}
+
+    clean_csv = _safe_copy_file((cleaning or {}).get("clean_csv_path"), out_dir / "cleaned_data.csv")
+    if clean_csv:
+        bundled["cleaned_data_csv"] = clean_csv
+        bundled["tables"].append(clean_csv)
+
+    audited_csv = _safe_copy_file((cleaning or {}).get("audited_csv_path"), out_dir / "cleaned_data_audited.csv")
+    if audited_csv:
+        bundled["cleaned_data_audited_csv"] = audited_csv
+        bundled["tables"].append(audited_csv)
+
+    for key, src_p, dst_name in (
+        ("stage1_profile_json", profile_path, "stage1_profile.json"),
+        ("stage2_cleaning_audit_json", cleaning_path, "stage2_cleaning_audit.json"),
+        ("stage3_stats_json", stats_path, "stage3_stats.json"),
+        ("metrics_ledger_json", ledger_path, "metrics_ledger.json"),
+        ("figure_manifest_json", figures_path, "figure_manifest.json"),
+    ):
+        copied = _safe_copy_file(src_p, out_dir / dst_name)
+        if copied:
+            bundled[key] = copied
+
+    for sq in (cleaning or {}).get("sql_query_audit", []):
+        if isinstance(sq, dict) and sq.get("status") == "ok" and sq.get("output_csv"):
+            src_sql = Path(sq["output_csv"])
+            if src_sql.exists() and src_sql.stat().st_size > 0:
+                copied = _safe_copy_file(src_sql, out_dir / "sql_results" / src_sql.name)
+                if copied:
+                    bundled["sql_csvs"].append(copied)
+                    bundled["tables"].append(copied)
+
+    return bundled
+
+
+def _build_structured_answers(stats: Dict[str, Any], cleaning: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Synthesize genuine computed findings for output_contract fields like answers/findings/key_findings."""
+    answers: List[Dict[str, Any]] = []
+    for gc in stats.get("group_comparisons", []):
+        if gc.get("status") != "ok":
+            continue
+        eff = gc.get("primary_effect_size") or {}
+        answers.append({
+            "type": "group_comparison",
+            "target": gc.get("value_col"),
+            "group_by": gc.get("group_col"),
+            "primary_test": gc.get("selected_primary_test"),
+            "statistic": gc.get("primary_statistic"),
+            "p_value": gc.get("primary_p_value"),
+            "significant_at_alpha": gc.get("significant_at_alpha"),
+            "effect_size": eff,
+            "rationale": gc.get("selection_rationale"),
+        })
+    for corr in stats.get("correlations", [])[:10]:
+        if corr.get("status") != "ok":
+            continue
+        answers.append({
+            "type": "correlation",
+            "x": corr.get("col_x"),
+            "y": corr.get("col_y"),
+            "n": corr.get("n"),
+            "primary_method": corr.get("selected_primary_method"),
+            "pearson_r": corr.get("pearson_r"),
+            "pearson_p": corr.get("pearson_p"),
+            "spearman_rho": corr.get("spearman_rho"),
+            "spearman_p": corr.get("spearman_p"),
+        })
+    for reg in stats.get("regressions", []):
+        if reg.get("status") != "ok":
+            continue
+        answers.append({
+            "type": "ols_regression",
+            "target": reg.get("target"),
+            "features": reg.get("features"),
+            "n": reg.get("n"),
+            "r_squared": reg.get("r_squared"),
+            "adj_r_squared": reg.get("adj_r_squared"),
+            "rmse": reg.get("rmse"),
+            "f_p_value": reg.get("f_p_value"),
+        })
+    for cat in stats.get("categorical_tests", []):
+        if cat.get("status") != "ok":
+            continue
+        answers.append({
+            "type": "categorical_contingency",
+            "col_a": cat.get("col_a"),
+            "col_b": cat.get("col_b"),
+            "primary_test": cat.get("selected_primary_test"),
+            "p_value": cat.get("primary_p_value"),
+            "cramers_v": cat.get("cramers_v"),
+        })
+    if not answers:
+        answers.append({
+            "type": "descriptive_summary",
+            "row_count": stats.get("row_count"),
+            "column_count": stats.get("column_count"),
+            "variables": list(stats.get("overall_descriptives", {}).keys()),
+        })
+    return answers
 
 
 def assemble_final_result(
@@ -435,10 +772,12 @@ def assemble_final_result(
     report_path: Path,
     repro_path: Path,
     audit_path: Path,
+    bundled_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     oc = (manifest or {}).get("output_contract", {})
     req_fields = oc.get("required_fields", {})
     add_allowed = bool(oc.get("additional_properties_allowed", True))
+    bundled = bundled_evidence or {}
 
     result: Dict[str, Any] = {}
     for fname, fspec in req_fields.items():
@@ -500,6 +839,41 @@ def assemble_final_result(
                 "rows_dropped": st.get("rows_dropped", 0),
             })
 
+    figures_summary = [
+        {
+            "figure_id": f["figure_id"],
+            "chart_type": f.get("chart_type"),
+            "title": f.get("title"),
+            "svg_path": f.get("svg_path"),
+            "png_path": f.get("png_path"),
+            "axis_labels": f.get("axis_labels"),
+            "n_plotted": f.get("n_plotted"),
+        }
+        for f in (figures or {}).get("figures", [])
+    ]
+    metrics_flat = {k: v["value"] for k, v in ledger.get("metrics", {}).items()}
+    structured_answers = _build_structured_answers(stats, cleaning)
+    analysis_bundle = {
+        "row_count": stats.get("row_count"),
+        "column_count": stats.get("column_count"),
+        "math_backend": stats.get("math_backend"),
+        "overall_descriptives": stats.get("overall_descriptives", {}),
+        "group_comparisons": stats.get("group_comparisons", []),
+        "correlations": stats.get("correlations", []),
+        "regressions": stats.get("regressions", []),
+        "categorical_tests": stats.get("categorical_tests", []),
+        "sensitivity_checks": stats.get("sensitivity_checks", []),
+        "sql_queries": (cleaning or {}).get("sql_query_audit", []),
+        "figures": figures_summary,
+    }
+    artifacts_obj = {
+        "report_md": str(report_path),
+        "reproduce_script": str(repro_path),
+        "audit_report_json": str(audit_path),
+        "figures": figures_summary,
+        **{k: v for k, v in bundled.items() if v},
+    }
+
     final_status = "completed" if len(all_excs) == 0 else "partial"
     defaults = {
         "case_id": (manifest or {}).get("case_id", "standalone_analysis"),
@@ -515,22 +889,8 @@ def assemble_final_result(
         "sources": sources,
         "uncertainty": uncertainty_items,
         "change_records": change_records,
-        "metrics_summary": {
-            k: v["value"] for k, v in ledger.get("metrics", {}).items()
-        },
-        "artifacts": {
-            "report_md": str(report_path),
-            "reproduce_script": str(repro_path),
-            "audit_report_json": str(audit_path),
-            "figures": [
-                {
-                    "figure_id": f["figure_id"],
-                    "svg_path": f.get("svg_path"),
-                    "png_path": f.get("png_path"),
-                }
-                for f in (figures or {}).get("figures", [])
-            ],
-        },
+        "metrics_summary": metrics_flat,
+        "artifacts": artifacts_obj,
         "exceptions": all_excs,
         "warnings": all_warns,
     }
@@ -539,6 +899,54 @@ def assemble_final_result(
             continue
         if k in req_fields or add_allowed:
             result[k] = v
+
+    # Auto-populate common Harbor output_contract field aliases when required and not manually supplied
+    contract_aliases = {
+        "answers": lambda: structured_answers,
+        "answer": lambda: structured_answers,
+        "findings": lambda: structured_answers,
+        "key_findings": lambda: structured_answers,
+        "key_metrics": lambda: metrics_flat,
+        "metrics": lambda: metrics_flat,
+        "statistics": lambda: analysis_bundle,
+        "results": lambda: analysis_bundle,
+        "result": lambda: analysis_bundle,
+        "analysis_results": lambda: analysis_bundle,
+        "changes": lambda: change_records,
+        "change_log": lambda: change_records,
+        "cleaning_rules": lambda: (cleaning or {}).get("rules_applied", {}),
+        "cleaning": lambda: {
+            "raw_row_count": (cleaning or {}).get("raw_row_count"),
+            "clean_row_count": (cleaning or {}).get("clean_row_count"),
+            "rules_applied": (cleaning or {}).get("rules_applied", {}),
+            "column_units": (cleaning or {}).get("column_units", {}),
+            "step_log": (cleaning or {}).get("step_log", []),
+        },
+        "figures": lambda: figures_summary,
+        "charts": lambda: figures_summary,
+        "sql_queries": lambda: (cleaning or {}).get("sql_query_audit", []),
+        "sql_results": lambda: (cleaning or {}).get("sql_query_audit", []),
+        "anomalies": lambda: uncertainty_items,
+        "limitations": lambda: uncertainty_items,
+        "evidence": lambda: {"sources": sources, "artifacts": artifacts_obj, "change_records": change_records},
+        "provenance": lambda: {"sources": sources, "artifacts": artifacts_obj, "change_records": change_records},
+        "reproducibility": lambda: {"reproduce_script": str(repro_path), "artifacts": artifacts_obj},
+        "code": lambda: [str(repro_path)],
+        "tables": lambda: bundled.get("tables", []),
+        "report": lambda: str(report_path),
+    }
+    for req_key, req_spec in req_fields.items():
+        if result.get(req_key) in ("", [], {}, None, False) and req_key in contract_aliases:
+            val = contract_aliases[req_key]()
+            expected_t = str((req_spec or {}).get("type", "")).lower().strip()
+            if expected_t == "string" and not isinstance(val, str):
+                result[req_key] = json.dumps(val, ensure_ascii=False)
+            elif expected_t == "object" and isinstance(val, list):
+                result[req_key] = {"items": val}
+            elif expected_t == "array" and isinstance(val, dict):
+                result[req_key] = [val]
+            else:
+                result[req_key] = val
 
     return result
 
@@ -555,6 +963,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--figures", default=None, help="Optional Stage 4 figure_manifest.json")
     parser.add_argument("--template", default=None, help="Optional custom Markdown report template containing {{M:...}} tokens")
     parser.add_argument("--extra-fields", default=None, help="Optional JSON file with extra case-specific output_contract fields")
+    parser.add_argument("--no-bundle-evidence", action="store_true", help="Skip auto-copying Stage 1-4 audit artifacts into out-dir")
     parser.add_argument("--out-dir", required=True, help="Final output directory (e.g., /app/output)")
     args = parser.parse_args(argv)
 
@@ -581,14 +990,61 @@ def main(argv: Optional[List[str]] = None) -> int:
     audit_path = out_dir / "stage5_audit_report.json"
     result_path = out_dir / "result.json"
 
+    raw_input_spec = None
+    if cleaning and cleaning.get("source_path"):
+        sp = str(cleaning["source_path"])
+        tname = cleaning.get("table_name")
+        raw_input_spec = f"{sp}::{tname}" if (cleaning.get("source_type") in ("sqlite", "xlsx") and tname) else sp
+    sql_queries_recorded = [
+        {"id": q.get("id"), "description": q.get("description", ""), "sql": q.get("sql", "")}
+        for q in (cleaning or {}).get("sql_query_audit", [])
+        if isinstance(q, dict) and q.get("sql")
+    ]
+    sqlite_db_path = None
+    if cleaning and cleaning.get("sqlite_db_path"):
+        sqlite_db_path = cleaning.get("sqlite_db_path")
+    elif cleaning and cleaning.get("source_type") == "sqlite":
+        sqlite_db_path = cleaning.get("source_path")
+    elif manifest and manifest.get("sqlite_databases"):
+        first_db = next(iter(manifest["sqlite_databases"].values()), None)
+        if isinstance(first_db, dict):
+            sqlite_db_path = first_db.get("database")
+
     write_text(report_path, rendered_report)
+    # Mirror report.md when required by output_contract expected_files
+    req_arts = ((manifest or {}).get("output_contract") or {}).get("required_artifacts", [])
+    if any(a.replace("\\", "/").lstrip("./") == "report.md" for a in req_arts):
+        write_text(out_dir / "report.md", rendered_report)
+
+    bundled_evidence = {}
+    if not args.no_bundle_evidence:
+        bundled_evidence = bundle_evidence_to_output(
+            out_dir=out_dir,
+            profile_path=args.profile,
+            cleaning_path=args.cleaning,
+            cleaning=cleaning,
+            stats_path=args.stats,
+            ledger_path=args.ledger,
+            figures_path=args.figures,
+        )
+
     generate_repro_script(
         {
             "case_id": (manifest or {}).get("case_id"),
-            "source_path": stats.get("source_path"),
-            "source_sha256": stats.get("source_sha256"),
+            "case_path": (manifest or {}).get("case_path"),
+            "skill_scripts_dir": str(SCRIPT_DIR),
+            "raw_input_spec": raw_input_spec,
+            "analyzed_source_path": stats.get("source_path"),
+            "analyzed_source_sha256": stats.get("source_sha256"),
             "math_backend": stats.get("math_backend"),
+            "cleaning_rules": (cleaning or {}).get("rules_applied"),
+            "sqlite_db": sqlite_db_path,
+            "sql_queries": sql_queries_recorded,
+            "analysis_plan": stats.get("plan_used"),
+            "template_path": str(args.template) if (args.template and Path(args.template).exists()) else None,
+            "extra_fields": extra,
             "bound_metric_count": len(bindings),
+            "expected_metrics": {k: v.get("value") for k, v in ledger.get("metrics", {}).items()},
         },
         repro_path,
     )
@@ -603,6 +1059,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         report_path=report_path,
         repro_path=repro_path,
         audit_path=audit_path,
+        bundled_evidence=bundled_evidence,
     )
 
     audit_report = run_consistency_audit(
@@ -627,14 +1084,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     write_json(audit_path, audit_report)
     write_json(result_path, result_payload)
 
+    exit_code = 0 if audit_report["audit_passed"] else 2
     print(
         f"[stage5_report_audit] audit_passed={audit_report['audit_passed']} "
+        f"exit_code={exit_code} "
         f"bindings={len(bindings)} unresolved={len(unresolved)} "
         f"blocking_errors={audit_report['blocking_error_count']} "
         f"warnings={audit_report['warning_count']} "
         f"status={result_payload.get('status')}"
     )
-    return 0 if audit_report["audit_passed"] else 2
+    return exit_code
 
 
 if __name__ == "__main__":

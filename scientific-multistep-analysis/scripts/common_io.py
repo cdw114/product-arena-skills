@@ -15,15 +15,24 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 _METADATA_KEYS = {
     "$schema", "$id", "$defs", "definitions", "type", "properties",
-    "required", "fields", "description", "title", "additionalProperties",
-    "artifacts", "output_files", "files",
+    "required", "required_keys", "required_fields",
+    "optional", "optional_keys", "optional_fields",
+    "fields", "description", "title", "additionalProperties",
+    "artifacts", "output_files", "files", "expected_files",
+    "expected_artifacts", "required_artifacts", "deliverables",
+    "version", "notes", "schema", "output_schema",
+    "result_file", "result_filename", "output_filename",
+    "allowed_top_level_keys", "status_enum",
 }
 _FILE_TYPES = {
     "file", "path", "file-path", "filepath", "artifact",
@@ -281,6 +290,10 @@ def load_tabular_file(
         out["source_type"] = "sqlite"
         return _load_sqlite_table(p, sheet_or_table, out)
 
+    if suffix == ".xlsx":
+        out["source_type"] = "xlsx"
+        return _load_xlsx_sheet(p, sheet_or_table, out)
+
     if suffix in (".json", ".jsonl", ".ndjson"):
         text, enc, warns = read_text_with_fallback(p)
         out["encoding"] = enc
@@ -444,7 +457,10 @@ def _extract_rows_from_json(
     if isinstance(payload, dict):
         if table_key and table_key in payload:
             return _extract_rows_from_json(payload[table_key], None)
-        for wrapper in ("rows", "data", "records", "items"):
+        for wrapper in (
+            "rows", "data", "records", "items", "results",
+            "dataset", "entries", "table", "observations", "samples",
+        ):
             if wrapper in payload and isinstance(payload[wrapper], list):
                 return _extract_rows_from_json(payload[wrapper], None)
         # Columnar dict-of-lists
@@ -459,6 +475,232 @@ def _extract_rows_from_json(
                 })
             return rows, cols
     return [], []
+
+
+def _col_letters_to_idx(ref: str) -> int:
+    """Convert Excel cell ref like 'AB12' into 0-based column index."""
+    letters = "".join(ch for ch in (ref or "") if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _resolve_xlsx_target(target: str) -> str:
+    """Safely normalize workbook.xml.rels Target (handles absolute '/xl/...' and relative paths)."""
+    t = (target or "").replace("\\", "/").strip()
+    if t.startswith("/"):
+        return t.lstrip("/")
+    if t.startswith("xl/"):
+        return posixpath.normpath(t)
+    return posixpath.normpath(posixpath.join("xl", t))
+
+
+def list_xlsx_sheets(path: str | Path) -> Dict[str, Any]:
+    """List worksheets inside an .xlsx workbook using pure Python stdlib (zipfile + XML)."""
+    info: Dict[str, Any] = {"workbook": str(path), "sheets": [], "sheet_targets": {}, "exceptions": []}
+    p = Path(path)
+    if not p.exists():
+        info["exceptions"].append({"code": "FILE_NOT_FOUND", "file": str(p), "message": f"XLSX not found: {p}"})
+        return info
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            names = set(zf.namelist())
+            if "xl/workbook.xml" not in names:
+                info["exceptions"].append({
+                    "code": "INVALID_XLSX",
+                    "file": str(p),
+                    "message": "Missing xl/workbook.xml in .xlsx archive.",
+                })
+                return info
+            rel_map: Dict[str, str] = {}
+            if "xl/_rels/workbook.xml.rels" in names:
+                rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                for rel in rel_root:
+                    rid = rel.attrib.get("Id")
+                    tgt = rel.attrib.get("Target")
+                    if rid and tgt:
+                        rel_map[rid] = _resolve_xlsx_target(tgt)
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for elem in wb_root.iter():
+                if elem.tag.endswith("}sheet") or elem.tag == "sheet":
+                    sname = elem.attrib.get("name")
+                    rid = None
+                    for k, v in elem.attrib.items():
+                        if k.endswith("}id") or k == "r:id":
+                            rid = v
+                            break
+                    if sname:
+                        info["sheets"].append(sname)
+                        if rid and rid in rel_map:
+                            info["sheet_targets"][sname] = rel_map[rid]
+    except Exception as exc:
+        info["exceptions"].append({"code": "XLSX_READ_ERROR", "file": str(p), "message": str(exc)})
+    return info
+
+
+def _load_xlsx_sheet(
+    p: Path, sheet_name: Optional[str], out: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Pure-stdlib read-only .xlsx worksheet loader (safe on '/xl/...' targets & sparse cells)."""
+    meta = list_xlsx_sheets(p)
+    if meta["exceptions"]:
+        out["exceptions"].extend(meta["exceptions"])
+        return out
+    sheets: List[str] = meta["sheets"]
+    if not sheets:
+        out["exceptions"].append({
+            "code": "EMPTY_WORKBOOK",
+            "file": str(p),
+            "message": f"XLSX workbook contains no worksheets: {p.name}",
+        })
+        return out
+    target_sheet = sheet_name or sheets[0]
+    if target_sheet not in sheets:
+        out["exceptions"].append({
+            "code": "XLSX_SHEET_NOT_FOUND",
+            "file": str(p),
+            "requested_sheet": target_sheet,
+            "available_sheets": sheets,
+            "message": f"Sheet '{target_sheet}' not found in {p.name}; available: {sheets}",
+        })
+        return out
+
+    out["table_name"] = target_sheet
+    out["encoding"] = "utf-8"
+    xml_path = meta["sheet_targets"].get(target_sheet)
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            znames = set(zf.namelist())
+            if not xml_path or xml_path not in znames:
+                idx = sheets.index(target_sheet) + 1
+                fallback = f"xl/worksheets/sheet{idx}.xml"
+                if fallback in znames:
+                    xml_path = fallback
+                else:
+                    out["exceptions"].append({
+                        "code": "XLSX_SHEET_XML_MISSING",
+                        "file": str(p),
+                        "sheet": target_sheet,
+                        "target": xml_path,
+                        "message": f"Worksheet XML '{xml_path}' not found inside {p.name}.",
+                    })
+                    return out
+
+            # Load shared strings if present
+            shared_strings: List[str] = []
+            if "xl/sharedStrings.xml" in znames:
+                ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in ss_root:
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        txt_parts = [
+                            t.text or ""
+                            for t in si.iter()
+                            if t.tag.endswith("}t") or t.tag == "t"
+                        ]
+                        shared_strings.append("".join(txt_parts))
+
+            ws_root = ET.fromstring(zf.read(xml_path))
+            raw_grid: List[List[Optional[str]]] = []
+            for row_el in ws_root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                row_cells: Dict[int, Optional[str]] = {}
+                next_col = 0
+                for c_el in row_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    ref = c_el.attrib.get("r", "")
+                    col_idx = _col_letters_to_idx(ref) if ref else next_col
+                    next_col = col_idx + 1
+                    ctype = c_el.attrib.get("t", "")
+                    val_str: Optional[str] = None
+                    if ctype == "inlineStr":
+                        parts = [
+                            t.text or ""
+                            for t in c_el.iter()
+                            if t.tag.endswith("}t") or t.tag == "t"
+                        ]
+                        val_str = "".join(parts)
+                    else:
+                        v_el = next(
+                            (ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"),
+                            None,
+                        )
+                        if v_el is not None and v_el.text is not None:
+                            raw_v = v_el.text
+                            if ctype == "s":
+                                try:
+                                    si_idx = int(raw_v)
+                                    val_str = shared_strings[si_idx] if 0 <= si_idx < len(shared_strings) else raw_v
+                                except ValueError:
+                                    val_str = raw_v
+                            elif ctype == "b":
+                                val_str = "true" if raw_v == "1" else "false"
+                            else:
+                                val_str = raw_v
+                    row_cells[col_idx] = val_str
+                if row_cells:
+                    max_c = max(row_cells.keys())
+                    vals = [row_cells.get(i) for i in range(max_c + 1)]
+                    if any(v is not None and str(v).strip() != "" for v in vals):
+                        raw_grid.append(vals)
+
+        if not raw_grid:
+            out["warnings"].append({
+                "code": "EMPTY_TABLE",
+                "file": str(p),
+                "table": target_sheet,
+                "message": f"XLSX sheet '{target_sheet}' contains 0 non-empty rows.",
+            })
+            return out
+
+        raw_header = [str(v).strip() if v is not None else "" for v in raw_grid[0]]
+        seen: Dict[str, int] = {}
+        columns: List[str] = []
+        for idx, col in enumerate(raw_header):
+            cname = col if col else f"unnamed_col_{idx}"
+            if cname in seen:
+                seen[cname] += 1
+                dedup = f"{cname}__dup{seen[cname]}"
+                out["warnings"].append({
+                    "code": "DUPLICATE_HEADER",
+                    "file": str(p),
+                    "original_column": cname,
+                    "renamed_column": dedup,
+                    "message": f"Duplicate column header '{cname}' disambiguated to '{dedup}'.",
+                })
+                columns.append(dedup)
+            else:
+                seen[cname] = 1
+                columns.append(cname)
+
+        records: List[Dict[str, Any]] = []
+        for vals in raw_grid[1:]:
+            rec: Dict[str, Any] = {}
+            for i, cname in enumerate(columns):
+                v = vals[i] if i < len(vals) else None
+                rec[cname] = v.strip() if isinstance(v, str) else v
+            records.append(rec)
+
+        out["columns"] = columns
+        out["rows"] = records
+        out["raw_row_count"] = len(records)
+        if len(records) == 0:
+            out["warnings"].append({
+                "code": "EMPTY_TABLE",
+                "file": str(p),
+                "table": target_sheet,
+                "message": f"XLSX sheet '{target_sheet}' has header ({len(columns)} columns) but 0 data rows.",
+            })
+    except Exception as exc:
+        out["exceptions"].append({
+            "code": "XLSX_READ_ERROR",
+            "file": str(p),
+            "table": target_sheet,
+            "message": str(exc),
+        })
+    return out
 
 
 def open_sqlite_readonly(path: str | Path) -> sqlite3.Connection:
@@ -641,7 +883,9 @@ def parse_output_contract(
     case: Dict[str, Any]
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str], bool]:
     """
-    Parse Harbor case.json output_contract into:
+    Parse Harbor case.json output_contract (supports JSON Schema, flat mapping,
+    required_keys/required_fields, expected_files/required_artifacts/deliverables,
+    and allowed_top_level_keys) into:
       (required_field_specs, required_artifact_paths, additional_properties_allowed)
     """
     contract = case.get("output_contract") if isinstance(case, dict) else None
@@ -649,49 +893,78 @@ def parse_output_contract(
     req_artifacts: List[str] = []
     additional_allowed = True
 
+    def _collect_field_entries(items: Any, bucket: List[Any]) -> None:
+        if isinstance(items, list):
+            bucket.extend(items)
+        elif isinstance(items, dict):
+            for k, v in items.items():
+                specs[str(k)] = _norm_spec(v)
+
     if isinstance(contract, list):
-        entries = list(contract)
+        entries: List[Any] = list(contract)
     elif isinstance(contract, dict):
         if contract.get("additionalProperties") is False:
             additional_allowed = False
-        for name, schema in contract.items():
-            if name not in _METADATA_KEYS:
-                specs[name] = _norm_spec(schema)
+        entries = []
+
+        # Collect explicit required field lists (all Harbor schema variants)
+        explicit_req_names: List[str] = []
+        has_explicit_req = False
+        for rk in ("required", "required_keys", "required_fields"):
+            val = contract.get(rk)
+            if isinstance(val, list):
+                has_explicit_req = True
+                _collect_field_entries(val, entries)
+                for item in val:
+                    if isinstance(item, str):
+                        explicit_req_names.append(item)
+                    elif isinstance(item, dict) and (item.get("name") or item.get("field")):
+                        explicit_req_names.append(str(item.get("name") or item.get("field")))
+
         props = contract.get("properties")
-        req_list = contract.get("required")
         if isinstance(props, dict):
             for name, schema in props.items():
-                if not isinstance(req_list, list) or name in req_list:
-                    specs[name] = _norm_spec(schema)
+                if not has_explicit_req or name in explicit_req_names:
+                    specs[str(name)] = _norm_spec(schema)
+
         fields = contract.get("fields")
         if isinstance(fields, dict):
             for name, schema in fields.items():
-                specs[name] = _norm_spec(schema)
-        entries = list(fields) if isinstance(fields, list) else []
-        if isinstance(req_list, list):
-            entries.extend([r for r in req_list if isinstance(r, str)])
-        for art_key in ("artifacts", "output_files", "files"):
+                specs[str(name)] = _norm_spec(schema)
+        elif isinstance(fields, list):
+            _collect_field_entries(fields, entries)
+
+        # Flat mapping style keys (excluding all known schema/meta keys)
+        for name, schema in contract.items():
+            if name not in _METADATA_KEYS:
+                specs[str(name)] = _norm_spec(schema)
+
+        # Collect required artifact/file paths (all Harbor schema variants)
+        for art_key in (
+            "artifacts", "output_files", "files",
+            "expected_files", "expected_artifacts", "required_artifacts", "deliverables",
+        ):
             arts = contract.get(art_key)
             if isinstance(arts, list):
                 for item in arts:
-                    if isinstance(item, str):
-                        req_artifacts.append(item)
+                    if isinstance(item, str) and item.strip():
+                        req_artifacts.append(item.strip())
                     elif isinstance(item, dict) and item.get("required", True):
-                        p = item.get("path") or item.get("filename") or item.get("name")
-                        if isinstance(p, str):
-                            req_artifacts.append(p)
+                        p = item.get("path") or item.get("file") or item.get("filename") or item.get("name")
+                        if isinstance(p, str) and p.strip():
+                            req_artifacts.append(p.strip())
     else:
         entries = []
 
     for entry in entries:
-        if isinstance(entry, str):
-            specs.setdefault(entry, {})
+        if isinstance(entry, str) and entry.strip():
+            specs.setdefault(entry.strip(), {})
         elif isinstance(entry, dict):
             name = entry.get("name") or entry.get("field")
-            if isinstance(name, str) and entry.get("required", True):
-                merged = dict(specs.get(name, {}))
+            if isinstance(name, str) and name.strip() and entry.get("required", True):
+                merged = dict(specs.get(name.strip(), {}))
                 merged.update(entry)
-                specs[name] = merged
+                specs[name.strip()] = merged
 
     dedup_artifacts: List[str] = []
     for a in req_artifacts:

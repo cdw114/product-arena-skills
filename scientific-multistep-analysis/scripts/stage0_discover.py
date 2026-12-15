@@ -24,6 +24,7 @@ from common_io import (
     default_value_for_spec,
     detect_python_capabilities,
     list_sqlite_objects,
+    list_xlsx_sheets,
     parse_output_contract,
     read_json,
     read_text_with_fallback,
@@ -231,6 +232,11 @@ def discover_environment(
                 entry["sqlite_views"] = list(db_info.get("views", {}).keys())
                 if db_info.get("exceptions"):
                     manifest["exceptions"].extend(db_info["exceptions"])
+            elif fp.suffix.lower() == ".xlsx":
+                x_info = list_xlsx_sheets(fp)
+                entry["xlsx_sheets"] = x_info.get("sheets", [])
+                if x_info.get("exceptions"):
+                    manifest["exceptions"].extend(x_info["exceptions"])
 
             manifest["input_inventory"].append(entry)
 
