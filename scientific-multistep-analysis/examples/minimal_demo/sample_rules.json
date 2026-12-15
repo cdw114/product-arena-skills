@@ -1,0 +1,26 @@
+{
+  "column_mapping": {
+    "Temp (C)": "temperature_c"
+  },
+  "numeric_columns": ["temperature_c", "yield_pct", "selectivity_pct"],
+  "on_coercion_error": "null",
+  "missing_policy": {
+    "default": "keep_flag",
+    "per_column": {
+      "yield_pct": "impute_median"
+    }
+  },
+  "duplicate_policy": {
+    "action": "drop_exact_keep_first"
+  },
+  "valid_ranges": {
+    "yield_pct": [0, 100],
+    "selectivity_pct": [0, 100]
+  },
+  "range_action": "drop_row",
+  "outlier_policy": {
+    "method": "iqr",
+    "threshold": 1.5,
+    "action": "flag"
+  }
+}

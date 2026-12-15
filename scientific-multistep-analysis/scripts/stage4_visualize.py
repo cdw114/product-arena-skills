@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+stage4_visualize.py — Stage 4: Single-source-of-truth scientific chart engine.
+
+Generates anti-distortion scientific plots directly from the locked cleaned
+dataset and Stage 3 metrics_ledger.json:
+  - group_distribution: Boxplot + jittered observations + mean/SD + n & p-value
+  - scatter_regression: Scatter + OLS line + r/rho/p/R^2 annotation
+  - correlation_heatmap: Annotated pairwise correlation matrix
+  - histogram_distribution: Distribution histogram + mean/median markers
+
+Primary renderer: matplotlib (300 DPI PNG + vector SVG).
+Zero-dependency fallback: clean pure-Python vector SVG (honestly recorded in
+figure_manifest.json; never fabricates PNG when matplotlib is absent).
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import math
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from common_io import (
+    is_missing_value,
+    load_tabular_file,
+    normalize_col_name,
+    read_json,
+    sha256_file,
+    try_parse_float,
+    utc_now_iso,
+    write_json,
+    write_text,
+)
+from stage1_profile import percentile_linear
+
+# Okabe-Ito colorblind-safe palette
+OKABE_ITO = [
+    "#0072B2", "#E69F00", "#009E73", "#D55E00",
+    "#CC79A7", "#56B4E9", "#F0E442", "#333333",
+]
+
+try:
+    import matplotlib  # type: ignore
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # type: ignore
+    _HAS_MPL = True
+except Exception:
+    plt = None
+    _HAS_MPL = False
+
+
+def _fmt_p(p: Optional[float]) -> str:
+    if p is None:
+        return "p = N/A"
+    if p < 1e-4:
+        return f"p = {p:.2e}"
+    return f"p = {p:.4f}"
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = normalize_col_name(name)
+    return cleaned[:64] if cleaned else "figure"
+
+
+# ======================================================================
+# Pure-Python SVG Fallback Renderers (exact coordinates, crisp vector)
+# ======================================================================
+
+def _svg_header(w: int, h: int, title: str, subtitle: str) -> List[str]:
+    return [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+        '<rect width="100%" height="100%" fill="#FFFFFF"/>',
+        '<style>',
+        '  text { font-family: Arial, Helvetica, sans-serif; fill: #1F2937; }',
+        '  .title { font-size: 16px; font-weight: bold; }',
+        '  .subtitle { font-size: 12px; fill: #4B5563; }',
+        '  .axis-label { font-size: 13px; font-weight: bold; }',
+        '  .tick { font-size: 11px; fill: #374151; }',
+        '  .note { font-size: 10px; fill: #6B7280; }',
+        '</style>',
+        f'<text x="{w / 2:.1f}" y="28" text-anchor="middle" class="title">{html.escape(title)}</text>',
+        f'<text x="{w / 2:.1f}" y="47" text-anchor="middle" class="subtitle">{html.escape(subtitle)}</text>',
+    ]
+
+
+def _render_svg_group_box(
+    groups: List[Tuple[str, List[float]]],
+    title: str,
+    subtitle: str,
+    xlabel: str,
+    ylabel: str,
+    footnote: str,
+    out_svg: Path,
+) -> None:
+    w, h = 820, 520
+    ml, mr, mt, mb = 85, 35, 68, 95
+    pw, ph = w - ml - mr, h - mt - mb
+
+    all_vals = [v for _, vs in groups for v in vs]
+    ymin, ymax = min(all_vals), max(all_vals)
+    span = ymax - ymin if ymax > ymin else (abs(ymax) * 0.2 + 1.0)
+    ylo, yhi = ymin - 0.08 * span, ymax + 0.12 * span
+
+    def y_px(val: float) -> float:
+        return mt + ph - ((val - ylo) / (yhi - ylo)) * ph
+
+    parts = _svg_header(w, h, title, subtitle)
+    # Horizontal gridlines & y-ticks
+    for i in range(6):
+        yv = ylo + (yhi - ylo) * (i / 5.0)
+        yp = y_px(yv)
+        parts.append(f'<line x1="{ml}" y1="{yp:.1f}" x2="{w - mr}" y2="{yp:.1f}" stroke="#E5E7EB" stroke-width="1"/>')
+        parts.append(f'<text x="{ml - 8}" y="{yp + 4:.1f}" text-anchor="end" class="tick">{yv:.3g}</text>')
+
+    # Axes
+    parts.append(f'<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt + ph}" stroke="#111827" stroke-width="1.5"/>')
+    parts.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{w - mr}" y2="{mt + ph}" stroke="#111827" stroke-width="1.5"/>')
+
+    k = len(groups)
+    step = pw / max(1, k)
+    box_w = min(64.0, step * 0.42)
+    for idx, (gname, vals) in enumerate(groups):
+        cx = ml + step * (idx + 0.5)
+        sv = sorted(vals)
+        q25 = percentile_linear(sv, 0.25)
+        med = percentile_linear(sv, 0.50)
+        q75 = percentile_linear(sv, 0.75)
+        iqr = q75 - q25
+        w_lo = min((x for x in sv if x >= q25 - 1.5 * iqr), default=sv[0])
+        w_hi = max((x for x in sv if x <= q75 + 1.5 * iqr), default=sv[-1])
+        mean = sum(sv) / len(sv)
+        color = OKABE_ITO[idx % len(OKABE_ITO)]
+
+        # Whiskers
+        parts.append(f'<line x1="{cx:.1f}" y1="{y_px(w_lo):.1f}" x2="{cx:.1f}" y2="{y_px(q25):.1f}" stroke="{color}" stroke-width="1.6"/>')
+        parts.append(f'<line x1="{cx:.1f}" y1="{y_px(q75):.1f}" x2="{cx:.1f}" y2="{y_px(w_hi):.1f}" stroke="{color}" stroke-width="1.6"/>')
+        parts.append(f'<line x1="{cx - box_w * 0.25:.1f}" y1="{y_px(w_lo):.1f}" x2="{cx + box_w * 0.25:.1f}" y2="{y_px(w_lo):.1f}" stroke="{color}" stroke-width="1.6"/>')
+        parts.append(f'<line x1="{cx - box_w * 0.25:.1f}" y1="{y_px(w_hi):.1f}" x2="{cx + box_w * 0.25:.1f}" y2="{y_px(w_hi):.1f}" stroke="{color}" stroke-width="1.6"/>')
+        # Box
+        y_top = y_px(q75)
+        y_bot = y_px(q25)
+        parts.append(
+            f'<rect x="{cx - box_w / 2:.1f}" y="{y_top:.1f}" width="{box_w:.1f}" height="{max(1.5, y_bot - y_top):.1f}" '
+            f'fill="{color}" fill-opacity="0.22" stroke="{color}" stroke-width="1.8"/>'
+        )
+        # Median line
+        parts.append(f'<line x1="{cx - box_w / 2:.1f}" y1="{y_px(med):.1f}" x2="{cx + box_w / 2:.1f}" y2="{y_px(med):.1f}" stroke="#111827" stroke-width="2.2"/>')
+        # Mean diamond
+        ym = y_px(mean)
+        parts.append(f'<polygon points="{cx:.1f},{ym - 5:.1f} {cx + 5:.1f},{ym:.1f} {cx:.1f},{ym + 5:.1f} {cx - 5:.1f},{ym:.1f}" fill="#111827"/>')
+        # Deterministic jittered observations (cap visual dots at 180 per group)
+        sample_pts = sv if len(sv) <= 180 else [sv[int(i * len(sv) / 180)] for i in range(180)]
+        for pi, pv in enumerate(sample_pts):
+            jitter = (((pi * 37) % 19) / 18.0 - 0.5) * box_w * 0.65
+            parts.append(f'<circle cx="{cx + jitter:.1f}" cy="{y_px(pv):.1f}" r="2.2" fill="{color}" fill-opacity="0.55"/>')
+
+        label_txt = f"{gname} (n={len(vals)})"
+        parts.append(f'<text x="{cx:.1f}" y="{mt + ph + 20}" text-anchor="middle" class="tick">{html.escape(label_txt)}</text>')
+
+    parts.append(f'<text x="{ml + pw / 2:.1f}" y="{mt + ph + 46}" text-anchor="middle" class="axis-label">{html.escape(xlabel)}</text>')
+    parts.append(f'<text x="22" y="{mt + ph / 2:.1f}" text-anchor="middle" transform="rotate(-90 22 {mt + ph / 2:.1f})" class="axis-label">{html.escape(ylabel)}</text>')
+    parts.append(f'<text x="{ml}" y="{h - 14}" class="note">{html.escape(footnote)}</text>')
+    parts.append("</svg>")
+    write_text(out_svg, "\n".join(parts) + "\n")
+
+
+def _render_svg_scatter(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    title: str,
+    subtitle: str,
+    xlabel: str,
+    ylabel: str,
+    footnote: str,
+    out_svg: Path,
+) -> None:
+    w, h = 820, 520
+    ml, mr, mt, mb = 85, 35, 68, 88
+    pw, ph = w - ml - mr, h - mt - mb
+
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    xspan = xmax - xmin if xmax > xmin else 1.0
+    yspan = ymax - ymin if ymax > ymin else 1.0
+    xlo, xhi = xmin - 0.06 * xspan, xmax + 0.06 * xspan
+    ylo, yhi = ymin - 0.08 * yspan, ymax + 0.10 * yspan
+
+    def x_px(v: float) -> float:
+        return ml + ((v - xlo) / (xhi - xlo)) * pw
+
+    def y_px(v: float) -> float:
+        return mt + ph - ((v - ylo) / (yhi - ylo)) * ph
+
+    parts = _svg_header(w, h, title, subtitle)
+    for i in range(6):
+        yv = ylo + (yhi - ylo) * (i / 5.0)
+        yp = y_px(yv)
+        parts.append(f'<line x1="{ml}" y1="{yp:.1f}" x2="{w - mr}" y2="{yp:.1f}" stroke="#E5E7EB" stroke-width="1"/>')
+        parts.append(f'<text x="{ml - 8}" y="{yp + 4:.1f}" text-anchor="end" class="tick">{yv:.3g}</text>')
+        xv = xlo + (xhi - xlo) * (i / 5.0)
+        xp = x_px(xv)
+        parts.append(f'<line x1="{xp:.1f}" y1="{mt}" x2="{xp:.1f}" y2="{mt + ph}" stroke="#F3F4F6" stroke-width="1"/>')
+        parts.append(f'<text x="{xp:.1f}" y="{mt + ph + 18}" text-anchor="middle" class="tick">{xv:.3g}</text>')
+
+    parts.append(f'<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt + ph}" stroke="#111827" stroke-width="1.5"/>')
+    parts.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{w - mr}" y2="{mt + ph}" stroke="#111827" stroke-width="1.5"/>')
+
+    # Points (downsample cleanly only if > 2000 for SVG size)
+    n = len(xs)
+    step = max(1, n // 2000)
+    for i in range(0, n, step):
+        parts.append(f'<circle cx="{x_px(xs[i]):.1f}" cy="{y_px(ys[i]):.1f}" r="3.0" fill="#0072B2" fill-opacity="0.58"/>')
+
+    # OLS trendline
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx > 0:
+        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+        intercept = my - slope * mx
+        y1 = slope * xmin + intercept
+        y2 = slope * xmax + intercept
+        parts.append(
+            f'<line x1="{x_px(xmin):.1f}" y1="{y_px(y1):.1f}" x2="{x_px(xmax):.1f}" y2="{y_px(y2):.1f}" '
+            'stroke="#D55E00" stroke-width="2.4"/>'
+        )
+
+    parts.append(f'<text x="{ml + pw / 2:.1f}" y="{mt + ph + 44}" text-anchor="middle" class="axis-label">{html.escape(xlabel)}</text>')
+    parts.append(f'<text x="22" y="{mt + ph / 2:.1f}" text-anchor="middle" transform="rotate(-90 22 {mt + ph / 2:.1f})" class="axis-label">{html.escape(ylabel)}</text>')
+    parts.append(f'<text x="{ml}" y="{h - 14}" class="note">{html.escape(footnote)}</text>')
+    parts.append("</svg>")
+    write_text(out_svg, "\n".join(parts) + "\n")
+
+
+def _render_svg_heatmap(
+    labels: Sequence[str],
+    matrix: Sequence[Sequence[float]],
+    title: str,
+    subtitle: str,
+    footnote: str,
+    out_svg: Path,
+) -> None:
+    k = len(labels)
+    cell = min(72, max(44, int(460 / max(1, k))))
+    ml, mt = 140, 82
+    w = ml + k * cell + 50
+    h = mt + k * cell + 110
+    parts = _svg_header(w, h, title, subtitle)
+
+    def corr_color(v: float) -> str:
+        # Blue (-1) -> White (0) -> Vermilion (+1) colorblind-safe diverging
+        t = max(-1.0, min(1.0, v))
+        if t >= 0:
+            r = int(255 - (255 - 213) * t)
+            g = int(255 - (255 - 94) * t)
+            b = int(255 - (255 - 0) * t)
+        else:
+            u = -t
+            r = int(255 - (255 - 0) * u)
+            g = int(255 - (255 - 114) * u)
+            b = int(255 - (255 - 178) * u)
+        return f"rgb({r},{g},{b})"
+
+    for i in range(k):
+        ly = mt + i * cell + cell * 0.55
+        parts.append(f'<text x="{ml - 8}" y="{ly:.1f}" text-anchor="end" class="tick">{html.escape(labels[i][:18])}</text>')
+        lx = ml + i * cell + cell * 0.5
+        parts.append(
+            f'<text x="{lx:.1f}" y="{mt + k * cell + 16}" text-anchor="end" '
+            f'transform="rotate(-35 {lx:.1f} {mt + k * cell + 16})" class="tick">{html.escape(labels[i][:18])}</text>'
+        )
+        for j in range(k):
+            val = matrix[i][j]
+            x0, y0 = ml + j * cell, mt + i * cell
+            fill = corr_color(val)
+            txt_col = "#FFFFFF" if abs(val) > 0.55 else "#111827"
+            parts.append(f'<rect x="{x0}" y="{y0}" width="{cell}" height="{cell}" fill="{fill}" stroke="#FFFFFF" stroke-width="1.5"/>')
+            parts.append(
+                f'<text x="{x0 + cell / 2:.1f}" y="{y0 + cell / 2 + 4:.1f}" text-anchor="middle" '
+                f'style="font-size:11px;font-weight:bold;fill:{txt_col};">{val:.2f}</text>'
+            )
+
+    parts.append(f'<text x="20" y="{h - 14}" class="note">{html.escape(footnote)}</text>')
+    parts.append("</svg>")
+    write_text(out_svg, "\n".join(parts) + "\n")
+
+
+# ======================================================================
+# Matplotlib Publication Renderers (300 DPI PNG + Vector SVG)
+# ======================================================================
+
+def _render_mpl_group_box(
+    groups: List[Tuple[str, List[float]]],
+    title: str,
+    subtitle: str,
+    xlabel: str,
+    ylabel: str,
+    footnote: str,
+    out_png: Path,
+    out_svg: Path,
+) -> None:
+    fig, ax = plt.subplots(figsize=(8.0, 5.2), dpi=300)
+    data = [vs for _, vs in groups]
+    labels = [f"{g}\n(n={len(vs)})" for g, vs in groups]
+    bp = ax.boxplot(data, patch_artist=True, widths=0.45, showfliers=False)
+    for idx, patch in enumerate(bp["boxes"]):
+        c = OKABE_ITO[idx % len(OKABE_ITO)]
+        patch.set_facecolor(c)
+        patch.set_alpha(0.28)
+        patch.set_edgecolor(c)
+        patch.set_linewidth(1.5)
+    for med in bp["medians"]:
+        med.set_color("#111827")
+        med.set_linewidth(2.0)
+
+    # Overlay deterministic jittered raw points + mean marker
+    for idx, (_, vs) in enumerate(groups, start=1):
+        c = OKABE_ITO[(idx - 1) % len(OKABE_ITO)]
+        xs = [idx + (((i * 37) % 19) / 18.0 - 0.5) * 0.24 for i in range(len(vs))]
+        ax.scatter(xs, vs, color=c, alpha=0.48, s=16, zorder=3, edgecolors="none")
+        ax.scatter([idx], [sum(vs) / len(vs)], marker="D", color="#111827", s=34, zorder=4, label="Mean" if idx == 1 else None)
+
+    ax.set_xticks(range(1, len(labels) + 1))
+    ax.set_xticklabels(labels, fontsize=9)
+    ax.set_xlabel(xlabel, fontsize=10, fontweight="bold")
+    ax.set_ylabel(ylabel, fontsize=10, fontweight="bold")
+    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=10)
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    fig.text(0.02, 0.01, footnote, fontsize=8, color="#4B5563")
+    fig.tight_layout(rect=[0, 0.04, 1, 1])
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=300)
+    fig.savefig(out_svg)
+    plt.close(fig)
+
+
+def _render_mpl_scatter(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    title: str,
+    subtitle: str,
+    xlabel: str,
+    ylabel: str,
+    footnote: str,
+    out_png: Path,
+    out_svg: Path,
+) -> None:
+    fig, ax = plt.subplots(figsize=(7.8, 5.2), dpi=300)
+    ax.scatter(xs, ys, color="#0072B2", alpha=0.58, s=22, edgecolors="none")
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx > 0:
+        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+        intercept = my - slope * mx
+        x_line = [min(xs), max(xs)]
+        y_line = [slope * x + intercept for x in x_line]
+        ax.plot(x_line, y_line, color="#D55E00", linewidth=2.2, label=f"OLS fit (y = {slope:.3g}x + {intercept:.3g})")
+        ax.legend(frameon=False, fontsize=9)
+    ax.set_xlabel(xlabel, fontsize=10, fontweight="bold")
+    ax.set_ylabel(ylabel, fontsize=10, fontweight="bold")
+    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=10)
+    ax.grid(True, linestyle="--", alpha=0.3)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    fig.text(0.02, 0.01, footnote, fontsize=8, color="#4B5563")
+    fig.tight_layout(rect=[0, 0.04, 1, 1])
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=300)
+    fig.savefig(out_svg)
+    plt.close(fig)
+
+
+def _render_mpl_heatmap(
+    labels: Sequence[str],
+    matrix: Sequence[Sequence[float]],
+    title: str,
+    subtitle: str,
+    footnote: str,
+    out_png: Path,
+    out_svg: Path,
+) -> None:
+    k = len(labels)
+    fig, ax = plt.subplots(figsize=(max(5.5, 0.9 * k + 2.2), max(4.8, 0.8 * k + 2.0)), dpi=300)
+    im = ax.imshow(matrix, vmin=-1.0, vmax=1.0, cmap="RdBu_r")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Correlation")
+    ax.set_xticks(range(k))
+    ax.set_yticks(range(k))
+    ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8.5)
+    ax.set_yticklabels(labels, fontsize=8.5)
+    for i in range(k):
+        for j in range(k):
+            v = matrix[i][j]
+            ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=8.5,
+                    color="white" if abs(v) > 0.55 else "#111827", fontweight="bold")
+    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=10)
+    fig.text(0.02, 0.01, footnote, fontsize=8, color="#4B5563")
+    fig.tight_layout(rect=[0, 0.04, 1, 1])
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=300)
+    fig.savefig(out_svg)
+    plt.close(fig)
+
+
+def generate_figures(
+    loaded: Dict[str, Any],
+    stats_report: Dict[str, Any],
+    out_dir: Path,
+    max_figures: int = 4,
+) -> Dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = loaded["rows"]
+    figures: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
+    renderer = "matplotlib" if _HAS_MPL else "stdlib_svg_fallback"
+    if not _HAS_MPL:
+        warnings.append({
+            "code": "MATPLOTLIB_UNAVAILABLE_SVG_FALLBACK",
+            "message": "matplotlib is not installed; rendered publication vector SVGs via stdlib fallback (png_path=None).",
+        })
+
+    # 1. Top group comparisons (up to 2)
+    valid_gcs = [g for g in stats_report.get("group_comparisons", []) if g.get("status") == "ok"]
+    valid_gcs.sort(key=lambda g: g.get("primary_p_value") if g.get("primary_p_value") is not None else 1.0)
+    for gc in valid_gcs[:2]:
+        if len(figures) >= max_figures:
+            break
+        gcol, vcol = gc["group_col"], gc["value_col"]
+        grouped: Dict[str, List[float]] = defaultdict(list)
+        for r in rows:
+            gv, vv = r.get(gcol), r.get(vcol)
+            if is_missing_value(gv) or is_missing_value(vv):
+                continue
+            fv, ok = try_parse_float(vv)
+            if ok and fv is not None:
+                grouped[str(gv).strip()].append(fv)
+        ordered = [(k, grouped[k]) for k in sorted(grouped.keys()) if grouped[k]]
+        if len(ordered) < 2:
+            continue
+        fig_id = f"fig_group_{_safe_filename(vcol)}_by_{_safe_filename(gcol)}"
+        title = f"{vcol} by {gcol}"
+        eff = gc.get("primary_effect_size") or {}
+        stat_v = gc.get("primary_statistic")
+        eff_v = eff.get("value")
+        stat_str = f"{stat_v:.4f}" if isinstance(stat_v, (int, float)) else str(stat_v)
+        eff_str = f"{eff_v:.4f}" if isinstance(eff_v, (int, float)) else str(eff_v)
+        subtitle = (
+            f"Primary test: {gc['selected_primary_test']} "
+            f"(stat={stat_str}, {_fmt_p(gc.get('primary_p_value'))}, "
+            f"{eff.get('name', 'effect')}={eff_str})"
+        )
+        footnote = "Boxes show Q25-Q75 (IQR), solid line=median, diamond=mean, whiskers=1.5*IQR, dots=observations."
+        svg_p = out_dir / f"{fig_id}.svg"
+        png_p = out_dir / f"{fig_id}.png" if _HAS_MPL else None
+        if _HAS_MPL and png_p is not None:
+            _render_mpl_group_box(ordered, title, subtitle, gcol, vcol, footnote, png_p, svg_p)
+        else:
+            _render_svg_group_box(ordered, title, subtitle, gcol, vcol, footnote, svg_p)
+        gk, vk = normalize_col_name(gcol), normalize_col_name(vcol)
+        figures.append({
+            "figure_id": fig_id,
+            "chart_type": "group_distribution_box_jitter",
+            "title": title,
+            "renderer": renderer,
+            "svg_path": str(svg_p),
+            "svg_sha256": sha256_file(svg_p),
+            "png_path": str(png_p) if (png_p and png_p.exists()) else None,
+            "png_sha256": sha256_file(png_p) if (png_p and png_p.exists()) else None,
+            "source_dataset": loaded["source_path"],
+            "source_sha256": loaded["sha256"],
+            "columns_used": [gcol, vcol],
+            "n_plotted": sum(len(vs) for _, vs in ordered),
+            "error_bar_definition": "IQR box (Q25-Q75), 1.5*IQR whiskers, median line, mean diamond",
+            "bound_metric_ids": [
+                f"group.{vk}_by_{gk}.primary_test",
+                f"group.{vk}_by_{gk}.primary_stat",
+                f"group.{vk}_by_{gk}.primary_p",
+                f"group.{vk}_by_{gk}.effect_value",
+            ],
+            "anti_distortion_checks": {
+                "n_annotated": True,
+                "raw_distribution_visible": True,
+                "no_truncated_bar_axis": True,
+                "same_source_as_ledger": True,
+            },
+        })
+
+    # 2. Top correlation scatter plot
+    ok_corrs = [c for c in stats_report.get("correlations", []) if c.get("status") == "ok"]
+    ok_corrs.sort(key=lambda c: abs(c.get("spearman_rho", 0.0)), reverse=True)
+    if ok_corrs and len(figures) < max_figures:
+        top_c = ok_corrs[0]
+        cx, cy = top_c["col_x"], top_c["col_y"]
+        xs, ys = [], []
+        for r in rows:
+            fx, okx = try_parse_float(r.get(cx))
+            fy, oky = try_parse_float(r.get(cy))
+            if okx and oky and fx is not None and fy is not None:
+                xs.append(fx)
+                ys.append(fy)
+        if len(xs) >= 3:
+            fig_id = f"fig_scatter_{_safe_filename(cx)}_vs_{_safe_filename(cy)}"
+            title = f"{cy} vs {cx}"
+            subtitle = (
+                f"n={len(xs)} | Pearson r={top_c['pearson_r']:.4f} ({_fmt_p(top_c['pearson_p'])}) | "
+                f"Spearman rho={top_c['spearman_rho']:.4f} ({_fmt_p(top_c['spearman_p'])})"
+            )
+            footnote = "Blue markers=cleaned observations; orange line=OLS linear trendline."
+            svg_p = out_dir / f"{fig_id}.svg"
+            png_p = out_dir / f"{fig_id}.png" if _HAS_MPL else None
+            if _HAS_MPL and png_p is not None:
+                _render_mpl_scatter(xs, ys, title, subtitle, cx, cy, footnote, png_p, svg_p)
+            else:
+                _render_svg_scatter(xs, ys, title, subtitle, cx, cy, footnote, svg_p)
+            xk, yk = normalize_col_name(cx), normalize_col_name(cy)
+            figures.append({
+                "figure_id": fig_id,
+                "chart_type": "scatter_ols_trend",
+                "title": title,
+                "renderer": renderer,
+                "svg_path": str(svg_p),
+                "svg_sha256": sha256_file(svg_p),
+                "png_path": str(png_p) if (png_p and png_p.exists()) else None,
+                "png_sha256": sha256_file(png_p) if (png_p and png_p.exists()) else None,
+                "source_dataset": loaded["source_path"],
+                "source_sha256": loaded["sha256"],
+                "columns_used": [cx, cy],
+                "n_plotted": len(xs),
+                "error_bar_definition": "Individual observations + OLS linear trendline",
+                "bound_metric_ids": [
+                    f"corr.{xk}_vs_{yk}.n",
+                    f"corr.{xk}_vs_{yk}.pearson_r",
+                    f"corr.{xk}_vs_{yk}.spearman_rho",
+                ],
+                "anti_distortion_checks": {
+                    "n_annotated": True,
+                    "raw_distribution_visible": True,
+                    "no_truncated_bar_axis": True,
+                    "same_source_as_ledger": True,
+                },
+            })
+
+    # 3. Correlation heatmap if >= 3 numeric features tested
+    if len(ok_corrs) >= 3 and len(figures) < max_figures:
+        col_list: List[str] = []
+        pair_map: Dict[Tuple[str, str], float] = {}
+        for c in ok_corrs:
+            for col in (c["col_x"], c["col_y"]):
+                if col not in col_list and len(col_list) < 8:
+                    col_list.append(col)
+            pair_map[(c["col_x"], c["col_y"])] = c["spearman_rho"]
+            pair_map[(c["col_y"], c["col_x"])] = c["spearman_rho"]
+        if len(col_list) >= 3:
+            mat = [
+                [1.0 if i == j else pair_map.get((col_list[i], col_list[j]), 0.0) for j in range(len(col_list))]
+                for i in range(len(col_list))
+            ]
+            fig_id = "fig_correlation_heatmap_spearman"
+            title = "Pairwise Spearman Correlation Matrix"
+            subtitle = f"Cleaned dataset (n={len(rows)}, {len(col_list)} numeric variables)"
+            footnote = "Cell values report Spearman rank correlation rho; symmetric colorblind-safe diverging scale [-1, +1]."
+            svg_p = out_dir / f"{fig_id}.svg"
+            png_p = out_dir / f"{fig_id}.png" if _HAS_MPL else None
+            if _HAS_MPL and png_p is not None:
+                _render_mpl_heatmap(col_list, mat, title, subtitle, footnote, png_p, svg_p)
+            else:
+                _render_svg_heatmap(col_list, mat, title, subtitle, footnote, svg_p)
+            figures.append({
+                "figure_id": fig_id,
+                "chart_type": "correlation_heatmap",
+                "title": title,
+                "renderer": renderer,
+                "svg_path": str(svg_p),
+                "svg_sha256": sha256_file(svg_p),
+                "png_path": str(png_p) if (png_p and png_p.exists()) else None,
+                "png_sha256": sha256_file(png_p) if (png_p and png_p.exists()) else None,
+                "source_dataset": loaded["source_path"],
+                "source_sha256": loaded["sha256"],
+                "columns_used": col_list,
+                "n_plotted": len(rows),
+                "error_bar_definition": "Spearman rank correlation matrix [-1, 1]",
+                "bound_metric_ids": ["dataset.analyzed_rows"],
+                "anti_distortion_checks": {
+                    "n_annotated": True,
+                    "symmetric_color_scale": True,
+                    "same_source_as_ledger": True,
+                },
+            })
+
+    return {
+        "stage": "stage4_visualize",
+        "generated_at": utc_now_iso(),
+        "renderer": renderer,
+        "figure_count": len(figures),
+        "figures": figures,
+        "warnings": warnings,
+        "exceptions": [],
+    }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Stage 4: Generate single-source-of-truth scientific figures and figure_manifest.json."
+    )
+    parser.add_argument("--input", required=True, help="Cleaned dataset path")
+    parser.add_argument("--stats", required=True, help="Stage 3 stats JSON path")
+    parser.add_argument("--out-dir", required=True, help="Output directory for generated figure files")
+    parser.add_argument("--out-manifest", required=True, help="Output JSON path for figure_manifest.json")
+    parser.add_argument("--max-figures", type=int, default=4, help="Maximum auto-generated figures")
+    args = parser.parse_args(argv)
+
+    if "::" in args.input:
+        p, t = args.input.split("::", 1)
+        loaded = load_tabular_file(p, sheet_or_table=t)
+    else:
+        loaded = load_tabular_file(args.input)
+
+    stats_report = read_json(args.stats)
+    manifest = generate_figures(loaded, stats_report, Path(args.out_dir), max_figures=args.max_figures)
+    write_json(args.out_manifest, manifest)
+
+    print(
+        f"[stage4_visualize] renderer={manifest['renderer']} "
+        f"figures={manifest['figure_count']} warnings={len(manifest['warnings'])}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

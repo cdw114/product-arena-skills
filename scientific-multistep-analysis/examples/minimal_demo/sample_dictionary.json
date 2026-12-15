@@ -1,0 +1,11 @@
+{
+  "dataset_name": "synthetic_catalysis_minimal_demo",
+  "note": "Illustrative synthetic example ONLY; not an official Harbor test case.",
+  "fields": [
+    {"name": "sample_id", "type": "categorical", "description": "Unique batch identifier"},
+    {"name": "catalyst_group", "type": "categorical", "allowed_values": ["CatA", "CatB", "CatC"]},
+    {"name": "temperature_c", "aliases": ["Temp (C)"], "type": "float", "unit": "C", "min": 20, "max": 200},
+    {"name": "yield_pct", "type": "float", "unit": "%", "min": 0, "max": 100},
+    {"name": "selectivity_pct", "type": "float", "unit": "%", "min": 0, "max": 100}
+  ]
+}

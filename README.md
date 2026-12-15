@@ -1,6 +1,6 @@
 # Product Arena Skills
 
-本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 18 道题。
+本仓库收录我在 [Bohrium Playground](https://play.bohrium.com) 产品竞技场各题目中提交的 Skill 作品，共 19 道题。
 每个子目录对应一道题。打开其中的 `SKILL.md` 可查看调用方法、输入要求和交付格式。
 
 ## 作品索引
@@ -25,6 +25,7 @@
 | `科研数据清洗` | [`scientific-data-cleaning`](./scientific-data-cleaning) | 科研数据清洗与处理 | 面向已发表论文汇总表转录与科研表格的确定性清洗 Skill：提供编码/乱码可逆修复、真值 0/ND/<LOD/哨兵零填补分级、精确十进制单位换算与可逆校验、批次安全主键去重与冲突隔离、零漂移质量报告及 8 项独立磁盘对账验证。 |
 | `统计分析与解读` | [`sci-stats-interpreter`](./sci-stats-interpreter) | 统计分析与结果解读 | 面向科研表格与 SQLite 数据库的端到端统计分析与结果解读 Skill：先审计数据字典、缺失值、哨兵、重复与异常并留痕清洗，再基于正态性与方差齐性假设自动路由参数/非参数检验、效应量与多重校正、敏感性分析及可复跑报告。 |
 | `科研数据可视化` | [`sci-data-viz`](./sci-data-viz) | 科研数据可视化 | 面向科研表格与 SQLite 数据库的可验证科研数据可视化 Skill：强制先读数据字典与非静默清洗、假设检验与多重校正、防反模式选图与色盲/灰度编码审计、多格式出版级导出（PNG/PDF/SVG）及图-数数值保真独立核验。 |
+| `多步骤数据分析` | [`scientific-multistep-analysis`](./scientific-multistep-analysis) | 科研多步骤数据分析 | 面向科研表格与只读 SQLite 数据库的 6 阶段可审计多步骤数据分析 Skill：涵盖跨源口径对齐、带行级血缘的规则清洗、假设闸门统计检验与敏感性对照、同源科研绘图、单一 metrics_ledger 确定性回填及输出契约核验。 |
 
 ## 怎么用这些 Skill
 
