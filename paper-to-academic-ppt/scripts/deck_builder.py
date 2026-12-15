@@ -114,14 +114,81 @@ def _remove_shape(shape: Any) -> None:
         parent.remove(el)
 
 
-def _resize_placeholder_height(ph: Any, new_height_in: float) -> None:
-    """Safely adjust a placeholder's height while copying inherited left/top/width into xfrm."""
+def _rel_luminance(rgb: tuple[int, int, int]) -> float:
+    def ch(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+    return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
+
+
+def _ph_type_name(ph: Any) -> str:
+    return str(ph.placeholder_format.type).split("(")[0].split(".")[-1].strip()
+
+
+def _resolve_placeholder_box_in(ph: Any, slide_layout: Any) -> dict[str, float]:
+    """Read a placeholder's true box without falling prey to duplicate-idx lookup collisions."""
+    ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    xfrm = ph._element.find(".//a:xfrm", ns)
+    if xfrm is not None:
+        off = xfrm.find("a:off", ns)
+        ext = xfrm.find("a:ext", ns)
+        if off is not None and ext is not None:
+            cx, cy = int(ext.attrib.get("cx", 0)), int(ext.attrib.get("cy", 0))
+            if cx > 0 and cy > 0:
+                return {
+                    "left": float(int(off.attrib.get("x", 0))) / EMU_PER_INCH,
+                    "top": float(int(off.attrib.get("y", 0))) / EMU_PER_INCH,
+                    "width": float(cx) / EMU_PER_INCH,
+                    "height": float(cy) / EMU_PER_INCH,
+                }
+
+    # Inherit from matching layout placeholder by (idx, type_name, name) rather than idx alone
+    idx = int(ph.placeholder_format.idx)
+    tname = _ph_type_name(ph)
+    pname = (ph.name or "").strip().lower()
+    candidates = list(slide_layout.placeholders) if slide_layout is not None else []
+    matched = None
+    for lph in candidates:
+        if int(lph.placeholder_format.idx) == idx and _ph_type_name(lph) == tname:
+            if (lph.name or "").strip().lower() == pname:
+                matched = lph
+                break
+            if matched is None:
+                matched = lph
+    if matched is None:
+        for lph in candidates:
+            if _ph_type_name(lph) == tname:
+                matched = lph
+                break
+    target = matched if matched is not None else ph
+    return {
+        "left": float(target.left or 0) / EMU_PER_INCH,
+        "top": float(target.top or 0) / EMU_PER_INCH,
+        "width": float(target.width or 0) / EMU_PER_INCH,
+        "height": float(target.height or 0) / EMU_PER_INCH,
+    }
+
+
+def _boxes_overlap_ratio(a: dict[str, float], b: dict[str, float]) -> float:
+    ax0, ay0, ax1, ay1 = a["left"], a["top"], a["left"] + a["width"], a["top"] + a["height"]
+    bx0, by0, bx1, by1 = b["left"], b["top"], b["left"] + b["width"], b["top"] + b["height"]
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    min_area = max(1e-6, min(a["width"] * a["height"], b["width"] * b["height"]))
+    return inter / min_area
+
+
+def _resize_placeholder_height(ph: Any, new_height_in: float, slide_layout: Any = None, box_override: dict[str, float] | None = None) -> None:
+    """Safely adjust a placeholder's height while copying its true left/top/width into xfrm."""
     from pptx.util import Inches  # type: ignore
 
-    l, t, w = ph.left, ph.top, ph.width
-    ph.left = l
-    ph.top = t
-    ph.width = w
+    box = box_override if box_override is not None else _resolve_placeholder_box_in(ph, slide_layout)
+    ph.left = Inches(box["left"])
+    ph.top = Inches(box["top"])
+    ph.width = Inches(box["width"])
     ph.height = Inches(new_height_in)
 
 
@@ -310,6 +377,7 @@ def _place_native_table(
     header_rgb: tuple[int, int, int],
     body_rgb: tuple[int, int, int],
     zebra_rgb: tuple[int, int, int],
+    is_dark: bool = False,
 ) -> dict[str, Any]:
     """Render a crisp, editable native PowerPoint table inside box."""
     from pptx.dml.color import RGBColor  # type: ignore
@@ -356,6 +424,10 @@ def _place_native_table(
         if font_name:
             r.font.name = font_name
 
+    odd_row_rgb = (22, 35, 56) if is_dark else (255, 255, 255)
+    hl_row_rgb = (30, 64, 110) if is_dark else (235, 244, 255)
+    cap_rgb = (203, 213, 225) if is_dark else (90, 102, 118)
+
     for r_idx, row in enumerate(rows, start=1):
         is_hl = (highlight_row is not None and (r_idx - 1 == highlight_row))
         for c in range(ncols):
@@ -363,13 +435,13 @@ def _place_native_table(
             cell.vertical_anchor = MSO_ANCHOR.MIDDLE
             if is_hl:
                 cell.fill.solid()
-                cell.fill.fore_color.rgb = RGBColor(235, 244, 255)
+                cell.fill.fore_color.rgb = RGBColor(*hl_row_rgb)
             elif r_idx % 2 == 0:
                 cell.fill.solid()
                 cell.fill.fore_color.rgb = RGBColor(*zebra_rgb)
             else:
                 cell.fill.solid()
-                cell.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                cell.fill.fore_color.rgb = RGBColor(*odd_row_rgb)
             tf = cell.text_frame
             tf.word_wrap = True
             p = tf.paragraphs[0]
@@ -391,7 +463,7 @@ def _place_native_table(
         r.text = cap[:200]
         r.font.size = Pt(10.5)
         r.font.italic = True
-        r.font.color.rgb = RGBColor(90, 102, 118)
+        r.font.color.rgb = RGBColor(*cap_rgb)
         if font_name:
             r.font.name = font_name
 
@@ -518,10 +590,6 @@ def build_presentation(
     use_fallback_font_if_missing: bool = False,
 ) -> dict[str, Any]:
     """Build or adapt an editable .pptx strictly honoring template masters, layouts, and aspect ratios."""
-    from pptx import Presentation  # type: ignore
-    from pptx.dml.color import RGBColor  # type: ignore
-    from pptx.util import Inches, Pt  # type: ignore
-
     slides_plan = deck_plan.get("slides", [])
     if not isinstance(slides_plan, list) or not slides_plan:
         raise ValueError("deck_plan.slides must be a non-empty list.")
@@ -533,6 +601,31 @@ def build_presentation(
         starting_deck_pptx and starting_deck_pptx.is_file()
         and any(s.get("action") in ("keep_existing", "update_existing") for s in slides_plan)
     )
+
+    try:
+        from pptx import Presentation  # type: ignore
+        from pptx.dml.color import RGBColor  # type: ignore
+        from pptx.util import Inches, Pt  # type: ignore
+    except ImportError as exc:
+        return {
+            "status": "pptx_lib_unavailable",
+            "error": f"python_pptx_missing: {exc}",
+            "output_pptx": None,
+            "slides_built": 0,
+            "template_used": str(base_pptx.resolve()) if (has_template and base_pptx) else None,
+            "adapt_mode": adapt_mode,
+            "slide_dimensions_in": None,
+            "font_policy": "unavailable_without_python_pptx",
+            "template_missing_fonts": [],
+            "slides_build_log": [],
+            "change_records": [
+                {
+                    "action": "pptx_build_skipped",
+                    "detail": f"python-pptx unavailable ({exc}); skipped binary .pptx generation and retained honest companion deliverables.",
+                }
+            ],
+            "warnings": [f"python-pptx is not installed ({exc}); editable .pptx was not generated."],
+        }
 
     template_info: dict[str, Any] = {}
     if has_template and base_pptx is not None:
@@ -557,12 +650,27 @@ def build_presentation(
     slide_h = round(float(prs.slide_height) / EMU_PER_INCH, 3)
 
     theme_colors = template_info.get("theme", {}).get("colors", {})
-    primary_rgb = _hex_to_rgb(theme_colors.get("dk2") or theme_colors.get("accent1"), (27, 54, 93))
-    accent_rgb = _hex_to_rgb(theme_colors.get("accent1") or theme_colors.get("accent2"), (43, 108, 176))
-    body_rgb = _hex_to_rgb(theme_colors.get("dk1"), (26, 32, 44))
-    muted_rgb = (82, 96, 112)
-    border_rgb = (212, 222, 232)
-    zebra_rgb = (247, 250, 252)
+    bg_rgb = _hex_to_rgb(theme_colors.get("lt1"), (255, 255, 255))
+    is_dark_theme = has_template and (_rel_luminance(bg_rgb) < 0.25)
+
+    if is_dark_theme:
+        primary_rgb = _hex_to_rgb(theme_colors.get("dk2"), (226, 232, 240))
+        accent_rgb = _hex_to_rgb(theme_colors.get("accent1") or theme_colors.get("accent2"), (56, 189, 248))
+        body_rgb = _hex_to_rgb(theme_colors.get("dk1"), (248, 250, 252))
+        if _rel_luminance(body_rgb) < 0.5:
+            body_rgb = (248, 250, 252)
+        table_header_rgb = (30, 58, 138)
+        muted_rgb = (203, 213, 225)
+        border_rgb = (71, 85, 105)
+        zebra_rgb = (30, 46, 74)
+    else:
+        primary_rgb = _hex_to_rgb(theme_colors.get("dk2") or theme_colors.get("accent1"), (27, 54, 93))
+        accent_rgb = _hex_to_rgb(theme_colors.get("accent1") or theme_colors.get("accent2"), (43, 108, 176))
+        body_rgb = _hex_to_rgb(theme_colors.get("dk1"), (26, 32, 44))
+        table_header_rgb = primary_rgb
+        muted_rgb = (82, 96, 112)
+        border_rgb = (212, 222, 232)
+        zebra_rgb = (247, 250, 252)
 
     # Determine font policy: inherit template fonts by default; only override when no template or explicit fallback requested
     fonts_audit = template_info.get("fonts_audit", {})
@@ -674,7 +782,7 @@ def build_presentation(
         picture_phs: list[Any] = []
         footer_ph = None
         for ph in slide.placeholders:
-            tname = str(ph.placeholder_format.type).split("(")[0].split(".")[-1].strip()
+            tname = _ph_type_name(ph)
             if tname in ("TITLE", "CENTER_TITLE"):
                 title_ph = ph
             elif tname == "SUBTITLE":
@@ -685,30 +793,47 @@ def build_presentation(
                 content_phs.append(ph)
             elif tname == "FOOTER":
                 footer_ph = ph
-        content_phs.sort(key=lambda p: (int(p.left), int(p.top)))
-        used_phs: set[int] = set()
+        content_phs.sort(key=lambda p: (_resolve_placeholder_box_in(p, slide_layout)["left"], _resolve_placeholder_box_in(p, slide_layout)["top"]))
+        used_phs: set[Any] = set()
 
         title_text = str(spec.get("title") or f"Slide {idx_in_plan}").strip()
         title_info: dict[str, Any] = {"font_pt": 24.0, "estimated_lines": 1, "overflow_risk": False}
+        title_box: dict[str, float] | None = None
 
         if title_ph is not None:
-            tw = float(title_ph.width) / EMU_PER_INCH
-            th = float(title_ph.height) / EMU_PER_INCH
+            title_box = _resolve_placeholder_box_in(title_ph, slide_layout)
             title_info = _set_title_safely(
-                title_ph, title_text, tw, th, explicit_font,
+                title_ph, title_text, title_box["width"], title_box["height"], explicit_font,
                 None if has_template else primary_rgb, is_cover,
             )
-            used_phs.add(title_ph.placeholder_format.idx)
+            used_phs.add(title_ph._element)
         else:
             t_top = 1.55 if is_cover else 0.24
             t_h = 1.65 if is_cover else 0.88
             tb = slide.shapes.add_textbox(Inches(0.65), Inches(t_top), Inches(slide_w - 1.3), Inches(t_h))
+            title_box = {"left": 0.65, "top": t_top, "width": slide_w - 1.3, "height": t_h}
             title_info = _set_title_safely(tb, title_text, slide_w - 1.3, t_h, explicit_font, primary_rgb, is_cover)
+
+        # Exclude any malformed content placeholder whose resolved box overlaps the title placeholder
+        layout_idx_counts: dict[int, int] = {}
+        for lph in slide_layout.placeholders:
+            li_k = int(lph.placeholder_format.idx)
+            layout_idx_counts[li_k] = layout_idx_counts.get(li_k, 0) + 1
+        safe_content_phs: list[Any] = []
+        for cph in content_phs:
+            cbox = _resolve_placeholder_box_in(cph, slide_layout)
+            if title_box is not None and _boxes_overlap_ratio(cbox, title_box) > 0.15:
+                continue
+            # If this placeholder shares an idx with another placeholder in the layout, pin its true xfrm now
+            if layout_idx_counts.get(int(cph.placeholder_format.idx), 0) > 1:
+                _resize_placeholder_height(cph, cbox["height"], slide_layout=slide_layout, box_override=cbox)
+            safe_content_phs.append(cph)
+        content_phs = safe_content_phs
 
         if footer_ph is not None and footer_default and not is_cover:
             try:
                 footer_ph.text = footer_default
-                used_phs.add(footer_ph.placeholder_format.idx)
+                used_phs.add(footer_ph._element)
             except Exception:
                 pass
 
@@ -751,7 +876,7 @@ def build_presentation(
                     r.font.size = Pt(16)
                     if explicit_font:
                         r.font.name = explicit_font
-                    used_phs.add(subtitle_ph.placeholder_format.idx)
+                    used_phs.add(subtitle_ph._element)
                 else:
                     sb = slide.shapes.add_textbox(Inches(0.8), Inches(3.45 if is_cover else 3.2), Inches(slide_w - 1.6), Inches(1.8))
                     tf = sb.text_frame
@@ -796,41 +921,39 @@ def build_presentation(
             # Prefer two-column placeholders if layout provides them
             if len(content_phs) >= 2:
                 left_ph, right_ph = content_phs[0], content_phs[1]
-                lw, lh = float(left_ph.width) / EMU_PER_INCH, float(left_ph.height) / EMU_PER_INCH
+                lbox = _resolve_placeholder_box_in(left_ph, slide_layout)
+                lw, lh = lbox["width"], lbox["height"]
                 if takeaway_h > 0:
                     lh = max(1.8, lh - takeaway_h - 0.12)
-                    _resize_placeholder_height(left_ph, lh)
+                    _resize_placeholder_height(left_ph, lh, slide_layout=slide_layout, box_override=lbox)
                 bpt, bov = fit_font_size(bullets, lw, lh, start_pt=16.5, min_pt=13.5)
                 body_font_pt = bpt
                 slide_overflow = slide_overflow or bov
                 _write_bullets_to_frame(left_ph.text_frame, bullets, bpt, explicit_font, None if has_template else body_rgb, accent_rgb, add_bullet_prefix=False)
-                used_phs.add(left_ph.placeholder_format.idx)
+                used_phs.add(left_ph._element)
 
+                rraw = _resolve_placeholder_box_in(right_ph, slide_layout)
                 rbox = {
-                    "left": float(right_ph.left) / EMU_PER_INCH,
-                    "top": float(right_ph.top) / EMU_PER_INCH,
-                    "width": float(right_ph.width) / EMU_PER_INCH,
-                    "height": max(1.8, float(right_ph.height) / EMU_PER_INCH - (takeaway_h + 0.12 if takeaway_h > 0 else 0.0)),
+                    "left": rraw["left"],
+                    "top": rraw["top"],
+                    "width": rraw["width"],
+                    "height": max(1.8, rraw["height"] - (takeaway_h + 0.12 if takeaway_h > 0 else 0.0)),
                 }
                 _remove_shape(right_ph)
-                used_phs.add(right_ph.placeholder_format.idx)
+                used_phs.add(right_ph._element)
                 placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
             elif len(content_phs) >= 1 and picture_phs:
                 left_ph, pic_ph = content_phs[0], picture_phs[0]
-                lw, lh = float(left_ph.width) / EMU_PER_INCH, float(left_ph.height) / EMU_PER_INCH
+                lbox = _resolve_placeholder_box_in(left_ph, slide_layout)
+                lw, lh = lbox["width"], lbox["height"]
                 bpt, bov = fit_font_size(bullets, lw, lh, start_pt=16.5, min_pt=13.5)
                 body_font_pt = bpt
                 slide_overflow = slide_overflow or bov
                 _write_bullets_to_frame(left_ph.text_frame, bullets, bpt, explicit_font, None if has_template else body_rgb, accent_rgb, add_bullet_prefix=False)
-                used_phs.add(left_ph.placeholder_format.idx)
-                rbox = {
-                    "left": float(pic_ph.left) / EMU_PER_INCH,
-                    "top": float(pic_ph.top) / EMU_PER_INCH,
-                    "width": float(pic_ph.width) / EMU_PER_INCH,
-                    "height": float(pic_ph.height) / EMU_PER_INCH,
-                }
+                used_phs.add(left_ph._element)
+                rbox = _resolve_placeholder_box_in(pic_ph, slide_layout)
                 _remove_shape(pic_ph)
-                used_phs.add(pic_ph.placeholder_format.idx)
+                used_phs.add(pic_ph._element)
                 placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
             else:
                 # Safe canvas 44% text left / 53% figure right
@@ -862,22 +985,23 @@ def build_presentation(
                 "width": canvas["width"],
                 "height": max(1.6, canvas["height"] - top_h - (0.12 if top_h > 0 else 0.0)),
             }
-            table_info = _place_native_table(slide, table_spec, tbox, explicit_font, primary_rgb, body_rgb, zebra_rgb)
+            table_info = _place_native_table(slide, table_spec, tbox, explicit_font, table_header_rgb, body_rgb, zebra_rgb, is_dark=is_dark_theme)
             warnings.extend(f"Slide {idx_in_plan}: {w}" for w in table_info.get("warnings", []))
 
         # ---- TWO-COLUMN TEXT / COMPARISON SLIDE ----
         elif right_bullets:
             if len(content_phs) >= 2:
                 for ph_col, col_b in ((content_phs[0], bullets), (content_phs[1], right_bullets)):
-                    cw, ch = float(ph_col.width) / EMU_PER_INCH, float(ph_col.height) / EMU_PER_INCH
+                    cbox = _resolve_placeholder_box_in(ph_col, slide_layout)
+                    cw, ch = cbox["width"], cbox["height"]
                     if takeaway_h > 0:
                         ch = max(1.8, ch - takeaway_h - 0.12)
-                        _resize_placeholder_height(ph_col, ch)
+                        _resize_placeholder_height(ph_col, ch, slide_layout=slide_layout, box_override=cbox)
                     bpt, bov = fit_font_size(col_b, cw, ch, start_pt=16.5, min_pt=13.5)
                     body_font_pt = min(body_font_pt or bpt, bpt)
                     slide_overflow = slide_overflow or bov
                     _write_bullets_to_frame(ph_col.text_frame, col_b, bpt, explicit_font, None if has_template else body_rgb, accent_rgb, add_bullet_prefix=False)
-                    used_phs.add(ph_col.placeholder_format.idx)
+                    used_phs.add(ph_col._element)
             else:
                 placeholder_fallback = has_template
                 gutter = 0.32
@@ -893,15 +1017,16 @@ def build_presentation(
         else:
             if content_phs:
                 ph = content_phs[0]
-                cw, ch = float(ph.width) / EMU_PER_INCH, float(ph.height) / EMU_PER_INCH
+                cbox = _resolve_placeholder_box_in(ph, slide_layout)
+                cw, ch = cbox["width"], cbox["height"]
                 if takeaway_h > 0:
                     ch = max(1.8, ch - takeaway_h - 0.12)
-                    _resize_placeholder_height(ph, ch)
+                    _resize_placeholder_height(ph, ch, slide_layout=slide_layout, box_override=cbox)
                 bpt, bov = fit_font_size(bullets, cw, ch, start_pt=17.5, min_pt=14.0)
                 body_font_pt = bpt
                 slide_overflow = slide_overflow or bov
                 _write_bullets_to_frame(ph.text_frame, bullets, bpt, explicit_font, None if has_template else body_rgb, accent_rgb, add_bullet_prefix=False)
-                used_phs.add(ph.placeholder_format.idx)
+                used_phs.add(ph._element)
             else:
                 placeholder_fallback = has_template
                 tb = slide.shapes.add_textbox(Inches(canvas["left"]), Inches(canvas["top"]), Inches(canvas["width"]), Inches(canvas["height"]))
@@ -912,8 +1037,8 @@ def build_presentation(
 
         # Remove any unused empty content/picture/subtitle placeholders so "Click to add text" never appears
         for ph in list(slide.placeholders):
-            tname = str(ph.placeholder_format.type).split("(")[0].split(".")[-1].strip()
-            if tname in ("BODY", "OBJECT", "PICTURE", "CHART", "TABLE", "SUBTITLE") and ph.placeholder_format.idx not in used_phs:
+            tname = _ph_type_name(ph)
+            if tname in ("BODY", "OBJECT", "PICTURE", "CHART", "TABLE", "SUBTITLE") and ph._element not in used_phs:
                 _remove_shape(ph)
 
         # Add clean bottom takeaway / source callout bar when key_takeaway is provided
@@ -923,7 +1048,7 @@ def build_presentation(
             bar = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(canvas["left"]), Inches(bar_top), Inches(canvas["width"]), Inches(takeaway_h))
             bar.shadow.inherit = False
             bar.fill.solid()
-            bar.fill.fore_color.rgb = RGBColor(238, 244, 251)
+            bar.fill.fore_color.rgb = RGBColor(30, 41, 59) if is_dark_theme else RGBColor(238, 244, 251)
             bar.line.color.rgb = RGBColor(*accent_rgb)
             bar.line.width = Pt(0.75)
             tf = bar.text_frame
@@ -933,7 +1058,7 @@ def build_presentation(
             r.text = key_takeaway[:170]
             r.font.size = Pt(12.5)
             r.font.bold = True
-            r.font.color.rgb = RGBColor(*primary_rgb)
+            r.font.color.rgb = RGBColor(248, 250, 252) if is_dark_theme else RGBColor(*primary_rgb)
             if explicit_font:
                 r.font.name = explicit_font
 
@@ -971,6 +1096,7 @@ def build_presentation(
     prs.save(str(output_pptx))
 
     return {
+        "status": "ok",
         "output_pptx": str(output_pptx.resolve()),
         "slides_built": len(prs.slides),
         "template_used": str(base_pptx.resolve()) if (has_template and base_pptx) else None,

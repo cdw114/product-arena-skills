@@ -4,8 +4,8 @@
 export_artwork.py — Main runtime entry point for Scientific Artwork Export & Preflight.
 
 Usage:
-    python export_artwork.py <requirements.json> <plot_script.py> <output_dir>
-                             [--case-json CASE_JSON] [--no-reflow] [--strict]
+    python3 -B export_artwork.py <requirements.json> <plot_script.py> <output_dir>
+                                 [--case-json CASE_JSON] [--no-reflow] [--strict]
 
 Produces inside <output_dir>:
     1. <file_name>     Exported artwork file (TIFF / PDF / EPS) matching requirements
@@ -15,23 +15,145 @@ Produces inside <output_dir>:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 # Ensure sibling scripts are importable regardless of current working directory
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-import matplotlib.pyplot as plt
-
-from artwork_prep import load_figure_from_script, prepare_figure
-from exporter import export_figure
-from preflight_checks import run_preflight
 from result_builder import build_result_json, discover_case_json
-from spec_parser import parse_spec_file
+from spec_parser import ExportSpec, ensure_writable_mplconfigdir, parse_spec_file
+
+_REQUIRED_DEPS = (
+    ("matplotlib", "matplotlib"),
+    ("numpy", "numpy"),
+    ("PIL", "Pillow"),
+)
+
+
+def _detect_missing_dependencies() -> List[str]:
+    missing: List[str] = []
+    for mod_name, display_name in _REQUIRED_DEPS:
+        try:
+            if importlib.util.find_spec(mod_name) is None:
+                missing.append(display_name)
+        except Exception:
+            missing.append(display_name)
+    return missing
+
+
+def _build_failure_preflight(
+    spec: ExportSpec,
+    artwork_path: Path,
+    error_code: str,
+    error_message: str,
+    missing_deps: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    checks: Dict[str, Dict[str, Any]] = {
+        "file_exists_and_readable": {
+            "required": True,
+            "measured": False,
+            "pass": False,
+            "method": "pre_export_environment_check" if missing_deps else "export_runtime_guard",
+            "details": error_message,
+        },
+        "format": {
+            "required": spec.format,
+            "measured": None,
+            "pass": False,
+            "method": "not_executed",
+            "details": "Export did not complete; target file was not generated.",
+        },
+    }
+    report: Dict[str, Any] = {
+        "file_name": spec.file_name,
+        "file_path": str(artwork_path),
+        "format": spec.format,
+        "checked_at": now_iso,
+        "all_pass": False,
+        "error_code": error_code,
+        "error": error_message,
+        "summary": {
+            "total_checks": len(checks),
+            "passed_count": 0,
+            "failed_count": len(checks),
+            "failed_checks": list(checks.keys()),
+        },
+        "checks": checks,
+        "warnings": [error_message],
+        "inspection_tools_used": [],
+        "not_tested_externally": [
+            "Adobe Illustrator (not installed / not executed; compatibility NOT claimed)",
+            "Adobe Acrobat Pro / Preflight (not installed / not executed; compatibility NOT claimed)",
+            "Adobe Photoshop / CorelDRAW / Microsoft Word (not installed / not executed; compatibility NOT claimed)",
+        ],
+    }
+    if missing_deps:
+        report["missing_dependencies"] = list(missing_deps)
+    return report
+
+
+def _spec_overview(spec: ExportSpec) -> Dict[str, Any]:
+    return {
+        "file_name": spec.file_name,
+        "format": spec.format,
+        "width_mm": spec.width_mm,
+        "height_mm": spec.height_mm,
+        "target_dpi": spec.target_dpi,
+        "min_dpi": spec.min_dpi,
+        "color_mode": spec.effective_color_mode,
+        "compression": spec.compression,
+    }
+
+
+def _write_failure_artifacts(
+    spec: ExportSpec,
+    out_dir: Path,
+    case_data: Optional[Dict[str, Any]],
+    req_path: Path,
+    plot_path: Path,
+    error_code: str,
+    error_message: str,
+    missing_deps: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    artwork_path = out_dir / spec.file_name
+    preflight = _build_failure_preflight(spec, artwork_path, error_code, error_message, missing_deps=missing_deps)
+    preflight_path = out_dir / "preflight.json"
+    preflight_path.write_text(json.dumps(preflight, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    result = build_result_json(
+        spec_file_name=spec.file_name,
+        spec_format=spec.format,
+        out_dir=out_dir,
+        preflight=preflight,
+        case_data=case_data,
+        req_path=req_path,
+        plot_script_path=plot_path,
+        spec_overview=_spec_overview(spec),
+        failure_reason=error_message,
+        missing_dependencies=missing_deps,
+    )
+    result_path = out_dir / "result.json"
+    result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {
+        "status": result["status"],
+        "error_code": error_code,
+        "error": error_message,
+        "missing_dependencies": missing_deps or [],
+        "file_name": spec.file_name,
+        "format": spec.format,
+        "preflight_path": str(preflight_path),
+        "result_path": str(result_path),
+        "all_pass": False,
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -58,29 +180,91 @@ def main(argv: Optional[List[str]] = None) -> int:
     case_path = Path(args.case_json).resolve() if args.case_json else None
 
     if not req_path.is_file():
-        print(json.dumps({"error": f"Requirements JSON not found: {req_path}"}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"status": "failed", "error_code": "MISSING_REQUIREMENTS", "error": f"Requirements JSON not found: {req_path}"}, ensure_ascii=False), file=sys.stderr)
         return 1
     if not plot_path.is_file():
-        print(json.dumps({"error": f"Plotting script not found: {plot_path}"}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"status": "failed", "error_code": "MISSING_PLOT_SCRIPT", "error": f"Plotting script not found: {plot_path}"}, ensure_ascii=False), file=sys.stderr)
         return 1
+
+    # 1. Parse technical requirements & discover case.json (pure stdlib)
+    try:
+        spec = parse_spec_file(req_path)
+    except Exception as exc:
+        print(json.dumps({"status": "failed", "error_code": "INVALID_REQUIREMENTS", "error": f"Failed to parse requirements JSON: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    case_data = discover_case_json(req_path, explicit_case_path=case_path)
+
+    # 2. Check third-party runtime dependencies BEFORE importing matplotlib/PIL/numpy
+    missing_deps = _detect_missing_dependencies()
+    if missing_deps:
+        msg = (
+            "Missing required runtime Python package(s): "
+            + ", ".join(missing_deps)
+            + ". Install matplotlib, Pillow, and numpy to execute make_figure() export and raster/vector preflight."
+        )
+        payload = _write_failure_artifacts(
+            spec=spec,
+            out_dir=out_dir,
+            case_data=case_data,
+            req_path=req_path,
+            plot_path=plot_path,
+            error_code="MISSING_RUNTIME_DEPENDENCIES",
+            error_message=msg,
+            missing_deps=missing_deps,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps({"error_code": "MISSING_RUNTIME_DEPENDENCIES", "error": msg}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    # 3. Ensure writable MPLCONFIGDIR & lazy-import scientific plotting/export modules
+    ensure_writable_mplconfigdir()
+    try:
+        import matplotlib.pyplot as plt
+        from artwork_prep import load_figure_from_script, prepare_figure
+        from exporter import export_figure
+        from preflight_checks import run_preflight
+    except ImportError as exc:
+        msg = f"Failed to import required plotting/export dependency: {exc}"
+        payload = _write_failure_artifacts(
+            spec=spec,
+            out_dir=out_dir,
+            case_data=case_data,
+            req_path=req_path,
+            plot_path=plot_path,
+            error_code="MISSING_RUNTIME_DEPENDENCIES",
+            error_message=msg,
+            missing_deps=[getattr(exc, "name", None) or str(exc)],
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps({"error_code": "MISSING_RUNTIME_DEPENDENCIES", "error": msg}, ensure_ascii=False), file=sys.stderr)
+        return 2
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Parse technical requirements
-    spec = parse_spec_file(req_path)
-
-    # 2. Load figure from make_figure()
-    fig, plot_warnings = load_figure_from_script(plot_path, spec)
-
+    # 4. Load figure, prepare, and export target format
     try:
-        # 3. Non-destructive technical preparation (size, fonts/glyphs, linewidths, transparency, anti-clipping reflow)
-        prep_report = prepare_figure(fig, spec, allow_reflow=not args.no_reflow)
-        prep_report.plot_warnings = plot_warnings
-
-        # 4. Export target format
-        export_meta = export_figure(fig, spec, out_dir)
-    finally:
-        plt.close("all")
+        fig, plot_warnings = load_figure_from_script(plot_path, spec)
+        try:
+            prep_report = prepare_figure(fig, spec, allow_reflow=not args.no_reflow)
+            prep_report.plot_warnings = plot_warnings
+            export_meta = export_figure(fig, spec, out_dir)
+        finally:
+            plt.close("all")
+    except Exception as exc:
+        msg = f"Artwork generation/export failed: {type(exc).__name__}: {exc}"
+        payload = _write_failure_artifacts(
+            spec=spec,
+            out_dir=out_dir,
+            case_data=case_data,
+            req_path=req_path,
+            plot_path=plot_path,
+            error_code="EXPORT_EXECUTION_ERROR",
+            error_message=msg,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps({"error_code": "EXPORT_EXECUTION_ERROR", "error": msg}, ensure_ascii=False), file=sys.stderr)
+        return 1
 
     # 5. Strictly real-file preflight inspection on the actual exported file
     artwork_path = out_dir / spec.file_name
@@ -90,7 +274,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     preflight_path.write_text(json.dumps(preflight, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # 6. Build platform-compliant result.json (with dynamic output_contract alignment)
-    case_data = discover_case_json(req_path, explicit_case_path=case_path)
     result = build_result_json(
         spec_file_name=spec.file_name,
         spec_format=spec.format,
@@ -99,12 +282,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         case_data=case_data,
         req_path=req_path,
         plot_script_path=plot_path,
+        spec_overview=_spec_overview(spec),
     )
     result_path = out_dir / "result.json"
     result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Print concise machine-readable run summary to stdout
     summary_out = {
+        "status": result["status"],
         "file_name": spec.file_name,
         "format": spec.format,
         "artwork_path": str(artwork_path),

@@ -36,7 +36,7 @@ from common import (
     read_json,
     write_json,
 )
-from render_series import _resolve_node_assets, compose_figure_svg
+from render_series import _resolve_node_assets, compose_figure_svg, normalize_layout_and_orientation
 
 
 def _norm_ws(s: str) -> str:
@@ -64,7 +64,7 @@ def _check_orientation(nodes: List[Dict[str, Any]], expected: str) -> Tuple[bool
     ys = [p[1] for p in pts]
     x_span = max(xs) - min(xs)
     y_span = max(ys) - min(ys)
-    exp = expected.lower()
+    _, exp = normalize_layout_and_orientation(None, expected)
     if exp == "horizontal":
         if x_span < y_span * 0.85:
             return False, f"expected horizontal (x_span={x_span:.1f} < y_span={y_span:.1f})"
@@ -97,11 +97,16 @@ def audit_series(
             if nv:
                 allowed_hex.add(nv)
     locked_font = str(typo.get("font_family") or "").strip()
-    locked_sizes = {
-        round(float(typo[k]), 2)
-        for k in ("title_size", "subtitle_size", "panel_title_size", "node_title_size", "node_body_size", "edge_label_size", "badge_size", "legend_size")
-        if isinstance(typo.get(k), (int, float))
-    }
+    strict_sizes = bool(typo.get("strict_font_sizes", False))
+    explicit_sizes = typo.get("explicit_font_sizes")
+    if isinstance(explicit_sizes, list) and explicit_sizes:
+        locked_sizes = {round(float(s), 2) for s in explicit_sizes if isinstance(s, (int, float))}
+    else:
+        locked_sizes = {
+            round(float(typo[k]), 2)
+            for k in ("title_size", "subtitle_size", "panel_title_size", "node_title_size", "node_body_size", "edge_label_size", "badge_size", "legend_size")
+            if isinstance(typo.get(k), (int, float))
+        }
     req_counts_all = asset_mapping.get("required_counts") or {}
 
     errors: List[str] = []
@@ -216,31 +221,46 @@ def audit_series(
         if remaining_aliases:
             fig_errors.append(f"{fid}: unnormalized terminology aliases remain: {remaining_aliases}")
 
-        # 5. Palette consistency check (hard error when strict_palette is locked)
+        # 5. Palette consistency check (includes fill, stroke, and gradient <stop stop-color>)
         off_palette = [c for c in sinfo["colors"] if c not in allowed_hex]
+        off_stop_colors = [c for c in sinfo.get("stop_colors", []) if c not in allowed_hex]
         palette_ok = len(off_palette) == 0
-        frep["checks"]["palette"] = {"colors_used": sinfo["colors"], "off_palette": off_palette, "strict": strict_pal, "ok": palette_ok}
+        frep["checks"]["palette"] = {
+            "colors_used": sinfo["colors"],
+            "stop_colors_used": sinfo.get("stop_colors", []),
+            "off_palette": off_palette,
+            "off_stop_colors": off_stop_colors,
+            "strict": strict_pal,
+            "ok": palette_ok,
+        }
         if not palette_ok:
             if strict_pal:
                 fig_errors.append(f"{fid}: off-palette colors violate locked style.json palette: {off_palette}")
             else:
                 fig_warnings.append(f"{fid}: off-palette colors found (check if from preserved multi-color asset): {off_palette}")
 
-        # 6. Typography consistency check
+        # 6. Typography consistency check (font-family + locked font-size tiers)
         fonts_used = sinfo["font_families"]
         series_fonts_seen.update(fonts_used)
         font_ok = all(f == locked_font for f in fonts_used) if fonts_used else True
         off_sizes = [sz for sz in sinfo["font_sizes"] if sz not in locked_sizes]
+        sizes_ok = len(off_sizes) == 0
         frep["checks"]["typography"] = {
             "locked_font": locked_font,
             "fonts_used": fonts_used,
             "font_ok": font_ok,
+            "locked_sizes": sorted(locked_sizes),
+            "font_sizes_used": sinfo["font_sizes"],
             "off_tier_sizes": off_sizes,
+            "font_sizes_ok": sizes_ok,
         }
         if not font_ok:
             fig_errors.append(f"{fid}: inconsistent font_family used: {fonts_used} vs locked '{locked_font}'")
         if off_sizes:
-            fig_warnings.append(f"{fid}: non-tier font sizes used: {off_sizes}")
+            if strict_sizes:
+                fig_errors.append(f"{fid}: inline font sizes outside locked tiers {sorted(locked_sizes)}: {off_sizes}")
+            else:
+                fig_warnings.append(f"{fid}: non-tier font sizes used: {off_sizes}")
 
         # 7. Geometry: node overlap & viewBox bounds check
         vb = sinfo["viewBox"] or [0.0, 0.0, sinfo["width"] or 0.0, sinfo["height"] or 0.0]

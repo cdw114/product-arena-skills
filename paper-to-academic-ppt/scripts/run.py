@@ -219,7 +219,7 @@ def _write_checkpoint_result(
         },
         "sources": [
             p for p in [
-                intake["files"].get("primary_paper"),
+                *intake["files"].get("all_papers", []),
                 intake["files"].get("template_pptx"),
                 intake["files"].get("starting_deck_pptx"),
             ] if p
@@ -305,6 +305,68 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "warnings": ["No readable primary paper file found in input directory or case.json."],
         }
 
+    # Index companion documents (author corrections / errata / supplementary PDFs) in all_papers[1:]
+    companion_docs: list[dict[str, Any]] = []
+    all_papers = [p for p in intake["files"].get("all_papers", []) if p and p != primary_paper and Path(p).is_file()]
+    if paper_index.get("extract_status") != "refused" and all_papers:
+        for d_idx, comp_str in enumerate(all_papers[:5], start=2):
+            comp_p = Path(comp_str)
+            doc_prefix = f"doc{d_idx}"
+            comp_idx = extract_paper(comp_p, assets_dir / doc_prefix, max_crops=8)
+            is_erratum = any(k in comp_p.name.lower() for k in ("errat", "correct", "corrigend", "勘误", "更正"))
+            if not is_erratum:
+                head_txt = " ".join(b.get("text", "")[:200] for b in comp_idx.get("blocks", [])[:3]).lower()
+                if any(k in head_txt for k in ("author correction", "corrigendum", "erratum", "勘误")):
+                    is_erratum = True
+            comp_meta = {
+                "doc_id": doc_prefix,
+                "filename": comp_p.name,
+                "path": str(comp_p.resolve()),
+                "sha256": comp_idx.get("source_sha256"),
+                "role": "author_correction" if is_erratum else "supplementary_material",
+                "extract_status": comp_idx.get("extract_status"),
+                "pages": comp_idx.get("pages", 0),
+                "blocks_count": len(comp_idx.get("blocks", [])),
+                "visuals_count": len(comp_idx.get("visual_registry", [])),
+            }
+            companion_docs.append(comp_meta)
+            if comp_idx.get("extract_status") in ("ok", "partial"):
+                for sec in comp_idx.get("sections", []):
+                    new_sec_id = f"D{d_idx}_{sec['id']}"
+                    paper_index["sections"].append({
+                        "id": new_sec_id,
+                        "title": f"[{comp_p.name}] {sec['title']}",
+                        "page": sec.get("page", 1),
+                        "anchor": f"{doc_prefix}:{sec['anchor']}",
+                        "doc_id": doc_prefix,
+                        "block_ids": [f"{doc_prefix}:{bid}" for bid in sec.get("block_ids", [])],
+                    })
+                for blk in comp_idx.get("blocks", []):
+                    paper_index["blocks"].append({
+                        **blk,
+                        "anchor": f"{doc_prefix}:{blk['anchor']}",
+                        "section_id": f"D{d_idx}_{blk['section_id']}",
+                        "doc_id": doc_prefix,
+                        "source_file": comp_p.name,
+                    })
+                for vis in comp_idx.get("visual_registry", []):
+                    paper_index["visual_registry"].append({
+                        **vis,
+                        "ref_id": f"{doc_prefix}:{vis['ref_id']}",
+                        "raw_ref_id": vis["ref_id"],
+                        "caption_anchor": f"{doc_prefix}:{vis['caption_anchor']}",
+                        "doc_id": doc_prefix,
+                        "source_file": comp_p.name,
+                        "discussed_in_anchors": [f"{doc_prefix}:{a}" for a in vis.get("discussed_in_anchors", [])],
+                    })
+                for tab in comp_idx.get("extracted_tables", []):
+                    paper_index.setdefault("extracted_tables", []).append({**tab, "doc_id": doc_prefix, "source_file": comp_p.name})
+                if is_erratum:
+                    paper_index.setdefault("warnings", []).append(
+                        f"Author correction / erratum indexed as {doc_prefix} ({comp_p.name}); check `inspect --section D{d_idx}_S0` or `--search` before citing affected figures/numbers!"
+                    )
+    paper_index["companion_documents"] = companion_docs
+
     # Inspect template and/or starting deck
     tmpl_path = intake["files"].get("template_pptx")
     start_path = intake["files"].get("starting_deck_pptx")
@@ -347,6 +409,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "blocks_count": len(paper_index.get("blocks", [])),
         "visuals_count": len(paper_index.get("visual_registry", [])),
         "tables_extracted": len(paper_index.get("extracted_tables", [])),
+        "companion_documents": paper_index.get("companion_documents", []),
         "constraints": intake["constraints"],
         "expected_pptx_filename": intake["expected_pptx_filename"],
         "template_available": bool(template_info.get("available")),
@@ -358,7 +421,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "missing_template_fonts": template_info.get("fonts_audit", {}).get("missing_fonts", []),
         "office_renderer": env_info["binaries"].get("soffice") or env_info["binaries"].get("libreoffice"),
         "warnings": paper_index.get("warnings", []),
-        "next_step": f"Inspect paper with `run.py inspect --work {work_dir} --overview`, write `{work_dir / 'deck_plan.json'}`, then run `run.py build --work {work_dir} --out {out_dir}`.",
+        "next_step": (
+            f"Source paper extraction was refused ({paper_index.get('refusal_reason')}). Retain the honest refused checkpoint in `{out_dir / 'result.json'}`, verify with `run.py check --out {out_dir}`, and do NOT fabricate slides or run build."
+            if paper_index.get("extract_status") == "refused"
+            else f"Inspect paper with `run.py inspect --work {work_dir} --overview`, write `{work_dir / 'deck_plan.json'}`, then run `run.py build --work {work_dir} --out {out_dir}`."
+        ),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if paper_index.get("extract_status") != "refused" else 2
@@ -373,6 +440,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             "paper_title": paper_index.get("paper_title"),
             "pages": paper_index.get("pages"),
             "extract_status": paper_index.get("extract_status"),
+            "companion_documents": paper_index.get("companion_documents", []),
             "sections": [
                 {"id": s["id"], "title": s["title"], "page": s["page"], "blocks": len(s.get("block_ids", []))}
                 for s in paper_index.get("sections", [])
@@ -483,10 +551,20 @@ def cmd_build(args: argparse.Namespace) -> int:
         installed_fonts=env_doc.get("installed_fonts"),
         use_fallback_font_if_missing=bool(args.fallback_fonts),
     )
+    pptx_built = (build_rec.get("status", "ok") == "ok" and output_pptx.is_file())
 
-    # 3. Render PDF + PNG previews (honest if soffice is unavailable)
-    if args.skip_render:
+    # 3. Render PDF + PNG previews (honest if soffice or python-pptx is unavailable)
+    if not pptx_built:
         render_rec: dict[str, Any] = {
+            "render_status": "skipped_pptx_unavailable",
+            "office_tool": None,
+            "pdf_tool": None,
+            "pdf_preview_path": None,
+            "preview_pngs": [],
+            "notes": build_rec.get("error") or "Editable .pptx was not built; rendering skipped honestly.",
+        }
+    elif args.skip_render:
+        render_rec = {
             "render_status": "skipped_by_flag",
             "office_tool": None,
             "pdf_tool": None,
@@ -497,7 +575,17 @@ def cmd_build(args: argparse.Namespace) -> int:
         render_rec = render_pptx_previews(output_pptx, out_dir, pdf_name="preview.pdf", dpi=args.dpi)
 
     # 4. Post-build .pptx geometry & PNG visual audits
-    geom_audit = audit_pptx_geometry(output_pptx)
+    if pptx_built:
+        geom_audit = audit_pptx_geometry(output_pptx)
+    else:
+        geom_audit = {
+            "passed": False,
+            "reopened_cleanly": False,
+            "slides_count": 0,
+            "issues": [{"code": "pptx_not_built", "detail": build_rec.get("error") or "python-pptx unavailable"}],
+            "warnings": [],
+            "slide_stats": [],
+        }
     png_audit = audit_preview_pngs(render_rec.get("preview_pngs", []))
 
     # 5. Write human-readable companion artifacts
@@ -526,17 +614,22 @@ def cmd_build(args: argparse.Namespace) -> int:
             "gold_checklist": {
                 "has_verified_anchor": bool(rep.get("evidence_verified")) and all(e.get("verified") == "ok" for e in rep.get("evidence_verified", [])),
                 "zero_phantom_refs": not any("Phantom" in e for e in rep.get("errors", [])),
-                "has_non_repetitive_notes": not any("Missing speaker notes" in e for e in rep.get("errors", [])) and not any("closely repeat" in w for w in rep.get("warnings", [])),
+                "has_non_repetitive_notes": (
+                    not any("Missing speaker notes" in e or "severely parrot" in e for e in rep.get("errors", []))
+                    and not any("closely repeat" in w for w in rep.get("warnings", []))
+                ),
             },
         })
     write_json(ev_map_json, {"case_id": intake["case_id"], "slides": page_evidence_map})
 
-    artifacts_list = [
-        {"name": pptx_name, "path": str(output_pptx.resolve()), "sha256": sha256_file(output_pptx), "editable": True},
+    artifacts_list = []
+    if pptx_built:
+        artifacts_list.append({"name": pptx_name, "path": str(output_pptx.resolve()), "sha256": sha256_file(output_pptx), "editable": True})
+    artifacts_list.extend([
         {"name": "evidence_map.json", "path": str(ev_map_json.resolve()), "sha256": sha256_file(ev_map_json)},
         {"name": "evidence_map.md", "path": str(ev_map_md.resolve()), "sha256": sha256_file(ev_map_md)},
         {"name": "speaker_notes.md", "path": str(notes_md.resolve()), "sha256": sha256_file(notes_md)},
-    ]
+    ])
     if render_rec.get("pdf_preview_path"):
         artifacts_list.append({"name": "preview.pdf", "path": render_rec["pdf_preview_path"], "sha256": render_rec.get("pdf_sha256")})
     for p_png in render_rec.get("preview_pngs", []):
@@ -571,9 +664,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     # 6. Determine honest status
     problems: list[str] = []
+    if not pptx_built:
+        problems.append(f"pptx_build_unavailable: {build_rec.get('error')}")
     if not ev_audit.get("passed"):
         problems.append(f"evidence_audit failed ({len(ev_audit.get('errors', []))} error(s))")
-    if not geom_audit.get("passed"):
+    if pptx_built and not geom_audit.get("passed"):
         problems.append(f"geometry_audit failed ({len(geom_audit.get('issues', []))} issue(s))")
     if render_rec.get("render_status") == "failed":
         problems.append(f"office_render_failed: {render_rec.get('error')}")
@@ -631,7 +726,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         },
         "sources": [
             p for p in [
-                intake["files"].get("primary_paper"),
+                *intake["files"].get("all_papers", []),
                 intake["files"].get("template_pptx"),
                 intake["files"].get("starting_deck_pptx"),
             ] if p
@@ -649,11 +744,11 @@ def cmd_build(args: argparse.Namespace) -> int:
             "deck_title": deck_plan.get("deck_title") or paper_index.get("paper_title"),
             "narrative_summary": deck_plan.get("narrative_summary"),
             "narrative_arc": deck_plan.get("narrative_arc", []),
-            "slide_count": build_rec.get("slides_built", len(slides_summary)),
+            "slide_count": build_rec.get("slides_built", 0) if pptx_built else len(slides_summary),
             "editable_presentation": {
-                "pptx_path": str(output_pptx.resolve()),
-                "pptx_filename": pptx_name,
-                "pptx_sha256": sha256_file(output_pptx),
+                "pptx_path": str(output_pptx.resolve()) if pptx_built else None,
+                "pptx_filename": pptx_name if pptx_built else None,
+                "pptx_sha256": sha256_file(output_pptx) if pptx_built else None,
                 "speaker_notes_md": str(notes_md.resolve()),
                 "evidence_map_md": str(ev_map_md.resolve()),
                 "evidence_map_json": str(ev_map_json.resolve()),
@@ -727,7 +822,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         "case_id": intake["case_id"],
         "final_status": result_doc["run_status"]["status"],
         "final_reason": result_doc["run_status"]["reason"],
-        "output_pptx": str(output_pptx),
+        "output_pptx": str(output_pptx) if pptx_built else None,
+        "pptx_build_status": build_rec.get("status", "ok"),
         "slides_built": build_rec.get("slides_built"),
         "evidence_passed": ev_audit.get("passed"),
         "anchors_ok": f"{ev_audit.get('anchors_ok')}/{ev_audit.get('anchors_checked')}",

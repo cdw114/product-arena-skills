@@ -20,13 +20,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
-from PIL import Image
-import matplotlib.colors as mcolors
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
+from spec_parser import ExportSpec, ensure_writable_mplconfigdir
 
-from spec_parser import ExportSpec
+ensure_writable_mplconfigdir()
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
+
+try:
+    import matplotlib.colors as mcolors
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+except ImportError:
+    mcolors = None  # type: ignore[assignment]
+    FigureCanvasAgg = None  # type: ignore[assignment]
+    Figure = Any  # type: ignore[misc,assignment]
 
 try:
     from PIL import ImageCms
@@ -41,6 +56,7 @@ class ExportMeta:
     format: str
     color_conversion_method: str
     export_warnings: List[str] = field(default_factory=list)
+    missing_glyph_events: List[Dict[str, Any]] = field(default_factory=list)
     tools_used: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
@@ -108,10 +124,13 @@ def _pil_compression_name(comp: str) -> str:
 
 
 def _export_tiff(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
+    from artwork_prep import capture_matplotlib_glyph_issues
+
     dpi = float(spec.effective_render_dpi)
     fig.set_dpi(dpi)
     canvas = FigureCanvasAgg(fig)
-    canvas.draw()
+    with capture_matplotlib_glyph_issues() as cap:
+        canvas.draw()
     buf = np.asarray(canvas.buffer_rgba(), dtype=np.uint8)
 
     mode = spec.effective_color_mode
@@ -119,6 +138,8 @@ def _export_tiff(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
         output_path=str(out_path),
         format="TIFF",
         color_conversion_method="direct_agg_rgba",
+        export_warnings=list(cap["warnings"]),
+        missing_glyph_events=list(cap["missing_glyphs"]),
         tools_used=["matplotlib.FigureCanvasAgg", "PIL.Image"],
     )
 
@@ -278,20 +299,60 @@ def _replace_pdf_stream_length(dict_bytes: bytes, new_len: int) -> bytes:
     return out
 
 
+def _mask_pdf_strings(text: str) -> Tuple[str, List[str]]:
+    """Lexically mask PDF literal strings (with balanced nested parens and escapes),
+    hex strings <...> (not dictionary delimiters << / >>), and % comments."""
+    placeholders: List[str] = []
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    raw_bytes = text.encode("latin1")
+
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            end_idx = _find_balanced_pdf_literal(raw_bytes, i)
+            if end_idx >= i:
+                idx = len(placeholders)
+                placeholders.append(text[i : end_idx + 1])
+                out.append(f"\x00STR{idx}\x00")
+                i = end_idx + 1
+                continue
+        elif ch == "<":
+            if i + 1 < n and text[i + 1] == "<":
+                out.append("<<")
+                i += 2
+                continue
+            end_idx = text.find(">", i + 1)
+            if end_idx > i:
+                inner = text[i + 1 : end_idx]
+                if all(c in "0123456789abcdefABCDEF \t\r\n" for c in inner):
+                    idx = len(placeholders)
+                    placeholders.append(text[i : end_idx + 1])
+                    out.append(f"\x00STR{idx}\x00")
+                    i = end_idx + 1
+                    continue
+        elif ch == "%":
+            end_idx = text.find("\n", i)
+            if end_idx < 0:
+                end_idx = n
+            idx = len(placeholders)
+            placeholders.append(text[i:end_idx])
+            out.append(f"\x00STR{idx}\x00")
+            i = end_idx
+            continue
+        out.append(ch)
+        i += 1
+
+    return "".join(out), placeholders
+
+
 def _rewrite_pdf_content_stream(stream_bytes: bytes, target_mode: str) -> bytes:
     """Rewrite PDF content stream color operators to DeviceCMYK or DeviceGray,
-    preserving literal strings (...) and hex strings <...> untouched."""
+    preserving literal strings (including balanced nested parentheses), hex strings
+    <...>, and % comments untouched."""
     text = stream_bytes.decode("latin1")
-
-    # Mask literal and hex strings with placeholders so text glyphs are never altered
-    placeholders: List[str] = []
-
-    def _stash(m: re.Match) -> str:
-        idx = len(placeholders)
-        placeholders.append(m.group(0))
-        return f"\x00STR{idx}\x00"
-
-    masked = re.sub(r"\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>", _stash, text)
+    masked, placeholders = _mask_pdf_strings(text)
 
     if target_mode == "CMYK":
         masked = re.sub(r"/DeviceRGB\s+CS\b", "/DeviceCMYK CS", masked)
@@ -516,6 +577,8 @@ def _convert_pdf_colorspace_pure_python(pdf_path: Path, target_mode: str) -> Non
 
 
 def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
+    from artwork_prep import capture_matplotlib_glyph_issues
+
     meta = ExportMeta(
         output_path=str(out_path),
         format="PDF",
@@ -523,8 +586,7 @@ def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
         tools_used=["matplotlib.backends.backend_pdf"],
     )
 
-    with warnings.catch_warnings(record=True) as wlist:
-        warnings.simplefilter("always")
+    with capture_matplotlib_glyph_issues() as cap:
         fig.savefig(
             str(out_path),
             format="pdf",
@@ -533,8 +595,8 @@ def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
             facecolor=fig.get_facecolor(),
             edgecolor="none",
         )
-    for w in wlist:
-        meta.export_warnings.append(f"{w.category.__name__}: {w.message}")
+    meta.export_warnings.extend(cap["warnings"])
+    meta.missing_glyph_events.extend(cap["missing_glyphs"])
 
     gs_bin = shutil.which("gs")
     mode = spec.effective_color_mode
@@ -727,6 +789,8 @@ def _convert_eps_colorspace_pure_python(eps_path: Path, target_mode: str) -> Non
 
 
 def _export_eps(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
+    from artwork_prep import capture_matplotlib_glyph_issues
+
     meta = ExportMeta(
         output_path=str(out_path),
         format="EPS",
@@ -734,8 +798,7 @@ def _export_eps(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
         tools_used=["matplotlib.backends.backend_ps"],
     )
 
-    with warnings.catch_warnings(record=True) as wlist:
-        warnings.simplefilter("always")
+    with capture_matplotlib_glyph_issues() as cap:
         fig.savefig(
             str(out_path),
             format="eps",
@@ -743,8 +806,8 @@ def _export_eps(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
             facecolor=fig.get_facecolor(),
             edgecolor="none",
         )
-    for w in wlist:
-        meta.export_warnings.append(f"{w.category.__name__}: {w.message}")
+    meta.export_warnings.extend(cap["warnings"])
+    meta.missing_glyph_events.extend(cap["missing_glyphs"])
 
     mode = spec.effective_color_mode
     if mode in ("CMYK", "GRAYSCALE"):

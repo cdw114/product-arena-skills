@@ -2,17 +2,21 @@
 # -*- coding: utf-8 -*-
 """
 Root CLI shim forwarding directly to scripts/export_artwork.py so both
-`python export_artwork.py <req.json> <plot.py> <out_dir>` and
-`python scripts/export_artwork.py <req.json> <plot.py> <out_dir>` work identically.
+`python3 -B export_artwork.py <req.json> <plot.py> <out_dir>` and
+`python3 -B scripts/export_artwork.py <req.json> <plot.py> <out_dir>` work identically.
 """
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_CANDIDATE_DIRS = [
+    Path(__file__).resolve().parent / "scripts",
+    Path("/skills/weekly-skill/scripts"),
+]
+for _d in _CANDIDATE_DIRS:
+    if _d.is_dir() and str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
 
 from export_artwork import main
 

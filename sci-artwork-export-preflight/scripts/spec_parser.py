@@ -8,9 +8,58 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+
+def _dir_is_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".mpl_write_probe_{os.getpid()}"
+        probe.write_text("ok", encoding="ascii")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_writable_mplconfigdir() -> str:
+    """Ensure MPLCONFIGDIR points to a writable directory BEFORE importing matplotlib.
+
+    Prevents `[WinError 5]` / read-only cache-dir warnings in restricted Windows
+    and Linux sandbox containers.
+    """
+    existing = os.environ.get("MPLCONFIGDIR", "").strip()
+    if existing and _dir_is_writable(Path(existing)):
+        return existing
+
+    # Probe matplotlib's default config and cache directories if MPLCONFIGDIR is unset
+    if not existing:
+        default_dirs: List[Path] = []
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app:
+                default_dirs.append(Path(local_app) / "matplotlib")
+            default_dirs.append(Path.home() / ".matplotlib")
+        else:
+            xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+            xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+            default_dirs.append((Path(xdg_cfg) / "matplotlib") if xdg_cfg else (Path.home() / ".config" / "matplotlib"))
+            default_dirs.append((Path(xdg_cache) / "matplotlib") if xdg_cache else (Path.home() / ".cache" / "matplotlib"))
+        if default_dirs and all(_dir_is_writable(d) for d in default_dirs):
+            return str(default_dirs[0])
+
+    shared_tmp = Path(tempfile.gettempdir()) / "sci_artwork_mplconfig"
+    if _dir_is_writable(shared_tmp):
+        os.environ["MPLCONFIGDIR"] = str(shared_tmp)
+        return str(shared_tmp)
+
+    fallback_tmp = tempfile.mkdtemp(prefix="sci_artwork_mpl_")
+    os.environ["MPLCONFIGDIR"] = fallback_tmp
+    return fallback_tmp
 
 MM_PER_INCH = 25.4
 PT_PER_INCH = 72.0
@@ -672,14 +721,38 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
             spec.transparency_specified = True
 
     # 8. Line widths
+    def _parse_pt_scalar(val: Any) -> Optional[float]:
+        if val is None or isinstance(val, (bool, dict, list)):
+            return None
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, str):
+            s = val.strip().lower()
+            for unit in ("mm", "cm", "inches", "inch", "in"):
+                if s.endswith(unit):
+                    num = _as_float(s[: -len(unit)])
+                    if num is not None:
+                        return to_mm(num, unit) / MM_PER_PT
+            return _as_float(s)
+        return None
+
     lw_obj = _lookup(views, "line_width", "linewidth", "stroke_width", "lines")
     lw_views = [lw_obj] + views if isinstance(lw_obj, dict) else views
     min_lw = _lookup(lw_views, "min_line_width_pt", "min_linewidth_pt", "min_stroke_width_pt", "min_pt", "min_line_width", "min")
-    if min_lw is not None and _as_float(min_lw) is not None:
-        spec.min_line_width_pt = float(_as_float(min_lw))
+    if min_lw is not None:
+        parsed_min = _parse_pt_scalar(min_lw)
+        if parsed_min is not None:
+            spec.min_line_width_pt = parsed_min
+    elif lw_obj is not None and not isinstance(lw_obj, (dict, list, bool)):
+        parsed_scalar = _parse_pt_scalar(lw_obj)
+        if parsed_scalar is not None:
+            spec.min_line_width_pt = parsed_scalar
+            spec.parse_notes.append(f"Interpreted scalar line_width ({lw_obj!r}) as min_line_width_pt={parsed_scalar}.")
     max_lw = _lookup(lw_views, "max_line_width_pt", "max_linewidth_pt", "max_stroke_width_pt", "max_pt", "max_line_width", "max")
-    if max_lw is not None and _as_float(max_lw) is not None:
-        spec.max_line_width_pt = float(_as_float(max_lw))
+    if max_lw is not None:
+        parsed_max = _parse_pt_scalar(max_lw)
+        if parsed_max is not None:
+            spec.max_line_width_pt = parsed_max
 
     # 9. Vector preservation
     vec_val = _lookup(views, "preserve_vector", "vector", "keep_vector", "require_vector", "vector_graphics")

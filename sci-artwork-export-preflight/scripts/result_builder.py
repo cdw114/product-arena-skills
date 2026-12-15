@@ -14,7 +14,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _METADATA_KEYS = {
     "$schema", "$id", "$defs", "definitions", "type", "properties",
-    "required", "fields", "description", "title", "additionalProperties", "artifacts",
+    "required", "required_keys", "required_fields", "fields",
+    "description", "title", "additionalProperties",
+    "artifacts", "expected_artifacts", "expected_files", "output_files", "files",
 }
 _FILE_TYPES = {"file", "path", "file-path", "filepath", "artifact"}
 
@@ -54,16 +56,21 @@ def parse_output_contract(case: Optional[dict]) -> Tuple[Dict[str, dict], List[s
             for name, schema in fields.items():
                 specs[name] = _norm_spec(schema)
         entries = list(fields) if isinstance(fields, list) else []
-        req = contract.get("required")
-        if isinstance(req, list):
-            entries += [r for r in req if isinstance(r, str)]
-        arts = contract.get("artifacts")
-        if isinstance(arts, list):
-            for item in arts:
-                if isinstance(item, str):
-                    req_artifacts.append(item)
-                elif isinstance(item, dict) and item.get("required", True) and isinstance(item.get("path"), str):
-                    req_artifacts.append(item["path"])
+        for rkey in ("required", "required_keys", "required_fields"):
+            req = contract.get(rkey)
+            if isinstance(req, list):
+                entries += [r for r in req if isinstance(r, str)]
+        for akey in ("artifacts", "expected_artifacts", "expected_files", "output_files", "files"):
+            arts = contract.get(akey)
+            if isinstance(arts, list):
+                for item in arts:
+                    if isinstance(item, str):
+                        if item not in req_artifacts:
+                            req_artifacts.append(item)
+                    elif isinstance(item, dict) and item.get("required", True):
+                        p = item.get("path") or item.get("filename") or item.get("name")
+                        if isinstance(p, str) and p not in req_artifacts:
+                            req_artifacts.append(p)
     else:
         entries = []
 
@@ -82,22 +89,30 @@ def _is_file_spec(spec: dict) -> bool:
 
 
 def discover_case_json(req_path: Path, explicit_case_path: Optional[Path] = None) -> Optional[dict]:
-    candidates: List[Path] = []
-    if explicit_case_path:
-        candidates.append(explicit_case_path)
-    # Check requirements JSON itself first (if it carries output_contract)
+    if explicit_case_path and explicit_case_path.is_file():
+        try:
+            data = json.loads(explicit_case_path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+
+    req_raw: Optional[dict] = None
     try:
         raw = json.loads(req_path.read_text(encoding="utf-8-sig"))
-        if isinstance(raw, dict) and ("output_contract" in raw or "case_id" in raw):
-            return raw
+        if isinstance(raw, dict):
+            req_raw = raw
+            if "output_contract" in raw:
+                return raw
     except Exception:
         pass
+
     # Check sibling or parent case.json and /input/case.json
-    candidates.extend([
+    candidates = [
         req_path.parent / "case.json",
         req_path.parent.parent / "case.json",
         Path("/input/case.json"),
-    ])
+    ]
     for cand in candidates:
         if cand and cand.is_file():
             try:
@@ -106,6 +121,40 @@ def discover_case_json(req_path: Path, explicit_case_path: Optional[Path] = None
                     return data
             except Exception:
                 continue
+
+    if req_raw is not None and ("case_id" in req_raw or "id" in req_raw):
+        return req_raw
+    return None
+
+
+def _extract_target_dpi(
+    checks: Dict[str, Any],
+    req_path: Optional[Path],
+    spec_overview: Optional[Dict[str, Any]],
+) -> Optional[float]:
+    if isinstance(spec_overview, dict):
+        for k in ("target_dpi", "min_dpi", "dpi"):
+            v = spec_overview.get(k)
+            if isinstance(v, (int, float)):
+                return float(v)
+    dpi_req = checks.get("resolution_dpi", {}).get("required")
+    if isinstance(dpi_req, dict):
+        for k in ("target_dpi", "min_dpi", "dpi"):
+            v = dpi_req.get(k)
+            if isinstance(v, (int, float)):
+                return float(v)
+    elif isinstance(dpi_req, (int, float)):
+        return float(dpi_req)
+    if req_path and req_path.is_file():
+        try:
+            from spec_parser import parse_spec_file
+            sp = parse_spec_file(req_path)
+            if sp.target_dpi is not None:
+                return float(sp.target_dpi)
+            if sp.min_dpi is not None:
+                return float(sp.min_dpi)
+        except Exception:
+            pass
     return None
 
 
@@ -118,6 +167,9 @@ def build_result_json(
     req_path: Optional[Path] = None,
     plot_script_path: Optional[Path] = None,
     skill_name: str = "sci-artwork-export-preflight",
+    spec_overview: Optional[Dict[str, Any]] = None,
+    failure_reason: Optional[str] = None,
+    missing_dependencies: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat()
     all_pass = bool(preflight.get("all_pass", False))
@@ -135,7 +187,7 @@ def build_result_json(
         )
     else:
         status = "failed"
-        status_reason = "Target artwork file was not produced."
+        status_reason = failure_reason or "Target artwork file was not produced."
 
     case_id = None
     if isinstance(case_data, dict):
@@ -151,11 +203,33 @@ def build_result_json(
     color_measured = checks.get("color_mode", {}).get("measured")
     comp_measured = checks.get("compression", {}).get("measured")
     size_measured = checks.get("file_size_bytes", {}).get("measured")
+    measured_dpi_val = (
+        dpi_measured.get("x_dpi")
+        if isinstance(dpi_measured, dict) and dpi_measured.get("x_dpi") is not None
+        else (dpi_measured.get("y_dpi") if isinstance(dpi_measured, dict) else None)
+    )
+    target_dpi_val = _extract_target_dpi(checks, req_path, spec_overview)
+    physical_size_val = (
+        phys_measured
+        if isinstance(phys_measured, dict)
+        and (phys_measured.get("width_mm") is not None or phys_measured.get("height_mm") is not None)
+        else None
+    )
 
     artifacts = {
         "artwork": spec_file_name,
         "preflight": "preflight.json",
         "result": "result.json",
+    }
+
+    measured_overview = {
+        "format": checks.get("format", {}).get("measured"),
+        "width_mm": phys_measured.get("width_mm") if isinstance(phys_measured, dict) else None,
+        "height_mm": phys_measured.get("height_mm") if isinstance(phys_measured, dict) else None,
+        "dpi": measured_dpi_val,
+        "color_mode": color_measured,
+        "compression": comp_measured,
+        "file_size_bytes": size_measured,
     }
 
     result: Dict[str, Any] = {
@@ -179,20 +253,22 @@ def build_result_json(
             "requirements_file": str(req_path) if req_path else None,
             "plot_script": str(plot_script_path) if plot_script_path else None,
         },
-        "measured_overview": {
-            "format": checks.get("format", {}).get("measured"),
-            "width_mm": phys_measured.get("width_mm") if isinstance(phys_measured, dict) else None,
-            "height_mm": phys_measured.get("height_mm") if isinstance(phys_measured, dict) else None,
-            "dpi": dpi_measured.get("x_dpi") if isinstance(dpi_measured, dict) else None,
-            "color_mode": color_measured,
-            "compression": comp_measured,
-            "file_size_bytes": size_measured,
-        },
+        "measured_overview": measured_overview,
     }
+    if missing_dependencies:
+        result["missing_dependencies"] = list(missing_dependencies)
 
     # Resolve dynamic output_contract fields if declared by case.json
     field_specs, req_artifacts = parse_output_contract(case_data)
     if field_specs or req_artifacts:
+        export_summary_obj = {
+            "file_name": spec_file_name,
+            "format": checks.get("format", {}).get("measured") or spec_format,
+            "all_pass": all_pass,
+            "measured_overview": measured_overview,
+            "summary": preflight.get("summary", {}),
+            "warnings_count": len(preflight.get("warnings", [])),
+        }
         semantic_map = {
             "case_id": lambda: result["case_id"],
             "status": lambda: result["status"],
@@ -204,28 +280,48 @@ def build_result_json(
             "artwork_path": lambda: spec_file_name,
             "exported_file": lambda: spec_file_name,
             "figure_file": lambda: spec_file_name,
+            "output_files": lambda: [spec_file_name, "preflight.json", "result.json"],
             "preflight_file": lambda: "preflight.json",
             "preflight_path": lambda: "preflight.json",
             "preflight_report": lambda: "preflight.json" if _is_file_spec(field_specs.get("preflight_report", {})) else preflight,
             "preflight": lambda: "preflight.json" if _is_file_spec(field_specs.get("preflight", {})) else preflight,
             "all_pass": lambda: all_pass,
             "passed": lambda: all_pass,
+            "validation_passed": lambda: all_pass,
+            "preflight_passed": lambda: all_pass,
+            "checks_passed": lambda: all_pass,
+            "failed_checks": lambda: failed_checks,
             "checks": lambda: checks,
             "format": lambda: checks.get("format", {}).get("measured") or spec_format,
-            "width_mm": lambda: result["measured_overview"]["width_mm"],
-            "height_mm": lambda: result["measured_overview"]["height_mm"],
-            "dpi": lambda: result["measured_overview"]["dpi"],
+            "width_mm": lambda: measured_overview["width_mm"],
+            "height_mm": lambda: measured_overview["height_mm"],
+            "physical_size_mm": lambda: physical_size_val,
+            "dimensions_mm": lambda: physical_size_val,
+            "size_mm": lambda: physical_size_val,
+            "dpi": lambda: measured_dpi_val,
+            "measured_dpi": lambda: measured_dpi_val,
+            "actual_dpi": lambda: measured_dpi_val,
+            "resolution_dpi": lambda: measured_dpi_val,
+            "target_dpi": lambda: target_dpi_val,
+            "required_dpi": lambda: target_dpi_val,
             "color_mode": lambda: color_measured,
+            "color_space": lambda: color_measured,
             "compression": lambda: comp_measured,
             "file_size_bytes": lambda: size_measured,
+            "file_size_mb": lambda: round(size_measured / (1024 * 1024), 4) if isinstance(size_measured, (int, float)) else None,
+            "has_transparency": lambda: (checks.get("transparency", {}).get("measured") or {}).get("has_transparency")
+            if isinstance(checks.get("transparency", {}).get("measured"), dict)
+            else None,
             "warnings": lambda: preflight.get("warnings", []),
+            "not_tested_externally": lambda: preflight.get("not_tested_externally", []),
             "artifacts": lambda: artifacts,
+            "export_summary": lambda: export_summary_obj,
             "result": lambda: {
                 "file_name": spec_file_name,
                 "preflight_file": "preflight.json",
                 "all_pass": all_pass,
-                "measured_overview": result["measured_overview"],
-                "summary": result["summary"],
+                "measured_overview": measured_overview,
+                "summary": preflight.get("summary", {}),
             },
         }
         filled: List[str] = []
@@ -243,13 +339,32 @@ def build_result_json(
                 missing.append(fname)
 
         art_errors: List[str] = []
+        out_root = out_dir.resolve()
         for rel in req_artifacts:
-            p = (out_dir / rel).resolve()
+            norm_rel = Path(rel).as_posix().lstrip("./")
+            # result.json is written immediately after build_result_json returns
+            if norm_rel == "result.json":
+                continue
+            p = (out_root / rel).resolve()
             try:
-                if os.path.commonpath([str(out_dir.resolve()), str(p)]) != str(out_dir.resolve()) or not p.is_file():
+                if os.path.commonpath([str(out_root), str(p)]) != str(out_root) or not p.is_file():
                     art_errors.append(rel)
             except Exception:
                 art_errors.append(rel)
+
+        # Link contract gaps / missing artifacts directly to result status
+        if missing or art_errors:
+            gap_parts: List[str] = []
+            if missing:
+                gap_parts.append(f"missing contract field(s): {', '.join(sorted(missing))}")
+            if art_errors:
+                gap_parts.append(f"missing required artifact(s): {', '.join(art_errors)}")
+            gap_msg = "; ".join(gap_parts)
+            if result["status"] == "success":
+                result["status"] = "partial"
+                result["status_reason"] = f"Artwork exported and preflight passed, but output_contract is incomplete ({gap_msg})."
+            else:
+                result["status_reason"] = f"{result['status_reason']} Also output_contract incomplete ({gap_msg})."
 
         result["output_contract_check"] = {
             "declared": sorted(field_specs.keys()),
@@ -257,6 +372,7 @@ def build_result_json(
             "missing": sorted(missing),
             "required_artifacts": req_artifacts,
             "artifact_errors": art_errors,
+            "contract_satisfied": (len(missing) == 0 and len(art_errors) == 0),
         }
 
     return result

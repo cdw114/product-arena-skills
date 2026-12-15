@@ -22,11 +22,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
-from artwork_prep import PrepReport
-from exporter import ExportMeta
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
+
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from artwork_prep import PrepReport
+else:
+    PrepReport = Any
+
+from exporter import ExportMeta, _mask_pdf_strings
 from spec_parser import ExportSpec, MM_PER_INCH, MM_PER_PT
 
 try:
@@ -229,9 +241,10 @@ def _parse_pdf_content_stream_metrics(
     extgstate_alphas: Dict[str, Tuple[Optional[float], Optional[float]]],
 ) -> Dict[str, Any]:
     """Walk PDF graphics state & drawing ops to extract exact line widths, color ops, and vector counts."""
-    # Strip PDF literal strings (...) and hex strings <...> so text contents aren't mistaken for ops
-    cleaned = re.sub(r"\((?:\\.|[^\\)])*\)", " () ", stream_text)
-    cleaned = re.sub(r"<[0-9A-Fa-f\s]*>", " <> ", cleaned)
+    # Strip PDF literal strings (including balanced nested parens), hex strings,
+    # and comments so text contents aren't mistaken for operators
+    masked, _ = _mask_pdf_strings(stream_text)
+    cleaned = re.sub(r"\x00STR\d+\x00", " () ", masked)
 
     tokens = _PDF_TOKEN_RE.findall(cleaned)
     stack: List[Dict[str, Any]] = []
@@ -910,26 +923,37 @@ def run_preflight(
     }
 
     # 4. Resolution (DPI) + Honest Native Embedded Bitmap DPI Audit
+    if spec.embedded_image_min_dpi is not None:
+        effective_emb_min_dpi: Optional[float] = float(spec.embedded_image_min_dpi)
+    elif spec.min_dpi is not None:
+        effective_emb_min_dpi = min(float(spec.min_dpi), 300.0)
+    elif spec.target_dpi is not None and float(spec.target_dpi) >= 150.0:
+        # Publication default for combination figures: non-heatmap embedded bitmaps must meet at least min(target_dpi, 300) native DPI
+        effective_emb_min_dpi = min(float(spec.target_dpi), 300.0)
+    else:
+        effective_emb_min_dpi = None
+
     dpi_req: Dict[str, Any] = {
         "target_dpi": spec.target_dpi,
         "min_dpi": spec.min_dpi,
         "max_dpi": spec.max_dpi,
         "embedded_image_min_dpi": spec.embedded_image_min_dpi,
     }
+    if prep_report.embedded_images or spec.embedded_image_min_dpi is not None:
+        dpi_req["effective_embedded_image_min_dpi"] = effective_emb_min_dpi
+
     # Check embedded native bitmap DPIs honestly (never pretend upsampling created native detail!)
     low_res_embedded: List[Dict[str, Any]] = []
-    min_req_emb_dpi = spec.embedded_image_min_dpi or (spec.min_dpi if spec.format in ("PDF", "EPS") else None)
     for emb in prep_report.embedded_images:
         if not emb.get("likely_data_matrix_heatmap"):
-            eff_min = emb["min_native_effective_dpi"]
-            thresh = min_req_emb_dpi or (spec.min_dpi if spec.min_dpi else spec.target_dpi)
-            if thresh is not None and eff_min < thresh - spec.dpi_tolerance:
+            eff_min = float(emb["min_native_effective_dpi"])
+            if effective_emb_min_dpi is not None and eff_min < effective_emb_min_dpi - spec.dpi_tolerance:
                 low_res_embedded.append(emb)
                 warnings_list.append(
                     f"Embedded raster image #{emb['index']} has native source size "
                     f"{emb['source_pixel_width']}x{emb['source_pixel_height']}px over "
                     f"{emb['rendered_width_mm']}x{emb['rendered_height_mm']}mm "
-                    f"(native effective {eff_min:.1f} DPI < {thresh:.1f} DPI). "
+                    f"(native effective {eff_min:.1f} DPI < required floor {effective_emb_min_dpi:.1f} DPI). "
                     f"Exporting at higher canvas DPI does NOT restore native image detail."
                 )
 
@@ -954,9 +978,13 @@ def run_preflight(
                 if x_dpi > spec.max_dpi + spec.dpi_tolerance or y_dpi > spec.max_dpi + spec.dpi_tolerance:
                     dpi_pass = False
                     dpi_notes.append(f"Measured DPI ({x_dpi}, {y_dpi}) > max_dpi {spec.max_dpi}.")
-        if low_res_embedded and spec.embedded_image_min_dpi is not None:
+        if low_res_embedded:
             dpi_pass = False
-            dpi_notes.append("Embedded native raster bitmap below embedded_image_min_dpi.")
+            worst_eff = min(float(e["min_native_effective_dpi"]) for e in low_res_embedded)
+            dpi_notes.append(
+                f"Embedded non-heatmap raster image native effective DPI ({worst_eff:.1f} DPI) "
+                f"is below required floor ({effective_emb_min_dpi:.1f} DPI); higher canvas DPI does not restore native detail."
+            )
         checks["resolution_dpi"] = {
             "required": dpi_req,
             "measured": {
@@ -971,7 +999,15 @@ def run_preflight(
             "details": "; ".join(dpi_notes) if dpi_notes else "Measured TIFF resolution satisfies specification.",
         }
     else:
-        dpi_pass = not (low_res_embedded and (spec.embedded_image_min_dpi is not None or spec.min_dpi is not None))
+        dpi_pass = not bool(low_res_embedded)
+        if low_res_embedded:
+            worst_eff = min(float(e["min_native_effective_dpi"]) for e in low_res_embedded)
+            vec_dpi_detail = (
+                f"Embedded non-heatmap raster image native effective DPI ({worst_eff:.1f} DPI) "
+                f"is below required floor ({effective_emb_min_dpi:.1f} DPI)."
+            )
+        else:
+            vec_dpi_detail = "Vector graphics are resolution-independent; no under-resolution photographic bitmaps detected."
         checks["resolution_dpi"] = {
             "required": dpi_req,
             "measured": {
@@ -982,11 +1018,7 @@ def run_preflight(
             "pass": dpi_pass,
             "applicable": bool(spec.dpi_specified or prep_report.embedded_images),
             "method": "vector format check + source AxesImage native effective DPI audit",
-            "details": (
-                "Embedded raster image native DPI below requirement."
-                if not dpi_pass
-                else "Vector graphics are resolution-independent; no under-resolution photographic bitmaps detected."
-            ),
+            "details": vec_dpi_detail,
         }
 
     # 5. Color mode
@@ -1106,7 +1138,32 @@ def run_preflight(
             "details": "TIFF is a raster format and cannot preserve vector primitives." if not vec_pass else "Not applicable to raster TIFF output.",
         }
 
-    # 9. Fonts & Typography
+    # 9. Fonts & Typography (merge static primary-cmap audit + runtime draw/export glyph events + PDF LastResort check)
+    all_missing_glyphs: List[Dict[str, Any]] = []
+    seen_mg_cps: Set[str] = set()
+    for mg in list(getattr(prep_report, "missing_glyphs", []) or []) + list(getattr(export_meta, "missing_glyph_events", []) or []):
+        cp = str(mg.get("codepoint", "UNKNOWN"))
+        if cp not in seen_mg_cps or cp == "UNKNOWN":
+            seen_mg_cps.add(cp)
+            all_missing_glyphs.append(mg)
+
+    if spec.format == "PDF":
+        for fobj in raw_inspect.get("fonts", []):
+            fname = str(fobj.get("base_font") or fobj.get("name") or "")
+            if "lastresort" in fname.lower():
+                cp_tag = f"LastResort:{fname}"
+                if cp_tag not in seen_mg_cps:
+                    seen_mg_cps.add(cp_tag)
+                    all_missing_glyphs.append({
+                        "char": "?",
+                        "codepoint": "LastResort",
+                        "text_sample": f"PDF embedded LastResort fallback font '{fname}' indicating missing glyph(s).",
+                        "source": "pdf_font_audit",
+                    })
+
+    for sub_msg in getattr(prep_report, "font_substitutions", []) or []:
+        warnings_list.append(sub_msg)
+
     font_req: Dict[str, Any] = {
         "requested_families": spec.font_families if spec.font_family_specified else None,
         "embed_fonts": spec.effective_embed_fonts if spec.format in ("PDF", "EPS") else None,
@@ -1139,7 +1196,7 @@ def run_preflight(
             "exact_requested_family_installed": prep_report.exact_font_matched,
             "min_font_size_pt": prep_report.min_font_size_pt_measured,
             "max_font_size_pt": prep_report.max_font_size_pt_measured,
-            "missing_glyph_count": len(prep_report.missing_glyphs),
+            "missing_glyph_count": len(all_missing_glyphs),
         }
     else:
         measured_fonts = {
@@ -1148,7 +1205,7 @@ def run_preflight(
             "exact_requested_family_installed": prep_report.exact_font_matched,
             "min_font_size_pt": prep_report.min_font_size_pt_measured,
             "max_font_size_pt": prep_report.max_font_size_pt_measured,
-            "missing_glyph_count": len(prep_report.missing_glyphs),
+            "missing_glyph_count": len(all_missing_glyphs),
         }
 
     if spec.min_font_size_pt is not None and prep_report.min_font_size_pt_measured is not None:
@@ -1159,9 +1216,9 @@ def run_preflight(
         if prep_report.max_font_size_pt_measured > spec.max_font_size_pt + 0.05:
             font_pass = False
             font_notes.append(f"max_font_size_pt {prep_report.max_font_size_pt_measured} > {spec.max_font_size_pt}.")
-    if len(prep_report.missing_glyphs) > 0:
+    if len(all_missing_glyphs) > 0:
         font_pass = False
-        font_notes.append(f"{len(prep_report.missing_glyphs)} character(s) lack glyphs in resolved font(s).")
+        font_notes.append(f"{len(all_missing_glyphs)} character(s) lack glyphs in resolved font(s) / runtime export.")
     if spec.font_family_specified and prep_report.exact_font_matched is False:
         warnings_list.append(
             f"Requested font family {spec.font_families} not installed locally; used metric-compatible fallback {prep_report.resolved_fonts[:2]}."
@@ -1253,20 +1310,26 @@ def run_preflight(
         if strict_overflow_px > 0.5:
             vis_pass = False
             vis_notes.append(f"Edge clipping confirmed on border(s): {border_edges}.")
-    if len(prep_report.missing_glyphs) > 0:
+    if len(all_missing_glyphs) > 0:
         vis_pass = False
-        vis_notes.append(f"Missing glyphs detected: {prep_report.missing_glyphs[:5]}.")
+        vis_notes.append(f"Missing glyphs detected: {all_missing_glyphs[:5]}.")
     if len(prep_report.overlapping_text_pairs) > 0:
-        warnings_list.append(f"{len(prep_report.overlapping_text_pairs)} overlapping text pair(s) detected: {prep_report.overlapping_text_pairs[:3]}.")
+        vis_pass = False
+        vis_notes.append(
+            f"{len(prep_report.overlapping_text_pairs)} overlapping text pair(s) detected: {prep_report.overlapping_text_pairs[:3]}."
+        )
+        warnings_list.append(
+            f"{len(prep_report.overlapping_text_pairs)} overlapping text pair(s) detected: {prep_report.overlapping_text_pairs[:3]}."
+        )
 
     checks["visual_integrity"] = {
-        "required": {"no_edge_clipping": True, "non_blank": True, "no_missing_glyphs": True},
+        "required": {"no_edge_clipping": True, "non_blank": True, "no_missing_glyphs": True, "no_text_overlap": True},
         "measured": {
             "strict_canvas_overflow_px": round(strict_overflow_px, 2),
             "overflow_after_reflow_px": ov_after,
             "layout_reflow_applied": prep_report.layout_reflow_applied,
-            "missing_glyph_count": len(prep_report.missing_glyphs),
-            "missing_glyphs": prep_report.missing_glyphs[:10],
+            "missing_glyph_count": len(all_missing_glyphs),
+            "missing_glyphs": all_missing_glyphs[:10],
             "overlapping_text_pair_count": len(prep_report.overlapping_text_pairs),
             "overlapping_text_pairs": prep_report.overlapping_text_pairs[:10],
             "pixel_render_check": vis if vis is not None else "unavailable_in_environment",
@@ -1277,7 +1340,7 @@ def run_preflight(
             if isinstance(vis, dict)
             else "matplotlib Agg window_extent + FT2Font cmap (external PDF/EPS rasterizer unavailable)"
         ),
-        "details": "; ".join(vis_notes) if vis_notes else "Artwork is non-blank with no edge clipping or missing glyphs.",
+        "details": "; ".join(vis_notes) if vis_notes else "Artwork is non-blank with no edge clipping, text overlaps, or missing glyphs.",
     }
 
     applicable_checks = {k: v for k, v in checks.items() if v.get("applicable", True)}

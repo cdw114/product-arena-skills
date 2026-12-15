@@ -33,11 +33,13 @@ if str(HERE) not in sys.path:
 
 from asset_unifier import normalize_svg_asset_to_symbol, wrap_raster_asset_to_symbol
 from common import (
+    IDENTITY_MATRIX,
     IMAGE_EXTS,
     SVG_EXTS,
     SVG_NS,
     blend_with_white,
     color_distance,
+    compute_element_ctms,
     contrast_ratio,
     estimate_text_width,
     inspect_image_file,
@@ -46,8 +48,10 @@ from common import (
     load_terms_csv,
     normalize_color,
     normalize_terms_text,
+    parse_svg_transform,
     probe_svg_renderers,
     read_json,
+    transform_rect_bbox,
     wrap_text_lines,
     write_json,
     write_text,
@@ -461,6 +465,70 @@ def _render_edge(
 
 
 # ---------------------------------------------------------------------------
+# Layout & orientation alias normalization
+# ---------------------------------------------------------------------------
+
+_VERTICAL_ALIASES = {
+    "vertical", "vertical_pipeline", "vertical-pipeline", "vertical_flow", "vertical-flow",
+    "vertical_linear", "vertical-linear", "vertical_stack", "vertical-stack",
+    "top_to_bottom", "top-to-bottom", "top_down", "top-down", "tb", "td", "column", "stacked",
+}
+_HORIZONTAL_ALIASES = {
+    "horizontal", "horizontal_pipeline", "horizontal-pipeline", "horizontal_flow", "horizontal-flow",
+    "horizontal_linear", "horizontal-linear", "left_to_right", "left-to-right", "lr", "row",
+}
+_GENERIC_LINEAR_ALIASES = {"pipeline", "flow", "linear", "sequence", "chain"}
+_GRID_ALIASES = {"grid", "matrix", "multi_panel", "multi-panel", "panels", "comparison_grid", "table"}
+_CYCLIC_ALIASES = {"cyclic", "circular", "cycle", "loop", "ring"}
+_BRANCHING_ALIASES = {"branching", "layered", "dag", "tree", "fork_join", "fork-join", "parallel"}
+_CUSTOM_ALIASES = {"custom_coords", "custom-coords", "custom", "absolute", "freeform"}
+
+
+def normalize_layout_and_orientation(raw_layout: Optional[str], raw_orientation: Optional[str]) -> Tuple[str, str]:
+    """Return canonical (layout_mode, orientation) guaranteeing rendered geometry matches data-orientation."""
+    ori_raw = str(raw_orientation or "").strip().lower()
+    lay_raw = str(raw_layout or "").strip().lower()
+
+    if ori_raw in _VERTICAL_ALIASES:
+        canon_ori = "vertical"
+    elif ori_raw in _HORIZONTAL_ALIASES:
+        canon_ori = "horizontal"
+    elif ori_raw in _CYCLIC_ALIASES:
+        canon_ori = "cyclic"
+    elif ori_raw in _GRID_ALIASES:
+        canon_ori = "grid"
+    elif ori_raw:
+        canon_ori = ori_raw
+    else:
+        canon_ori = ""
+
+    if lay_raw in _VERTICAL_ALIASES:
+        return "vertical", "vertical"
+    if lay_raw in _HORIZONTAL_ALIASES:
+        return "horizontal", "horizontal"
+    if lay_raw in _GRID_ALIASES:
+        return "grid", canon_ori or "grid"
+    if lay_raw in _CYCLIC_ALIASES:
+        return "cyclic", "cyclic"
+    if lay_raw in _BRANCHING_ALIASES:
+        return "branching", "vertical" if canon_ori == "vertical" else "horizontal"
+    if lay_raw in _CUSTOM_ALIASES:
+        return "custom_coords", canon_ori or "horizontal"
+    if lay_raw in _GENERIC_LINEAR_ALIASES or not lay_raw:
+        if canon_ori == "vertical":
+            return "vertical", "vertical"
+        if canon_ori == "cyclic":
+            return "cyclic", "cyclic"
+        if canon_ori == "grid":
+            return "grid", "grid"
+        return "horizontal", canon_ori or "horizontal"
+    # Unknown layout name: honor explicit orientation so data-orientation and coordinates never disagree
+    if canon_ori == "vertical":
+        return "vertical", "vertical"
+    return "horizontal", canon_ori or "horizontal"
+
+
+# ---------------------------------------------------------------------------
 # Main Structured Figure Composer
 # ---------------------------------------------------------------------------
 
@@ -477,8 +545,9 @@ def compose_figure_svg(
     fig_id = str(fig_spec.get("figure_id") or "figure")
     title = str(fig_spec.get("title") or "")
     subtitle = str(fig_spec.get("subtitle") or "")
-    orientation = str(fig_spec.get("orientation") or "horizontal").lower()
-    layout_mode = str(fig_spec.get("layout") or orientation).lower()
+    layout_mode, orientation = normalize_layout_and_orientation(
+        fig_spec.get("layout"), fig_spec.get("orientation")
+    )
     nodes: List[Dict[str, Any]] = list(fig_spec.get("nodes") or [])
     edges: List[Dict[str, Any]] = list(fig_spec.get("edges") or [])
     panels: List[Dict[str, Any]] = list(fig_spec.get("panels") or [])
@@ -533,7 +602,7 @@ def compose_figure_svg(
         ra = node_resolved_assets[nid]
         total_icons = sum(x["count"] for x in ra)
         lbl = str(node.get("label") or nid)
-        sub = str(node.get("sublabel") or node.get("description") or "")
+        sub = str(node.get("sublabel") or node.get("subtitle") or node.get("description") or "")
         badge = str(node.get("badge") or "")
 
         if horizontal_card:
@@ -1126,15 +1195,19 @@ def restyle_existing_svg(
     ))
     exempt = {normalize_color(c) for c in (["#FFFFFF"] if strict else style_config.get("rendering_rules", {}).get("svg_asset_exempt_colors", ["#FFFFFF"]))}
 
-    size_tiers = sorted(
-        {
-            float(typo["edge_label_size"]),
-            float(typo["node_body_size"]),
-            float(typo["node_title_size"]),
-            float(typo["panel_title_size"]),
-            float(typo["title_size"]),
-        }
-    )
+    explicit_sizes = typo.get("explicit_font_sizes")
+    if isinstance(explicit_sizes, list) and explicit_sizes:
+        size_tiers = sorted({float(s) for s in explicit_sizes if isinstance(s, (int, float))})
+    else:
+        size_tiers = sorted(
+            {
+                float(typo["edge_label_size"]),
+                float(typo["node_body_size"]),
+                float(typo["node_title_size"]),
+                float(typo["panel_title_size"]),
+                float(typo["title_size"]),
+            }
+        )
 
     def map_to_palette(raw: Optional[str], is_stroke: bool, tag: str = "", is_bg: bool = False) -> Optional[str]:
         if raw and raw.strip().lower() == "none":
@@ -1220,7 +1293,7 @@ def restyle_existing_svg(
         if el_id and f"#{el_id}" in css_rules:
             merged_css.update(css_rules[f"#{el_id}"])
         for ck, cv in merged_css.items():
-            if ck not in elem.attrib and ck in ("fill", "stroke", "stroke-width", "font-family", "font-size", "font-weight"):
+            if ck not in elem.attrib and ck in ("fill", "stroke", "stop-color", "stroke-width", "font-family", "font-size", "font-weight"):
                 elem.attrib[ck] = cv
 
         # Detect full-canvas background rect
@@ -1243,6 +1316,10 @@ def restyle_existing_svg(
             mapped = map_to_palette(elem.attrib["stroke"], is_stroke=True, tag=tag, is_bg=is_bg_rect)
             if mapped:
                 elem.attrib["stroke"] = mapped
+        if "stop-color" in elem.attrib:
+            mapped = map_to_palette(elem.attrib["stop-color"], is_stroke=False, tag=tag, is_bg=False)
+            if mapped:
+                elem.attrib["stop-color"] = mapped
         if "stroke-width" in elem.attrib and tag in ("rect", "path", "line", "polyline", "polygon", "circle", "ellipse"):
             sw_val = geom["arrow_stroke_width"] if tag in ("line", "polyline") else geom["node_stroke_width"]
             elem.attrib["stroke-width"] = f"{float(sw_val):g}"
@@ -1268,6 +1345,8 @@ def restyle_existing_svg(
                     vs = map_to_palette(vs, is_stroke=False, tag=tag, is_bg=is_bg_rect) or vs
                 elif kl == "stroke":
                     vs = map_to_palette(vs, is_stroke=True, tag=tag, is_bg=is_bg_rect) or vs
+                elif kl == "stop-color":
+                    vs = map_to_palette(vs, is_stroke=False, tag=tag, is_bg=False) or vs
                 elif kl == "stroke-width":
                     vs = f"{float(geom['node_stroke_width']):g}"
                 elif kl == "font-family":
@@ -1304,7 +1383,8 @@ def restyle_existing_svg(
                 },
             )
 
-    # 4. Annotate node groups & inject mapped SVG assets per stage_to_asset + required_counts
+    # 4. Annotate node groups (using cumulative world transforms!) & inject mapped SVG assets
+    ctms = compute_element_ctms(root)
     usage_records: List[Dict[str, Any]] = []
     node_groups: List[ET.Element] = []
     for elem in root.iter():
@@ -1316,12 +1396,15 @@ def restyle_existing_svg(
 
     # Count how many node groups match each asset_id so required_counts distributes accurately
     stage_matches_by_asset: Dict[str, List[ET.Element]] = {}
+    world_centers: List[Tuple[float, float]] = []
     for idx, grp in enumerate(node_groups):
         r0 = next(ch for ch in grp if ch.tag.split("}", 1)[-1] == "rect")
         rx0 = float(r0.attrib.get("x", 0))
         ry0 = float(r0.attrib.get("y", 0))
         rw0 = float(r0.attrib.get("width", 0))
         rh0 = float(r0.attrib.get("height", 0))
+        rmat = ctms.get(id(r0), ctms.get(id(grp), IDENTITY_MATRIX))
+        gx0, gy0, gw0, gh0 = transform_rect_bbox(rx0, ry0, rw0, rh0, rmat)
         nid = grp.attrib.get("data-node-id") or grp.attrib.get("id") or f"node-{idx+1}"
         stage_id = grp.attrib.get("data-stage") or grp.attrib.get("data-stage-id")
         # Enforce cross-series visual unity on every workflow node card container
@@ -1335,9 +1418,12 @@ def restyle_existing_svg(
         grp.attrib["data-node-id"] = nid
         if stage_id:
             grp.attrib["data-stage-id"] = stage_id
-        grp.attrib["data-cx"] = f"{rx0 + rw0 / 2.0:.1f}"
-        grp.attrib["data-cy"] = f"{ry0 + rh0 / 2.0:.1f}"
-        grp.attrib["data-bbox"] = f"{rx0:.1f},{ry0:.1f},{rw0:.1f},{rh0:.1f}"
+        wcx = gx0 + gw0 / 2.0
+        wcy = gy0 + gh0 / 2.0
+        world_centers.append((wcx, wcy))
+        grp.attrib["data-cx"] = f"{wcx:.1f}"
+        grp.attrib["data-cy"] = f"{wcy:.1f}"
+        grp.attrib["data-bbox"] = f"{gx0:.1f},{gy0:.1f},{gw0:.1f},{gh0:.1f}"
 
         if stage_id and stage_id in s2a:
             val = s2a[stage_id]
@@ -1443,8 +1529,19 @@ def restyle_existing_svg(
                         )
             usage_records.append({"node_id": nid, "stage_id": stage_id, "asset_id": aid, "count": cnt})
 
-    # Record orientation on root <svg>
+    # Record orientation on root <svg> (preferring world-space transformed node centers)
     orient = pre_info.get("inferred_orientation") or pre_info.get("declared_orientation") or "horizontal"
+    if len(world_centers) >= 2:
+        xs = [pt[0] for pt in world_centers]
+        ys = [pt[1] for pt in world_centers]
+        x_span = max(xs) - min(xs)
+        y_span = max(ys) - min(ys)
+        if x_span > y_span * 1.25:
+            orient = "horizontal"
+        elif y_span > x_span * 1.25:
+            orient = "vertical"
+        else:
+            orient = "grid_or_cyclic"
     root.attrib["data-orientation"] = orient
     root.attrib["data-series-id"] = str(style_config.get("series_id", "scientific-series"))
 
@@ -1591,8 +1688,17 @@ def _rasterize_with_pycairo_fallback(svg_path: Path, png_path: Path, scale: floa
             dash = el.attrib.get("stroke-dasharray")
 
             if tag == "g":
-                for ch in el:
-                    render_elem(ch)
+                t_attr = el.attrib.get("transform")
+                if t_attr:
+                    a, b, c, d, e, f = parse_svg_transform(t_attr)
+                    ctx.save()
+                    ctx.transform(cairo.Matrix(a, b, c, d, e, f))
+                    for ch in el:
+                        render_elem(ch)
+                    ctx.restore()
+                else:
+                    for ch in el:
+                        render_elem(ch)
                 return
 
             if tag == "rect":

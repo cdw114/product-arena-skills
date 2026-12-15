@@ -15,11 +15,11 @@ from typing import Any
 from contract_utils import read_text, sha256_file, write_json
 
 _FIG_CAPTION_RE = re.compile(
-    r"^(?:(Extended\s+Data\s+|Supplementary\s+)?(?:Fig(?:ure)?\.?|图)\s*([A-Za-z]?\d+[a-zA-Z]?))\s*[:.：—–\-]?\s*(.*)",
+    r"^(?:(Extended\s+Data\s+|Supplementary\s+)?(?:Fig(?:ure)?\.?|图)\s*([A-Za-z]?\d+))\s*([:.：|—–\-])\s*(.*)",
     re.I | re.S,
 )
 _TAB_CAPTION_RE = re.compile(
-    r"^(?:(Extended\s+Data\s+|Supplementary\s+)?(?:Table|Tab\.?|表)\s*([A-Za-z]?\d+[a-zA-Z]?))\s*[:.：—–\-]?\s*(.*)",
+    r"^(?:(Extended\s+Data\s+|Supplementary\s+)?(?:Table|Tab\.?|表)\s*([A-Za-z]?\d+))\s*([:.：|—–\-])\s*(.*)",
     re.I | re.S,
 )
 _IN_TEXT_FIG_RE = re.compile(
@@ -64,7 +64,7 @@ _HEADING_KEYWORDS = re.compile(
 
 def _clean_text(s: str) -> str:
     s = unicodedata.normalize("NFKC", s)
-    s = s.replace("\u00ad", "")  # soft hyphen
+    s = s.replace("\u00ad", "").replace("\ufeff", "").replace("\u200b", "")  # soft hyphen / BOM / ZWSP
     s = re.sub(r"-\n([a-z])", r"\1", s)  # de-hyphenate wrapped English words
     s = re.sub(r"[ \t]+", " ", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
@@ -132,36 +132,113 @@ def _sort_blocks_reading_order(blocks: list[dict[str, Any]], page_w: float) -> l
 
 _RUNNING_NOISE_RE = re.compile(
     r"^(?:arXiv:\s*\d{4}\.\d+|Article\s+https?://|https?://doi\.org/|Nature\s+Communications\b|"
-    r"Published\s+as\s+a\s+conference|Preprint\.|Provided\s+proper\s+attribution)",
+    r"Published\s+as\s+a\s+conference|Preprint\.|Provided\s+proper\s+attribution|"
+    r"Received\s*:|Accepted\s*:|Published\s+online\s*:|Open\s+access\b|Check\s+for\s+updates\b|"
+    r"Peer\s+review\s+information|Reprints\s+and\s+permissions|Publisher.s\s+note|©\s*The\s+Author)",
+    re.I,
+)
+_TOP_JOURNAL_FIRST_LINE_RE = re.compile(
+    r"^(?:Abstract|Introduction|Results|Discussion|Methods|Online\s+Methods|Conclusion|Conclusions|"
+    r"Limitations|Model\s+limitations|Data\s+availability|Code\s+availability|References|Acknowledgements?|"
+    r"摘要|引言|结果|结果与讨论|讨论|方法|实验方法|结论|参考文献)\s*$",
     re.I,
 )
 
 
+def _norm_heading_key(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s).lower()
+    s = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _detect_heading(text: str, max_font_size: float, body_font_size: float, is_bold: bool, bbox: list[float], page_h: float) -> bool:
     line = text.strip().replace("\n", " ")
-    if not line or len(line) > 130 or len(line) < 3:
+    if not line or len(line) > 120 or len(line) < 3:
         return False
-    # Ignore running headers/footers near top/bottom margins and arXiv/DOI stamps
-    if page_h > 0 and (bbox[1] < page_h * 0.065 or bbox[3] > page_h * 0.945):
+    # Ignore running headers/footers near top/bottom margins and arXiv/DOI/Nature metadata stamps
+    if page_h > 0 and (bbox[1] < page_h * 0.055 or bbox[3] > page_h * 0.945):
         return False
     if _RUNNING_NOISE_RE.match(line):
         return False
-    # Ignore isolated figure subpanel letters like "a c" or "b d e" or equations
+    # Ignore isolated figure subpanel letters ("a c", "d AF-M 2.3 AF3", "e Ground truth") or equations/stars
     if re.fullmatch(r"[a-z](?:\s+[a-z]){0,5}", line):
         return False
-    if any(sym in line for sym in ("=", "·", "∑", "∫", "√", "≤", "≥")):
+    if re.match(r"^[a-z]\s+[A-Z]", line):
         return False
+    if any(sym in line for sym in ("=", "·", "∑", "∫", "√", "≤", "≥", "∝", "", "", "", "", "***")):
+        return False
+    non_ws = re.sub(r"\s+", "", line)
+    alpha_cnt = len(re.findall(r"[A-Za-z\u4e00-\u9fff]", non_ws))
+    if not non_ws or (alpha_cnt / len(non_ws)) < 0.55:
+        return False
+    # Ignore printed Table-of-Contents lines ending with a page number ("1 Introduction 2")
+    if re.search(r"(?:\.{2,}|\s{2,}|\s)\d{1,3}$", line) and not re.match(r"^(?:Part|Section|Chapter)\s+\d+$", line, re.I):
+        if len(line) >= 8 and re.search(r"[A-Za-z\u4e00-\u9fff]\s+\d{1,3}$", line):
+            return False
     if _FIG_CAPTION_RE.match(line) or _TAB_CAPTION_RE.match(line):
         return False
-    if _HEADING_KEYWORDS.match(line) and len(line) <= 75:
+    # Reject sentence-like fragments ending with period
+    if line.endswith(".") and not re.match(r"^(?:[1-9]\d?(?:\.\d+)*|[IVX]+)\.$", line):
+        return False
+    if _TOP_JOURNAL_FIRST_LINE_RE.match(line):
+        return True
+    if _HEADING_KEYWORDS.match(line) and len(line) <= 68 and not re.search(r"\b(?:were|was|are|have|has|showed|found)\b", line, re.I):
         return True
     # Numbered heading like "2.1 Method Overview"
     if re.match(r"^(?:[1-9]\d?(?:\.\d+){0,2}|[IVX]{1,4}\.)\s+[A-Z\u4e00-\u9fff]", line):
-        if len(line) <= 95 and (max_font_size >= body_font_size * 1.03 or is_bold):
+        if len(line) <= 90 and (max_font_size >= body_font_size * 1.03 or is_bold):
             return True
-    if max_font_size >= body_font_size * 1.18 and len(line) <= 90 and not line.endswith("."):
+    if max_font_size >= body_font_size * 1.18 and len(line) <= 80 and len(line.split()) >= 2:
         return True
     return False
+
+
+_TOC_VIS_BOOKMARK_RE = re.compile(
+    r"^(?:Extended\s+Data\s+|Supplementary\s+)?(?:Fig(?:ure)?\.?|Table|Tab\.?|图|表)\s*[A-Za-z]?\d+\b",
+    re.I,
+)
+
+
+def _extract_booktabs_table_fitz(page: Any, table_bbox: list[float]) -> list[list[str]]:
+    """Extract multi-column rows from borderless/booktabs tables using PyMuPDF word-x gaps."""
+    if not table_bbox or len(table_bbox) != 4:
+        return []
+    x0, y0, x1, y1 = [float(v) for v in table_bbox]
+    try:
+        words = [
+            w for w in page.get_text("words")
+            if w[0] >= x0 - 2.0 and w[2] <= x1 + 2.0 and w[1] >= y0 - 2.0 and w[3] <= y1 + 2.0
+        ]
+    except Exception:
+        return []
+    if len(words) < 4:
+        return []
+    words.sort(key=lambda w: (round((w[1] + w[3]) / 2.0, 1), w[0]))
+    rows: list[list[Any]] = []
+    for wd in words:
+        yc = (wd[1] + wd[3]) / 2.0
+        if not rows or abs(yc - rows[-1][0]) > 4.2:
+            rows.append([yc, [wd]])
+        else:
+            rows[-1][1].append(wd)
+    parsed: list[list[str]] = []
+    for _, rws in rows:
+        rws.sort(key=lambda w: w[0])
+        cells: list[list[str]] = [[rws[0][4]]]
+        prev_x1 = rws[0][2]
+        for wd in rws[1:]:
+            if wd[0] - prev_x1 >= 8.5:
+                cells.append([wd[4]])
+            else:
+                cells[-1].append(wd[4])
+            prev_x1 = max(prev_x1, wd[2])
+        row_strs = [_clean_text(" ".join(c)) for c in cells]
+        if any(row_strs):
+            parsed.append(row_strs)
+    max_cols = max((len(r) for r in parsed), default=0)
+    if len(parsed) >= 2 and max_cols >= 2:
+        return parsed
+    return []
 
 
 def _crop_visual_region_fitz(
@@ -171,14 +248,25 @@ def _crop_visual_region_fitz(
     kind: str,
     out_path: Path,
     dpi: int = 200,
+    body_font_size: float = 9.5,
+    cap_font_size: float | None = None,
 ) -> dict[str, Any]:
-    """Crop a figure or table region cleanly, including figure text labels while excluding captions and body prose."""
+    """Crop a figure or table region cleanly, handling Nature wide multi-panel figures and 2-column gutters."""
     pw, ph = float(page.rect.width), float(page.rect.height)
     cx0, cy0, cx1, cy1 = cap_bbox
     margin = 6.0
-    header_floor = ph * 0.065
+    cap_fs = float(cap_font_size) if cap_font_size is not None else body_font_size
 
-    # Collect visual primitives (embedded images + vector drawing clusters)
+    # Compute dynamic top header floor from actual running-header text/rules on this page
+    header_floor = ph * 0.045
+    for b in page_blocks:
+        bb = b["bbox"]
+        btxt = b["text"].strip()
+        if bb[1] < ph * 0.055 and bb[3] < ph * 0.072:
+            if _RUNNING_NOISE_RE.match(btxt) or (len(btxt) <= 95 and bb[3] <= ph * 0.052):
+                header_floor = max(header_floor, bb[3] + 3.5)
+
+    # Collect visual primitives (embedded images + vector drawing clusters), filtering page header/footer rules
     vis_boxes: list[tuple[float, float, float, float]] = []
     try:
         for img in page.get_image_info(xrefs=False):
@@ -194,64 +282,125 @@ def _crop_visual_region_fitz(
             r = drw.get("rect")
             if r is None:
                 continue
-            w, h = float(r.width), float(r.height)
-            if (w > 8 or h > 8) and w < pw * 0.98 and h < ph * 0.90 and float(r.y0) >= header_floor * 0.7:
-                vis_boxes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+            rx0_d, ry0_d, rx1_d, ry1_d = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+            w, h = rx1_d - rx0_d, ry1_d - ry0_d
+            # Detect and exclude full-width decorative page header/footer rules (e.g. Nature top rule at y~44.8)
+            if h <= 2.5 and w >= pw * 0.65 and ry0_d < ph * 0.075:
+                header_floor = max(header_floor, ry1_d + 1.5)
+                continue
+            if h <= 2.5 and w >= pw * 0.65 and ry0_d > ph * 0.92:
+                continue
+            if (w > 8 or h > 8) and w < pw * 0.98 and h < ph * 0.90 and ry0_d >= header_floor - 2.0:
+                vis_boxes.append((rx0_d, ry0_d, rx1_d, ry1_d))
     except Exception:
         pass
 
-    # Identify prose paragraphs (long text blocks) vs short figure labels/axes/subpanel titles
+    # Identify genuine body prose paragraphs (long + body font size, excluding figure legends/captions)
     prose_blocks = [
         b["bbox"] for b in page_blocks
-        if len(b["text"]) >= 110
+        if len(b["text"]) >= 165
+        and b.get("median_font_size", body_font_size) >= body_font_size * 0.88
         and b["bbox"] != cap_bbox
+        and not (
+            abs(b["bbox"][1] - cy0) < 6.0
+            and (b["bbox"][2] - b["bbox"][0]) < pw * 0.55
+            and b.get("median_font_size", body_font_size) <= min(cap_fs + 0.6, body_font_size * 0.94)
+        )
         and not _FIG_CAPTION_RE.match(b["text"].replace("\n", " "))
         and not _TAB_CAPTION_RE.match(b["text"].replace("\n", " "))
     ]
     label_blocks = [
         b["bbox"] for b in page_blocks
-        if 1 <= len(b["text"]) < 110
+        if b["bbox"] not in prose_blocks
         and b["bbox"] != cap_bbox
-        and b["bbox"][1] >= header_floor
-        and b["bbox"][3] <= ph * 0.94
+        and b["bbox"][1] >= header_floor - 1.0
+        and b["bbox"][3] <= ph * 0.945
         and not _RUNNING_NOISE_RE.match(b["text"].strip())
         and not _FIG_CAPTION_RE.match(b["text"].replace("\n", " "))
         and not _TAB_CAPTION_RE.match(b["text"].replace("\n", " "))
+        and len(b["text"]) < 180
     ]
 
-    # Determine horizontal search band: wide figures or pages without side-by-side prose use full page width
+    # Detect whether figure spans across both columns (e.g. Nature 2-column caption or full-width visual)
     cap_w = cx1 - cx0
-    side_prose = [
-        pb for pb in prose_blocks
-        if pb[3] <= cy0 + 8 and pb[1] >= header_floor
-        and (pb[2] - pb[0]) < pw * 0.52
-    ]
-    if cap_w >= pw * 0.44 or not side_prose:
-        band_x0, band_x1 = pw * 0.02, pw * 0.98
-    elif (cx0 + cx1) / 2.0 < pw * 0.5:
-        band_x0, band_x1 = pw * 0.02, pw * 0.52
-    else:
-        band_x0, band_x1 = pw * 0.48, pw * 0.98
+    mid_x = pw * 0.50
+    prefer_below = (kind == "table")
+    cap_in_left = (cx0 + cx1) / 2.0 < mid_x
 
-    def horiz_overlap(b: tuple[float, float, float, float]) -> bool:
-        return min(b[2], band_x1) - max(b[0], band_x0) > 10.0
+    # Check if caption continues in the opposite column at the exact same y0 with caption-sized font (Nature wide caption)
+    has_twin_caption_col = any(
+        b["bbox"] != cap_bbox
+        and abs(b["bbox"][1] - cy0) < 6.0
+        and ((cx1 < mid_x + 12 and b["bbox"][0] > mid_x - 12) or (cx0 > mid_x - 12 and b["bbox"][2] < mid_x + 12))
+        and len(b["text"]) >= 80
+        and b.get("median_font_size", body_font_size) <= min(cap_fs + 0.6, body_font_size * 0.94)
+        for b in page_blocks
+    )
+
+    # Check if opposite column contains body-font prose inside the figure's vertical region
+    opp_col_prose = [
+        pb for pb in prose_blocks
+        if (pb[2] - pb[0]) < pw * 0.54
+        and ((pb[0] > mid_x - 12) if cap_in_left else (pb[2] < mid_x + 12))
+        and (
+            (pb[1] < ph * 0.94 and pb[3] > cy1 + 20)
+            if prefer_below
+            else (pb[1] < cy0 - 20 and pb[3] > header_floor + 20)
+        )
+    ]
+
+    # Check visual primitives in the vertical band above (or below) the caption across the full page
+    cand_vis = [
+        b for b in vis_boxes
+        if ((b[1] >= cy1 + 1.0 and b[3] <= ph * 0.94) if prefer_below else (b[3] <= cy0 - 1.0 and b[1] >= header_floor - 2.0))
+    ]
+    has_midline_vis = any(b[0] < pw * 0.44 and b[2] > pw * 0.56 for b in cand_vis)
+    has_left_vis = any(b[2] < pw * 0.52 and (b[2] - b[0]) > 25 for b in cand_vis)
+    has_right_vis = any(b[0] > pw * 0.48 and (b[2] - b[0]) > 25 for b in cand_vis)
+
+    is_full_width = (
+        cap_w >= pw * 0.48
+        or has_twin_caption_col
+        or (not opp_col_prose and (has_midline_vis or (has_left_vis and has_right_vis) or cap_w >= pw * 0.44))
+    )
+    if is_full_width:
+        band_x0, band_x1 = pw * 0.02, pw * 0.98
+    elif cap_in_left:
+        # Strictly stay inside left column so right-column prose never contaminates crop or upper_limit
+        band_x0, band_x1 = pw * 0.02, min(mid_x, cx1 + 8.0)
+    else:
+        # Strictly stay inside right column so left-column prose never contaminates crop or upper_limit
+        band_x0, band_x1 = max(mid_x, cx0 - 8.0), pw * 0.98
+
+    def horiz_overlap(b: tuple[float, float, float, float], min_pt: float = 10.0) -> bool:
+        ov = min(b[2], band_x1) - max(b[0], band_x0)
+        if ov <= min_pt:
+            return False
+        if not is_full_width:
+            # Reject stray page-wide primitives spilling far across the column gutter
+            if b[0] < band_x0 - 18.0 or b[2] > band_x1 + 18.0:
+                return False
+        return True
+
+    def prose_in_band(pb: list[float]) -> bool:
+        ov = min(pb[2], band_x1) - max(pb[0], band_x0)
+        return ov > max(24.0, (pb[2] - pb[0]) * 0.30)
 
     # Find vertical prose barrier above/below caption so figure crop never swallows unrelated body prose
-    prose_above_y = [pb[3] for pb in prose_blocks if pb[3] <= cy0 - 30 and horiz_overlap(tuple(pb))]
+    prose_above_y = [pb[3] for pb in prose_blocks if pb[3] <= cy0 - 30 and prose_in_band(pb)]
     upper_limit = max([header_floor] + prose_above_y)
-    prose_below_y = [pb[1] for pb in prose_blocks if pb[1] >= cy1 + 30 and horiz_overlap(tuple(pb))]
+    prose_below_y = [pb[1] for pb in prose_blocks if pb[1] >= cy1 + 30 and prose_in_band(pb)]
     lower_limit = min([ph * 0.94] + prose_below_y)
 
     above_boxes = [
         b for b in vis_boxes
-        if horiz_overlap(b) and b[3] <= cy0 - 1.0 and b[1] >= max(header_floor * 0.8, upper_limit - 6.0)
+        if horiz_overlap(b) and b[3] <= cy0 - 1.0 and b[1] >= max(header_floor - 2.0, upper_limit - 8.0)
     ]
     below_boxes = [
         b for b in vis_boxes
-        if horiz_overlap(b) and b[1] >= cy1 + 1.0 and b[3] <= min(ph - margin, lower_limit + 6.0)
+        if horiz_overlap(b) and b[1] >= cy1 + 1.0 and b[3] <= min(ph - margin, lower_limit + 8.0)
     ]
 
-    prefer_below = (kind == "table")
     going_below = bool(prefer_below and below_boxes) or (not above_boxes and bool(below_boxes))
     chosen = below_boxes if going_below else above_boxes
 
@@ -262,23 +411,23 @@ def _crop_visual_region_fitz(
         rx1 = max(b[2] for b in chosen)
         ry1 = max(b[3] for b in chosen)
 
-        # Expand to include nearby figure/axis/title text labels sitting cleanly in the figure band
+        # Expand to include nearby figure/axis/title/subpanel text labels sitting cleanly in the figure band
         for lb in label_blocks:
             lx0, ly0, lx1, ly1 = lb
             if going_below:
-                in_y = (ly0 >= cy1 + 1.0) and (ly1 <= min(lower_limit, ry1 + 28.0)) and (ly0 >= ry0 - 28.0)
+                in_y = (ly0 >= cy1 + 1.0) and (ly1 <= min(lower_limit, ry1 + 32.0)) and (ly0 >= ry0 - 30.0)
             else:
-                in_y = (ly1 <= cy0 - 2.5) and (ly0 >= max(upper_limit, ry0 - 34.0)) and (ly1 <= ry1 + 24.0)
-            in_x = (lx1 >= rx0 - 55.0) and (lx0 <= rx1 + 55.0) and (lx0 >= band_x0 - 10.0) and (lx1 <= band_x1 + 10.0)
+                in_y = (ly1 <= cy0 - 2.5) and (ly0 >= max(upper_limit - 4.0, ry0 - 36.0)) and (ly1 <= ry1 + 28.0)
+            in_x = (lx1 >= rx0 - 65.0) and (lx0 <= rx1 + 65.0) and (lx0 >= band_x0 - 8.0) and (lx1 <= band_x1 + 8.0)
             if in_y and in_x:
                 rx0 = min(rx0, lx0)
                 ry0 = min(ry0, ly0)
                 rx1 = max(rx1, lx1)
                 ry1 = max(ry1, ly1)
 
-        rx0 = max(margin, rx0 - 8.0)
-        ry0 = max(header_floor * 0.75, ry0 - 8.0)
-        rx1 = min(pw - margin, rx1 + 8.0)
+        rx0 = max(margin, (band_x0 - 4.0) if not is_full_width else margin, rx0 - 8.0)
+        ry0 = max(header_floor, ry0 - 6.0)
+        rx1 = min(pw - margin, (band_x1 + 4.0) if not is_full_width else (pw - margin), rx1 + 8.0)
         if going_below:
             ry0 = max(cy1 + 2.0, ry0)
             ry1 = min(ph - margin, ry1 + 8.0)
@@ -286,7 +435,7 @@ def _crop_visual_region_fitz(
             ry1 = min(cy0 - 3.0, ry1 + 6.0)
 
         if (rx1 - rx0) >= 80 and (ry1 - ry0) >= 55:
-            confidence = "high" if (ry1 - ry0) <= ph * 0.82 else "medium"
+            confidence = "high" if (ry1 - ry0) <= ph * 0.85 else "medium"
         else:
             chosen = []
 
@@ -418,34 +567,94 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
                 sizes: list[float] = []
                 bold_spans = 0
                 total_spans = 0
+                lines_meta: list[tuple[str, float, bool, list[float]]] = []
                 for ln in blk.get("lines", []):
                     spans_text = []
+                    ln_sizes: list[float] = []
+                    ln_bold = 0
+                    ln_tot = 0
                     for sp in ln.get("spans", []):
                         t = sp.get("text", "")
                         if t:
                             spans_text.append(t)
                             sz = float(sp.get("size", 10.0))
                             sizes.append(sz)
+                            ln_sizes.append(sz)
                             all_font_sizes.append(round(sz, 1))
                             total_spans += 1
+                            ln_tot += 1
                             if (sp.get("flags", 0) & 16) or ("bold" in str(sp.get("font", "")).lower()):
                                 bold_spans += 1
+                                ln_bold += 1
                     line_str = "".join(spans_text).strip()
                     if line_str:
                         lines_text.append(line_str)
+                        lbbox = [round(float(x), 1) for x in ln.get("bbox", blk.get("bbox", [0, 0, 0, 0]))]
+                        lines_meta.append((line_str, max(ln_sizes) if ln_sizes else 10.0, ln_bold > 0 and ln_bold >= ln_tot * 0.5, lbbox))
                 joined = _clean_text("\n".join(lines_text))
                 if not joined:
                     continue
                 text_chars += len(re.sub(r"\s+", "", joined))
                 bbox = [round(float(x), 1) for x in blk.get("bbox", [0, 0, 0, 0])]
-                page_blocks.append({
-                    "page": p_idx + 1,
-                    "bbox": bbox,
-                    "text": joined,
-                    "max_font_size": round(max(sizes) if sizes else 10.0, 2),
-                    "median_font_size": round(sorted(sizes)[len(sizes) // 2] if sizes else 10.0, 2),
-                    "is_bold": bold_spans > 0 and bold_spans >= total_spans * 0.5,
-                })
+                # Split merged top-journal lead heading lines (e.g. "Results\nSubheading\nBody...") into standalone heading blocks
+                lead_emitted = 0
+                while len(lines_meta) - lead_emitted >= 2 and lead_emitted < 2:
+                    ltxt, lsz, lbold, lbbox = lines_meta[lead_emitted]
+                    lclean = _clean_text(ltxt)
+                    is_lead_h = (
+                        _TOP_JOURNAL_FIRST_LINE_RE.match(lclean)
+                        or (
+                            lbold
+                            and 6 <= len(lclean) <= 78
+                            and not lclean.endswith(".")
+                            and not _FIG_CAPTION_RE.match(lclean)
+                            and not _TAB_CAPTION_RE.match(lclean)
+                            and not _RUNNING_NOISE_RE.match(lclean)
+                            and len(lines_meta) - lead_emitted >= 3
+                            and not lines_meta[lead_emitted + 1][2]
+                        )
+                    )
+                    if is_lead_h and lbbox[1] >= ph * 0.055 and lbbox[3] <= ph * 0.945:
+                        page_blocks.append({
+                            "page": p_idx + 1,
+                            "bbox": lbbox,
+                            "text": lclean,
+                            "max_font_size": round(lsz, 2),
+                            "median_font_size": round(lsz, 2),
+                            "is_bold": True,
+                            "split_lead_heading": True,
+                        })
+                        lead_emitted += 1
+                    else:
+                        break
+                if lead_emitted > 0:
+                    rem_lines = [m[0] for m in lines_meta[lead_emitted:]]
+                    rem_sizes = [m[1] for m in lines_meta[lead_emitted:]]
+                    rem_joined = _clean_text("\n".join(rem_lines))
+                    if rem_joined:
+                        rem_bbox = [
+                            round(min(m[3][0] for m in lines_meta[lead_emitted:]), 1),
+                            round(min(m[3][1] for m in lines_meta[lead_emitted:]), 1),
+                            round(max(m[3][2] for m in lines_meta[lead_emitted:]), 1),
+                            round(max(m[3][3] for m in lines_meta[lead_emitted:]), 1),
+                        ]
+                        page_blocks.append({
+                            "page": p_idx + 1,
+                            "bbox": rem_bbox,
+                            "text": rem_joined,
+                            "max_font_size": round(max(rem_sizes) if rem_sizes else 10.0, 2),
+                            "median_font_size": round(sorted(rem_sizes)[len(rem_sizes) // 2] if rem_sizes else 10.0, 2),
+                            "is_bold": False,
+                        })
+                else:
+                    page_blocks.append({
+                        "page": p_idx + 1,
+                        "bbox": bbox,
+                        "text": joined,
+                        "max_font_size": round(max(sizes) if sizes else 10.0, 2),
+                        "median_font_size": round(sorted(sizes)[len(sizes) // 2] if sizes else 10.0, 2),
+                        "is_bold": bold_spans > 0 and bold_spans >= total_spans * 0.5,
+                    })
 
             # Detect formula-as-image suspects (small inline/display equation bitmaps)
             img_infos = page.get_image_info(xrefs=False)
@@ -548,23 +757,72 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
                     header_counts[one_h] = header_counts.get(one_h, 0) + 1
         repeated_headers = {k for k, cnt in header_counts.items() if cnt >= 2}
 
+        # Build normalized PDF TOC index when TOC is genuinely populated (>=3 substantive section entries)
+        clean_toc: list[dict[str, Any]] = []
+        for entry in toc:
+            if len(entry) >= 3:
+                lvl, ttitle, tpage = int(entry[0]), _clean_text(str(entry[1])), int(entry[2])
+                if (
+                    ttitle
+                    and 1 <= tpage <= num_pages
+                    and len(ttitle) >= 2
+                    and lvl <= 3
+                    and not _TOC_VIS_BOOKMARK_RE.match(ttitle)
+                    and not _RUNNING_NOISE_RE.match(ttitle)
+                ):
+                    clean_toc.append({"level": lvl, "title": ttitle, "norm": _norm_heading_key(ttitle), "page": tpage, "matched": False})
+        use_toc = len(clean_toc) >= 3
+        toc_by_page: dict[int, list[dict[str, Any]]] = {}
+        for te in clean_toc:
+            toc_by_page.setdefault(te["page"], []).append(te)
+
+        crops_skipped = 0
         for rp in raw_pages:
             pno = rp["page"]
             page_obj = doc[pno - 1]
+            page_toc_entries = toc_by_page.get(pno, [])
             for b_idx, blk in enumerate(rp["blocks"], start=1):
                 anchor = f"p{pno}:b{b_idx}"
                 txt = blk["text"]
                 one_check = txt.replace("\n", " ").strip()
+                norm_check = _norm_heading_key(one_check)
 
-                if (
-                    one_check not in repeated_headers
-                    and _detect_heading(txt, blk["max_font_size"], body_font, blk["is_bold"], blk["bbox"], rp["height"])
-                    and not (pno == 1 and b_idx <= 2)
-                ):
+                matched_toc_title: str | None = None
+                if use_toc and page_toc_entries and len(one_check) <= 140 and norm_check:
+                    for te in page_toc_entries:
+                        if te["matched"] or not te["norm"]:
+                            continue
+                        tn = te["norm"]
+                        if (
+                            norm_check == tn
+                            or norm_check.startswith(tn + " ")
+                            or (len(tn) >= 6 and tn in norm_check and len(norm_check) <= len(tn) + 18)
+                        ):
+                            te["matched"] = True
+                            matched_toc_title = te["title"]
+                            break
+
+                is_sec_heading = False
+                sec_title_str = one_check
+                if matched_toc_title is not None:
+                    is_sec_heading = True
+                    sec_title_str = matched_toc_title
+                elif not use_toc:
+                    if (
+                        one_check not in repeated_headers
+                        and (
+                            blk.get("split_lead_heading")
+                            or _detect_heading(txt, blk["max_font_size"], body_font, blk["is_bold"], blk["bbox"], rp["height"])
+                        )
+                        and not (pno == 1 and b_idx <= 2)
+                    ):
+                        is_sec_heading = True
+
+                if is_sec_heading:
                     sec_id = f"S{len(sections)}"
                     cur_sec = {
                         "id": sec_id,
-                        "title": txt.replace("\n", " ").strip(),
+                        "title": sec_title_str,
                         "page": pno,
                         "anchor": anchor,
                         "block_ids": [],
@@ -593,8 +851,8 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
                     assert m is not None
                     ref_id = _canonical_ref_id(kind, m.group(1), m.group(2))
                     cap_body = one_line
-                    # Only treat as real caption if reasonably substantive or starts cleanly
-                    if ref_id not in seen_vis_ids and len(cap_body) >= 12:
+                    # Only treat as real caption if substantive and starts cleanly with caption separator
+                    if ref_id not in seen_vis_ids and len(cap_body) >= 14:
                         seen_vis_ids.add(ref_id)
                         vtype, vnote = classify_visual_type(kind, cap_body)
                         crop_info: dict[str, Any] = {"crop_path": None, "crop_confidence": "skipped_limit"}
@@ -602,11 +860,16 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
                             slug = re.sub(r"[^A-Za-z0-9]+", "_", ref_id.lower()).strip("_")
                             crop_out = assets_dir / f"{slug}_p{pno}.png"
                             try:
-                                crop_info = _crop_visual_region_fitz(page_obj, blk["bbox"], rp["blocks"], kind, crop_out)
+                                crop_info = _crop_visual_region_fitz(
+                                    page_obj, blk["bbox"], rp["blocks"], kind, crop_out,
+                                    body_font_size=body_font, cap_font_size=blk.get("median_font_size", body_font),
+                                )
                                 crops_done += 1
                             except Exception as exc:
                                 crop_info = {"crop_path": None, "crop_confidence": "failed", "error": str(exc)}
                                 warnings.append(f"Figure crop failed for {ref_id} on p{pno}: {exc}")
+                        else:
+                            crops_skipped += 1
 
                         visual_registry.append({
                             "ref_id": ref_id,
@@ -632,6 +895,28 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
                             "text": one_line[:300],
                         })
 
+            # Fallback for TOC entries on this page whose exact heading line did not match a standalone block
+            if use_toc and page_toc_entries and rp["blocks"]:
+                first_p_anc = f"p{pno}:b1"
+                for te in page_toc_entries:
+                    if not te["matched"] and te["level"] <= 2:
+                        te["matched"] = True
+                        sec_id = f"S{len(sections)}"
+                        cur_sec = {
+                            "id": sec_id,
+                            "title": te["title"],
+                            "page": pno,
+                            "anchor": first_p_anc,
+                            "block_ids": [],
+                        }
+                        sections.append(cur_sec)
+
+        if crops_skipped > 0:
+            warnings.append(
+                f"{crops_skipped} visual(s) exceeded auto-crop cap ({max_crops}) and were marked skipped_limit; "
+                "use `run.py crop --work WORK --page P --bbox x0,y0,x1,y1 --name out.png` to extract any needed figure on demand."
+            )
+
         # Link in-text mentions to visual_registry
         vis_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for v in visual_registry:
@@ -649,31 +934,78 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
                     if blk["anchor"] != v["caption_anchor"] and blk["anchor"] not in v["discussed_in_anchors"]:
                         v["discussed_in_anchors"].append(blk["anchor"])
 
-        # Optionally extract structured table previews via pdfplumber for detected table pages
-        table_pages = sorted({v["page"] for v in visual_registry if v["kind"] == "table"})
+        # Extract structured table previews via pdfplumber + PyMuPDF booktabs word-gap fallback
+        table_visuals = [v for v in visual_registry if v["kind"] == "table"]
+        table_pages = sorted({v["page"] for v in table_visuals})
         extracted_tables: list[dict[str, Any]] = []
         if table_pages:
+            plumber_by_page: dict[int, list[dict[str, Any]]] = {}
             try:
                 import pdfplumber  # type: ignore
                 with pdfplumber.open(str(pdf_path)) as plumber_doc:
                     for tp in table_pages[:12]:
                         if 1 <= tp <= len(plumber_doc.pages):
-                            raw_tabs = plumber_doc.pages[tp - 1].extract_tables() or []
+                            pp = plumber_doc.pages[tp - 1]
+                            raw_tabs = pp.extract_tables() or []
+                            max_cols = max((max((len(r) for r in rt if r), default=0) for rt in raw_tabs), default=0)
+                            strategy_used = "default_lines"
+                            if not raw_tabs or max_cols <= 1:
+                                alt_tabs = pp.extract_tables(table_settings={"vertical_strategy": "text", "horizontal_strategy": "lines"}) or []
+                                alt_cols = max((max((len(r) for r in rt if r), default=0) for rt in alt_tabs), default=0)
+                                if alt_cols > max_cols:
+                                    raw_tabs = alt_tabs
+                                    max_cols = alt_cols
+                                    strategy_used = "text_vertical_lines_horizontal"
+                            page_entries: list[dict[str, Any]] = []
                             for t_i, rt in enumerate(raw_tabs[:4], start=1):
                                 clean_rows = [
                                     [(_clean_text(c) if isinstance(c, str) else "") for c in row]
-                                    for row in rt if row
+                                    for row in rt if row and any(isinstance(c, str) and c.strip() for c in row)
                                 ]
                                 if clean_rows:
-                                    extracted_tables.append({
+                                    ncols = max(len(r) for r in clean_rows)
+                                    page_entries.append({
                                         "page": tp,
                                         "table_index_on_page": t_i,
+                                        "strategy": strategy_used,
+                                        "low_confidence_single_col": ncols <= 1,
                                         "rows_count": len(clean_rows),
-                                        "cols_count": max(len(r) for r in clean_rows),
+                                        "cols_count": ncols,
                                         "preview_rows": clean_rows[:12],
                                     })
+                            plumber_by_page[tp] = page_entries
             except Exception as exc:
                 warnings.append(f"pdfplumber table extraction skipped: {exc}")
+
+            for tp in table_pages[:12]:
+                p_entries = plumber_by_page.get(tp, [])
+                best_p_cols = max((e["cols_count"] for e in p_entries), default=0)
+                if p_entries and best_p_cols >= 2:
+                    extracted_tables.extend(p_entries)
+                    continue
+                # Fallback for borderless/booktabs tables: PyMuPDF word-x-gap parser inside detected table crop bbox
+                tp_vis = [v for v in table_visuals if v["page"] == tp]
+                fitz_entries: list[dict[str, Any]] = []
+                for t_i, tv in enumerate(tp_vis[:4], start=1):
+                    bb = (tv.get("crop") or {}).get("bbox_pt")
+                    if bb:
+                        bt_rows = _extract_booktabs_table_fitz(doc[tp - 1], bb)
+                        if bt_rows:
+                            ncols = max(len(r) for r in bt_rows)
+                            fitz_entries.append({
+                                "ref_id": tv["ref_id"],
+                                "page": tp,
+                                "table_index_on_page": t_i,
+                                "strategy": "fitz_booktabs_word_gap",
+                                "low_confidence_single_col": ncols <= 1,
+                                "rows_count": len(bt_rows),
+                                "cols_count": ncols,
+                                "preview_rows": bt_rows[:12],
+                            })
+                if fitz_entries:
+                    extracted_tables.extend(fitz_entries)
+                elif p_entries:
+                    extracted_tables.extend(p_entries)
 
         total_chars = sum(len(b["text"]) for b in blocks)
         extract_status = "ok"
@@ -690,7 +1022,7 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
             "paper_title": detected_title or pdf_path.stem,
             "pages": num_pages,
             "toc_entries": len(toc),
-            "heading_method": "toc+font+pattern" if toc else "font-size+pattern",
+            "heading_method": "toc" if use_toc else "font-size+pattern",
             "scanned_pages": scanned_pages,
             "formula_image_pages": formula_image_pages,
             "blocks": blocks,
@@ -740,10 +1072,39 @@ def _extract_pdf_fallback(pdf_path: Path) -> dict[str, Any]:
                 warnings.append(f"pdftotext failed: {exc2}")
 
     if not pages_text:
+        # Heuristic byte scan for /Encrypt marker even when all PDF libraries are absent
+        try:
+            sz = pdf_path.stat().st_size
+            with open(pdf_path, "rb") as fb:
+                head = fb.read(min(sz, 65536))
+                tail = b""
+                if sz > 65536:
+                    fb.seek(max(0, sz - 131072))
+                    tail = fb.read(131072)
+            if re.search(rb"/Encrypt\b", head) or re.search(rb"/Encrypt\b", tail):
+                return {
+                    "extract_status": "refused",
+                    "refusal_reason": "encrypted_pdf_requires_password",
+                    "backend": "byte-heuristic",
+                    "source_path": str(pdf_path.resolve()),
+                    "source_sha256": sha256_file(pdf_path),
+                    "paper_title": None,
+                    "pages": 0,
+                    "blocks": [],
+                    "sections": [],
+                    "visual_registry": [],
+                    "equations": [],
+                    "warnings": warnings + ["PDF contains /Encrypt marker (encrypted/password-protected); refusing instead of fabricating content."],
+                }
+        except Exception:
+            pass
         return {
             "extract_status": "refused",
             "refusal_reason": "no_pdf_extractor_succeeded",
             "backend": backend,
+            "source_path": str(pdf_path.resolve()),
+            "source_sha256": sha256_file(pdf_path),
+            "paper_title": None,
             "pages": 0,
             "blocks": [],
             "sections": [],
@@ -807,71 +1168,176 @@ def _extract_pdf_fallback(pdf_path: Path) -> dict[str, Any]:
 
 
 def _extract_xml_jats(xml_path: Path) -> dict[str, Any]:
-    """Extract structured blocks, sections, and figures/tables from JATS XML papers."""
+    """Extract structured blocks (including nested lists), sections, figures, and full tables from JATS XML."""
     raw = read_text(xml_path)
     root = ET.fromstring(raw)
 
-    def elem_text(el: ET.Element | None) -> str:
+    def local_tag(tag: str) -> str:
+        return tag.split("}")[-1].lower() if isinstance(tag, str) else ""
+
+    def elem_text(el: ET.Element | None, skip_tags: set[str] | None = None) -> str:
         if el is None:
             return ""
-        return _clean_text("".join(el.itertext()))
+        skip = skip_tags or set()
+        parts: list[str] = []
+
+        def walk(node: ET.Element) -> None:
+            if node.text:
+                parts.append(node.text)
+            for child in node:
+                lt = local_tag(child.tag)
+                if lt in skip:
+                    if child.tail:
+                        parts.append(" " + child.tail)
+                    continue
+                if lt in ("p", "title", "tr", "br", "label", "list-item"):
+                    parts.append(" ")
+                walk(child)
+                if child.tail:
+                    parts.append(child.tail)
+
+        walk(el)
+        return _clean_text("".join(parts))
+
+    def parse_xml_table(tw: ET.Element) -> list[list[str]]:
+        rows_out: list[list[str]] = []
+        for tr in tw.findall(".//tr"):
+            cells: list[str] = []
+            for cell in tr:
+                if local_tag(cell.tag) in ("th", "td"):
+                    cells.append(elem_text(cell))
+            if any(c.strip() for c in cells):
+                rows_out.append(cells)
+        return rows_out
 
     title = elem_text(root.find(".//article-title")) or xml_path.stem
     blocks: list[dict[str, Any]] = []
     sections: list[dict[str, Any]] = [{"id": "S0", "title": "Abstract & Front Matter", "page": 1, "anchor": "p1:b1", "block_ids": []}]
     cur_sec = sections[0]
     visual_registry: list[dict[str, Any]] = []
+    extracted_tables: list[dict[str, Any]] = []
     b_idx = 0
+    seen_p_ids: set[int] = set()
 
-    for ab in root.findall(".//abstract//p"):
-        t = elem_text(ab)
-        if t:
-            b_idx += 1
-            anc = f"p1:b{b_idx}"
-            blocks.append({"anchor": anc, "page": 1, "section_id": "S0", "bbox": None, "text": t, "is_heading": False, "ocr": False})
-            cur_sec["block_ids"].append(anc)
-
-    for sec in root.findall(".//body//sec"):
-        stitle = elem_text(sec.find("title"))
-        if stitle:
-            b_idx += 1
-            anc = f"p1:b{b_idx}"
-            cur_sec = {"id": f"S{len(sections)}", "title": stitle, "page": 1, "anchor": anc, "block_ids": [anc]}
-            sections.append(cur_sec)
-            blocks.append({"anchor": anc, "page": 1, "section_id": cur_sec["id"], "bbox": None, "text": stitle, "is_heading": True, "ocr": False})
-        for p in sec.findall("p"):
-            t = elem_text(p)
-            if t:
-                b_idx += 1
-                anc = f"p1:b{b_idx}"
-                blocks.append({"anchor": anc, "page": 1, "section_id": cur_sec["id"], "bbox": None, "text": t, "is_heading": False, "ocr": False})
-                cur_sec["block_ids"].append(anc)
-
-    for fig in root.findall(".//fig"):
-        label = elem_text(fig.find("label")) or fig.attrib.get("id", "Fig.")
-        cap = elem_text(fig.find("caption"))
-        full_cap = f"{label}: {cap}".strip(": ")
+    def add_block(text: str, is_heading: bool = False) -> str:
+        nonlocal b_idx
         b_idx += 1
         anc = f"p1:b{b_idx}"
-        blocks.append({"anchor": anc, "page": 1, "section_id": cur_sec["id"], "bbox": None, "text": full_cap, "is_heading": False, "ocr": False})
+        blocks.append({"anchor": anc, "page": 1, "section_id": cur_sec["id"], "bbox": None, "text": text, "is_heading": is_heading, "ocr": False})
+        cur_sec["block_ids"].append(anc)
+        return anc
+
+    _NESTED_BLOCK_CONTAINERS = {"list", "list-item", "boxed-text", "notes", "def-list", "def-item", "def", "disp-quote", "ack", "app-group", "app"}
+
+    def walk_container(container: ET.Element) -> None:
+        nonlocal cur_sec
+        for child in container:
+            lt = local_tag(child.tag)
+            if lt == "sec":
+                stitle = elem_text(child.find("title"))
+                if stitle:
+                    cur_sec = {"id": f"S{len(sections)}", "title": stitle, "page": 1, "anchor": f"p1:b{b_idx + 1}", "block_ids": []}
+                    sections.append(cur_sec)
+                    add_block(stitle, is_heading=True)
+                walk_container(child)
+            elif lt == "p":
+                if id(child) in seen_p_ids:
+                    continue
+                seen_p_ids.add(id(child))
+                has_nested = any(local_tag(sub.tag) in _NESTED_BLOCK_CONTAINERS for sub in child)
+                if has_nested:
+                    # Emit <p>'s own intro prose without swallowing nested protocol lists/disp-quotes, then recurse
+                    own_t = elem_text(child, skip_tags={"fig", "table-wrap"} | _NESTED_BLOCK_CONTAINERS)
+                    if own_t:
+                        add_block(own_t, is_heading=False)
+                    walk_container(child)
+                else:
+                    # Skip embedded <fig> and <table-wrap> inside <p> to prevent caption/table cell concatenation
+                    t = elem_text(child, skip_tags={"fig", "table-wrap"})
+                    if t:
+                        add_block(t, is_heading=False)
+            elif lt in _NESTED_BLOCK_CONTAINERS:
+                walk_container(child)
+
+    for ab_sec in root.findall(".//abstract"):
+        walk_container(ab_sec)
+
+    body = root.find(".//body")
+    if body is not None:
+        walk_container(body)
+
+    all_figs = list(root.findall(".//fig"))
+    explicit_fig_labels = {elem_text(f.find("label")) for f in all_figs if elem_text(f.find("label"))}
+    used_fig_labels: set[str] = set()
+    fig_seq = 0
+    unnum_fig_seq = 0
+    for fig in all_figs:
+        fig_seq += 1
+        raw_label = elem_text(fig.find("label"))
+        xml_id = fig.attrib.get("id", "")
+        if raw_label:
+            label = raw_label
+        elif explicit_fig_labels:
+            unnum_fig_seq += 1
+            label = f"Unnumbered Fig. {unnum_fig_seq}"
+        else:
+            label = f"Fig. {fig_seq}"
+        while label in used_fig_labels:
+            unnum_fig_seq += 1
+            label = f"Unnumbered Fig. {unnum_fig_seq}"
+        used_fig_labels.add(label)
+        cap = elem_text(fig.find("caption"))
+        full_cap = f"{label}: {cap}".strip(": ") if cap else f"{label} (caption not provided in XML; id={xml_id or fig_seq})"
+        anc = add_block(full_cap, is_heading=False)
         vtype, vnote = classify_visual_type("figure", full_cap)
         visual_registry.append({
-            "ref_id": label, "kind": "figure", "page": 1, "caption_anchor": anc,
+            "ref_id": label, "xml_id": xml_id or None, "kind": "figure", "page": 1, "caption_anchor": anc,
             "caption": full_cap[:1200], "auto_visual_type": vtype, "visual_type_guidance": vnote,
             "crop": {"crop_path": None, "crop_confidence": "xml_no_raster"}, "discussed_in_anchors": [],
         })
 
-    for tw in root.findall(".//table-wrap"):
-        label = elem_text(tw.find("label")) or tw.attrib.get("id", "Table")
+    all_tws = list(root.findall(".//table-wrap"))
+    explicit_tab_labels = {elem_text(tw.find("label")) for tw in all_tws if elem_text(tw.find("label"))}
+    used_tab_labels: set[str] = set()
+    tab_seq = 0
+    unnum_tab_seq = 0
+    for tw in all_tws:
+        tab_seq += 1
+        raw_label = elem_text(tw.find("label"))
+        xml_id = tw.attrib.get("id", "")
+        if raw_label:
+            label = raw_label
+        elif explicit_tab_labels:
+            unnum_tab_seq += 1
+            label = f"Unnumbered Table {unnum_tab_seq}"
+        else:
+            label = f"Table {tab_seq}"
+        while label in used_tab_labels:
+            unnum_tab_seq += 1
+            label = f"Unnumbered Table {unnum_tab_seq}"
+        used_tab_labels.add(label)
         cap = elem_text(tw.find("caption"))
-        full_cap = f"{label}: {cap}".strip(": ")
-        b_idx += 1
-        anc = f"p1:b{b_idx}"
-        blocks.append({"anchor": anc, "page": 1, "section_id": cur_sec["id"], "bbox": None, "text": full_cap, "is_heading": False, "ocr": False})
+        rows_2d = parse_xml_table(tw)
+        full_cap = f"{label}: {cap}".strip(": ") if cap else f"{label} (XML table; id={xml_id or tab_seq})"
+        cap_anc = add_block(full_cap, is_heading=False)
+        if rows_2d:
+            # Also store a clean pipe-delimited block so inspect/search/evidence_audit can cite table cells verbatim
+            row_lines = [" | ".join(r) for r in rows_2d[:40]]
+            add_block(f"{label} data:\n" + "\n".join(row_lines), is_heading=False)
+            extracted_tables.append({
+                "ref_id": label,
+                "xml_id": xml_id or None,
+                "page": 1,
+                "table_index_on_page": tab_seq,
+                "caption": full_cap[:400],
+                "rows_count": len(rows_2d),
+                "cols_count": max(len(r) for r in rows_2d),
+                "preview_rows": rows_2d[:15],
+            })
         visual_registry.append({
-            "ref_id": label, "kind": "table", "page": 1, "caption_anchor": anc,
+            "ref_id": label, "xml_id": xml_id or None, "kind": "table", "page": 1, "caption_anchor": cap_anc,
             "caption": full_cap[:1200], "auto_visual_type": "table_quantitative",
-            "visual_type_guidance": "JATS XML table caption.", "crop": {"crop_path": None, "crop_confidence": "xml_table"},
+            "visual_type_guidance": "JATS XML table with parsed row/column data.", "crop": {"crop_path": None, "crop_confidence": "xml_table"},
             "discussed_in_anchors": [],
         })
 
@@ -890,7 +1356,7 @@ def _extract_xml_jats(xml_path: Path) -> dict[str, Any]:
         "blocks": blocks,
         "sections": sections,
         "visual_registry": visual_registry,
-        "extracted_tables": [],
+        "extracted_tables": extracted_tables,
         "equations": [],
         "warnings": [],
     }
@@ -982,7 +1448,7 @@ def _extract_text_like(text_path: Path) -> dict[str, Any]:
     }
 
 
-def extract_paper(paper_path: Path, assets_dir: Path) -> dict[str, Any]:
+def extract_paper(paper_path: Path, assets_dir: Path, max_crops: int = 24) -> dict[str, Any]:
     """Dispatch paper extraction across PDF, JATS XML, Markdown, TeX, and JSON."""
     if not paper_path.is_file():
         return {
@@ -1003,7 +1469,7 @@ def extract_paper(paper_path: Path, assets_dir: Path) -> dict[str, Any]:
                 import pymupdf as fitz  # noqa: F401
             except ImportError:
                 import fitz  # noqa: F401
-            return _extract_pdf_fitz(paper_path, assets_dir)
+            return _extract_pdf_fitz(paper_path, assets_dir, max_crops=max_crops)
         except ImportError:
             return _extract_pdf_fallback(paper_path)
     if ext == ".xml":

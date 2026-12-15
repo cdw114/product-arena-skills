@@ -41,9 +41,9 @@ python -B "$SKILL_DIR/scripts/run.py" check --out /app/output --case /input/case
 
 ### 核心技术创新点
 
-- **多后端论文索引与视觉类型防混淆注册表（`paper_extract.py`）**：支持 PDF（PyMuPDF / pdfplumber / pypdf / pdftotext / Tesseract OCR 降级）、JATS XML、Markdown、LaTeX 与纯文本；提供双栏阅读顺序排序、NFKC 连字规范化（消除 Nature/Science PDF 中 `ﬁ`/`ﬂ` 导致的引用匹配失败）、`p{page}:b{block}` 块级锚点、图表标题自动分类（`schematic_or_diagram` / `experimental_or_quantitative_plot` / `mixed_schematic_and_data` / `table_quantitative`），以及结合矢量图元与短标签文本块的高精度原图裁切。
-- **母版/版式原生 `.pptx` 构建与已有讲稿改版引擎（`template_inspect.py` + `deck_builder.py`）**：直接读取并继承模板的 SlideMaster、SlideLayouts、主题色、固定品牌元素与页脚；支持 `create_from_template` 与 `adapt_starting_deck`（按页 `keep_existing` / `update_existing` / `create_new`）；安全清理模板样板页与空占位符，规避 `python-pptx` 修改占位符高度触发 `<a:xfrm>` 归零塌缩陷阱，保持图像原始纵横比与可读字号下限（正文 ≥ 13.5–14pt）。
-- **七维确定性事实与讲稿审计器（`evidence_audit.py`）**：逐页校验 (1) 锚点与原文逐字摘录匹配、(2) 零幻觉图表编号引用、(3) 示意图冒充实验数据拦截、(4) 数值与单位一致性核查、(5) `this_work` vs `prior_work`/`baseline` 归属核验、(6) 泛化标题/长段落照搬与页数边界检测、(7) 演讲备注非复读（词元重合度门禁）与总时长配速核验。
+- **多后端论文索引与视觉类型防混淆注册表（`paper_extract.py` + `run.py`）**：支持 PDF（PyMuPDF / pdfplumber + PyMuPDF 词距 booktabs 表回退 / pypdf / pdftotext / Tesseract OCR 降级）、JATS XML（含嵌套 `<list-item>`/`<disp-quote>` 协议步骤与结构化 `<table>` 全量提取）、Markdown、LaTeX 与纯文本；支持配套补充材料（SI）与作者勘误（Author Correction）多文档联合索引（`doc2:p{page}:b{block}` 锚点并主动抛出勘误告警）；结合 PDF 书签 TOC（自动剔除图注书签）与顶刊合并标题拆分提供干净章节索引；自动过滤期刊页眉细线与异栏正文干扰以实现多子图/单双栏精准裁切。
+- **母版/版式原生 `.pptx` 构建与已有讲稿改版引擎（`template_inspect.py` + `deck_builder.py`）**：直接读取并继承模板的 SlideMaster、SlideLayouts、主题色、固定品牌元素与页脚；以占位符对象身份（`ph._element`）取代易碰撞的整数 `idx` 跟踪并在重复 `idx` 版式上显式锁定几何坐标 `<a:xfrm>`，规避深色/异构模板双 `idx=0` 占位符重叠与残留空框；按母版背景亮度自动适配深色模板原生表格/图注/结论条高对比配色；支持 `create_from_template` 与 `adapt_starting_deck`（按页 `keep_existing` / `update_existing` / `create_new`）。
+- **七维确定性事实与讲稿审计器（`evidence_audit.py`）**：逐页校验 (1) 锚点（含多文档 `doc2:`）与原文逐字摘录匹配、(2) 区分主文与 Supplementary/Extended Data 图表范围引用（如 `Supplementary Figs. 16-17`）的零幻觉图表编号核验、(3) 示意图冒充实验数据拦截、(4) 数值与单位一致性核查（支持 Lancet 中圆点小数 `1·59` 与有符号降幅 `-87.7%` 规范化）、(5) `this_work` vs `prior_work`/`baseline` 归属核验、(6) 泛化标题/长段落照搬与页数边界检测、(7) 演讲备注非复读与总时长配速核验。
 - **真实导出渲染与几何/像素自检（`render_audit.py`）**：自动调用环境中的 `soffice` + `pdftoppm`/PyMuPDF 生成 `preview.pdf` 与 `previews/slide_XX.png`，并重开 `.pptx` 检查越界、元素重叠、塌缩文本框、图像拉伸、原生可编辑性及渲染图白页/边缘裁切风险；若环境缺少渲染器则诚实标注 `renderer_unavailable`，绝不伪造预览文件。
 - **Harbor 运行契约自适应投影（`contract_utils.py`）**：自动解析 `case.json` 中的 `output_contract` 与 `environment/resources.yaml`，写入 `presentation.pptx`（或契约指定文件名）、`result.json`、`evidence_map.json/md`、`speaker_notes.md`、`render_and_version_log.json`、`validation.json` 及真实渲染预览。
 
@@ -63,9 +63,35 @@ python -B "$SKILL_DIR/scripts/run.py" check --out /app/output --case /input/case
 |---|---|---|
 | **真实英文论文（CS/AI）** | `02_Attention.pdf`（15 页双图多表）+ 会议模板（10 min / 7–10 页） | `status: success`；7 页；**18/18 锚点逐字核验通过**；`Fig. 1/2` 准确标为 `[Schematic]`；`Table 2` 精炼对比表区分 baseline 与本文；PowerPoint 渲染 7/7 页 0 视觉告警、0 重叠、0 越界 |
 | **真实中文组会（化学/催化）** | `15_CO2-to-ethylene.pdf`（12 页 Nature Comms 多子图）+ 组会模板（12 min / 7–10 页） | `status: success`；7 页；**13/13 锚点通过，0 错误 0 警告**；自动裁切 `Fig. 1`（5 子图）/`Fig. 3`（7 子图）/`Fig. 4`（7 子图）完整无截断；PowerPoint 渲染 7/7 页 0 视觉告警 |
-| **非 PDF 结构化论文** | `17_Ru-PCN-PEI.xml`（JATS XML） | `extract_status: ok`；提取 39 节、111 锚定块与 9 项图表注册条目 |
+| **非 PDF 结构化论文** | `17_Ru-PCN-PEI.xml`（STAR Protocols JATS XML） | `extract_status: ok`；提取 39 节、**219 锚定块**（含嵌套步骤列表）、4 张结构化表格（`26×3` / `4×3` / `6×3` / `9×3`）与 9 项无冲突图表注册条目 |
 | **已有讲稿改版模式** | 以 7 页 Attention 讲稿作为 `starting_deck_pptx` 改版为 5 分钟短报告 | `adapt_mode: true`；保留 3 页、原位更新 1 页、新增 1 页、清理 3 页，完整写入 `change_log`，`status: success` |
-| **异常边界与防造假测试** | (a) 密码加密 PDF；(b) 缺失专有字体 + 含样板页模板 | (a) 立即返回 `status: refused`（`encrypted_pdf_requires_password`），零编造；(b) `fc-list` 准确检出缺失字体并安全清理样板页，通过几何审计 |
+| **异常边界与防造假测试** | (a) 密码加密 PDF（含无第三方库字节 `/Encrypt` 启发式识别）；(b) 缺失专有字体 + 含样板页模板；(c) 纯标准库无 `python-pptx` 精简环境 | (a) 返回 `status: refused`（`encrypted_pdf_requires_password`）且 `next_step` 禁止运行 `build`；(b) `fc-list` 准确检出缺失字体并安全清理样板页；(c) `build` 不崩溃，完整落盘 6 项旁路文件并诚实标注 `status: partial` |
+
+### 精简标准库环境（Windows Python 3.14.6）专项回归加固记录
+
+针对跨模型只读盲测暴露的极端降级与对抗逃逸场景完成专项修复，并在纯标准库沙箱完成回归复验：
+
+| 回归验证项 | 测试条件与注入陷阱 | 修复后实测结果 |
+|---|---|---|
+| **无 `python-pptx` 优雅降级（P0）** | 扁平 `case.json` + Markdown 混合单位（`85 °C`, `94.2 ± 0.4 %`, `15.7 pp`, `-12.5 mV`, `250 μm`）+ 自定义契约字段 `custom_summary_tag` | `build` 退出码 `0` 无崩溃，`pptx_build_status: pptx_lib_unavailable`，全部 6 项旁路交付物与 `custom_summary_tag` 完整落盘，诚实输出 `status: partial`，`evidence_audit` 0 误报 |
+| **无 PDF 库加密识别与拒绝引导（P1）** | 含 `/Encrypt` 字节标记的 PDF + 无 `fitz`/`pypdf`/`pdftotext` | 字节启发式准确返回 `refusal_reason: encrypted_pdf_requires_password`，`next_step` 明确要求保留 `refused` 检查点且勿执行 `build` |
+| **空 `visual_registry` 与 `ref_id` 幻影引用拦截（P1）** | Markdown 论文（`visual_registry=[]`）注入正文 `Fig. 88`、中文 `见图 77` 及 `evidence[].ref_id` `Fig. 99` | 3 处幻影图号全部作为阻断 `error` 拦截（同时允许正文实际出现的 `Fig. 1` 通过） |
+| **边界感知双向单位冲突阻断（P1）** | 注入 `-12.5 V`（原文 `-12.5 mV`）、`15.7 %`（原文 `15.7 pp`）、`250 nm`（原文 `250 μm`） | 3 处量级/单位篡改全部作为阻断 `error` 拦截，正例含 `±` 误差棒与特殊单位 0 误报 |
+| **阈值对齐与重度缺陷门禁收紧（P2）** | 注入单栏 6 条 bullet、未落地数值 `99.9%`、94% 备注复读、泛化标题、42 词长句、时长偏差 | 14/14 项检出器全部命中：单栏 `> 5` 触发告警；未落地数值与 `> 80%` 重度复读升级为阻断 `error` |
+
+### 多篇公开真论文（6 篇跨学科 + 配套材料 + 异构深色模板）双环境回归加固记录
+
+针对双轨真论文压测暴露的真实 PDF/XML/模板缺陷完成系统修复，并在完整科学依赖环境（PyMuPDF/pdfplumber/python-pptx）与纯标准库（Python 3.14.6）双环境完成端到端回归与逐张裁切图人工目检：
+
+| 回归验证项 | 真实公开测试样本 | 修复后实测结果 |
+|---|---|---|
+| **异构深色模板双 `idx=0` 占位符防碰撞与暗底适配（P1-1）** | `15_CO2-to-ethylene.pdf` + `template_dark_16x9.pptx` / `dark_16x9_verified.pptx` | `geometry_passed: true`、`geometry_issues: []`、空占位符残留 `0`；深色表格/图注/结论条自动切换高对比亮字暗底配色 |
+| **Nature 跨栏与单栏多子图精准裁切（P1-2）** | `12_Willow.pdf`（Fig. 1/2/3）与 `15_CO2-to-ethylene.pdf`（Fig. 1/3/5） | 过滤页眉细线与异栏正文后目检 6/6 张完整无截断：`Willow Fig. 1` 全幅 4 面板（`1507×594`）、`Fig. 2` 严格左栏 5 面板（`767×728`）、`Fig. 3` 严格右栏全高 4 面板（`753×882`）；`CO2 Fig. 1/3/5` 顶边零 `Article/DOI` 侵入 |
+| **配套 SI 与作者勘误多文档联合索引（P1-3）** | `15_CO2-to-ethylene_补充材料.pdf`（83 页）与 `12_Willow_作者勘误.pdf` | 联合索引 678 块 SI 与 13 块勘误（`doc2:p1:b*`）；自动识别 `author_correction` 并输出勘误告警；`evidence_audit` 支持 `doc2:` 锚点逐字核验（`4/4` 通过） |
+| **JATS XML 嵌套步骤列表与结构化表提取（P1-4）** | `17_Ru-PCN-PEI.xml` | 4/4 张表全部结构化解析（`26×3`、`4×3`、`6×3`、`9×3`），块数提升至 219，零 `undfig`/`undtbl` 原始 ID，零重名 `Table 1`，零 inline 题注粘连 |
+| **PDF 书签 TOC 启用与顶刊章节去噪（P1-5）** | `07_Planck.pdf`（67 页）、`09_AlphaFold3.pdf`（70 页）、`12_Willow.pdf`、`15_CO2-to-ethylene.pdf` | `Planck`（52 节）、`AlphaFold 3`（8 节）、`Willow`（8 节）均走干净 TOC（剔除图注书签，0 噪音/公式伪章节）；`CO2` 拆出 14 节（含 `Results`/`Discussion`/`Methods`）；`Planck` 对超出 24 张裁切上限的 31 项显式发出 `skipped_limit` 告警 |
+| **Supplementary 范围引用、Lancet 小数与有符号降幅审计（P1-6/7）** | `15_CO2-to-ethylene.pdf`（`Supplementary Figs. 16-17`、`(-87.7%)`）与 `08_RECOVERY.pdf`（`1·59`） | 均零误报（0 errors、0 warnings），同时保留纯标准库 14/14 项对抗注入拦截零回归 |
+| **三线表 booktabs 多列提取（P2）** | `02_Attention.pdf`（Table 1–4） | PyMuPDF 词距解析回退成功提取 4/4 张多列表（`6×4`、`13×5`、`26×13`、`13×3`，全部 `low_confidence_single_col: false`） |
 
 ### 同输入对照：朴素基线稿 vs Skill 闭环稿（以 `02_Attention.pdf` 同模板为例）
 

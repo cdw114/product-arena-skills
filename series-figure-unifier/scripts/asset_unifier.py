@@ -189,8 +189,20 @@ def normalize_external_style_json(raw: Dict[str, Any]) -> Dict[str, Any]:
     fsizes = raw.get("font_sizes") or raw.get("font_size")
     if isinstance(fsizes, dict):
         t_sz = fsizes.get("title") or fsizes.get("heading")
-        l_sz = fsizes.get("label") or fsizes.get("node_title") or fsizes.get("body")
-        s_sz = fsizes.get("sublabel") or fsizes.get("node_body") or fsizes.get("caption") or fsizes.get("small")
+        l_sz = fsizes.get("label") or fsizes.get("node_title") or fsizes.get("subtitle") or fsizes.get("body")
+        s_sz = (
+            fsizes.get("sublabel")
+            or fsizes.get("node_body")
+            or fsizes.get("body")
+            or fsizes.get("caption")
+            or fsizes.get("small")
+        )
+        if s_sz is None and isinstance(l_sz, (int, float)):
+            s_sz = l_sz
+        if l_sz is None and isinstance(t_sz, (int, float)):
+            l_sz = t_sz
+        if t_sz is None and isinstance(l_sz, (int, float)):
+            t_sz = l_sz
         if isinstance(t_sz, (int, float)):
             typo.setdefault("title_size", float(t_sz))
             typo.setdefault("panel_title_size", float(l_sz) if isinstance(l_sz, (int, float)) else float(t_sz))
@@ -202,9 +214,16 @@ def normalize_external_style_json(raw: Dict[str, Any]) -> Dict[str, Any]:
             typo.setdefault("node_body_size", float(s_sz))
             typo.setdefault("edge_label_size", float(s_sz))
             typo.setdefault("badge_size", float(s_sz))
+        explicit_vals = sorted({round(float(v), 2) for v in fsizes.values() if isinstance(v, (int, float))})
+        if explicit_vals:
+            typo["explicit_font_sizes"] = explicit_vals
+            typo["strict_font_sizes"] = True
     elif isinstance(fsizes, (int, float)):
-        typo.setdefault("node_title_size", float(fsizes))
-        typo.setdefault("node_body_size", float(fsizes))
+        fval = float(fsizes)
+        for fk in ("title_size", "subtitle_size", "panel_title_size", "node_title_size", "node_body_size", "edge_label_size", "badge_size", "legend_size"):
+            typo.setdefault(fk, fval)
+        typo["explicit_font_sizes"] = [round(fval, 2)]
+        typo["strict_font_sizes"] = True
     if typo:
         out["typography"] = typo
 
@@ -251,14 +270,21 @@ def normalize_external_style_json(raw: Dict[str, Any]) -> Dict[str, Any]:
         secondary = normalize_color(raw_pal.get("secondary")) or primary
         accent = normalize_color(raw_pal.get("accent")) or secondary or primary
         bg = normalize_color(raw_pal.get("background")) or "#FFFFFF"
-        node_fill = normalize_color(raw_pal.get("node_fill") or raw_pal.get("fill"))
+        node_fill = normalize_color(raw_pal.get("node_fill") or raw_pal.get("fill") or raw_pal.get("surface") or raw_pal.get("neutral_light"))
         node_stroke = normalize_color(raw_pal.get("node_stroke") or raw_pal.get("stroke")) or primary
         text_col = normalize_color(raw_pal.get("text_primary") or raw_pal.get("text"))
-        text_sec = normalize_color(raw_pal.get("text_secondary") or raw_pal.get("text"))
-        arrow_col = normalize_color(raw_pal.get("arrow_color") or raw_pal.get("arrow")) or node_stroke
+        text_sec = normalize_color(raw_pal.get("text_secondary") or raw_pal.get("neutral_dark") or raw_pal.get("text"))
+        arrow_col = normalize_color(raw_pal.get("arrow_color") or raw_pal.get("arrow") or raw_pal.get("neutral_dark")) or node_stroke
         panel_stroke = normalize_color(raw_pal.get("panel_stroke") or raw_pal.get("border")) or arrow_col or primary
-        panel_fill = normalize_color(raw_pal.get("panel_fill")) or bg
+        panel_fill = normalize_color(raw_pal.get("panel_fill") or raw_pal.get("neutral_light")) or bg
         highlight = normalize_color(raw_pal.get("highlight")) or accent or primary
+        extra_allowed = [
+            normalize_color(v)
+            for v in raw_pal.values()
+            if isinstance(v, str) and normalize_color(v)
+        ]
+        if extra_allowed and not is_already_v1:
+            pal["extra_allowed_colors"] = sorted(set(extra_allowed))
 
         if primary:
             pal["primary"] = primary
@@ -522,6 +548,10 @@ def normalize_svg_asset_to_symbol(
                 new_s = remap_color(elem.attrib["stroke"], is_stroke=True)
                 if new_s is not None:
                     elem.attrib["stroke"] = new_s
+            if "stop-color" in elem.attrib:
+                new_sc = remap_color(elem.attrib["stop-color"], is_stroke=False)
+                if new_sc is not None:
+                    elem.attrib["stop-color"] = new_sc
             if icon_sw is not None and "stroke-width" in elem.attrib and tag in ("rect", "path", "line", "polyline", "polygon", "circle", "ellipse"):
                 elem.attrib["stroke-width"] = str(icon_sw)
             if "style" in elem.attrib:
@@ -535,6 +565,8 @@ def normalize_svg_asset_to_symbol(
                         v = remap_color(v.strip(), is_stroke=False) or v
                     elif kl == "stroke":
                         v = remap_color(v.strip(), is_stroke=True) or v
+                    elif kl == "stop-color":
+                        v = remap_color(v.strip(), is_stroke=False) or v
                     elif kl == "stroke-width" and icon_sw is not None:
                         v = str(icon_sw)
                     parts.append(f"{k.strip()}:{v}")

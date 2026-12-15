@@ -71,6 +71,47 @@ CSS_NAMED_COLORS: Dict[str, str] = {
     "royalblue": "#4169E1",
     "dodgerblue": "#1E90FF",
     "midnightblue": "#191970",
+    "darkblue": "#00008B",
+    "darkred": "#8B0000",
+    "darkgreen": "#006400",
+    "darkcyan": "#008B8B",
+    "darkorange": "#FF8C00",
+    "darkviolet": "#9400D3",
+    "darkmagenta": "#8B008B",
+    "darkslategray": "#2F4F4F",
+    "darkslategrey": "#2F4F4F",
+    "cornflowerblue": "#6495ED",
+    "deepskyblue": "#00BFFF",
+    "skyblue": "#87CEEB",
+    "lightblue": "#ADD8E6",
+    "lightsteelblue": "#B0C4DE",
+    "slateblue": "#6A5ACD",
+    "firebrick": "#B22222",
+    "indianred": "#CD5C5C",
+    "salmon": "#FA8072",
+    "seagreen": "#2E8B57",
+    "mediumseagreen": "#3CB371",
+    "limegreen": "#32CD32",
+    "lime": "#00FF00",
+    "aqua": "#00FFFF",
+    "fuchsia": "#FF00FF",
+    "turquoise": "#40E0D0",
+    "cadetblue": "#5F9EA0",
+    "goldenrod": "#DAA520",
+    "khaki": "#F0E68C",
+    "wheat": "#F5DEB3",
+    "tan": "#D2B48C",
+    "chocolate": "#D2691E",
+    "sienna": "#A0522D",
+    "brown": "#A52A2A",
+    "pink": "#FFC0CB",
+    "hotpink": "#FF69B4",
+    "deeppink": "#FF1493",
+    "plum": "#DDA0DD",
+    "violet": "#EE82EE",
+    "orchid": "#DA70D6",
+    "lavender": "#E6E6FA",
+    "rebeccapurple": "#663399",
 }
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
@@ -654,8 +695,105 @@ def _parse_float(val: Optional[str]) -> Optional[float]:
     return float(m.group(1)) if m else None
 
 
+# ---------------------------------------------------------------------------
+# SVG 2D affine transform parsing & cumulative CTM calculation
+# ---------------------------------------------------------------------------
+
+AffineMatrix = Tuple[float, float, float, float, float, float]
+IDENTITY_MATRIX: AffineMatrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def mat_mul(m1: AffineMatrix, m2: AffineMatrix) -> AffineMatrix:
+    """Multiply two SVG 2D affine matrices (a, b, c, d, e, f): m1 @ m2."""
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+
+
+def parse_svg_transform(transform_str: Optional[str]) -> AffineMatrix:
+    """
+    Parse an SVG transform attribute into a single 2D affine matrix (a, b, c, d, e, f).
+    Supports chained translate(), scale(), matrix(), rotate(), skewX(), skewY().
+    """
+    if not transform_str or not transform_str.strip():
+        return IDENTITY_MATRIX
+    cur = IDENTITY_MATRIX
+    for name, raw_args in re.findall(r"([a-zA-Z]+)\s*\(([^)]*)\)", transform_str):
+        nums = [float(x) for x in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", raw_args)]
+        fn = name.strip().lower()
+        m: Optional[AffineMatrix] = None
+        if fn == "translate" and len(nums) >= 1:
+            tx = nums[0]
+            ty = nums[1] if len(nums) >= 2 else 0.0
+            m = (1.0, 0.0, 0.0, 1.0, tx, ty)
+        elif fn == "scale" and len(nums) >= 1:
+            sx = nums[0]
+            sy = nums[1] if len(nums) >= 2 else sx
+            m = (sx, 0.0, 0.0, sy, 0.0, 0.0)
+        elif fn == "matrix" and len(nums) >= 6:
+            m = (nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
+        elif fn == "rotate" and len(nums) >= 1:
+            rad = math.radians(nums[0])
+            cs, sn = math.cos(rad), math.sin(rad)
+            rot: AffineMatrix = (cs, sn, -sn, cs, 0.0, 0.0)
+            if len(nums) >= 3:
+                cx, cy = nums[1], nums[2]
+                m = mat_mul(mat_mul((1.0, 0.0, 0.0, 1.0, cx, cy), rot), (1.0, 0.0, 0.0, 1.0, -cx, -cy))
+            else:
+                m = rot
+        elif fn == "skewx" and len(nums) >= 1:
+            m = (1.0, 0.0, math.tan(math.radians(nums[0])), 1.0, 0.0, 0.0)
+        elif fn == "skewy" and len(nums) >= 1:
+            m = (1.0, math.tan(math.radians(nums[0])), 0.0, 1.0, 0.0, 0.0)
+        if m is not None:
+            cur = mat_mul(cur, m)
+    return cur
+
+
+def apply_matrix_point(x: float, y: float, m: AffineMatrix) -> Tuple[float, float]:
+    a, b, c, d, e, f = m
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def transform_rect_bbox(x: float, y: float, w: float, h: float, m: AffineMatrix) -> Tuple[float, float, float, float]:
+    """Return world-space axis-aligned (min_x, min_y, width, height) of a rect under matrix m."""
+    corners = [
+        apply_matrix_point(x, y, m),
+        apply_matrix_point(x + w, y, m),
+        apply_matrix_point(x, y + h, m),
+        apply_matrix_point(x + w, y + h, m),
+    ]
+    xs = [pt[0] for pt in corners]
+    ys = [pt[1] for pt in corners]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    return (min_x, min_y, max_x - min_x, max_y - min_y)
+
+
+def compute_element_ctms(root: ET.Element) -> Dict[int, AffineMatrix]:
+    """Compute cumulative 2D affine matrix from root to every element (keyed by id(elem))."""
+    ctms: Dict[int, AffineMatrix] = {}
+
+    def walk(el: ET.Element, parent_m: AffineMatrix) -> None:
+        local_m = parse_svg_transform(el.attrib.get("transform"))
+        cur_m = mat_mul(parent_m, local_m)
+        ctms[id(el)] = cur_m
+        for ch in el:
+            walk(ch, cur_m)
+
+    walk(root, IDENTITY_MATRIX)
+    return ctms
+
+
 def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
-    """Extract structure, viewBox, colors, fonts, texts, symbols, and nodes from an SVG."""
+    """Extract structure, viewBox, colors (including gradient stop-color), fonts, texts, symbols, and transformed nodes."""
     p = Path(path)
     info: Dict[str, Any] = {
         "path": str(p),
@@ -667,6 +805,7 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
         "colors": [],
         "fill_colors": [],
         "stroke_colors": [],
+        "stop_colors": [],
         "font_families": [],
         "font_sizes": [],
         "stroke_widths": [],
@@ -706,8 +845,11 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
         info["height"] = _parse_float(root.attrib.get("height"))
     info["declared_orientation"] = root.attrib.get("data-orientation")
 
+    ctms = compute_element_ctms(root)
+
     fills: Counter = Counter()
     strokes: Counter = Counter()
+    stop_colors: Counter = Counter()
     fonts: Counter = Counter()
     fsizes: Counter = Counter()
     swidths: Counter = Counter()
@@ -735,6 +877,10 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
                     c = normalize_color(dv)
                     if c:
                         strokes[c] += 1
+                elif dk == "stop-color":
+                    c = normalize_color(dv)
+                    if c:
+                        stop_colors[c] += 1
                 elif dk == "font-family":
                     fonts[dv.strip().strip("'\"")] += 1
                 elif dk == "font-size":
@@ -749,21 +895,25 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
 
         style_map = _parse_style_attr(elem.attrib.get("style", ""))
 
-        fill_raw = style_map.get("fill") or elem.attrib.get("fill")
-        stroke_raw = style_map.get("stroke") or elem.attrib.get("stroke")
-        fc = normalize_color(fill_raw)
-        sc = normalize_color(stroke_raw)
-        if fc:
-            fills[fc] += 1
-        if sc:
-            strokes[sc] += 1
+        for raw_c, bucket in (
+            (style_map.get("fill"), fills),
+            (elem.attrib.get("fill"), fills),
+            (style_map.get("stroke"), strokes),
+            (elem.attrib.get("stroke"), strokes),
+            (style_map.get("stop-color"), stop_colors),
+            (elem.attrib.get("stop-color"), stop_colors),
+        ):
+            nc = normalize_color(raw_c)
+            if nc:
+                bucket[nc] += 1
 
         ff = style_map.get("font-family") or elem.attrib.get("font-family")
         if ff:
             fonts[ff.strip().strip("'\"")] += 1
-        fs = _parse_float(style_map.get("font-size") or elem.attrib.get("font-size"))
-        if fs is not None:
-            fsizes[round(fs, 2)] += 1
+        for fs_raw in (style_map.get("font-size"), elem.attrib.get("font-size")):
+            fs = _parse_float(fs_raw)
+            if fs is not None:
+                fsizes[round(fs, 2)] += 1
         sw = _parse_float(style_map.get("stroke-width") or elem.attrib.get("stroke-width"))
         if sw is not None:
             swidths[round(sw, 2)] += 1
@@ -807,7 +957,7 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
                 }
             )
         elif tag == "g" and (elem.attrib.get("data-stage") or elem.attrib.get("id")) and not elem.attrib.get("data-asset-id"):
-            # Fallback structural group detection for native/restyled SVGs
+            # Fallback structural group detection for native/restyled SVGs (with cumulative transforms!)
             rects = [ch for ch in elem if _local_tag(ch.tag) == "rect"]
             gtexts = [" ".join("".join(ch.itertext()).split()) for ch in elem if _local_tag(ch.tag) == "text"]
             gtexts = [t for t in gtexts if t]
@@ -817,13 +967,15 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
                 ry0 = _parse_float(r0.attrib.get("y")) or 0.0
                 rw0 = _parse_float(r0.attrib.get("width")) or 0.0
                 rh0 = _parse_float(r0.attrib.get("height")) or 0.0
+                rmat = ctms.get(id(r0), ctms.get(id(elem), IDENTITY_MATRIX))
+                gx, gy, gw, gh = transform_rect_bbox(rx0, ry0, rw0, rh0, rmat)
                 stage_groups.append(
                     {
                         "node_id": elem.attrib.get("id") or f"group-{len(stage_groups)+1}",
                         "stage_id": elem.attrib.get("data-stage") or elem.attrib.get("data-stage-id"),
-                        "cx": round(rx0 + rw0 / 2.0, 2),
-                        "cy": round(ry0 + rh0 / 2.0, 2),
-                        "bbox": f"{rx0:.1f},{ry0:.1f},{rw0:.1f},{rh0:.1f}",
+                        "cx": round(gx + gw / 2.0, 2),
+                        "cy": round(gy + gh / 2.0, 2),
+                        "bbox": f"{gx:.1f},{gy:.1f},{gw:.1f},{gh:.1f}",
                         "texts": gtexts,
                     }
                 )
@@ -837,10 +989,12 @@ def inspect_svg_file(path: Path | str) -> Dict[str, Any]:
     all_colors = Counter()
     all_colors.update(fills)
     all_colors.update(strokes)
+    all_colors.update(stop_colors)
 
     info["colors"] = [c for c, _ in all_colors.most_common()]
     info["fill_colors"] = [c for c, _ in fills.most_common()]
     info["stroke_colors"] = [c for c, _ in strokes.most_common()]
+    info["stop_colors"] = [c for c, _ in stop_colors.most_common()]
     info["font_families"] = [f for f, _ in fonts.most_common()]
     info["font_sizes"] = sorted(fsizes.keys())
     info["stroke_widths"] = sorted(swidths.keys())

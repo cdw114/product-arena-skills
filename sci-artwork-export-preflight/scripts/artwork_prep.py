@@ -7,14 +7,21 @@ fixed-canvas layout reflow solver.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import logging
 import math
 import os
+import re
 import sys
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+
+from spec_parser import ExportSpec, MM_PER_INCH, ensure_writable_mplconfigdir, mm_to_inches
+
+ensure_writable_mplconfigdir()
 
 import numpy as np
 import matplotlib
@@ -31,8 +38,6 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import FancyArrowPatch, Patch
 from matplotlib.spines import Spine
 from matplotlib.text import Annotation, Text
-
-from spec_parser import ExportSpec, MM_PER_INCH, mm_to_inches
 
 # Metric-compatible Linux / cross-platform font fallback groups
 _METRIC_FALLBACKS: Dict[str, List[str]] = {
@@ -56,11 +61,93 @@ _CJK_PREFERRED = [
     "WenQuanYi Micro Hei",
     "WenQuanYi Zen Hei",
     "Droid Sans Fallback",
-    "SimHei",
     "Microsoft YaHei",
+    "SimHei",
+    "DengXian",
     "PingFang SC",
+    "SimSun",
     "AR PL UMing CN",
 ]
+
+
+_RE_MPL_MATHTEXT_MISSING = re.compile(
+    r"Font\s+'([^']+)'\s+does not have a glyph for\s+'([^']*)'\s+\[U\+([0-9A-Fa-f]+)\]"
+)
+_RE_MPL_GLYPH_WARN = re.compile(
+    r"Glyph\s+(\d+)\s+\(([^)]*)\)\s+missing from (?:current )?font\(s\)\s*(.*)"
+)
+
+
+def _parse_glyph_issue_message(msg: str, source: str) -> Optional[Dict[str, Any]]:
+    m = _RE_MPL_MATHTEXT_MISSING.search(msg)
+    if m:
+        cp = int(m.group(3), 16)
+        ch = chr(cp) if 0 <= cp <= 0x10FFFF else m.group(2)
+        return {
+            "char": ch,
+            "codepoint": f"U+{cp:04X}",
+            "text_sample": msg[:120],
+            "source": source,
+        }
+    m = _RE_MPL_GLYPH_WARN.search(msg)
+    if m:
+        cp = int(m.group(1))
+        ch = chr(cp) if 0 <= cp <= 0x10FFFF else "?"
+        return {
+            "char": ch,
+            "codepoint": f"U+{cp:04X}",
+            "text_sample": msg[:120],
+            "source": source,
+        }
+    low = msg.lower()
+    if "does not have a glyph" in low or "missing from font" in low or "missing from current font" in low:
+        return {
+            "char": "?",
+            "codepoint": "UNKNOWN",
+            "text_sample": msg[:120],
+            "source": source,
+        }
+    return None
+
+
+@contextlib.contextmanager
+def capture_matplotlib_glyph_issues() -> Iterator[Dict[str, List[Any]]]:
+    """Capture both matplotlib logger records (e.g., mathtext missing-glyph logs)
+    and Python warnings during canvas draw / savefig so tofu glyphs never slip by."""
+    result: Dict[str, List[Any]] = {"missing_glyphs": [], "warnings": []}
+    seen_keys: Set[Tuple[str, str]] = set()
+
+    class _GlyphLogHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                msg = record.getMessage()
+            except Exception:
+                msg = str(record.msg)
+            item = _parse_glyph_issue_message(msg, "matplotlib_logger")
+            if item is not None:
+                key = (item["codepoint"], item["source"])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    result["missing_glyphs"].append(item)
+
+    mpl_logger = logging.getLogger("matplotlib")
+    handler = _GlyphLogHandler(level=logging.WARNING)
+    mpl_logger.addHandler(handler)
+    try:
+        with warnings.catch_warnings(record=True) as wlist:
+            warnings.simplefilter("always")
+            yield result
+        for w in wlist:
+            w_str = f"{w.category.__name__}: {w.message}"
+            result["warnings"].append(w_str)
+            item = _parse_glyph_issue_message(str(w.message), "matplotlib_warning")
+            if item is not None:
+                key = (item["codepoint"], item["source"])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    result["missing_glyphs"].append(item)
+    finally:
+        mpl_logger.removeHandler(handler)
 
 
 @dataclass
@@ -71,6 +158,7 @@ class PrepReport:
     resolved_fonts: List[str] = field(default_factory=list)
     requested_fonts: List[str] = field(default_factory=list)
     exact_font_matched: Optional[bool] = None
+    font_substitutions: List[str] = field(default_factory=list)
     missing_glyphs: List[Dict[str, Any]] = field(default_factory=list)
     font_size_adjustments: int = 0
     min_font_size_pt_measured: Optional[float] = None
@@ -319,9 +407,92 @@ def _flatten_rgba_array(arr: np.ndarray, bg_rgb: Tuple[float, float, float], art
     return out, changed
 
 
+def _split_mathtext_segments(text: str, parse_math: bool = True) -> Tuple[str, List[str]]:
+    """Split a matplotlib text string into (plain_non_math_text, math_segments).
+
+    Unescaped `$...$` pairs are handled by matplotlib's mathtext engine, whereas
+    characters outside `$...$` are rendered using the Text artist's single primary
+    font (`Font 'default'`). Escaped `\\$` is treated as a literal dollar sign.
+    """
+    if not parse_math or "$" not in text:
+        return text, []
+
+    dollar_positions: List[int] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "$":
+            bs = 0
+            k = i - 1
+            while k >= 0 and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                dollar_positions.append(i)
+        i += 1
+
+    if len(dollar_positions) < 2:
+        return text, []
+
+    plain_parts: List[str] = []
+    math_parts: List[str] = []
+    pos = 0
+    pair_count = len(dollar_positions) // 2
+    for p_idx in range(pair_count):
+        start_d = dollar_positions[2 * p_idx]
+        end_d = dollar_positions[2 * p_idx + 1]
+        if start_d > pos:
+            plain_parts.append(text[pos:start_d])
+        math_parts.append(text[start_d + 1 : end_d])
+        pos = end_d + 1
+    if pos < n:
+        plain_parts.append(text[pos:])
+
+    return "".join(plain_parts), math_parts
+
+
+def _collect_out_of_range_tick_labels(fig: Figure) -> Set[int]:
+    """Collect out-of-range unrendered tick labels so off-axis ticks are ignored."""
+    out_of_range: Set[int] = set()
+    for ax in fig.axes:
+        if not ax.get_visible():
+            continue
+        xlo, xhi = sorted(ax.get_xlim())
+        ylo, yhi = sorted(ax.get_ylim())
+        eps_x = max(1e-9, abs(xhi - xlo) * 1e-6)
+        eps_y = max(1e-9, abs(yhi - ylo) * 1e-6)
+        for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
+            loc = float(tick.get_loc())
+            if (not tick.get_visible()) or loc < xlo - eps_x or loc > xhi + eps_x:
+                out_of_range.add(id(tick.label1))
+                out_of_range.add(id(tick.label2))
+        for tick in list(ax.yaxis.get_major_ticks()) + list(ax.yaxis.get_minor_ticks()):
+            loc = float(tick.get_loc())
+            if (not tick.get_visible()) or loc < ylo - eps_y or loc > yhi + eps_y:
+                out_of_range.add(id(tick.label1))
+                out_of_range.add(id(tick.label2))
+    return out_of_range
+
+
+def _measure_visible_font_sizes(fig: Figure) -> Tuple[Optional[float], Optional[float]]:
+    out_of_range = _collect_out_of_range_tick_labels(fig)
+    sizes: List[float] = []
+    for t in fig.findobj(Text):
+        if not t.get_visible() or id(t) in out_of_range:
+            continue
+        txt = t.get_text()
+        if not txt or not txt.strip():
+            continue
+        sizes.append(float(t.get_fontsize()))
+    if not sizes:
+        return None, None
+    return round(min(sizes), 3), round(max(sizes), 3)
+
+
 def _apply_fonts_and_glyph_audit(fig: Figure, spec: ExportSpec, report: PrepReport) -> None:
     # Initial draw so tick labels are generated
-    fig.canvas.draw()
+    with capture_matplotlib_glyph_issues():
+        fig.canvas.draw()
     all_texts: List[Text] = [t for t in fig.findobj(Text) if t.get_visible() and t.get_text()]
 
     # Detect whether any CJK characters appear anywhere in the figure
@@ -358,9 +529,8 @@ def _apply_fonts_and_glyph_audit(fig: Figure, spec: ExportSpec, report: PrepRepo
     min_fs = spec.min_font_size_pt
     max_fs = spec.max_font_size_pt
     if min_fs is not None or max_fs is not None:
-        # Also clamp tick label sizes via tick_params so newly drawn ticks obey
         for ax in fig.axes:
-            for axis_name, axis in (("x", ax.xaxis), ("y", ax.yaxis)):
+            for axis in (ax.xaxis, ax.yaxis):
                 for tick in list(axis.get_major_ticks()) + list(axis.get_minor_ticks()):
                     for lbl in (tick.label1, tick.label2):
                         if lbl.get_visible() and lbl.get_text():
@@ -385,32 +555,15 @@ def _apply_fonts_and_glyph_audit(fig: Figure, spec: ExportSpec, report: PrepRepo
                     t.set_fontsize(new_sz)
                     report.font_size_adjustments += 1
 
-    # Re-draw and measure final font sizes & glyph coverage across all visible texts
-    fig.canvas.draw()
-    sizes: List[float] = []
+    # Audit EVERY visible text (including plain non-math segments of MathTeX strings!)
+    # against the ACTUAL primary font that matplotlib's mathtext / PDF / EPS backends use.
+    with capture_matplotlib_glyph_issues():
+        fig.canvas.draw()
+    out_of_range_tick_labels = _collect_out_of_range_tick_labels(fig)
+    installed_map = _installed_font_names()
     missing_glyphs: List[Dict[str, Any]] = []
     seen_missing: Set[Tuple[str, str]] = set()
-
-    # Collect out-of-range unrendered tick labels so matplotlib's off-axis tick
-    # objects (e.g., tick at -5 on [0, 23] imshow) are NOT treated as visible text.
-    out_of_range_tick_labels: Set[int] = set()
-    for ax in fig.axes:
-        if not ax.get_visible():
-            continue
-        xlo, xhi = sorted(ax.get_xlim())
-        ylo, yhi = sorted(ax.get_ylim())
-        eps_x = max(1e-9, abs(xhi - xlo) * 1e-6)
-        eps_y = max(1e-9, abs(yhi - ylo) * 1e-6)
-        for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < xlo - eps_x or loc > xhi + eps_x:
-                out_of_range_tick_labels.add(id(tick.label1))
-                out_of_range_tick_labels.add(id(tick.label2))
-        for tick in list(ax.yaxis.get_major_ticks()) + list(ax.yaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < ylo - eps_y or loc > yhi + eps_y:
-                out_of_range_tick_labels.add(id(tick.label1))
-                out_of_range_tick_labels.add(id(tick.label2))
+    sub_tracker: Dict[str, Dict[str, Any]] = {}
 
     for t in fig.findobj(Text):
         if not t.get_visible() or id(t) in out_of_range_tick_labels:
@@ -418,63 +571,139 @@ def _apply_fonts_and_glyph_audit(fig: Figure, spec: ExportSpec, report: PrepRepo
         txt = t.get_text()
         if not txt or not txt.strip():
             continue
-        sizes.append(float(t.get_fontsize()))
 
-        # Skip mathtext $...$ internal TeX commands when checking raw character cmaps
-        if txt.count("$") >= 2:
+        parse_math = bool(getattr(t, "get_parse_math", lambda: True)())
+        plain_text, _math_parts = _split_mathtext_segments(txt, parse_math=parse_math)
+        non_ws_plain = [ch for ch in plain_text if not ch.isspace()]
+        if not non_ws_plain:
             continue
 
         fp = t.get_fontproperties()
-        fams = fp.get_family()
-        if isinstance(fams, str):
-            fams = [fams]
-        # Build list of font paths in fallback chain
-        cand_paths: List[str] = []
         try:
-            cand_paths.append(fm.findfont(fp, fallback_to_default=True))
+            primary_path = fm.findfont(fp, fallback_to_default=True)
         except Exception:
-            pass
-        for fam in list(fams) + list(chain):
-            try:
-                p = fm.findfont(fm.FontProperties(family=fam, weight=fp.get_weight(), style=fp.get_style()), fallback_to_default=False)
-                if p and p not in cand_paths:
-                    cand_paths.append(p)
-            except Exception:
-                continue
+            primary_path = primary_font_path
 
-        for ch in txt:
-            if ch in ("\n", "\r", "\t", " "):
-                continue
-            if not any(_font_has_char(p, ch, cmap_cache) for p in cand_paths):
-                # Try upgrading font to DejaVu Sans or CJK font automatically if available
-                repaired = False
-                for extra_fam in (["DejaVu Sans"] + _CJK_PREFERRED):
+        uncovered = [ch for ch in non_ws_plain if not _font_has_char(primary_path, ch, cmap_cache)]
+        if uncovered:
+            # Matplotlib's mathtext ('default' font), backend_pdf (fonttype=42), and
+            # backend_ps resolve only the PRIMARY font of a Text artist (not tail fallbacks).
+            # Promote an installed covering font to index 0 on THIS Text artist while
+            # leaving pure-Latin texts in the requested primary font.
+            has_cjk_uncovered = any(_has_cjk(ch) for ch in uncovered)
+            cand_families = (
+                list(_CJK_PREFERRED) + ["DejaVu Sans", "Liberation Sans", "DejaVu Serif"]
+                if has_cjk_uncovered
+                else ["DejaVu Sans", "Liberation Sans", "DejaVu Serif"] + list(_CJK_PREFERRED)
+            )
+
+            uniq_plain = list(dict.fromkeys(non_ws_plain))
+            base_cov = sum(1 for ch in uniq_plain if _font_has_char(primary_path, ch, cmap_cache))
+            best_fam: Optional[str] = None
+            best_cov = base_cov
+            best_needs_plain_style = False
+
+            for cand_fam in cand_families:
+                canonical = installed_map.get(cand_fam.lower())
+                if not canonical:
+                    continue
+                ep = None
+                needs_plain_style = False
+                try:
+                    ep = fm.findfont(
+                        fm.FontProperties(family=canonical, weight=fp.get_weight(), style=fp.get_style()),
+                        fallback_to_default=False,
+                    )
+                except Exception:
                     try:
-                        ep = fm.findfont(fm.FontProperties(family=extra_fam), fallback_to_default=False)
-                        if ep and _font_has_char(ep, ch, cmap_cache):
-                            cur_fams = list(fams) if isinstance(fams, list) else [str(fams)]
-                            if extra_fam not in cur_fams:
-                                cur_fams.append(extra_fam)
-                                t.set_fontfamily(cur_fams)
-                                cand_paths.append(ep)
-                            repaired = True
-                            break
+                        ep = fm.findfont(fm.FontProperties(family=canonical), fallback_to_default=False)
+                        needs_plain_style = True
                     except Exception:
-                        continue
-                if not repaired:
-                    key = (ch, txt[:40])
-                    if key not in seen_missing:
-                        seen_missing.add(key)
-                        missing_glyphs.append({
-                            "char": ch,
-                            "codepoint": f"U+{ord(ch):04X}",
-                            "text_sample": txt[:60],
-                        })
+                        ep = None
+                if not ep:
+                    continue
+                cov = sum(1 for ch in uniq_plain if _font_has_char(ep, ch, cmap_cache))
+                if cov == len(uniq_plain):
+                    best_fam = canonical
+                    best_cov = cov
+                    best_needs_plain_style = needs_plain_style
+                    break
+                if cov > best_cov:
+                    best_fam = canonical
+                    best_cov = cov
+                    best_needs_plain_style = needs_plain_style
+
+            if best_fam is not None:
+                cur_fams = fp.get_family()
+                if isinstance(cur_fams, str):
+                    cur_fams = [cur_fams]
+                else:
+                    cur_fams = list(cur_fams)
+                new_fams = [best_fam] + [f for f in cur_fams if f != best_fam]
+                t.set_fontfamily(new_fams)
+                if best_needs_plain_style:
+                    t.set_fontstyle("normal")
+                    t.set_fontweight("normal")
+                try:
+                    new_primary = fm.findfont(t.get_fontproperties(), fallback_to_default=True)
+                except Exception:
+                    new_primary = primary_path
+                # If weight/style prevented switching to best_fam, normalize style/weight on this artist
+                if sum(1 for ch in uniq_plain if _font_has_char(new_primary, ch, cmap_cache)) < best_cov:
+                    t.set_fontstyle("normal")
+                    t.set_fontweight("normal")
+                    try:
+                        new_primary = fm.findfont(t.get_fontproperties(), fallback_to_default=True)
+                    except Exception:
+                        pass
+                primary_path = new_primary
+
+                if best_fam not in report.resolved_fonts:
+                    report.resolved_fonts.append(best_fam)
+                entry = sub_tracker.setdefault(best_fam, {"count": 0, "chars": []})
+                entry["count"] += 1
+                for ch in uncovered:
+                    if ch not in entry["chars"] and len(entry["chars"]) < 8:
+                        entry["chars"].append(ch)
+
+        # Final strict check against the resolved primary font: record ANY remaining missing glyph
+        for ch in non_ws_plain:
+            if not _font_has_char(primary_path, ch, cmap_cache):
+                key = (f"U+{ord(ch):04X}", txt[:40])
+                if key not in seen_missing:
+                    seen_missing.add(key)
+                    missing_glyphs.append({
+                        "char": ch,
+                        "codepoint": f"U+{ord(ch):04X}",
+                        "text_sample": txt[:60],
+                        "source": "ft2font_primary_cmap",
+                    })
+
+    # Record transparent font substitution disclosures for preflight warnings
+    for sub_fam, info in sub_tracker.items():
+        sample_str = "".join(info["chars"])
+        req_desc = str(spec.font_families) if spec.font_family_specified else "default font"
+        report.font_substitutions.append(
+            f"Primary font {req_desc} lacks glyph(s) for characters '{sample_str}'; "
+            f"promoted installed fallback font '{sub_fam}' on {info['count']} text artist(s) "
+            f"so plain and mixed MathTeX text renders without missing-glyph tofu boxes."
+        )
+
+    # Final draw under full matplotlib logger + warning capture to catch any remaining
+    # missing glyphs (including CJK or exotic symbols inside $...$ math segments!)
+    with capture_matplotlib_glyph_issues() as cap:
+        fig.canvas.draw()
+    seen_cps = {m.get("codepoint") for m in missing_glyphs}
+    for ev in cap["missing_glyphs"]:
+        cp = ev.get("codepoint", "UNKNOWN")
+        if cp not in seen_cps:
+            seen_cps.add(cp)
+            missing_glyphs.append(ev)
 
     report.missing_glyphs = missing_glyphs
-    if sizes:
-        report.min_font_size_pt_measured = round(min(sizes), 3)
-        report.max_font_size_pt_measured = round(max(sizes), 3)
+    min_m, max_m = _measure_visible_font_sizes(fig)
+    report.min_font_size_pt_measured = min_m
+    report.max_font_size_pt_measured = max_m
 
 
 def _enforce_line_widths(fig: Figure, spec: ExportSpec, report: PrepReport) -> None:
@@ -896,8 +1125,9 @@ def _audit_embedded_images(fig: Figure, report: PrepReport) -> None:
         })
 
 
-def _measure_content_bbox_px(fig: Figure) -> Tuple[float, float, float, float, List[Tuple[str, Any]]]:
-    """Compute exact tight display-pixel bounding box of all visible artwork elements."""
+def _measure_content_bbox_px_detailed(fig: Figure) -> Tuple[float, float, float, float, List[Tuple[str, Any, Text]]]:
+    """Compute exact tight display-pixel bounding box of all visible artwork elements,
+    retaining Text artist references for targeted collision resolution."""
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     w_px = float(fig.bbox.width)
@@ -905,7 +1135,7 @@ def _measure_content_bbox_px(fig: Figure) -> Tuple[float, float, float, float, L
 
     min_x, min_y = w_px, h_px
     max_x, max_y = 0.0, 0.0
-    text_boxes: List[Tuple[str, Any]] = []
+    text_boxes: List[Tuple[str, Any, Text]] = []
 
     def _include_bbox(bb):
         nonlocal min_x, min_y, max_x, max_y
@@ -942,26 +1172,7 @@ def _measure_content_bbox_px(fig: Figure) -> Tuple[float, float, float, float, L
             except Exception:
                 pass
 
-    # Collect out-of-range unrendered tick labels so matplotlib's off-axis tick
-    # objects (e.g., tick at -5 on [0, 23] imshow) are NOT treated as visible text.
-    out_of_range_tick_labels: Set[int] = set()
-    for ax in fig.axes:
-        if not ax.get_visible():
-            continue
-        xlo, xhi = sorted(ax.get_xlim())
-        ylo, yhi = sorted(ax.get_ylim())
-        eps_x = max(1e-9, abs(xhi - xlo) * 1e-6)
-        eps_y = max(1e-9, abs(yhi - ylo) * 1e-6)
-        for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < xlo - eps_x or loc > xhi + eps_x:
-                out_of_range_tick_labels.add(id(tick.label1))
-                out_of_range_tick_labels.add(id(tick.label2))
-        for tick in list(ax.yaxis.get_major_ticks()) + list(ax.yaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < ylo - eps_y or loc > yhi + eps_y:
-                out_of_range_tick_labels.add(id(tick.label1))
-                out_of_range_tick_labels.add(id(tick.label2))
+    out_of_range_tick_labels = _collect_out_of_range_tick_labels(fig)
 
     for t in fig.findobj(Text):
         if not t.get_visible() or id(t) in out_of_range_tick_labels:
@@ -975,24 +1186,76 @@ def _measure_content_bbox_px(fig: Figure) -> Tuple[float, float, float, float, L
             continue
         if bb.width <= 0 or bb.height <= 0:
             continue
-        # If text is clipped inside an axes, skip out-of-axes clipping check for it
-        if t.get_clip_on() and t.axes is not None:
-            ax_bb = t.axes.get_window_extent(renderer)
-            if not bb.overlaps(ax_bb):
+        # Only skip text that is actually clipped by a non-None clip_box (e.g. axes-clipped
+        # ax.text(..., clip_on=True) placed outside axes). Subplot titles and axis labels
+        # have clip_on=True with clip_box=None, so they are ALWAYS included.
+        clip_box = t.get_clip_box()
+        if t.get_clip_on() and clip_box is not None:
+            if not bb.overlaps(clip_box):
                 continue
         _include_bbox(bb)
-        text_boxes.append((txt.strip().replace("\n", " ")[:40], bb))
+        text_boxes.append((txt.strip().replace("\n", " ")[:40], bb, t))
 
     if min_x > max_x or min_y > max_y:
         return 0.0, 0.0, w_px, h_px, text_boxes
     return min_x, min_y, max_x, max_y, text_boxes
 
 
-def _compute_overflow(fig: Figure, margin_mm: float) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
+def _measure_content_bbox_px(fig: Figure) -> Tuple[float, float, float, float, List[Tuple[str, Any]]]:
+    min_x, min_y, max_x, max_y, detailed = _measure_content_bbox_px_detailed(fig)
+    return min_x, min_y, max_x, max_y, [(lbl, bb) for lbl, bb, _ in detailed]
+
+
+def _text_obb_axes_and_extents(art: Text, bb: Any, px_per_pt: float) -> Tuple[float, float, Tuple[float, float], Tuple[float, float], float, float]:
+    """Return (cx, cy, u_vec, v_vec, half_len, half_thick) for a Text artist's oriented box."""
+    cx = 0.5 * (float(bb.x0) + float(bb.x1))
+    cy = 0.5 * (float(bb.y0) + float(bb.y1))
+    w = float(bb.width)
+    h = float(bb.height)
+    deg = float(art.get_rotation()) % 180.0
+    if deg < 5.0 or deg > 175.0:
+        return cx, cy, (1.0, 0.0), (0.0, 1.0), 0.5 * w, 0.5 * h
+    if abs(deg - 90.0) < 5.0:
+        return cx, cy, (0.0, 1.0), (-1.0, 0.0), 0.5 * h, 0.5 * w
+
+    rad = math.radians(deg)
+    ux, uy = math.cos(rad), math.sin(rad)
+    vx, vy = -uy, ux
+    n_lines = max(1, art.get_text().count("\n") + 1)
+    thick = max(2.0, float(art.get_fontsize()) * px_per_pt * 1.15 * n_lines)
+    c_abs, s_abs = abs(ux), abs(uy)
+    est_l_w = (w - thick * s_abs) / max(c_abs, 1e-3)
+    est_l_h = (h - thick * c_abs) / max(s_abs, 1e-3)
+    length = max(thick, min(math.hypot(w, h), max(est_l_w, est_l_h, 0.5 * (est_l_w + est_l_h))))
+    return cx, cy, (ux, uy), (vx, vy), 0.5 * length, 0.5 * thick
+
+
+def _obb_min_penetration_pt(art1: Text, b1: Any, art2: Text, b2: Any, px_per_pt: float) -> float:
+    """2D Separating Axis Theorem minimum penetration (in pt) between two text OBBs."""
+    c1x, c1y, u1, v1, hl1, ht1 = _text_obb_axes_and_extents(art1, b1, px_per_pt)
+    c2x, c2y, u2, v2, hl2, ht2 = _text_obb_axes_and_extents(art2, b2, px_per_pt)
+    dx, dy = c2x - c1x, c2y - c1y
+    min_pen = float("inf")
+    for ax, ay in (u1, v1, u2, v2):
+        dist = abs(dx * ax + dy * ay)
+        r1 = hl1 * abs(u1[0] * ax + u1[1] * ay) + ht1 * abs(v1[0] * ax + v1[1] * ay)
+        r2 = hl2 * abs(u2[0] * ax + u2[1] * ay) + ht2 * abs(v2[0] * ax + v2[1] * ay)
+        pen = (r1 + r2) - dist
+        if pen <= 0.0:
+            return 0.0
+        if pen < min_pen:
+            min_pen = pen
+    return min_pen / px_per_pt
+
+
+def _compute_overflow_detailed(
+    fig: Figure, margin_mm: float
+) -> Tuple[Dict[str, float], List[Dict[str, Any]], List[Tuple[Text, Text]]]:
     w_px = float(fig.bbox.width)
     h_px = float(fig.bbox.height)
+    px_per_pt = max(1e-6, float(fig.dpi) / 72.0)
     pad_px = min(margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px))
-    min_x, min_y, max_x, max_y, text_boxes = _measure_content_bbox_px(fig)
+    min_x, min_y, max_x, max_y, text_boxes = _measure_content_bbox_px_detailed(fig)
 
     ov = {
         "left": round(max(0.0, pad_px - min_x), 2),
@@ -1006,14 +1269,18 @@ def _compute_overflow(fig: Figure, margin_mm: float) -> Tuple[Dict[str, float], 
     }
 
     overlaps: List[Dict[str, Any]] = []
-    # Check meaningful text-to-text overlaps (IoU / min-area overlap > 25%)
+    artist_pairs: List[Tuple[Text, Text]] = []
+    # Check meaningful text-to-text overlaps using DPI-independent pt thresholds + 2% area ratio
+    # (using 2D OBB SAT for obliquely rotated text labels so parallel angled tick labels never false-alarm).
     for i in range(len(text_boxes)):
-        t1, b1 = text_boxes[i]
+        t1, b1, art1 = text_boxes[i]
         a1 = b1.width * b1.height
         if a1 <= 0:
             continue
+        rot1 = float(art1.get_rotation()) % 90.0
+        oblique1 = 5.0 <= rot1 <= 85.0
         for j in range(i + 1, len(text_boxes)):
-            t2, b2 = text_boxes[j]
+            t2, b2, art2 = text_boxes[j]
             if not b1.overlaps(b2):
                 continue
             ix0 = max(b1.x0, b2.x0)
@@ -1022,25 +1289,273 @@ def _compute_overflow(fig: Figure, margin_mm: float) -> Tuple[Dict[str, float], 
             iy1 = min(b1.y1, b2.y1)
             if ix1 <= ix0 or iy1 <= iy0:
                 continue
-            inter = (ix1 - ix0) * (iy1 - iy0)
+            iw = ix1 - ix0
+            ih = iy1 - iy0
+            iw_pt = iw / px_per_pt
+            ih_pt = ih / px_per_pt
+            inter = iw * ih
             a2 = b2.width * b2.height
             ratio = inter / min(a1, a2) if min(a1, a2) > 0 else 0.0
-            if ratio > 0.25:
+            min_h = min(b1.height, b2.height)
+            min_w = min(b1.width, b2.width)
+            rot2 = float(art2.get_rotation()) % 90.0
+            oblique2 = 5.0 <= rot2 <= 85.0
+            if oblique1 or oblique2:
+                pen_pt = _obb_min_penetration_pt(art1, b1, art2, b2, px_per_pt)
+                is_overlap = pen_pt > 0.75
+            else:
+                is_overlap = (
+                    iw_pt > 0.25
+                    and ih_pt > 0.25
+                    and (
+                        ratio > 0.02
+                        or (min_h > 0 and ih > 0.30 * min_h)
+                        or (min_w > 0 and iw > 0.30 * min_w)
+                    )
+                )
+            if is_overlap:
                 overlaps.append({
                     "text_a": t1,
                     "text_b": t2,
                     "overlap_ratio": float(round(float(ratio), 3)),
+                    "overlap_w_pt": float(round(float(iw_pt), 2)),
+                    "overlap_h_pt": float(round(float(ih_pt), 2)),
                 })
+                artist_pairs.append((art1, art2))
+    return ov, overlaps, artist_pairs
+
+
+def _compute_overflow(fig: Figure, margin_mm: float) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
+    ov, overlaps, _ = _compute_overflow_detailed(fig, margin_mm)
     return ov, overlaps
 
 
+def _wrap_text_outside_math(s: str) -> Optional[str]:
+    """Insert a balanced newline at a space outside $...$ spans near the string midpoint."""
+    if "\n" in s or len(s.strip()) < 14:
+        return None
+    in_math = False
+    split_cands: List[int] = []
+    for idx, ch in enumerate(s):
+        if ch == "$":
+            bs = 0
+            k = idx - 1
+            while k >= 0 and s[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                in_math = not in_math
+        elif ch == " " and not in_math and 3 <= idx <= len(s) - 4:
+            split_cands.append(idx)
+    if not split_cands:
+        return None
+    mid = len(s) / 2.0
+    best_idx = min(split_cands, key=lambda idx: abs(idx - mid))
+    return s[:best_idx] + "\n" + s[best_idx + 1 :]
+
+
+def _crowded_sibling_titles(fig: Figure, title_artists: List[Text], min_gap_pt: float = 6.0) -> List[Text]:
+    """Return subplot title artists that overlap or sit closer than `min_gap_pt` horizontally
+    to another same-row subplot title (e.g. 'Density(b)' with ~0 pt clearance)."""
+    if len(title_artists) < 2:
+        return []
+    fig.canvas.draw()
+    rend = fig.canvas.get_renderer()
+    px_per_pt = max(1e-6, float(fig.dpi) / 72.0)
+    boxes: List[Tuple[Text, Any]] = []
+    for t in title_artists:
+        if not t.get_visible() or not t.get_text().strip():
+            continue
+        try:
+            bb = t.get_window_extent(rend)
+            if bb.width > 0 and bb.height > 0:
+                boxes.append((t, bb))
+        except Exception:
+            continue
+    crowded: Dict[int, Text] = {}
+    for i in range(len(boxes)):
+        t1, b1 = boxes[i]
+        for j in range(i + 1, len(boxes)):
+            t2, b2 = boxes[j]
+            ih = min(b1.y1, b2.y1) - max(b1.y0, b2.y0)
+            min_h = min(b1.height, b2.height)
+            if min_h <= 0 or ih <= 0.30 * min_h:
+                continue
+            gap_px = max(b1.x0 - b2.x1, b2.x0 - b1.x1)
+            gap_pt = gap_px / px_per_pt
+            if gap_pt < min_gap_pt:
+                crowded[id(t1)] = t1
+                crowded[id(t2)] = t2
+    return list(crowded.values())
+
+
+def _resolve_text_overlaps(fig: Figure, spec: ExportSpec, report: PrepReport) -> bool:
+    """Resolve remaining text-to-text collisions and crowded sibling subplot titles on a
+    fixed-size canvas while honoring spec.min_font_size_pt (never dropping below it or 6.0 pt)."""
+    changed = False
+    floor_pt = float(spec.min_font_size_pt) if spec.min_font_size_pt is not None else 6.0
+    floor_pt = max(5.5, floor_pt)
+
+    title_artists: List[Text] = []
+    title_ids: Set[int] = set()
+    for ax in fig.axes:
+        for cand in (ax.title, getattr(ax, "_left_title", None), getattr(ax, "_right_title", None)):
+            if cand is not None and cand.get_visible() and cand.get_text().strip():
+                if id(cand) not in title_ids:
+                    title_ids.add(id(cand))
+                    title_artists.append(cand)
+
+    ov_cur, overlaps_cur, pairs_cur = _compute_overflow_detailed(fig, spec.margin_mm)
+    crowded_titles = _crowded_sibling_titles(fig, title_artists, min_gap_pt=6.0)
+    if not overlaps_cur and not crowded_titles:
+        return False
+
+    # Step 1: If any subplot title collides OR sits closer than 6 pt to a sibling title,
+    # uniformly scale sibling titles down in 0.5 pt increments (clamped to floor_pt).
+    colliding_ids = {id(a) for pair in pairs_cur for a in pair}
+    if (colliding_ids & title_ids) or crowded_titles:
+        orig_min_title = min(float(t.get_fontsize()) for t in title_artists)
+        min_allowed = max(floor_pt, round(orig_min_title * 0.70, 2))
+        title_scaled = False
+        for _ in range(8):
+            ov_cur, overlaps_cur, pairs_cur = _compute_overflow_detailed(fig, spec.margin_mm)
+            colliding_ids = {id(a) for pair in pairs_cur for a in pair}
+            crowded_titles = _crowded_sibling_titles(fig, title_artists, min_gap_pt=6.0)
+            if not (colliding_ids & title_ids) and not crowded_titles:
+                break
+            can_shrink = any(float(t.get_fontsize()) - 0.5 >= min_allowed - 1e-6 for t in title_artists)
+            if not can_shrink:
+                break
+            for t in title_artists:
+                new_fs = max(min_allowed, float(t.get_fontsize()) - 0.5)
+                if abs(new_fs - float(t.get_fontsize())) > 1e-6:
+                    t.set_fontsize(new_fs)
+                    changed = True
+                    title_scaled = True
+            report.layout_reflow_applied = True
+        if title_scaled:
+            final_t_fs = min(float(t.get_fontsize()) for t in title_artists)
+            report.notes.append(
+                f"Adjusted sibling subplot title font size to {final_t_fs:.1f} pt to eliminate title collision/crowding on fixed canvas."
+            )
+
+    # Step 2: If subplot titles STILL collide or remain crowded (< 6 pt gap) at floor_pt,
+    # wrap the widest colliding/crowded title cleanly at a space outside $...$ spans.
+    for _ in range(len(title_artists) + 1):
+        ov_cur, overlaps_cur, pairs_cur = _compute_overflow_detailed(fig, spec.margin_mm)
+        crowded_ids = {id(t) for t in _crowded_sibling_titles(fig, title_artists, min_gap_pt=6.0)}
+        colliding_titles = [
+            t for t in title_artists
+            if id(t) in ({id(a) for pair in pairs_cur for a in pair} | crowded_ids)
+        ]
+        if not colliding_titles:
+            break
+        fig.canvas.draw()
+        rend = fig.canvas.get_renderer()
+        colliding_titles.sort(key=lambda t: float(t.get_window_extent(rend).width), reverse=True)
+        wrapped_any = False
+        for t in colliding_titles:
+            wrapped = _wrap_text_outside_math(t.get_text())
+            if wrapped is not None:
+                t.set_text(wrapped)
+                changed = True
+                wrapped_any = True
+                report.layout_reflow_applied = True
+                report.notes.append(f"Wrapped colliding/crowded title {t.get_text()!r} onto two lines within fixed canvas.")
+                break
+        if not wrapped_any:
+            break
+
+    # Step 3: Handle non-title colliding texts (e.g., dense x-ticks or sibling axis labels)
+    ov_cur, overlaps_cur, pairs_cur = _compute_overflow_detailed(fig, spec.margin_mm)
+    if overlaps_cur:
+        xtick_to_ax: Dict[int, Any] = {}
+        for ax in fig.axes:
+            for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
+                xtick_to_ax[id(tick.label1)] = ax
+                xtick_to_ax[id(tick.label2)] = ax
+
+        for _ in range(4):
+            ov_cur, overlaps_cur, pairs_cur = _compute_overflow_detailed(fig, spec.margin_mm)
+            if not overlaps_cur:
+                break
+            step_changed = False
+            # 3a. Colliding x-tick labels on same axis: rotate gently or reduce size down to floor_pt
+            tick_axes_to_fix = set()
+            for a1, a2 in pairs_cur:
+                if id(a1) in xtick_to_ax and xtick_to_ax.get(id(a1)) is xtick_to_ax.get(id(a2)):
+                    tick_axes_to_fix.add(xtick_to_ax[id(a1)])
+            for ax in tick_axes_to_fix:
+                lbls = [lbl for lbl in ax.get_xticklabels() if lbl.get_visible() and lbl.get_text().strip()]
+                if lbls and all(abs(float(lbl.get_rotation())) < 5.0 for lbl in lbls):
+                    for lbl in lbls:
+                        lbl.set_rotation(30)
+                        lbl.set_ha("right")
+                    step_changed = True
+                    changed = True
+                    report.layout_reflow_applied = True
+                elif lbls and any(float(lbl.get_fontsize()) - 0.5 >= floor_pt - 1e-6 for lbl in lbls):
+                    for lbl in lbls:
+                        lbl.set_fontsize(max(floor_pt, float(lbl.get_fontsize()) - 0.5))
+                    step_changed = True
+                    changed = True
+                    report.layout_reflow_applied = True
+
+            # 3b. Colliding texts on distinct sibling axes: slightly widen inter-axes gap
+            if not step_changed and len(fig.axes) >= 2:
+                cross_ax = any(
+                    a1.axes is not None and a2.axes is not None and a1.axes is not a2.axes
+                    for a1, a2 in pairs_cur
+                )
+                if cross_ax:
+                    try:
+                        fig.set_layout_engine(None)
+                    except Exception:
+                        pass
+                    for ax in fig.axes:
+                        b = ax.get_position().frozen()
+                        if b.width > 0.12:
+                            cx = b.x0 + 0.5 * b.width
+                            nw = b.width * 0.94
+                            ax.set_position([cx - 0.5 * nw, b.y0, nw, b.height])
+                            step_changed = True
+                            changed = True
+                            report.layout_reflow_applied = True
+
+            # 3c. Fallback: reduce colliding text font sizes down to floor_pt
+            if not step_changed:
+                colliding_arts = list({id(a): a for pair in pairs_cur for a in pair}.values())
+                for a in colliding_arts:
+                    cur_fs = float(a.get_fontsize())
+                    if cur_fs - 0.5 >= floor_pt - 1e-6:
+                        a.set_fontsize(max(floor_pt, cur_fs - 0.5))
+                        step_changed = True
+                        changed = True
+                        report.layout_reflow_applied = True
+
+            if not step_changed:
+                break
+
+    return changed
+
+
 def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allow_reflow: bool = True) -> None:
-    """Keep exact target physical size while iteratively refitting all artists inside margins."""
+    """Keep exact target physical size while iteratively refitting all artists inside margins
+    and eliminating text-to-text collisions."""
     ov0, overlaps0 = _compute_overflow(fig, spec.margin_mm)
     report.overflow_before_px = ov0
     total_ov0 = ov0["left"] + ov0["right"] + ov0["bottom"] + ov0["top"]
 
-    if not allow_reflow or (total_ov0 <= 0.5 and len(overlaps0) == 0):
+    def _has_crowded_titles() -> bool:
+        t_arts = [
+            cand
+            for ax in fig.axes
+            for cand in (ax.title, getattr(ax, "_left_title", None), getattr(ax, "_right_title", None))
+            if cand is not None and cand.get_visible() and cand.get_text().strip()
+        ]
+        return bool(_crowded_sibling_titles(fig, t_arts, min_gap_pt=6.0))
+
+    if not allow_reflow or (total_ov0 <= 0.5 and len(overlaps0) == 0 and not _has_crowded_titles()):
         report.overflow_after_px = ov0
         report.overlapping_text_pairs = overlaps0
         return
@@ -1050,109 +1565,126 @@ def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allo
 
     # Stage 1: try tight_layout if not constrained_layout and not already clean
     if not fig.get_constrained_layout() and len(fig.axes) >= 1:
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                fig.tight_layout(pad=0.6)
-            ov1, overlaps1 = _compute_overflow(fig, spec.margin_mm)
-            total_ov1 = ov1["left"] + ov1["right"] + ov1["bottom"] + ov1["top"]
-            if total_ov1 < total_ov0 or len(overlaps1) < len(overlaps0):
-                report.layout_reflow_applied = True
-            else:
+        best_pos = orig_positions
+        best_score = (len(overlaps0), total_ov0)
+        pad_trials = [(0.6, 1.0, 0.8)]
+        if len(fig.axes) >= 2 and len(overlaps0) > 0:
+            pad_trials.append((0.6, 1.6, 1.2))
+        for pad_v, w_pad_v, h_pad_v in pad_trials:
+            try:
                 for ax, pos in zip(fig.axes, orig_positions):
                     ax.set_position(pos)
-        except Exception:
-            for ax, pos in zip(fig.axes, orig_positions):
-                ax.set_position(pos)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    fig.tight_layout(pad=pad_v, w_pad=w_pad_v, h_pad=h_pad_v)
+                ov_try, overlaps_try = _compute_overflow(fig, spec.margin_mm)
+                score_try = (len(overlaps_try), ov_try["left"] + ov_try["right"] + ov_try["bottom"] + ov_try["top"])
+                if score_try < best_score:
+                    best_score = score_try
+                    best_pos = [ax.get_position().frozen() for ax in fig.axes]
+                    report.layout_reflow_applied = True
+            except Exception:
+                continue
+        for ax, pos in zip(fig.axes, best_pos):
+            ax.set_position(pos)
 
-    # Disable layout engine before explicit affine positioning so matplotlib respects set_position()
-    ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
-    if (ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]) > 0.5 and fig.axes:
-        try:
-            fig.set_layout_engine(None)
-        except Exception:
-            pass
+    # Outer 2-cycle loop: resolve text overlaps / crowded titles + affine-inset any edge overflow
+    for _cycle in range(2):
+        ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
+        if len(overlaps_cur) > 0 or _has_crowded_titles():
+            _resolve_text_overlaps(fig, spec, report)
 
-        w_px = float(fig.bbox.width)
-        h_px = float(fig.bbox.height)
-        pad_x_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / w_px
-        pad_y_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / h_px
+        ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
+        if (ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]) > 0.5 and fig.axes:
+            try:
+                fig.set_layout_engine(None)
+            except Exception:
+                pass
 
-        for it in range(1, 9):
-            ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
-            rem = ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]
-            if rem <= 0.5:
-                break
+            w_px = float(fig.bbox.width)
+            h_px = float(fig.bbox.height)
+            pad_x_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / w_px
+            pad_y_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / h_px
 
-            report.layout_reflow_applied = True
-            report.layout_reflow_iterations = it
+            for it in range(1, 9):
+                ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
+                rem = ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]
+                if rem <= 0.5:
+                    break
 
-            # Clamp figure-level texts (suptitle, supxlabel, supylabel, fig.text) inside safe band
-            renderer = fig.canvas.get_renderer()
-            for ft in fig.texts:
-                if not ft.get_visible() or not ft.get_text().strip():
-                    continue
-                try:
-                    bb = ft.get_window_extent(renderer)
-                    x, y = ft.get_position()
-                    if bb.y1 > h_px - pad_y_frac * h_px:
-                        dy = (bb.y1 - (h_px - pad_y_frac * h_px)) / h_px
-                        ft.set_y(max(0.5, y - dy))
-                    if bb.y0 < pad_y_frac * h_px:
-                        dy = (pad_y_frac * h_px - bb.y0) / h_px
-                        ft.set_y(min(0.5, y + dy))
-                    if bb.x0 < pad_x_frac * w_px:
-                        dx = (pad_x_frac * w_px - bb.x0) / w_px
-                        ft.set_x(min(0.5, x + dx))
-                    if bb.x1 > w_px - pad_x_frac * w_px:
-                        dx = (bb.x1 - (w_px - pad_x_frac * w_px)) / w_px
-                        ft.set_x(max(0.5, x - dx))
-                except Exception:
-                    pass
+                report.layout_reflow_applied = True
+                report.layout_reflow_iterations += 1
 
-            # Re-measure after figure-text adjustment
-            ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
-            if (ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]) <= 0.5:
-                break
+                # Clamp figure-level texts (suptitle, supxlabel, supylabel, fig.text) inside safe band
+                renderer = fig.canvas.get_renderer()
+                for ft in fig.texts:
+                    if not ft.get_visible() or not ft.get_text().strip():
+                        continue
+                    try:
+                        bb = ft.get_window_extent(renderer)
+                        x, y = ft.get_position()
+                        if bb.y1 > h_px - pad_y_frac * h_px:
+                            dy = (bb.y1 - (h_px - pad_y_frac * h_px)) / h_px
+                            ft.set_y(max(0.5, y - dy))
+                        if bb.y0 < pad_y_frac * h_px:
+                            dy = (pad_y_frac * h_px - bb.y0) / h_px
+                            ft.set_y(min(0.5, y + dy))
+                        if bb.x0 < pad_x_frac * w_px:
+                            dx = (pad_x_frac * w_px - bb.x0) / w_px
+                            ft.set_x(min(0.5, x + dx))
+                        if bb.x1 > w_px - pad_x_frac * w_px:
+                            dx = (bb.x1 - (w_px - pad_x_frac * w_px)) / w_px
+                            ft.set_x(max(0.5, x - dx))
+                    except Exception:
+                        pass
 
-            # Compute union bounding box of all axes in figure coordinates
-            ax_boxes = [ax.get_position().frozen() for ax in fig.axes]
-            ax_x0 = min(b.x0 for b in ax_boxes)
-            ax_x1 = max(b.x1 for b in ax_boxes)
-            ax_y0 = min(b.y0 for b in ax_boxes)
-            ax_y1 = max(b.y1 for b in ax_boxes)
-            ax_w = max(1e-4, ax_x1 - ax_x0)
-            ax_h = max(1e-4, ax_y1 - ax_y0)
+                # Re-measure after figure-text adjustment
+                ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
+                if (ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]) <= 0.5:
+                    break
 
-            dl = (ov_cur["left"] / w_px) * 1.05
-            dr = (ov_cur["right"] / w_px) * 1.05
-            db = (ov_cur["bottom"] / h_px) * 1.05
-            dt = (ov_cur["top"] / h_px) * 1.05
+                # Compute union bounding box of all axes in figure coordinates
+                ax_boxes = [ax.get_position().frozen() for ax in fig.axes]
+                ax_x0 = min(b.x0 for b in ax_boxes)
+                ax_x1 = max(b.x1 for b in ax_boxes)
+                ax_y0 = min(b.y0 for b in ax_boxes)
+                ax_y1 = max(b.y1 for b in ax_boxes)
+                ax_w = max(1e-4, ax_x1 - ax_x0)
+                ax_h = max(1e-4, ax_y1 - ax_y0)
 
-            new_x0 = ax_x0 + dl
-            new_x1 = ax_x1 - dr
-            new_y0 = ax_y0 + db
-            new_y1 = ax_y1 - dt
+                dl = (ov_cur["left"] / w_px) * 1.05
+                dr = (ov_cur["right"] / w_px) * 1.05
+                db = (ov_cur["bottom"] / h_px) * 1.05
+                dt = (ov_cur["top"] / h_px) * 1.05
 
-            # Safety floor: keep axes group at least 25% of canvas width/height
-            if new_x1 - new_x0 < 0.25:
-                mid_x = 0.5 * (new_x0 + new_x1)
-                new_x0 = max(pad_x_frac, mid_x - 0.125)
-                new_x1 = min(1.0 - pad_x_frac, new_x0 + 0.25)
-            if new_y1 - new_y0 < 0.25:
-                mid_y = 0.5 * (new_y0 + new_y1)
-                new_y0 = max(pad_y_frac, mid_y - 0.125)
-                new_y1 = min(1.0 - pad_y_frac, new_y0 + 0.25)
+                new_x0 = ax_x0 + dl
+                new_x1 = ax_x1 - dr
+                new_y0 = ax_y0 + db
+                new_y1 = ax_y1 - dt
 
-            sx = (new_x1 - new_x0) / ax_w
-            sy = (new_y1 - new_y0) / ax_h
+                # Safety floor: keep axes group at least 25% of canvas width/height
+                if new_x1 - new_x0 < 0.25:
+                    mid_x = 0.5 * (new_x0 + new_x1)
+                    new_x0 = max(pad_x_frac, mid_x - 0.125)
+                    new_x1 = min(1.0 - pad_x_frac, new_x0 + 0.25)
+                if new_y1 - new_y0 < 0.25:
+                    mid_y = 0.5 * (new_y0 + new_y1)
+                    new_y0 = max(pad_y_frac, mid_y - 0.125)
+                    new_y1 = min(1.0 - pad_y_frac, new_y0 + 0.25)
 
-            for ax, b in zip(fig.axes, ax_boxes):
-                nx0 = new_x0 + (b.x0 - ax_x0) * sx
-                ny0 = new_y0 + (b.y0 - ax_y0) * sy
-                nw = max(0.02, b.width * sx)
-                nh = max(0.02, b.height * sy)
-                ax.set_position([nx0, ny0, nw, nh])
+                sx = (new_x1 - new_x0) / ax_w
+                sy = (new_y1 - new_y0) / ax_h
+
+                for ax, b in zip(fig.axes, ax_boxes):
+                    nx0 = new_x0 + (b.x0 - ax_x0) * sx
+                    ny0 = new_y0 + (b.y0 - ax_y0) * sy
+                    nw = max(0.02, b.width * sx)
+                    nh = max(0.02, b.height * sy)
+                    ax.set_position([nx0, ny0, nw, nh])
+
+        ov_check, overlaps_check = _compute_overflow(fig, spec.margin_mm)
+        if (ov_check["left"] + ov_check["right"] + ov_check["bottom"] + ov_check["top"]) <= 0.5 and len(overlaps_check) == 0 and not _has_crowded_titles():
+            break
 
     ov_final, overlaps_final = _compute_overflow(fig, spec.margin_mm)
     report.overflow_after_px = ov_final
@@ -1189,5 +1721,10 @@ def prepare_figure(fig: Figure, spec: ExportSpec, allow_reflow: bool = True) -> 
     _enforce_line_widths(fig, spec, report)
     _flatten_transparency_and_background(fig, spec, report)
     _reflow_fixed_canvas(fig, spec, report, allow_reflow=allow_reflow)
+    min_m, max_m = _measure_visible_font_sizes(fig)
+    if min_m is not None:
+        report.min_font_size_pt_measured = min_m
+    if max_m is not None:
+        report.max_font_size_pt_measured = max_m
     _audit_embedded_images(fig, report)
     return report
