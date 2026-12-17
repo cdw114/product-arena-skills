@@ -263,11 +263,12 @@ def _crop_visual_region_fitz(
         bb = b["bbox"]
         btxt = b["text"].strip()
         if bb[1] < ph * 0.055 and bb[3] < ph * 0.072:
-            if _RUNNING_NOISE_RE.match(btxt) or (len(btxt) <= 95 and bb[3] <= ph * 0.052):
+            if _RUNNING_NOISE_RE.match(btxt) or (18 <= len(btxt) <= 130 and bb[3] <= ph * 0.065) or (len(btxt) <= 95 and bb[3] <= ph * 0.052):
                 header_floor = max(header_floor, bb[3] + 3.5)
 
     # Collect visual primitives (embedded images + vector drawing clusters), filtering page header/footer rules
     vis_boxes: list[tuple[float, float, float, float]] = []
+    small_glyph_boxes: list[tuple[float, float, float, float]] = []
     try:
         for img in page.get_image_info(xrefs=False):
             bbox = img.get("bbox")
@@ -292,6 +293,8 @@ def _crop_visual_region_fitz(
                 continue
             if (w > 8 or h > 8) and w < pw * 0.98 and h < ph * 0.90 and ry0_d >= header_floor - 2.0:
                 vis_boxes.append((rx0_d, ry0_d, rx1_d, ry1_d))
+            elif 1.0 <= max(w, h) <= 14.0 and ry0_d >= header_floor - 2.0 and ry1_d <= ph * 0.94:
+                small_glyph_boxes.append((rx0_d, ry0_d, rx1_d, ry1_d))
     except Exception:
         pass
 
@@ -386,19 +389,32 @@ def _crop_visual_region_fitz(
         ov = min(pb[2], band_x1) - max(pb[0], band_x0)
         return ov > max(24.0, (pb[2] - pb[0]) * 0.30)
 
-    # Find vertical prose barrier above/below caption so figure crop never swallows unrelated body prose
+    # Find vertical prose & sibling-caption barriers so stacked figures on the same page never merge
+    other_caption_blocks = [
+        b["bbox"] for b in page_blocks
+        if b["bbox"] != cap_bbox
+        and (
+            _FIG_CAPTION_RE.match(b["text"].replace("\n", " "))
+            or _TAB_CAPTION_RE.match(b["text"].replace("\n", " "))
+        )
+    ]
+    other_cap_above_y = [cb[3] + 4.0 for cb in other_caption_blocks if cb[3] <= cy0 - 20.0 and prose_in_band(cb)]
+    other_cap_below_y = [cb[1] - 4.0 for cb in other_caption_blocks if cb[1] >= cy1 + 20.0 and prose_in_band(cb)]
+    hard_min_y0 = max([header_floor] + other_cap_above_y)
+    hard_max_y1 = min([ph * 0.94] + other_cap_below_y)
+
     prose_above_y = [pb[3] for pb in prose_blocks if pb[3] <= cy0 - 30 and prose_in_band(pb)]
-    upper_limit = max([header_floor] + prose_above_y)
+    upper_limit = max([hard_min_y0] + prose_above_y)
     prose_below_y = [pb[1] for pb in prose_blocks if pb[1] >= cy1 + 30 and prose_in_band(pb)]
-    lower_limit = min([ph * 0.94] + prose_below_y)
+    lower_limit = min([hard_max_y1] + prose_below_y)
 
     above_boxes = [
         b for b in vis_boxes
-        if horiz_overlap(b) and b[3] <= cy0 - 1.0 and b[1] >= max(header_floor - 2.0, upper_limit - 8.0)
+        if horiz_overlap(b) and b[3] <= cy0 - 1.0 and b[1] >= max(hard_min_y0, upper_limit - 8.0)
     ]
     below_boxes = [
         b for b in vis_boxes
-        if horiz_overlap(b) and b[1] >= cy1 + 1.0 and b[3] <= min(ph - margin, lower_limit + 8.0)
+        if horiz_overlap(b) and b[1] >= cy1 + 1.0 and b[3] <= min(hard_max_y1, ph - margin, lower_limit + 8.0)
     ]
 
     going_below = bool(prefer_below and below_boxes) or (not above_boxes and bool(below_boxes))
@@ -415,9 +431,9 @@ def _crop_visual_region_fitz(
         for lb in label_blocks:
             lx0, ly0, lx1, ly1 = lb
             if going_below:
-                in_y = (ly0 >= cy1 + 1.0) and (ly1 <= min(lower_limit, ry1 + 32.0)) and (ly0 >= ry0 - 30.0)
+                in_y = (ly0 >= cy1 + 1.0) and (ly1 <= min(hard_max_y1, lower_limit, ry1 + 32.0)) and (ly0 >= ry0 - 30.0)
             else:
-                in_y = (ly1 <= cy0 - 2.5) and (ly0 >= max(upper_limit - 4.0, ry0 - 36.0)) and (ly1 <= ry1 + 28.0)
+                in_y = (ly1 <= cy0 - 2.5) and (ly0 >= max(hard_min_y0, upper_limit - 4.0, ry0 - 36.0)) and (ly1 <= ry1 + 28.0)
             in_x = (lx1 >= rx0 - 65.0) and (lx0 <= rx1 + 65.0) and (lx0 >= band_x0 - 8.0) and (lx1 <= band_x1 + 8.0)
             if in_y and in_x:
                 rx0 = min(rx0, lx0)
@@ -425,12 +441,26 @@ def _crop_visual_region_fitz(
                 rx1 = max(rx1, lx1)
                 ry1 = max(ry1, ly1)
 
-        rx0 = max(margin, (band_x0 - 4.0) if not is_full_width else margin, rx0 - 8.0)
-        ry0 = max(header_floor, ry0 - 6.0)
-        rx1 = min(pw - margin, (band_x1 + 4.0) if not is_full_width else (pw - margin), rx1 + 8.0)
+        # Also include nearby vector-outlined axis ticks / rotated y-axis titles (e.g. outlined S/N labels)
+        if kind == "figure" and small_glyph_boxes:
+            gx_lo, gx_hi = max(band_x0 - 4.0, rx0 - 40.0), min(band_x1 + 4.0, rx1 + 34.0)
+            gy_lo = (cy1 + 1.0) if going_below else max(hard_min_y0, upper_limit - 2.0, ry0 - 22.0)
+            gy_hi = min(hard_max_y1, lower_limit, ry1 + 22.0) if going_below else min(cy0 - 2.0, ry1 + 22.0)
+            for gx0, gy0, gx1, gy1 in small_glyph_boxes:
+                if gx0 >= gx_lo and gx1 <= gx_hi and gy0 >= gy_lo and gy1 <= gy_hi:
+                    rx0 = min(rx0, gx0)
+                    ry0 = min(ry0, gy0)
+                    rx1 = max(rx1, gx1)
+                    ry1 = max(ry1, gy1)
+
+        left_pad = 10.0 if kind == "figure" else 8.0
+        right_pad = 12.0 if kind == "table" else 8.0
+        rx0 = max(margin, (band_x0 - 4.0) if not is_full_width else margin, rx0 - left_pad)
+        ry0 = max(hard_min_y0, ry0 - 6.0)
+        rx1 = min(pw - margin, (band_x1 + 4.0) if not is_full_width else (pw - margin), rx1 + right_pad)
         if going_below:
             ry0 = max(cy1 + 2.0, ry0)
-            ry1 = min(ph - margin, ry1 + 8.0)
+            ry1 = min(hard_max_y1, ph - margin, ry1 + 8.0)
         else:
             ry1 = min(cy0 - 3.0, ry1 + 6.0)
 
@@ -442,10 +472,10 @@ def _crop_visual_region_fitz(
     if not chosen:
         if prefer_below:
             ry0 = max(margin, cy1 + 3.0)
-            ry1 = min(ph - margin, lower_limit - 6.0)
+            ry1 = min(hard_max_y1, ph - margin, lower_limit - 6.0)
         else:
             ry1 = min(ph - margin, cy0 - 3.0)
-            ry0 = max(header_floor, upper_limit + 6.0)
+            ry0 = max(hard_min_y0, upper_limit + 6.0)
         rx0, rx1 = max(margin, band_x0), min(pw - margin, band_x1)
         if (ry1 - ry0) < 60:
             rx0, ry0, rx1, ry1 = 0.0, 0.0, pw, ph
@@ -728,7 +758,41 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
         equations: list[dict[str, Any]] = []
         crops_done = 0
 
-        # Detect paper title from page 1 largest non-stamp font block
+        # Detect paper title from page 1 (or page 2 when page 1 is an institutional repository cover sheet)
+        _repo_cover_re = re.compile(
+            r"electronic\s+reprint|publisher'?s\s+pdf|version\s+of\s+record|please\s+cite\s+the\s+original|"
+            r"downloaded\s+from|institutional\s+repository|powered\s+by\s+tcpdf",
+            re.I,
+        )
+        _repo_author_re = re.compile(r"^[A-Z][A-Za-z\-]+,\s+[A-Z][A-Za-z.\-]+(?:\s+[A-Z][A-Za-z.\-]+)?(?:\s*;\s*.+)$")
+
+        def _extract_page_title_candidate(rp_obj: dict[str, Any]) -> tuple[float, str]:
+            pw_t, ph_t = rp_obj["width"], rp_obj["height"]
+            cands = [
+                b for b in rp_obj["blocks"]
+                if b["bbox"][1] < ph_t * 0.42
+                and (b["bbox"][2] - b["bbox"][0]) > pw_t * 0.12
+                and len(b["text"].strip()) >= 8
+                and not _RUNNING_NOISE_RE.match(b["text"].strip())
+                and not _repo_author_re.match(b["text"].replace("\n", " ").strip())
+                and not re.match(r"^(?:this\s+is\s+an\s+electronic\s+reprint|published\s+in\s*:|doi\s*:|document\s+version)", b["text"].strip(), re.I)
+            ]
+            if not cands:
+                return 0.0, ""
+            best_b = max(cands, key=lambda b: (b["max_font_size"], -b["bbox"][1]))
+            parts = [best_b["text"].replace("\n", " ").strip()]
+            cur_y1 = best_b["bbox"][3]
+            best_fs = best_b["max_font_size"]
+            for nb in sorted(cands, key=lambda b: b["bbox"][1]):
+                if nb is best_b:
+                    continue
+                if abs(nb["max_font_size"] - best_fs) <= 0.6 and -2.0 <= (nb["bbox"][1] - cur_y1) <= 8.0:
+                    ntxt = nb["text"].replace("\n", " ").strip()
+                    if len(" ".join(parts)) + len(ntxt) <= 200:
+                        parts.append(ntxt)
+                        cur_y1 = nb["bbox"][3]
+            return best_fs, " ".join(parts).strip()
+
         detected_title = (metadata.get("title") or "").strip()
         if raw_pages and (
             not detected_title
@@ -736,17 +800,14 @@ def _extract_pdf_fitz(pdf_path: Path, assets_dir: Path, max_crops: int = 24) -> 
             or detected_title.lower().startswith(("microsoft word", "arxiv:", "untitled"))
             or _RUNNING_NOISE_RE.match(detected_title)
         ):
-            p1_w, p1_h = raw_pages[0]["width"], raw_pages[0]["height"]
-            p1_top = [
-                b for b in raw_pages[0]["blocks"]
-                if b["bbox"][1] < p1_h * 0.42
-                and (b["bbox"][2] - b["bbox"][0]) > p1_w * 0.12
-                and len(b["text"]) >= 8
-                and not _RUNNING_NOISE_RE.match(b["text"].strip())
-            ]
-            if p1_top:
-                best = max(p1_top, key=lambda b: (b["max_font_size"], -b["bbox"][1]))
-                detected_title = best["text"].replace("\n", " ").strip()
+            p1_fs, p1_title = _extract_page_title_candidate(raw_pages[0])
+            detected_title = p1_title
+            if len(raw_pages) >= 2:
+                p1_blob = " ".join(b["text"] for b in raw_pages[0]["blocks"])
+                if _repo_cover_re.search(p1_blob):
+                    p2_fs, p2_title = _extract_page_title_candidate(raw_pages[1])
+                    if p2_title and p2_fs > p1_fs:
+                        detected_title = p2_title
 
         # Identify repeated running headers/footers across >=2 pages
         header_counts: dict[str, int] = {}

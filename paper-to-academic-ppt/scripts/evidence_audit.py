@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from pathlib import Path
 from typing import Any
+
+from contract_utils import FIGURE_LAYOUT_ROLES, resolve_figure_image_path
 
 _REF_FIG_RE = re.compile(
     r"(?<![A-Za-z])((?:Extended\s+Data\s+|Supplementary\s+|S))?(?:Fig(?:ure)?s?\.?|图)\s*([A-Za-z]?\d+)(?:[a-z](?![A-Za-z0-9]))?",
@@ -91,6 +94,94 @@ _RANGE_EXPAND_RE = re.compile(
     r"(?<![A-Za-z])(?:Extended\s+Data\s+|Supplementary\s+|S)?(?:Fig(?:ure)?s?\.?|Tables?|Tabs?\.?|图|表)\s*(\d+)\s*(?:[-–~]|and|&|,)\s*(\d+)\b",
     re.I,
 )
+_SCALE_WORD_MAP = {
+    "thousand": 1e3,
+    "万": 1e4,
+    "million": 1e6,
+    "亿": 1e8,
+    "billion": 1e9,
+    "万亿": 1e12,
+    "trillion": 1e12,
+}
+_SCALE_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万亿|亿|万|thousand|million|billion|trillion)(?![A-Za-z0-9_])",
+    re.I,
+)
+_SCALE_SHORT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:,\d{3})*(?:\.\d+)?)([MB])(?![A-Za-z0-9_])"
+)
+_SCI_TEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:(\d+(?:\.\d+)?)\s*[×x*]\s*)?10\s*(?:\^\{?|\*\*)\s*([1-9]\d?)\}?|(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)[eE]\+?([1-9]\d?)(?![A-Za-z0-9_])"
+)
+_BIG_INT_RE = re.compile(r"(?<![A-Za-z0-9_.])(\d{1,3}(?:,\d{3})+|\d{5,15})(?![A-Za-z0-9_.])")
+
+
+def _extract_scale_magnitudes(text: str) -> set[float]:
+    """Extract numeric magnitudes from English/Chinese scale words (10 million <-> 1000 万, 100 million <-> 1 亿)."""
+    mags: set[float] = set()
+    for m in _SCALE_WORD_RE.finditer(text):
+        try:
+            base = float(m.group(1).replace(",", ""))
+            mult = _SCALE_WORD_MAP.get(m.group(2).lower(), 0.0)
+            if mult > 0:
+                mags.add(base * mult)
+        except ValueError:
+            pass
+    for m in _SCALE_SHORT_RE.finditer(text):
+        try:
+            base = float(m.group(1).replace(",", ""))
+            mult = 1e6 if m.group(2) == "M" else 1e9
+            mags.add(base * mult)
+        except ValueError:
+            pass
+    for m in _SCI_TEN_RE.finditer(text):
+        try:
+            if m.group(2):
+                exp = int(m.group(2))
+                if 3 <= exp <= 15:
+                    coef = float(m.group(1)) if m.group(1) else 1.0
+                    mags.add(coef * (10.0 ** exp))
+            elif m.group(4):
+                exp = int(m.group(4))
+                if 3 <= exp <= 15:
+                    mags.add(float(m.group(3)) * (10.0 ** exp))
+        except ValueError:
+            pass
+    for m in _BIG_INT_RE.finditer(text):
+        try:
+            v = float(m.group(1).replace(",", ""))
+            if 1e3 <= v <= 1e15:
+                mags.add(v)
+        except ValueError:
+            pass
+    return mags
+
+
+def _slide_num_scale_magnitudes(vis_text: str, unsigned_num: str) -> list[float]:
+    """Return all scale-multiplied magnitudes attached to unsigned_num inside vis_text."""
+    out: list[float] = []
+    esc = re.escape(unsigned_num)
+    for m in re.finditer(rf"(?<![A-Za-z0-9_.]){esc}\s*(万亿|亿|万|thousand|million|billion|trillion)(?![A-Za-z0-9_])", vis_text, re.I):
+        try:
+            mult = _SCALE_WORD_MAP.get(m.group(1).lower(), 0.0)
+            if mult > 0:
+                out.append(float(unsigned_num) * mult)
+        except ValueError:
+            pass
+    for m in re.finditer(rf"(?<![A-Za-z0-9_.]){esc}([MB])(?![A-Za-z0-9_])", vis_text):
+        try:
+            mult = 1e6 if m.group(1) == "M" else 1e9
+            out.append(float(unsigned_num) * mult)
+        except ValueError:
+            pass
+    return out
+
+
+def _mag_matches_set(val: float, ref_set: set[float]) -> bool:
+    for r in ref_set:
+        if abs(val - r) <= max(1.0, abs(r)) * 1e-4:
+            return True
+    return False
 
 
 def _norm_text(s: str) -> str:
@@ -229,6 +320,7 @@ def audit_deck_plan(
     deck_plan: dict[str, Any],
     paper_index: dict[str, Any],
     constraints: dict[str, Any],
+    work_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run comprehensive scientific, evidence, visual-type, numeric, narrative, and speaker-note checks."""
     blocks = paper_index.get("blocks", [])
@@ -442,11 +534,19 @@ def audit_deck_plan(
                 sl_errors.append(f"Phantom table reference '{m.group(0)}' not found in paper's visual registry or text (known={known}).")
 
         embedded_types: list[str] = []
-        for f in sl.get("figures") or []:
-            if not isinstance(f, dict):
-                continue
+        raw_figs = [f for f in (sl.get("figures") or []) if isinstance(f, dict)]
+        if role in FIGURE_LAYOUT_ROLES and not raw_figs:
+            sl_errors.append(
+                f"Slide declares figure layout_role '{role}' but has no figures[] entries; add a valid figure with 'image_path' or change layout_role."
+            )
+        for f_idx, f in enumerate(raw_figs, start=1):
             rid = str(f.get("ref_id") or "").strip()
             vtype = str(f.get("visual_type") or "").strip().lower()
+            rpath, _rsrc, rerr = resolve_figure_image_path(f, work_dir=work_dir, visual_registry=vis_reg)
+            if rpath is None:
+                sl_errors.append(
+                    f"Declared figure #{f_idx} ({rid or 'unnamed'}) cannot resolve to a valid image file ({rerr}); provide an existing 'image_path' (or cropped asset)."
+                )
             if rid:
                 mnum = re.search(r"([A-Za-z]?\d+)$", rid)
                 k = mnum.group(1).lower() if mnum else rid.lower()
@@ -473,8 +573,14 @@ def audit_deck_plan(
 
         # 5. Numeric & unit fidelity check
         if not is_cover and not is_section and slide_source_corpus:
-            corpus_norm = _norm_text("\n".join(slide_source_corpus))
-            all_paper_norm = _norm_text("\n".join(b["text"] for b in blocks))
+            raw_cited_blob = "\n".join(slide_source_corpus)
+            raw_all_blob = "\n".join(b["text"] for b in blocks)
+            corpus_norm = _norm_text(raw_cited_blob)
+            all_paper_norm = _norm_text(raw_all_blob)
+            corpus_nocomma = re.sub(r"(?<=\d),(?=\d)", "", corpus_norm)
+            paper_nocomma = re.sub(r"(?<=\d),(?=\d)", "", all_paper_norm)
+            cited_scale_mags = _extract_scale_magnitudes(raw_cited_blob)
+            paper_scale_mags: set[float] | None = None
             nums = _extract_meaningful_numbers(vis_text)
             ungrounded_nums: list[str] = []
             unit_errors: list[str] = []
@@ -484,8 +590,16 @@ def audit_deck_plan(
             for num_s, unit in nums:
                 raw_token = f"{num_s}{unit}".strip()
                 unsigned = num_s.lstrip("+-")
-                in_cited = (num_s in corpus_norm) or (num_s.lstrip("+") in corpus_norm)
-                in_paper = in_cited or (num_s in all_paper_norm) or (num_s.lstrip("+") in all_paper_norm)
+                # Build exact + harmless trailing-zero decimal variants (e.g. "25.0" <-> "25", "0.50" <-> "0.5")
+                num_variants = {num_s, num_s.lstrip("+")}
+                if "." in unsigned:
+                    trimmed = unsigned.rstrip("0").rstrip(".")
+                    if trimmed:
+                        num_variants.add(trimmed)
+                elif unsigned.isdigit():
+                    num_variants.add(f"{unsigned}.0")
+                in_cited = any((v in corpus_norm or v in corpus_nocomma) for v in num_variants)
+                in_paper = in_cited or any((v in all_paper_norm or v in paper_nocomma) for v in num_variants)
                 # Accept signed decrease notation like "-87.7%" when source states "decrease of 87.7%"
                 if not in_cited and num_s.startswith("-") and unsigned in corpus_norm:
                     if _DECREASE_CUES.search(corpus_norm) or _DECREASE_CUES.search(vis_text):
@@ -494,6 +608,18 @@ def audit_deck_plan(
                 elif not in_paper and num_s.startswith("-") and unsigned in all_paper_norm:
                     if _DECREASE_CUES.search(all_paper_norm) or _DECREASE_CUES.search(vis_text):
                         in_paper = True
+                # Accept exact Chinese/English scale equivalents (e.g., "1000 万" <-> "10 million", "1 亿" <-> "100 million", "10M")
+                if not in_cited and (not unit or unit in ("m", "b")):
+                    slide_mags = _slide_num_scale_magnitudes(vis_text, unsigned)
+                    if slide_mags:
+                        if any(_mag_matches_set(sm, cited_scale_mags) for sm in slide_mags):
+                            in_cited = True
+                            in_paper = True
+                        else:
+                            if paper_scale_mags is None:
+                                paper_scale_mags = _extract_scale_magnitudes(raw_all_blob)
+                            if any(_mag_matches_set(sm, paper_scale_mags) for sm in slide_mags):
+                                in_paper = True
                 if not in_cited:
                     if in_paper:
                         sl_warnings.append(f"Number '{raw_token}' appears in paper but not in this slide's cited anchors; add its exact source anchor.")

@@ -725,9 +725,19 @@ def extract_sources(paths: Sequence[str | Path], out_dir: str | Path, extract_pd
             rec["extracted"] = {"status": "ok", "kind": "raster_image", "pixels": list(dims) if dims else None}
         elif ext in (".txt", ".md", ".json", ".yaml", ".yml"):
             txt = _read_text_with_fallback(f)
+            text_out_str: Optional[str] = None
+            if len(txt.encode("utf-8", errors="ignore")) <= 5 * 1024 * 1024:
+                tdir = out_dir / "text"
+                tdir.mkdir(parents=True, exist_ok=True)
+                tout = tdir / f"{stem}{ext}"
+                if tout.exists():
+                    tout = tdir / f"{stem}_{rec['sha256'][:8]}{ext}"
+                tout.write_text(txt, encoding="utf-8")
+                text_out_str = str(tout)
             rec["extracted"] = {
                 "status": "ok",
                 "kind": "text",
+                "text_path": text_out_str,
                 "char_count": len(txt),
                 "line_count": len(txt.splitlines()),
                 "captions_detected": [m.group(1).strip() for m in CAPTION_RE.finditer(txt)][:40],

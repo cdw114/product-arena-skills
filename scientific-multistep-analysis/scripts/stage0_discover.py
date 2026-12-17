@@ -40,15 +40,43 @@ DATA_EXTENSIONS = {
 DOC_EXTENSIONS = {".md", ".txt", ".rst", ".yaml", ".yml", ".sql"}
 
 
-def classify_input_file(p: Path) -> str:
+_WORKORDER_NAME_TOKENS = (
+    "material", "workorder", "work_order", "work-order",
+    "brief", "spec", "request", "prompt", "instruction", "contract",
+)
+_WORKORDER_JSON_KEYS = {
+    "questions", "tasks", "requirements", "workorder", "constraints",
+    "deliverables", "instructions", "formal_inputs", "objectives",
+    "prompts", "output_contract", "analysis_spec", "analysis_tasks",
+    "target_column", "group_column", "mode",
+}
+
+
+def _looks_like_workorder_json(p: Path) -> bool:
+    try:
+        obj = read_json(p)
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    low_keys = {str(k).lower() for k in obj.keys()}
+    return bool(low_keys & _WORKORDER_JSON_KEYS)
+
+
+def classify_input_file(p: Path, rel_path: str = "") -> str:
     low_name = p.name.lower()
+    low_rel = rel_path.lower().replace("\\", "/")
     ext = p.suffix.lower()
     if low_name == "case.json":
         return "case_contract"
-    if low_name in ("task.md", "prompt.md", "instructions.md"):
+    if low_name in ("task.md", "prompt.md", "instructions.md", "output-contract.md", "workorder.md"):
         return "task_spec"
+    if ext == ".json" and (low_name == "material.json" or any(tok in low_name for tok in ("workorder", "work_order", "work-order"))):
+        return "workorder_or_material"
     if any(tok in low_name for tok in ("dict", "schema", "meta", "readme", "attrib", "license", "provenance")):
         return "dictionary_or_metadata"
+    if ext == ".json" and (low_rel.startswith("artifacts/") or any(tok in low_name for tok in _WORKORDER_NAME_TOKENS)) and _looks_like_workorder_json(p):
+        return "workorder_or_material"
     if ext in (".db", ".sqlite", ".sqlite3"):
         return "sqlite_database"
     if ext in (".csv", ".tsv", ".tab", ".jsonl", ".ndjson"):
@@ -79,6 +107,8 @@ def discover_environment(
         "case_path": str(case_path) if case_path and case_path.exists() else None,
         "input_dir": str(input_dir),
         "task_md_paths": [],
+        "workorder_files": [],
+        "workorder_summary": [],
         "resources_yaml_path": None,
         "resources_summary": [],
         "output_contract": {
@@ -129,10 +159,17 @@ def discover_environment(
         manifest["case_description_preview"] = case_data["description"][:400]
 
     req_fields, req_artifacts, add_allowed = parse_output_contract(case_data)
+    oc_raw = case_data.get("output_contract")
+    status_enum = (
+        list(oc_raw["status_enum"])
+        if isinstance(oc_raw, dict) and isinstance(oc_raw.get("status_enum"), list)
+        else None
+    )
     manifest["output_contract"] = {
         "required_fields": req_fields,
         "required_artifacts": req_artifacts,
         "additional_properties_allowed": add_allowed,
+        **({"status_enum": status_enum} if status_enum else {}),
     }
 
     # 2. Locate task.md candidates
@@ -195,7 +232,7 @@ def discover_environment(
         for fname in files:
             fp = Path(root) / fname
             rel = str(fp.relative_to(input_dir)).replace("\\", "/")
-            role = classify_input_file(fp)
+            role = classify_input_file(fp, rel)
             entry: Dict[str, Any] = {
                 "relative_path": rel,
                 "path": str(fp),
@@ -214,6 +251,45 @@ def discover_environment(
                     "file": str(fp),
                     "message": str(exc),
                 })
+
+            # Register nested task specs (e.g., artifacts/output-contract.md, instructions.md)
+            if role == "task_spec":
+                try:
+                    rp = str(fp.resolve())
+                    if rp not in seen_paths:
+                        seen_paths.add(rp)
+                        manifest["task_md_paths"].append(str(fp))
+                except OSError:
+                    pass
+            elif role == "workorder_or_material":
+                manifest["workorder_files"].append(str(fp))
+                try:
+                    wobj = read_json(fp)
+                    if isinstance(wobj, dict):
+                        safe_keys = [
+                            str(k) for k in wobj.keys()
+                            if not any(s in str(k).lower() for s in ("secret", "token", "password", "api_key"))
+                        ]
+                        manifest["workorder_summary"].append({
+                            "relative_path": rel,
+                            "path": str(fp),
+                            "keys": safe_keys[:40],
+                            "mode": wobj.get("mode"),
+                            "question_count": len(wobj.get("questions", [])) if isinstance(wobj.get("questions"), list) else None,
+                        })
+                        # If case.json lacked an output_contract, inherit one declared in a workorder
+                        if not manifest["output_contract"]["required_fields"] and wobj.get("output_contract"):
+                            w_req, w_arts, w_add = parse_output_contract(wobj)
+                            manifest["output_contract"]["required_fields"] = w_req
+                            if w_arts:
+                                manifest["output_contract"]["required_artifacts"] = w_arts
+                            manifest["output_contract"]["additional_properties_allowed"] = w_add
+                except Exception as exc:
+                    manifest["warnings"].append({
+                        "code": "WORKORDER_JSON_PARSE_WARNING",
+                        "file": str(fp),
+                        "message": str(exc),
+                    })
 
             # Detect SQLite by magic bytes even if extension is non-standard
             if role != "sqlite_database":

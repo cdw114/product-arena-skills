@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified CLI for academic-ppt-studio: probe, inspect, extract, crop, build, edit, render, diff, audit, rollback, promote."""
+"""Unified CLI for academic-ppt-studio: auto-build, quick-edit, plus 11 atomic commands (probe, inspect, extract, crop, build, edit, render, diff, audit, rollback, promote)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from deck_builder import build_deck
 from deck_editor import edit_deck
-from ooxml_core import inspect_pptx
+from ooxml_core import ensure_writable_mplconfigdir, inspect_pptx
 from render_audit import (
     audit_revision,
     compare_decks,
@@ -26,6 +26,7 @@ from render_audit import (
     rollback_revision,
 )
 from source_extractor import crop_pdf_region, extract_sources
+from workflow_runner import apply_plan_patch, run_auto_build, run_quick_edit
 
 
 def _emit(data: object, out_path: str | None = None) -> None:
@@ -38,11 +39,72 @@ def _emit(data: object, out_path: str | None = None) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_writable_mplconfigdir()
     parser = argparse.ArgumentParser(
         prog="ppt_studio.py",
         description="Academic Presentation Generation & Surgical Editing Studio (pure stdlib OOXML core).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # auto-build (2-step compound pipeline: draft or execute+render+audit+promote+result.json)
+    p_ab = sub.add_parser(
+        "auto-build",
+        help="One-command greenfield pipeline: draft (probe+extract+plan.draft.json) or execute (--plan -> build+render+audit+promote+result.json)",
+    )
+    p_ab.add_argument("--input", nargs="+", default=["/input"], help="Input directory or file(s)")
+    p_ab.add_argument("--work", required=True, help="Work root directory (e.g. /app/work)")
+    p_ab.add_argument("--out", default=None, help="Final output directory for auto-promote & result.json (e.g. /app/output)")
+    p_ab.add_argument("--plan", default=None, help="Reviewed deck_spec.json / plan.draft.json to build, audit, and promote")
+    p_ab.add_argument("--plan-patch", default=None, help="Compact (<1.5 KB) plan_patch.json merged losslessly onto plan.draft.json (prevents 16K truncation)")
+    p_ab.add_argument("--execute", action="store_true", help="Immediately build/audit/promote using auto-drafted plan.draft.json")
+    p_ab.add_argument("--sources", default=None, help="Optional pre-extracted sources directory")
+    p_ab.add_argument("--case", default=None, help="Optional path to /input/case.json")
+    p_ab.add_argument("--ledger", default=None, help="Optional path to evidence_ledger.json")
+    p_ab.add_argument("--rev", default=None, help="Optional explicit revision ID (defaults to next revNNN)")
+    p_ab.add_argument("--summary", default="", help="Human-readable revision summary")
+    p_ab.add_argument("--deck-name", default=None, help="Deliverable PPTX filename (defaults to contract or presentation.pptx)")
+    p_ab.add_argument("--pdf-name", default=None, help="Deliverable PDF filename (defaults to contract or presentation.pdf)")
+    p_ab.add_argument("--dpi", type=int, default=180, help="Preview PNG DPI (default 180)")
+    p_ab.add_argument("--no-promote", action="store_true", help="Skip auto-promote even if audit passes")
+    p_ab.add_argument("--no-result", action="store_true", help="Skip auto-generating result.json")
+    p_ab.add_argument("--skip-render", action="store_true", help="Skip LibreOffice render step")
+
+    # patch-plan (standalone compact patch merger for anti-16K-truncation refinement)
+    p_pp = sub.add_parser(
+        "patch-plan",
+        help="Losslessly merge a compact (<1.5 KB) plan_patch.json onto plan.draft.json and clear _auto_draft_unrefined",
+    )
+    p_pp.add_argument("--plan", required=True, help="Base plan.draft.json path")
+    p_pp.add_argument("--patch", required=True, help="Compact plan_patch.json path")
+    p_pp.add_argument("--out", default=None, help="Output refined plan JSON path (defaults to plan.refined.json)")
+    p_pp.add_argument("--ledger", default=None, help="Optional base evidence_ledger JSON to merge into")
+    p_pp.add_argument("--out-ledger", default=None, help="Optional output merged evidence_ledger.json path")
+
+    # quick-edit (1-command surgical edit + diff + render + audit + promote/rollback)
+    p_qe = sub.add_parser(
+        "quick-edit",
+        help="One-command surgical edit pipeline: baseline -> edit -> diff -> render -> audit -> auto-promote or fix_hints/rollback",
+    )
+    p_qe.add_argument("--source", required=True, help="Source PPTX (starting-deck.pptx / starting.pptx or prior revision)")
+    p_qe.add_argument("--patch", required=True, help="Path to edit_patch.json")
+    p_qe.add_argument("--work", required=True, help="Work root directory (e.g. /app/work)")
+    p_qe.add_argument("--out", default=None, help="Final output directory for auto-promote & result.json (e.g. /app/output)")
+    p_qe.add_argument("--sources", default=None, help="Extracted sources directory for numeric/citation audit")
+    p_qe.add_argument("--input", default=None, help="Optional input directory for auto-detecting case.json/sources")
+    p_qe.add_argument("--case", default=None, help="Optional path to /input/case.json")
+    p_qe.add_argument("--ledger", default=None, help="Optional path to evidence_ledger.json")
+    p_qe.add_argument("--prev-evidence", default=None, help="Optional previous evidence_map.json")
+    p_qe.add_argument("--rev", default=None, help="Optional explicit revision ID (defaults to next revNNN)")
+    p_qe.add_argument("--parent", default=None, help="Optional parent revision ID")
+    p_qe.add_argument("--summary", default="", help="Human-readable change reason")
+    p_qe.add_argument("--deck-name", default=None, help="Deliverable PPTX filename (defaults to contract or presentation.pptx)")
+    p_qe.add_argument("--pdf-name", default=None, help="Deliverable PDF filename (defaults to contract or presentation.pdf)")
+    p_qe.add_argument("--dpi", type=int, default=180, help="Preview PNG DPI (default 180)")
+    p_qe.add_argument("--no-promote", action="store_true", help="Skip auto-promote even if audit passes")
+    p_qe.add_argument("--no-result", action="store_true", help="Skip auto-generating result.json")
+    p_qe.add_argument("--skip-render", action="store_true", help="Skip LibreOffice render step")
+    p_qe.add_argument("--auto-rollback", action="store_true", help="Automatically restore parent/baseline revision if audit fails")
+    p_qe.add_argument("--allow-unbacked-refs", action="store_true", help="Do not block on newly introduced unbacked figure/table refs")
 
     # probe
     p_probe = sub.add_parser("probe", help="Inspect runtime tools, fonts, input files, and templates/decks")
@@ -130,6 +192,63 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.cmd == "auto-build":
+        rc, res = run_auto_build(
+            input_paths=args.input,
+            work_root=args.work,
+            out_dir=args.out,
+            plan_path=args.plan,
+            plan_patch_path=args.plan_patch,
+            execute_draft=args.execute,
+            sources_dir_arg=args.sources,
+            case_json=args.case,
+            ledger_json=args.ledger,
+            rev_id=args.rev,
+            summary=args.summary,
+            deck_name=args.deck_name,
+            pdf_name=args.pdf_name,
+            dpi=args.dpi,
+            no_promote=args.no_promote,
+            no_result=args.no_result,
+            skip_render=args.skip_render,
+        )
+        _emit(res)
+        return rc
+    if args.cmd == "patch-plan":
+        res = apply_plan_patch(
+            base_plan_path=args.plan,
+            patch_path=args.patch,
+            out_plan_path=args.out,
+            ledger_path=args.ledger,
+            out_ledger_path=args.out_ledger,
+        )
+        _emit(res)
+        return 0
+    if args.cmd == "quick-edit":
+        rc, res = run_quick_edit(
+            source_pptx=args.source,
+            patch_json=args.patch,
+            work_root=args.work,
+            out_dir=args.out,
+            sources_dir=args.sources,
+            input_dir=args.input,
+            case_json=args.case,
+            ledger_json=args.ledger,
+            prev_evidence=args.prev_evidence,
+            rev_id=args.rev,
+            parent_rev=args.parent,
+            summary=args.summary,
+            deck_name=args.deck_name,
+            pdf_name=args.pdf_name,
+            dpi=args.dpi,
+            no_promote=args.no_promote,
+            no_result=args.no_result,
+            skip_render=args.skip_render,
+            auto_rollback=args.auto_rollback,
+            allow_unbacked_refs=args.allow_unbacked_refs,
+        )
+        _emit(res)
+        return rc
     if args.cmd == "probe":
         _emit(probe_environment(args.input, args.fonts), args.out)
         return 0

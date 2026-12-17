@@ -503,6 +503,7 @@ def list_xlsx_sheets(path: str | Path) -> Dict[str, Any]:
     if not p.exists():
         info["exceptions"].append({"code": "FILE_NOT_FOUND", "file": str(p), "message": f"XLSX not found: {p}"})
         return info
+
     try:
         with zipfile.ZipFile(p, "r") as zf:
             names = set(zf.namelist())
@@ -513,6 +514,7 @@ def list_xlsx_sheets(path: str | Path) -> Dict[str, Any]:
                     "message": "Missing xl/workbook.xml in .xlsx archive.",
                 })
                 return info
+
             rel_map: Dict[str, str] = {}
             if "xl/_rels/workbook.xml.rels" in names:
                 rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
@@ -537,6 +539,7 @@ def list_xlsx_sheets(path: str | Path) -> Dict[str, Any]:
     except Exception as exc:
         info["exceptions"].append({"code": "XLSX_READ_ERROR", "file": str(p), "message": str(exc)})
     return info
+
 
 
 def _load_xlsx_sheet(
@@ -728,6 +731,7 @@ def list_sqlite_objects(path: str | Path) -> Dict[str, Any]:
         })
         return info
 
+
     try:
         cur = conn.cursor()
         cur.execute(
@@ -766,12 +770,57 @@ def list_sqlite_objects(path: str | Path) -> Dict[str, Any]:
                     ]
                     cur.execute(f"SELECT COUNT(*) FROM {qname}")
                     row_count = int(cur.fetchone()[0])
+                    # SQLite typeof() storage-class audit (catches TEXT inside REAL/INT columns!)
+                    storage_types: Dict[str, Dict[str, int]] = {}
+                    type_anomalies: List[Dict[str, Any]] = []
+                    if row_count > 0 and row_count <= 200000:
+                        for cm in cols_meta:
+                            qc = '"' + cm["name"].replace('"', '""') + '"'
+                            try:
+                                cur.execute(
+                                    f"SELECT typeof({qc}), COUNT(*) FROM {qname} GROUP BY typeof({qc})"
+                                )
+                                tcounts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+                                storage_types[cm["name"]] = tcounts
+                                decl_upper = str(cm.get("type") or "").upper()
+                                is_num_decl = any(
+                                    tok in decl_upper
+                                    for tok in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC")
+                                )
+                                non_null_types = {k: v for k, v in tcounts.items() if k != "null"}
+                                if is_num_decl and "text" in non_null_types:
+                                    type_anomalies.append({
+                                        "table": name,
+                                        "column": cm["name"],
+                                        "declared_type": cm.get("type"),
+                                        "storage_classes": tcounts,
+                                        "issue": "text_in_numeric_declared_column",
+                                        "message": (
+                                            f"SQLite column '{name}.{cm['name']}' declared as '{cm.get('type')}' "
+                                            f"contains {non_null_types['text']} TEXT cell(s): {tcounts}."
+                                        ),
+                                    })
+                                elif len(non_null_types) > 1 and not (set(non_null_types.keys()) <= {"integer", "real"}):
+                                    type_anomalies.append({
+                                        "table": name,
+                                        "column": cm["name"],
+                                        "declared_type": cm.get("type"),
+                                        "storage_classes": tcounts,
+                                        "issue": "mixed_storage_classes",
+                                        "message": (
+                                            f"SQLite column '{name}.{cm['name']}' has mixed storage classes: {tcounts}."
+                                        ),
+                                    })
+                            except sqlite3.Error:
+                                continue
                     entry = {
                         "name": name,
                         "row_count": row_count,
                         "columns": cols_meta,
                         "primary_keys": [c["name"] for c in cols_meta if c["pk"] > 0],
                         "foreign_keys": fks,
+                        "storage_types": storage_types,
+                        "type_affinity_anomalies": type_anomalies,
                         "ddl": ddl,
                     }
                     if obj_type == "table":
@@ -794,6 +843,269 @@ def list_sqlite_objects(path: str | Path) -> Dict[str, Any]:
         conn.close()
     return info
 
+
+
+def discover_sqlite_auto_joins(path: str | Path) -> List[Dict[str, Any]]:
+    """
+    Discover safe, verifiable read-only JOIN candidates across multi-table SQLite DBs.
+    Prioritizes declared foreign keys, then shared key columns that are unique in the
+    right (dimension/lookup) table, avoiding fan-out explosions and duplicate aliases.
+    """
+    schema = list_sqlite_objects(path)
+    if schema.get("exceptions"):
+        return []
+    tables = {
+        k: v for k, v in schema.get("tables", {}).items()
+        if int(v.get("row_count") or 0) > 0
+    }
+    if len(tables) < 2:
+        return []
+
+    joins: List[Dict[str, Any]] = []
+    seen_pairs = set()
+
+    try:
+        conn = open_sqlite_readonly(path)
+    except sqlite3.Error:
+        return []
+
+    def _quote(ident: str) -> str:
+        return '"' + ident.replace('"', '""') + '"'
+
+    def _is_unique_key(tbl: str, col: str, row_cnt: int) -> bool:
+        try:
+            cur = conn.execute(
+                f"SELECT COUNT(DISTINCT {_quote(col)}), COUNT({_quote(col)}) FROM {_quote(tbl)}"
+            )
+            n_dist, n_nn = cur.fetchone()
+            return int(n_nn) > 0 and int(n_dist) == int(n_nn) and int(n_dist) == row_cnt
+        except sqlite3.Error:
+            return False
+
+    def _build_join_entry(
+        left_tbl: str, right_tbl: str, left_col: str, right_col: str, basis: str
+    ) -> Optional[Dict[str, Any]]:
+        pair_key = (left_tbl, right_tbl, left_col, right_col)
+        if pair_key in seen_pairs or left_tbl == right_tbl:
+            return None
+        l_meta = tables[left_tbl]
+        r_meta = tables[right_tbl]
+        l_cols = [c["name"] for c in l_meta["columns"]]
+        r_cols = [c["name"] for c in r_meta["columns"]]
+        # Only join if right table contributes at least 1 genuinely new column
+        r_extra = [c for c in r_cols if c != right_col]
+        if not r_extra:
+            return None
+        # Verify right key uniqueness to prevent silent Cartesian fan-out
+        r_unique = _is_unique_key(right_tbl, right_col, int(r_meta["row_count"]))
+        select_parts = [f"l.{_quote(c)} AS {_quote(c)}" for c in l_cols]
+        l_col_set = set(l_cols)
+        added_cols = []
+        for rc in r_extra:
+            alias = f"{right_tbl}__{rc}" if rc in l_col_set else rc
+            select_parts.append(f"r.{_quote(rc)} AS {_quote(alias)}")
+            added_cols.append(alias)
+        sel_clause = ", ".join(select_parts)
+        left_sql = (
+            f"SELECT {sel_clause} FROM {_quote(left_tbl)} AS l "
+            f"LEFT JOIN {_quote(right_tbl)} AS r "
+            f"ON l.{_quote(left_col)} = r.{_quote(right_col)}"
+        )
+        inner_count_sql = (
+            f"SELECT COUNT(*) FROM {_quote(left_tbl)} AS l "
+            f"INNER JOIN {_quote(right_tbl)} AS r "
+            f"ON l.{_quote(left_col)} = r.{_quote(right_col)}"
+        )
+        left_count_sql = (
+            f"SELECT COUNT(*) FROM {_quote(left_tbl)} AS l "
+            f"LEFT JOIN {_quote(right_tbl)} AS r "
+            f"ON l.{_quote(left_col)} = r.{_quote(right_col)}"
+        )
+        try:
+            inner_rows = int(conn.execute(inner_count_sql).fetchone()[0])
+            left_join_rows = int(conn.execute(left_count_sql).fetchone()[0])
+        except sqlite3.Error:
+            return None
+        if inner_rows == 0:
+            return None
+        l_rows = int(l_meta["row_count"])
+        seen_pairs.add(pair_key)
+        return {
+            "id": f"auto_join_{normalize_col_name(left_tbl)}_{normalize_col_name(right_tbl)}",
+            "basis": basis,
+            "left_table": left_tbl,
+            "right_table": right_tbl,
+            "left_key": left_col,
+            "right_key": right_col,
+            "right_key_unique": r_unique,
+            "left_rows": l_rows,
+            "right_rows": int(r_meta["row_count"]),
+            "left_join_rows": left_join_rows,
+            "inner_join_rows": inner_rows,
+            "unmatched_left_rows": max(0, l_rows - inner_rows),
+            "fanout_detected": (left_join_rows > l_rows),
+            "added_columns": added_cols,
+            "sql": left_sql,
+            "description": (
+                f"Audited read-only LEFT JOIN {left_tbl}.{left_col} = {right_tbl}.{right_col} "
+                f"({basis}; left={l_rows}, left_join={left_join_rows}, inner={inner_rows})"
+            ),
+        }
+
+    try:
+        # 1. Declared foreign keys first
+        for tname, meta in tables.items():
+            for fk in meta.get("foreign_keys", []):
+                ref = fk.get("ref_table")
+                if ref in tables and fk.get("from_col") and fk.get("to_col"):
+                    je = _build_join_entry(tname, ref, fk["from_col"], fk["to_col"], "declared_foreign_key")
+                    if je:
+                        joins.append(je)
+
+        # 2. Shared primary / lookup key columns (prefer larger fact table on left)
+        key_like_tokens = ("id", "key", "code", "sample", "batch", "specimen", "subject", "patient", "run")
+        ordered_tbls = sorted(tables.keys(), key=lambda t: int(tables[t]["row_count"]), reverse=True)
+        for i, lt in enumerate(ordered_tbls):
+            l_cols = [c["name"] for c in tables[lt]["columns"]]
+            l_norm = {normalize_col_name(c): c for c in l_cols}
+            for rt in ordered_tbls[i + 1:]:
+                r_cols = [c["name"] for c in tables[rt]["columns"]]
+                r_pks = set(tables[rt].get("primary_keys", []))
+                r_norm = {normalize_col_name(c): c for c in r_cols}
+                shared = [k for k in l_norm if k in r_norm]
+                # Prefer PK of right table, then key-like column name
+                shared.sort(key=lambda k: (
+                    0 if r_norm[k] in r_pks else 1,
+                    0 if any(tok in k for tok in key_like_tokens) else 1,
+                    k,
+                ))
+                for sk in shared:
+                    lcol, rcol = l_norm[sk], r_norm[sk]
+                    if rcol not in r_pks and not any(tok in sk for tok in key_like_tokens):
+                        continue
+                    if not _is_unique_key(rt, rcol, int(tables[rt]["row_count"])):
+                        continue
+                    je = _build_join_entry(lt, rt, lcol, rcol, "shared_unique_key")
+                    if je:
+                        joins.append(je)
+                        break
+    finally:
+        conn.close()
+
+    return joins
+
+
+def parse_task_md_hints(task_md_paths: Sequence[str | Path]) -> Dict[str, Any]:
+    """Extract numbered questions, workorder specs, and analytical intent hints from task.md / material.json / artifacts/*.json."""
+    hints: Dict[str, Any] = {
+        "files_read": [],
+        "questions": [],
+        "mentioned_tokens": [],
+        "intent_flags": {
+            "wants_cleaning": False,
+            "wants_sql": False,
+            "wants_group_comparison": False,
+            "wants_correlation": False,
+            "wants_regression": False,
+            "wants_categorical": False,
+            "wants_visualization": False,
+            "wants_sensitivity": False,
+        },
+    }
+    combined_parts: List[str] = []
+    explicit_tokens: List[str] = []
+
+    def _add_question(q: str) -> None:
+        qs = q.strip()[:220]
+        if len(qs) >= 6 and qs not in hints["questions"] and len(hints["questions"]) < 25:
+            hints["questions"].append(qs)
+
+    def _walk_json_hints(obj: Any, parent_key: str = "") -> None:
+        pk = parent_key.lower()
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if any(s in kl for s in ("secret", "token", "password", "api_key")):
+                    continue
+                if kl in ("questions", "tasks", "requirements", "objectives", "prompts", "instructions"):
+                    if isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, str):
+                                _add_question(item)
+                                combined_parts.append(item)
+                            elif isinstance(item, dict):
+                                txt = item.get("question") or item.get("text") or item.get("prompt") or item.get("description") or item.get("task")
+                                if isinstance(txt, str):
+                                    _add_question(txt)
+                                    combined_parts.append(txt)
+                                _walk_json_hints(item, kl)
+                    elif isinstance(v, str):
+                        _add_question(v)
+                        combined_parts.append(v)
+                elif kl in ("target", "target_col", "target_column", "response", "outcome", "group_col", "group_column", "group_by", "predictors", "features", "columns", "variables", "key_columns", "join_key"):
+                    if isinstance(v, str) and 2 <= len(v.strip()) <= 48:
+                        explicit_tokens.append(v.strip())
+                        combined_parts.append(v.strip())
+                    elif isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, str) and 2 <= len(item.strip()) <= 48:
+                                explicit_tokens.append(item.strip())
+                                combined_parts.append(item.strip())
+                else:
+                    _walk_json_hints(v, kl)
+        elif isinstance(obj, list):
+            for item in obj[:40]:
+                _walk_json_hints(item, pk)
+        elif isinstance(obj, str) and obj.strip():
+            combined_parts.append(obj[:500])
+
+    for p_raw in task_md_paths:
+        p = Path(p_raw)
+        if not p.exists() or not p.is_file():
+            continue
+        if p.suffix.lower() == ".json":
+            try:
+                jobj = read_json(p)
+                hints["files_read"].append(str(p))
+                _walk_json_hints(jobj)
+            except Exception:
+                continue
+            continue
+        text, _, _ = read_text_with_fallback(p)
+        hints["files_read"].append(str(p))
+        combined_parts.append(text)
+        for ln in text.splitlines():
+            s = ln.strip()
+            if re.match(r"^(?:Q\d+[\.\:\：]|问题\s*\d+[\.\:\：]|任务\s*\d+[\.\:\：]|\d+[\.\、\)]\s+\S)", s):
+                if len(s) >= 8:
+                    _add_question(s)
+
+    full_text = "\n".join(combined_parts)
+    low = full_text.lower()
+    flags = hints["intent_flags"]
+    flags["wants_cleaning"] = any(k in low for k in ("clean", "missing", "duplicate", "outlier", "清洗", "缺失", "重复", "异常"))
+    flags["wants_sql"] = any(k in low for k in ("sqlite", "sql", "join", "query", "数据库", "查询"))
+    flags["wants_group_comparison"] = any(k in low for k in ("anova", "kruskal", "mann-whitney", "t-test", "group", "species", "cultivar", "分组", "差异", "方差分析"))
+    flags["wants_correlation"] = any(k in low for k in ("correlat", "pearson", "spearman", "相关"))
+    flags["wants_regression"] = any(k in low for k in ("regress", "ols", "predict", "strength", "linear model", "回归", "预测"))
+    flags["wants_categorical"] = any(k in low for k in ("chi-square", "chi2", "fisher", "contingency", "卡方", "列联"))
+    flags["wants_visualization"] = any(k in low for k in ("plot", "chart", "figure", "visual", "图", "可视化"))
+    flags["wants_sensitivity"] = any(k in low for k in ("sensitiv", "robust", "before and after", "敏感性", "稳健", "清洗前后"))
+
+    # Capture explicit JSON tokens, backtick-quoted identifiers, and snake_case tokens that may name columns
+    tokens: List[str] = []
+    for tok in explicit_tokens:
+        if tok not in tokens:
+            tokens.append(tok)
+    for tok in re.findall(r"`([A-Za-z0-9_\-\u4e00-\u9fff ()/%]+)`", full_text):
+        t = tok.strip()
+        if 2 <= len(t) <= 48 and t not in tokens:
+            tokens.append(t)
+    for tok in re.findall(r"\b[a-zA-Z][a-zA-Z0-9_]{2,32}\b", full_text):
+        if "_" in tok and tok not in tokens:
+            tokens.append(tok)
+    hints["mentioned_tokens"] = tokens[:80]
+    return hints
 
 def _load_sqlite_table(
     p: Path, table_name: Optional[str], out: Dict[str, Any]
@@ -905,6 +1217,9 @@ def parse_output_contract(
     elif isinstance(contract, dict):
         if contract.get("additionalProperties") is False:
             additional_allowed = False
+        allowed_top = contract.get("allowed_top_level_keys")
+        if isinstance(allowed_top, list) and allowed_top:
+            additional_allowed = False
         entries = []
 
         # Collect explicit required field lists (all Harbor schema variants)
@@ -920,6 +1235,8 @@ def parse_output_contract(
                         explicit_req_names.append(item)
                     elif isinstance(item, dict) and (item.get("name") or item.get("field")):
                         explicit_req_names.append(str(item.get("name") or item.get("field")))
+        if isinstance(allowed_top, list) and allowed_top and not has_explicit_req:
+            _collect_field_entries(allowed_top, entries)
 
         props = contract.get("properties")
         if isinstance(props, dict):

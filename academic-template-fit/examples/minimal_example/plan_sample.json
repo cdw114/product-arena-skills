@@ -1,0 +1,78 @@
+{
+  "case_id": "minimal-example-demo",
+  "template": "TEMPLATE_PATH_HERE",
+  "materials": [
+    "material_sample.txt"
+  ],
+  "deliverable_filename": "minimal_demo.pptx",
+  "audience": "Research group seminar (illustrative minimal example)",
+  "count": 2,
+  "seconds": 60,
+  "style": {
+    "footer": "{page} / {total}",
+    "title_pt": 30,
+    "body_pt": 19,
+    "min_body": 16
+  },
+  "slides": [
+    {
+      "role": "cover",
+      "title": "Synthetic Catalyst Selectivity Benchmark",
+      "claim": "Sample A improves selectivity to 92.4% vs. 78.1% for Control B at 25 deg C",
+      "body": [
+        "Minimal runnable interface example (synthetic data)",
+        "Conditions: 25 deg C, n = 3 independent replicates"
+      ],
+      "seconds": 20,
+      "sources": [
+        "material_sample.txt L1-L3"
+      ],
+      "notes": "Open by framing the synthetic benchmark scope and constant 25 deg C testing condition before moving to the comparison table.",
+      "changes": "Created cover slide bound to target template title layout",
+      "uncertainty": "Illustrative synthetic example only; high-temperature stability untested"
+    },
+    {
+      "role": "content",
+      "title": "Selectivity Comparison & Scope Limitations",
+      "claim": "Sample A outperforms Control B by +14.3 percentage points under identical 25 deg C conditions",
+      "body": [
+        "Sample A: 92.4 +/- 0.8% selectivity (n = 3)",
+        "Control B: 78.1 +/- 1.2% selectivity (n = 3)",
+        "Caveat: single-temperature synthetic fixture only"
+      ],
+      "visuals": [
+        {
+          "table": [
+            [
+              "System",
+              "Selectivity (%)",
+              "Temp (deg C)",
+              "Replicates (n)"
+            ],
+            [
+              "Sample A",
+              "92.4 +/- 0.8",
+              "25",
+              "3"
+            ],
+            [
+              "Control B",
+              "78.1 +/- 1.2",
+              "25",
+              "3"
+            ]
+          ],
+          "caption": "Table 1 · Synthetic selectivity comparison at 25 deg C (material_sample.txt L2-L3).",
+          "source": "material_sample.txt L2-L3"
+        }
+      ],
+      "seconds": 40,
+      "sources": [
+        "material_sample.txt L2-L4"
+      ],
+      "notes": "Compare Sample A against Control B in Table 1, then emphasize that the dataset only covers 25 deg C.",
+      "changes": "Placed native editable table with WCAG contrast-safe fills alongside bullet summary",
+      "uncertainty": "High-temperature stability untested (material_sample.txt L4)"
+    }
+  ]
+}

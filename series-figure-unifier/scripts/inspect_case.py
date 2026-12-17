@@ -46,8 +46,12 @@ from common import (
 BASE_CONTRACT_FIELDS = {"case_id"}
 _CONTRACT_META = {
     "$schema", "$id", "$defs", "definitions", "type", "properties", "required",
-    "fields", "description", "title", "additionalProperties", "artifacts",
+    "required_keys", "required_top_level_keys", "required_fields",
+    "allowed_keys", "allowed_top_level_keys",
+    "fields", "description", "title", "additionalProperties", "additional_properties",
+    "artifacts", "result_json", "result_schema", "schema",
 }
+_CONTRACT_CONTAINERS = ("result_json", "result_schema", "schema")
 
 ENV_VAR_CANDIDATES = [
     "IMAGE_API_BASE",
@@ -70,10 +74,14 @@ ENV_VAR_CANDIDATES = [
 ]
 
 
-def parse_output_contract(case: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Normalize Harbor output_contract across list, descriptor, and JSON-schema formats."""
+def parse_output_contract_policy(case: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize Harbor output_contract across list, descriptor, and JSON-schema formats,
+    and derive strict additionalProperties / allowed_keys policy when explicitly declared."""
     contract = case.get("output_contract")
-    specs: Dict[str, Dict[str, Any]] = {"case_id": {"type": "string", "required": True}}
+    specs: Dict[str, Dict[str, Any]] = {}
+    declared_keys: set = set()
+    explicit_allowed: List[str] = []
+    strict_ap = False
 
     def _to_spec(v: Any) -> Dict[str, Any]:
         if isinstance(v, dict):
@@ -85,42 +93,115 @@ def parse_output_contract(case: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             return {"description": v}
         return {}
 
-    entries: List[Any] = []
-    if isinstance(contract, list):
-        entries = contract
-    elif isinstance(contract, dict):
-        for k, v in contract.items():
+    def _add_entries(items: List[Any]) -> None:
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                specs.setdefault(item, {"required": True})
+                specs[item]["required"] = True
+                declared_keys.add(item)
+            elif isinstance(item, dict):
+                name = item.get("name") or item.get("field") or item.get("key")
+                if isinstance(name, str) and name.strip():
+                    merged = {**specs.get(name, {}), **item}
+                    merged.setdefault("required", True)
+                    specs[name] = merged
+                    declared_keys.add(name)
+
+    def _inspect_contract_node(node: Any) -> None:
+        nonlocal strict_ap
+        if isinstance(node, list):
+            _add_entries(node)
+            return
+        if not isinstance(node, dict):
+            return
+
+        if node.get("additionalProperties") is False or node.get("additional_properties") is False:
+            strict_ap = True
+
+        for akey in ("allowed_top_level_keys", "allowed_keys"):
+            aval = node.get(akey)
+            if isinstance(aval, list):
+                for item in aval:
+                    if isinstance(item, str) and item.strip():
+                        explicit_allowed.append(item)
+
+        for k, v in node.items():
             if k not in _CONTRACT_META:
                 specs[k] = {**_to_spec(v), "required": True}
-        props = contract.get("properties")
-        req_list = contract.get("required", [])
-        req_set = set(req_list) if isinstance(req_list, list) else set()
+                declared_keys.add(k)
+
+        req_names: List[str] = []
+        for rkey in ("required", "required_keys", "required_top_level_keys", "required_fields"):
+            rval = node.get(rkey)
+            if isinstance(rval, list):
+                for item in rval:
+                    if isinstance(item, str) and item.strip():
+                        req_names.append(item)
+        req_set = set(req_names)
+
+        props = node.get("properties")
         if isinstance(props, dict):
             for k, v in props.items():
                 sp = _to_spec(v)
                 sp["required"] = (k in req_set) if req_set else sp.get("required", True)
                 specs[k] = sp
-        fields = contract.get("fields")
+                declared_keys.add(k)
+
+        fields = node.get("fields")
         if isinstance(fields, dict):
             for k, v in fields.items():
                 specs[k] = {**_to_spec(v), "required": True}
+                declared_keys.add(k)
         elif isinstance(fields, list):
-            entries.extend(fields)
-        if isinstance(req_list, list):
-            entries.extend(req_list)
+            _add_entries(fields)
 
-    for item in entries:
-        if isinstance(item, str):
-            specs.setdefault(item, {"required": True})
-            specs[item]["required"] = True
-        elif isinstance(item, dict):
-            name = item.get("name") or item.get("field") or item.get("key")
-            if isinstance(name, str):
-                merged = {**specs.get(name, {}), **item}
-                merged.setdefault("required", True)
-                specs[name] = merged
+        if req_names:
+            _add_entries(req_names)
 
-    return specs
+        for ckey in _CONTRACT_CONTAINERS:
+            nested = node.get(ckey)
+            if isinstance(nested, (dict, list)):
+                _inspect_contract_node(nested)
+
+    if isinstance(case, dict):
+        if case.get("additionalProperties") is False or case.get("additional_properties") is False:
+            strict_ap = True
+        for akey in ("allowed_top_level_keys", "allowed_keys"):
+            aval = case.get(akey)
+            if isinstance(aval, list):
+                for item in aval:
+                    if isinstance(item, str) and item.strip():
+                        explicit_allowed.append(item)
+
+    _inspect_contract_node(contract)
+
+    allowed_keys: Optional[List[str]] = None
+    if explicit_allowed:
+        allowed_keys = sorted(set(explicit_allowed))
+        strict_ap = True
+    elif strict_ap and declared_keys:
+        allowed_keys = sorted(declared_keys)
+
+    if strict_ap and allowed_keys is not None:
+        if "case_id" in allowed_keys:
+            specs.setdefault("case_id", {"type": "string", "required": True})
+    else:
+        if "case_id" not in specs:
+            specs = {"case_id": {"type": "string", "required": True}, **specs}
+        else:
+            specs["case_id"].setdefault("type", "string")
+            specs["case_id"].setdefault("required", True)
+
+    return {
+        "specs": specs,
+        "strict_additional_properties": bool(strict_ap and allowed_keys is not None),
+        "allowed_keys": allowed_keys,
+    }
+
+
+def parse_output_contract(case: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Normalize Harbor output_contract across list, descriptor, and JSON-schema formats."""
+    return parse_output_contract_policy(case)["specs"]
 
 
 def locate_resources_yaml(explicit: Optional[str], input_dir: Path) -> Optional[Path]:
@@ -149,7 +230,7 @@ def classify_file_role(
     basename = Path(norm).name
     ext = Path(norm).suffix.lower()
 
-    if basename in ("case.json", "task.md", "resources.yaml", "input_manifest.json"):
+    if basename in ("case.json", "material.json", "task.md", "resources.yaml", "input_manifest.json"):
         return "case_meta"
     if asset_basenames and (norm in asset_basenames or basename in asset_basenames):
         return "asset"
@@ -159,6 +240,8 @@ def classify_file_role(
         return "asset_map"
     if any(k in basename for k in ("style.json", "style_config", "series_config", "style.yaml", "style.yml")):
         return "style_spec"
+    if ext in DATA_EXTS and any(k in basename for k in ("workorder", "work_order", "brief")):
+        return "workorder"
     if norm in case_hints:
         return case_hints[norm]
     if basename in case_hints:
@@ -166,7 +249,9 @@ def classify_file_role(
     # Check basename BEFORE directory name to avoid misclassifying files under inputs/series/
     if any(k in basename for k in ("ref", "reference", "style_ref", "template", "exemplar", "参考")):
         return "reference_style"
-    if any(k in basename for k in ("asset", "icon", "motif", "symbol", "material", "sprite", "素材", "图标")):
+    if any(k in basename for k in ("asset", "icon", "motif", "symbol", "sprite", "素材", "图标")) or (
+        "material" in basename and ext in (SVG_EXTS | IMAGE_EXTS)
+    ):
         return "asset"
     if any(k in basename for k in ("fig", "panel", "draft", "series", "diagram", "scheme", "chart", "图")) and ext in (SVG_EXTS | IMAGE_EXTS):
         return "figure_input"
@@ -174,7 +259,9 @@ def classify_file_role(
         return "terminology"
     if any(k in norm for k in ("ref", "reference", "style_ref", "template", "exemplar", "参考")):
         return "reference_style"
-    if any(k in norm for k in ("asset", "icon", "motif", "symbol", "material", "sprite", "素材", "图标")):
+    if any(k in norm for k in ("asset", "icon", "motif", "symbol", "sprite", "素材", "图标")) or (
+        "material" in norm and ext in (SVG_EXTS | IMAGE_EXTS)
+    ):
         return "asset"
     if ext in (SVG_EXTS | IMAGE_EXTS):
         return "figure_input"
@@ -345,42 +432,108 @@ def _collect_asset_refs_from_maps(input_dir: Path) -> set:
     return refs
 
 
-def scan_input_files(input_dir: Path, case_hints: Dict[str, str]) -> List[Dict[str, Any]]:
+def _locate_material_json(explicit: Optional[Path], input_dir: Path, case_path: Optional[Path]) -> Optional[Path]:
+    if explicit:
+        return explicit if explicit.exists() else None
+    candidates: List[Path] = [input_dir / "material.json"]
+    if case_path is not None:
+        candidates.append(case_path.parent / "material.json")
+    if str(input_dir).replace("\\", "/").rstrip("/") == "/input":
+        candidates.append(Path("/input/material.json"))
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
+def _locate_artifacts_dir(input_dir: Path, case_path: Optional[Path]) -> Optional[Path]:
+    candidates: List[Path] = [input_dir / "artifacts"]
+    if case_path is not None:
+        candidates.append(case_path.parent / "artifacts")
+    if str(input_dir).replace("\\", "/").rstrip("/") == "/input":
+        candidates.append(Path("/input/artifacts"))
+    for cand in candidates:
+        if cand.exists() and cand.is_dir():
+            return cand
+    return None
+
+
+def _scan_single_file(p: Path, rel: str, case_hints: Dict[str, str], asset_basenames: set) -> Dict[str, Any]:
+    ext = p.suffix.lower()
+    role = classify_file_role(rel, case_hints, asset_basenames=asset_basenames)
+    rec: Dict[str, Any] = {
+        "rel_path": rel,
+        "abs_path": str(p.resolve()),
+        "ext": ext,
+        "size_bytes": p.stat().st_size,
+        "role": role,
+    }
+    if ext in SVG_EXTS:
+        rec["svg_info"] = inspect_svg_file(p)
+    elif ext in IMAGE_EXTS:
+        rec["image_info"] = inspect_image_file(p)
+    elif role == "terminology" and ext in (".csv", ".tsv") and rec["size_bytes"] <= 200_000:
+        try:
+            rules = load_terms_csv(p)
+            rec["term_rule_count"] = len(rules)
+            rec["term_rules_preview"] = rules[:20]
+        except Exception as exc:
+            rec["parse_error"] = str(exc)
+    elif ext in DATA_EXTS and rec["size_bytes"] <= 200_000:
+        try:
+            parsed = read_yaml_or_json(p)
+            rec["top_keys"] = list(parsed.keys())[:25] if isinstance(parsed, dict) else f"list[{len(parsed)}]"
+        except Exception as exc:
+            rec["parse_error"] = str(exc)
+    return rec
+
+
+def scan_input_files(
+    input_dir: Path,
+    case_hints: Dict[str, str],
+    extra_roots: Optional[List[Tuple[str, Path]]] = None,
+) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
-    if not input_dir.exists():
-        return records
+    seen_abs: set = set()
     asset_basenames = _collect_asset_refs_from_maps(input_dir)
-    for p in sorted(input_dir.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(input_dir).as_posix()
-        ext = p.suffix.lower()
-        role = classify_file_role(rel, case_hints, asset_basenames=asset_basenames)
-        rec: Dict[str, Any] = {
-            "rel_path": rel,
-            "abs_path": str(p.resolve()),
-            "ext": ext,
-            "size_bytes": p.stat().st_size,
-            "role": role,
-        }
-        if ext in SVG_EXTS:
-            rec["svg_info"] = inspect_svg_file(p)
-        elif ext in IMAGE_EXTS:
-            rec["image_info"] = inspect_image_file(p)
-        elif role == "terminology" and ext in (".csv", ".tsv") and rec["size_bytes"] <= 200_000:
-            try:
-                rules = load_terms_csv(p)
-                rec["term_rule_count"] = len(rules)
-                rec["term_rules_preview"] = rules[:20]
-            except Exception as exc:
-                rec["parse_error"] = str(exc)
-        elif ext in DATA_EXTS and rec["size_bytes"] <= 200_000:
-            try:
-                parsed = read_yaml_or_json(p)
-                rec["top_keys"] = list(parsed.keys())[:25] if isinstance(parsed, dict) else f"list[{len(parsed)}]"
-            except Exception as exc:
-                rec["parse_error"] = str(exc)
-        records.append(rec)
+    if extra_roots:
+        for _, eroot in extra_roots:
+            if eroot.exists() and eroot.is_dir():
+                asset_basenames |= _collect_asset_refs_from_maps(eroot)
+
+    if input_dir.exists():
+        for p in sorted(input_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rp = str(p.resolve())
+            if rp in seen_abs:
+                continue
+            seen_abs.add(rp)
+            rel = p.relative_to(input_dir).as_posix()
+            records.append(_scan_single_file(p, rel, case_hints, asset_basenames))
+
+    if extra_roots:
+        for prefix, eroot in extra_roots:
+            if not eroot.exists():
+                continue
+            if eroot.is_file():
+                rp = str(eroot.resolve())
+                if rp not in seen_abs:
+                    seen_abs.add(rp)
+                    rel = prefix or eroot.name
+                    records.append(_scan_single_file(eroot, rel, case_hints, asset_basenames))
+            elif eroot.is_dir():
+                for p in sorted(eroot.rglob("*")):
+                    if not p.is_file():
+                        continue
+                    rp = str(p.resolve())
+                    if rp in seen_abs:
+                        continue
+                    seen_abs.add(rp)
+                    sub_rel = p.relative_to(eroot).as_posix()
+                    rel = f"{prefix.rstrip('/')}/{sub_rel}" if prefix else sub_rel
+                    records.append(_scan_single_file(p, rel, case_hints, asset_basenames))
+
     return records
 
 
@@ -389,10 +542,23 @@ def build_case_brief(
     task_path: Optional[Path],
     resources_path: Optional[Path],
     input_dir: Path,
+    material_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     case: Dict[str, Any] = {}
     if case_path and case_path.exists():
         case = read_json(case_path)
+
+    resolved_material = _locate_material_json(material_path, input_dir, case_path)
+    material_data: Dict[str, Any] = {}
+    if resolved_material and resolved_material.exists():
+        try:
+            loaded_mat = read_json(resolved_material)
+            if isinstance(loaded_mat, dict):
+                material_data = loaded_mat
+        except Exception as exc:
+            material_data = {"_parse_error": str(exc)}
+
+    artifacts_dir = _locate_artifacts_dir(input_dir, case_path)
 
     task_text = ""
     if task_path and task_path.exists():
@@ -405,11 +571,46 @@ def build_case_brief(
         except Exception as exc:
             resources_data = {"_parse_error": str(exc)}
 
-    case_id = str(case.get("case_id") or case.get("id") or case.get("task_id") or input_dir.name or "unknown-case")
-    contract_specs = parse_output_contract(case)
-    hints = extract_case_file_hints(case)
-    files = scan_input_files(input_dir, hints)
-    signals = detect_task_signals(task_text, case, contract_specs)
+    effective_case = dict(case)
+    if "output_contract" not in effective_case and "output_contract" in material_data:
+        effective_case["output_contract"] = material_data["output_contract"]
+
+    case_id = str(
+        effective_case.get("case_id")
+        or effective_case.get("id")
+        or effective_case.get("task_id")
+        or material_data.get("case_id")
+        or input_dir.name
+        or "unknown-case"
+    )
+    contract_policy = parse_output_contract_policy(effective_case)
+    contract_specs = contract_policy["specs"]
+
+    hints: Dict[str, str] = {}
+    if material_data:
+        hints.update(extract_case_file_hints(material_data))
+    if artifacts_dir and artifacts_dir.is_dir():
+        for wp in sorted(artifacts_dir.rglob("*.json")):
+            if any(k in wp.name.lower() for k in ("workorder", "work_order", "brief")) and wp.stat().st_size <= 200_000:
+                try:
+                    wdata = read_json(wp)
+                    if isinstance(wdata, dict):
+                        hints.update(extract_case_file_hints(wdata))
+                except Exception:
+                    pass
+    hints.update(extract_case_file_hints(case))
+
+    extra_roots: List[Tuple[str, Path]] = []
+    if resolved_material and resolved_material.exists():
+        extra_roots.append((resolved_material.name, resolved_material))
+    if artifacts_dir and artifacts_dir.is_dir():
+        extra_roots.append(("artifacts", artifacts_dir))
+
+    files = scan_input_files(input_dir, hints, extra_roots=extra_roots)
+    signal_case = dict(effective_case)
+    if material_data:
+        signal_case["_material"] = material_data
+    signals = detect_task_signals(task_text, signal_case, contract_specs)
     img_env = inspect_image_gen_environment(resources_data)
     renderers = probe_svg_renderers()
     fonts = discover_system_fonts()
@@ -435,14 +636,31 @@ def build_case_brief(
     else:
         recommended_mode = "vector_svg_unification_plus_png_preview"
 
+    artifacts_files = [
+        f["rel_path"]
+        for f in files
+        if f["rel_path"] == "artifacts" or f["rel_path"].startswith("artifacts/") or "/artifacts/" in f["rel_path"]
+    ]
+    material_rel = next(
+        (f["rel_path"] for f in files if Path(f["rel_path"]).name.lower() == "material.json"),
+        None,
+    )
+
     detected_inputs = {
         "style_spec": (by_role.get("style_spec") or [None])[0],
         "asset_map": (by_role.get("asset_map") or [None])[0],
         "terminology": (by_role.get("terminology") or [None])[0],
+        "material_json": material_rel,
+        "workorders": by_role.get("workorder", []),
+        "artifacts_files": artifacts_files,
         "figure_inputs": by_role.get("figure_input", []),
         "assets": by_role.get("asset", []),
         "reference_styles": by_role.get("reference_style", []),
     }
+
+    mat_preview: Dict[str, Any] = {}
+    if material_data and len(json.dumps(material_data, ensure_ascii=False)) <= 200_000:
+        mat_preview = material_data
 
     return {
         "schema_version": "series-case-brief/v1",
@@ -450,6 +668,8 @@ def build_case_brief(
         "paths": {
             "input_dir": str(input_dir.resolve()) if input_dir.exists() else str(input_dir),
             "case_json": str(case_path.resolve()) if case_path and case_path.exists() else None,
+            "material_json": str(resolved_material.resolve()) if resolved_material and resolved_material.exists() else None,
+            "artifacts_dir": str(artifacts_dir.resolve()) if artifacts_dir and artifacts_dir.exists() else None,
             "task_md": str(task_path.resolve()) if task_path and task_path.exists() else None,
             "resources_yaml": str(resources_path.resolve()) if resources_path and resources_path.exists() else None,
         },
@@ -457,20 +677,27 @@ def build_case_brief(
         "recommended_mode": recommended_mode,
         "detected_inputs": detected_inputs,
         "output_contract": contract_specs,
+        "output_contract_policy": {
+            "strict_additional_properties": contract_policy["strict_additional_properties"],
+            "allowed_keys": contract_policy["allowed_keys"],
+        },
         "files_by_role": by_role,
         "input_files": files,
         "image_gen_environment": img_env,
         "svg_renderers": renderers,
         "system_fonts": fonts,
         "case_top_keys": sorted(case.keys()),
+        "material_top_keys": sorted(material_data.keys()) if isinstance(material_data, dict) else [],
         "task_md_excerpt": task_text[:2000] if task_text else "",
         "raw_case": case,
+        "raw_material": mat_preview,
     }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Inspect case inputs, assets, image-gen resources, and output_contract.")
     ap.add_argument("--case", default="/input/case.json", help="Path to case.json (default: /input/case.json)")
+    ap.add_argument("--material", default=None, help="Optional path to material.json (default: sibling of case.json)")
     ap.add_argument("--task", default=None, help="Path to task.md (default: sibling of case.json)")
     ap.add_argument("--input-dir", default=None, help="Input root directory (default: parent of case.json)")
     ap.add_argument("--resources", default=None, help="Path to environment/resources.yaml")
@@ -479,12 +706,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     case_path = Path(args.case) if args.case else None
     input_dir = Path(args.input_dir) if args.input_dir else (case_path.parent if case_path else Path("/input"))
+    material_path = Path(args.material) if args.material else None
     task_path = Path(args.task) if args.task else (input_dir / "task.md")
     if not task_path.exists() and Path("/input/task.md").exists():
         task_path = Path("/input/task.md")
     resources_path = locate_resources_yaml(args.resources, input_dir)
 
-    brief = build_case_brief(case_path, task_path, resources_path, input_dir)
+    brief = build_case_brief(case_path, task_path, resources_path, input_dir, material_path=material_path)
     work_dir = Path(args.work)
     work_dir.mkdir(parents=True, exist_ok=True)
     brief_path = write_json(work_dir / "case_brief.json", brief)

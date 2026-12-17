@@ -8,6 +8,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
+from contract_utils import FIGURE_LAYOUT_ROLES, resolve_figure_image_path
 from template_inspect import EMU_PER_INCH, choose_layout_for_role, inspect_pptx
 
 
@@ -588,6 +589,8 @@ def build_presentation(
     starting_deck_pptx: Path | None = None,
     installed_fonts: dict[str, Any] | None = None,
     use_fallback_font_if_missing: bool = False,
+    work_dir: Path | None = None,
+    visual_registry: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build or adapt an editable .pptx strictly honoring template masters, layouts, and aspect ratios."""
     slides_plan = deck_plan.get("slides", [])
@@ -625,6 +628,7 @@ def build_presentation(
                 }
             ],
             "warnings": [f"python-pptx is not installed ({exc}); editable .pptx was not generated."],
+            "errors": [],
         }
 
     template_info: dict[str, Any] = {}
@@ -693,6 +697,7 @@ def build_presentation(
 
     build_log: list[dict[str, Any]] = []
     warnings: list[str] = []
+    build_errors: list[dict[str, Any]] = []
     change_records: list[dict[str, Any]] = []
     total_slides = len(slides_plan)
     footer_default = str(deck_plan.get("footer_text") or deck_plan.get("deck_title") or "")[:90]
@@ -843,6 +848,38 @@ def build_presentation(
         table_spec = spec.get("table") if isinstance(spec.get("table"), dict) else None
         key_takeaway = str(spec.get("key_takeaway") or "").strip()
 
+        # Resolve all declared figures uniformly (supports image_path/asset_path/path/file_path/file/src + ref_id lookup)
+        resolved_figs: list[tuple[dict[str, Any], Path, str]] = []
+        for f_idx, fspec in enumerate(figures, start=1):
+            rpath, rsrc, rerr = resolve_figure_image_path(fspec, work_dir=work_dir, visual_registry=visual_registry)
+            if rpath is not None:
+                resolved_figs.append((fspec, rpath, rsrc or "image_path"))
+                if rsrc and rsrc != "image_path":
+                    change_records.append({
+                        "action": "figure_path_resolved_alias",
+                        "slide_number": idx_in_plan,
+                        "detail": f"Resolved figure #{f_idx} ({fspec.get('ref_id') or 'unnamed'}) via {rsrc} -> {rpath}",
+                    })
+            else:
+                build_errors.append({
+                    "slide_number": idx_in_plan,
+                    "code": "missing_figure_image",
+                    "detail": f"Slide {idx_in_plan} figure #{f_idx} ({fspec.get('ref_id') or 'unnamed'}): {rerr}",
+                })
+
+        if desired_role in FIGURE_LAYOUT_ROLES and not figures:
+            build_errors.append({
+                "slide_number": idx_in_plan,
+                "code": "figure_role_without_figures",
+                "detail": f"Slide {idx_in_plan} uses layout_role='{desired_role}' but declares no figures[] entries.",
+            })
+        elif desired_role in FIGURE_LAYOUT_ROLES and not resolved_figs:
+            build_errors.append({
+                "slide_number": idx_in_plan,
+                "code": "figure_slide_no_image_embedded",
+                "detail": f"Slide {idx_in_plan} uses layout_role='{desired_role}' but zero declared figures resolved to valid image files.",
+            })
+
         slide_overflow = bool(title_info.get("overflow_risk"))
         placeholder_fallback = bool(layout_fallback)
         placed_images: list[dict[str, Any]] = []
@@ -890,8 +927,7 @@ def build_presentation(
                         r.font.name = explicit_font
 
         # ---- MULTI-FIGURE SLIDE (2 or 3 figures side-by-side) ----
-        elif desired_role == "multi_figure" or len(figures) >= 2:
-            valid_figs = [f for f in figures if f.get("image_path") and Path(str(f["image_path"])).is_file()]
+        elif (desired_role == "multi_figure" or len(resolved_figs) >= 2) and resolved_figs:
             top_bullets_h = 0.0
             if bullets:
                 top_bullets_h = min(1.35, estimate_bullets_height_in(bullets[:3], canvas["width"], 14.5) + 0.08)
@@ -904,20 +940,40 @@ def build_presentation(
 
             fig_top = canvas["top"] + top_bullets_h + (0.10 if top_bullets_h > 0 else 0.0)
             fig_h = max(1.6, canvas["height"] - top_bullets_h - (0.10 if top_bullets_h > 0 else 0.0))
-            n_figs = max(1, min(3, len(valid_figs)))
+            n_figs = max(1, min(3, len(resolved_figs)))
             gutter = 0.22
             slot_w = (canvas["width"] - gutter * (n_figs - 1)) / n_figs
-            for fi, fspec in enumerate(valid_figs[:3]):
+            for fi, (fspec, img_path, _rsrc) in enumerate(resolved_figs[:3]):
                 slot = {"left": canvas["left"] + fi * (slot_w + gutter), "top": fig_top, "width": slot_w, "height": fig_h}
                 cap = _build_figure_caption(fspec)
-                placed_images.append(_place_fitted_image(slide, Path(str(fspec["image_path"])), slot, cap, explicit_font, muted_rgb, border_rgb))
-            if len(valid_figs) < len(figures):
-                warnings.append(f"Slide {idx_in_plan}: some declared figure image_path(s) were missing on disk.")
+                try:
+                    placed_images.append(_place_fitted_image(slide, img_path, slot, cap, explicit_font, muted_rgb, border_rgb))
+                except Exception as exc:
+                    build_errors.append({"slide_number": idx_in_plan, "code": "image_embed_failed", "detail": f"Failed to embed {img_path}: {exc}"})
+
+        # ---- FIGURE-FOCUS HERO SLIDE (1 dominant figure + optional compact top bullets) ----
+        elif desired_role == "figure_focus" and resolved_figs:
+            fspec, img_path, _rsrc = resolved_figs[0]
+            top_bullets_h = 0.0
+            if bullets:
+                top_bullets_h = min(1.25, estimate_bullets_height_in(bullets[:2], canvas["width"], 14.5) + 0.08)
+                tb = slide.shapes.add_textbox(Inches(canvas["left"]), Inches(canvas["top"]), Inches(canvas["width"]), Inches(top_bullets_h))
+                bpt, bov = fit_font_size(bullets[:2], canvas["width"], top_bullets_h, start_pt=15.0, min_pt=13.0)
+                body_font_pt = bpt
+                slide_overflow = slide_overflow or bov
+                _write_bullets_to_frame(tb.text_frame, bullets[:2], bpt, explicit_font, body_rgb, accent_rgb, add_bullet_prefix=True)
+                placeholder_fallback = has_template
+            fig_top = canvas["top"] + top_bullets_h + (0.10 if top_bullets_h > 0 else 0.0)
+            fig_h = max(1.8, canvas["height"] - top_bullets_h - (0.10 if top_bullets_h > 0 else 0.0))
+            slot = {"left": canvas["left"], "top": fig_top, "width": canvas["width"], "height": fig_h}
+            try:
+                placed_images.append(_place_fitted_image(slide, img_path, slot, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
+            except Exception as exc:
+                build_errors.append({"slide_number": idx_in_plan, "code": "image_embed_failed", "detail": f"Failed to embed {img_path}: {exc}"})
 
         # ---- TEXT + SINGLE FIGURE SLIDE ----
-        elif figures and any(f.get("image_path") and Path(str(f["image_path"])).is_file() for f in figures):
-            fspec = next(f for f in figures if f.get("image_path") and Path(str(f["image_path"])).is_file())
-            img_path = Path(str(fspec["image_path"]))
+        elif resolved_figs:
+            fspec, img_path, _rsrc = resolved_figs[0]
             # Prefer two-column placeholders if layout provides them
             if len(content_phs) >= 2:
                 left_ph, right_ph = content_phs[0], content_phs[1]
@@ -941,7 +997,10 @@ def build_presentation(
                 }
                 _remove_shape(right_ph)
                 used_phs.add(right_ph._element)
-                placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
+                try:
+                    placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
+                except Exception as exc:
+                    build_errors.append({"slide_number": idx_in_plan, "code": "image_embed_failed", "detail": f"Failed to embed {img_path}: {exc}"})
             elif len(content_phs) >= 1 and picture_phs:
                 left_ph, pic_ph = content_phs[0], picture_phs[0]
                 lbox = _resolve_placeholder_box_in(left_ph, slide_layout)
@@ -954,7 +1013,10 @@ def build_presentation(
                 rbox = _resolve_placeholder_box_in(pic_ph, slide_layout)
                 _remove_shape(pic_ph)
                 used_phs.add(pic_ph._element)
-                placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
+                try:
+                    placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
+                except Exception as exc:
+                    build_errors.append({"slide_number": idx_in_plan, "code": "image_embed_failed", "detail": f"Failed to embed {img_path}: {exc}"})
             else:
                 # Safe canvas 44% text left / 53% figure right
                 placeholder_fallback = has_template
@@ -967,7 +1029,10 @@ def build_presentation(
                 slide_overflow = slide_overflow or bov
                 _write_bullets_to_frame(tb.text_frame, bullets, bpt, explicit_font, body_rgb, accent_rgb, add_bullet_prefix=True)
                 rbox = {"left": canvas["left"] + lw + gutter, "top": canvas["top"], "width": rw, "height": canvas["height"]}
-                placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
+                try:
+                    placed_images.append(_place_fitted_image(slide, img_path, rbox, _build_figure_caption(fspec), explicit_font, muted_rgb, border_rgb))
+                except Exception as exc:
+                    build_errors.append({"slide_number": idx_in_plan, "code": "image_embed_failed", "detail": f"Failed to embed {img_path}: {exc}"})
 
         # ---- TABLE SLIDE ----
         elif table_spec and (table_spec.get("headers") or table_spec.get("rows")):
@@ -1107,6 +1172,7 @@ def build_presentation(
         "slides_build_log": build_log,
         "change_records": change_records,
         "warnings": warnings,
+        "errors": build_errors,
     }
 
 

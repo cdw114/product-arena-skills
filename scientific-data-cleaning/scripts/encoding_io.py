@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import codecs
 import csv
+from functools import lru_cache
 import hashlib
 import io
 import json
 import posixpath
 import re
 import sqlite3
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -171,41 +173,180 @@ def detect_encoding_and_decode(raw_bytes: bytes, forced_encoding: Optional[str] 
     }
 
 
+_SCI_CP1252_CHARS = set("±°µ×÷–—‘’“”•‰€£¥§†‡")
+
+
+@lru_cache(maxsize=8192)
+def _is_in_gb2312(ch: str) -> bool:
+    try:
+        ch.encode("gb2312")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+@lru_cache(maxsize=8192)
+def _cp932_kanji_tier(ch: str) -> int:
+    """Return 1 for JIS X 0208 Level-1 common Kanji, 2 for Level-2/other Kanji, 0 if not cp932."""
+    try:
+        b = ch.encode("cp932")
+    except UnicodeEncodeError:
+        return 0
+    if len(b) == 2:
+        code = (b[0] << 8) | b[1]
+        if 0x889F <= code <= 0x9872:
+            return 1
+        return 2
+    return 0
+
+
+@lru_cache(maxsize=8192)
+def _big5_tier(ch: str) -> int:
+    """Return 1 for Big5 Level-1 common Traditional Chinese, 2 for Level-2, 0 otherwise."""
+    try:
+        b = ch.encode("big5")
+    except UnicodeEncodeError:
+        return 0
+    if len(b) == 2:
+        code = (b[0] << 8) | b[1]
+        if 0xA440 <= code <= 0xC67E:
+            return 1
+        if 0xA140 <= code <= 0xA3FE:
+            return 1
+        return 2
+    return 0
+
+
+def _score_decoded_candidate(enc: str, text: str) -> float:
+    """Score textual naturalness of a non-UTF-8 decoded candidate across non-ASCII chars.
+
+    Strongly separates Simplified Chinese (GB2312/GB18030), Japanese (Shift-JIS/CP932),
+    Traditional Chinese (Big5), Korean (EUC-KR), and Western European (CP1252/Latin-1).
+    """
+    sample = text[:65536]
+    non_ascii = [ch for ch in sample if ord(ch) >= 128]
+    if not non_ascii:
+        return 0.0
+
+    score = 0.0
+    if enc in ("cp1252", "latin-1"):
+        base_ok = 2.5 if enc == "cp1252" else 2.0
+        # Track consecutive non-ASCII runs (multibyte CJK mis-decoded as Latin1 produces dense runs).
+        run_len = 0
+        for ch in sample:
+            o = ord(ch)
+            if o < 128:
+                run_len = 0
+                continue
+            run_len += 1
+            if 0x80 <= o <= 0x9F or ch == "\ufffd":
+                score -= 5.0
+            elif ch in _SCI_CP1252_CHARS:
+                score += base_ok
+            elif 0x00C0 <= o <= 0x00FF or unicodedata.category(ch).startswith("L"):
+                score += base_ok - 0.3
+            else:
+                score -= 1.0
+            if run_len >= 3:
+                score -= 3.5
+            elif run_len == 2 and ch not in _SCI_CP1252_CHARS:
+                score -= 1.5
+        return score
+
+    for ch in non_ascii:
+        o = ord(ch)
+        cat = unicodedata.category(ch)
+        if ch == "\ufffd" or cat in ("Cc", "Cn", "Co", "Cs"):
+            score -= 5.0
+            continue
+
+        if enc == "gb18030":
+            if _is_in_gb2312(ch):
+                # Common Simplified Chinese characters, standard CJK punctuation, and math symbols.
+                if 0x3040 <= o <= 0x30FF:
+                    # Hiragana/Katakana encoded inside GB2312 table rarely appear in Chinese scientific tables.
+                    score -= 1.0
+                else:
+                    score += 3.0
+            elif 0xFF61 <= o <= 0xFF9F:
+                score -= 2.5
+            elif 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+                # Rare/extension CJK character outside GB2312 (hallmark of Shift-JIS/Big5 mis-decoded as GB18030!).
+                score -= 2.5
+            else:
+                score -= 1.5
+
+        elif enc == "cp932":
+            if 0x3040 <= o <= 0x309F or 0x30A0 <= o <= 0x30FF or o == 0x30FC:
+                # Full-width Japanese Hiragana / Katakana / prolonged sound mark.
+                score += 4.0
+            elif 0x3000 <= o <= 0x303F or ch in "（）！？：；，．±°×÷≤≥":
+                score += 2.5
+            elif 0x4E00 <= o <= 0x9FFF:
+                tier = _cp932_kanji_tier(ch)
+                if tier == 1:
+                    score += 3.0
+                elif tier == 2:
+                    score -= 0.75
+                else:
+                    score -= 2.0
+            elif 0xFF61 <= o <= 0xFF9F:
+                # Half-width katakana is the #1 artifact of GBK/CP1252 bytes decoded as Shift-JIS.
+                score -= 3.5
+            else:
+                score -= 2.0
+
+        elif enc == "big5":
+            if 0x4E00 <= o <= 0x9FFF or 0x3000 <= o <= 0x303F or 0xFF00 <= o <= 0xFF5E:
+                tier = _big5_tier(ch)
+                score += 2.8 if tier == 1 else -1.5
+            else:
+                score -= 2.0
+
+        elif enc == "euc_kr":
+            if 0xAC00 <= o <= 0xD7A3:
+                score += 3.5
+            elif 0x4E00 <= o <= 0x9FFF:
+                score += 0.5
+            elif 0x3000 <= o <= 0x303F or 0xFF00 <= o <= 0xFF5E:
+                score += 1.5
+            else:
+                score -= 2.0
+
+    return score
+
+
 def _decode_fallback_chain(data: bytes, faults: List[Dict[str, Any]]) -> Tuple[str, str]:
     try:
         return data.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
         pass
 
-    # Prefer gb18030 if valid and yields CJK or clean characters without C1 controls.
-    gb_text: Optional[str] = None
-    try:
-        cand = data.decode("gb18030")
-        cjk_hits = sum(1 for ch in cand if "\u4e00" <= ch <= "\u9fff")
-        # Also allow GB18030 for full-width punctuation or Chinese symbols.
-        cjk_punct = sum(1 for ch in cand if "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef")
-        if cjk_hits > 0 or cjk_punct > 0:
-            gb_text = cand
-    except UnicodeDecodeError:
-        gb_text = None
+    # Evaluate multiple candidate encodings with textual naturalness scoring so wide-range
+    # gb18030 does not greedily swallow Japanese Shift-JIS (cp932), Big5, EUC-KR, or CP1252.
+    candidates_order = ("gb18030", "cp932", "big5", "euc_kr", "cp1252", "latin-1")
+    scored: List[Tuple[float, int, str, str]] = []
+    for priority_idx, enc in enumerate(candidates_order):
+        try:
+            cand_text = data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        sc = _score_decoded_candidate(enc, cand_text)
+        # Tie-breaker prefers earlier encoding in candidates_order.
+        scored.append((sc, -priority_idx, enc, cand_text))
 
-    if gb_text is not None:
-        faults.append({"type": "non_utf8_encoding", "detected": "gb18030"})
-        return gb_text, "gb18030"
-
-    try:
-        cand = data.decode("cp1252")
-        faults.append({"type": "non_utf8_encoding", "detected": "cp1252"})
-        return cand, "cp1252"
-    except UnicodeDecodeError:
-        pass
-
-    try:
-        cand = data.decode("gb18030")
-        faults.append({"type": "non_utf8_encoding", "detected": "gb18030"})
-        return cand, "gb18030"
-    except UnicodeDecodeError:
-        pass
+    if scored:
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        best_score, _, best_enc, best_text = scored[0]
+        score_summary = {enc: round(sc, 2) for sc, _, enc, _ in scored}
+        faults.append(
+            {
+                "type": "non_utf8_encoding",
+                "detected": best_enc,
+                "candidate_scores": score_summary,
+            }
+        )
+        return best_text, best_enc
 
     cand = data.decode("latin-1")
     faults.append({"type": "non_utf8_encoding", "detected": "latin-1"})
@@ -685,7 +826,7 @@ def load_table(
         encoding_info["sheet_used"] = chosen_sheet
         encoding_info["sheets_available"] = sheet_names
     elif suffix in (".sqlite", ".db", ".sqlite3"):
-        headers, rows, db_meta = _load_sqlite_table(path, sqlite_table)
+        headers, rows, db_meta, db_faults = _load_sqlite_table(path, sqlite_table)
         return {
             "source_path": str(path),
             "file_sha256": file_sha,
@@ -703,7 +844,7 @@ def load_table(
             "footer_lines": [],
             "ragged_rows": [],
             "mojibake_repairs": [],
-            "storage_faults": [],
+            "storage_faults": db_faults,
             "empty_status": "empty_rows" if not rows else "non_empty",
         }
     elif suffix in (".json", ".jsonl", ".ndjson"):
@@ -958,38 +1099,185 @@ def _load_xlsx_matrix(path: Path, sheet: Optional[str]) -> Tuple[str, List[List[
         return read_xlsx_sheet_stdlib(path, sheet)
 
 
-def _load_sqlite_table(path: Path, table_name: Optional[str]) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, Any]]:
+def _is_sqlite_numeric_declared(declared_type: str) -> bool:
+    t = str(declared_type or "").upper()
+    return any(tok in t for tok in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC"))
+
+
+def list_sqlite_tables(path: Path) -> List[str]:
+    """Return all user table names in a SQLite database (read-only)."""
+    uri = f"file:{Path(path).as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        cur = conn.cursor()
+        return [
+            str(r[0])
+            for r in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
+def _audit_sqlite_typeof_on_conn(
+    cur: sqlite3.Cursor,
+    table_name: str,
+    schema: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Run SELECT typeof(col), COUNT(*) across all columns of a SQLite table."""
+    q_tbl = table_name.replace('"', '""')
+    per_column: Dict[str, Dict[str, Any]] = {}
+    mixed_columns: List[str] = []
+    numeric_with_text_columns: List[str] = []
+    total_text_in_numeric = 0
+    total_blob_cells = 0
+
+    for col_info in schema:
+        cname = str(col_info["name"])
+        q_col = cname.replace('"', '""')
+        decl = str(col_info.get("type") or "")
+        counts: Dict[str, int] = {}
+        for tname, cnt in cur.execute(
+            f'SELECT typeof("{q_col}"), COUNT(*) FROM "{q_tbl}" GROUP BY typeof("{q_col}")'
+        ).fetchall():
+            counts[str(tname)] = int(cnt)
+
+        non_null_types = {k for k, v in counts.items() if k != "null" and v > 0}
+        has_num = bool(non_null_types & {"integer", "real"})
+        has_text = "text" in non_null_types
+        has_blob = "blob" in non_null_types
+        is_decl_num = _is_sqlite_numeric_declared(decl)
+
+        mixed_numeric_text = (has_num and has_text) or (is_decl_num and has_text) or has_blob
+        if mixed_numeric_text:
+            mixed_columns.append(cname)
+        if has_text and (has_num or is_decl_num):
+            numeric_with_text_columns.append(cname)
+            total_text_in_numeric += counts.get("text", 0)
+        if has_blob:
+            total_blob_cells += counts.get("blob", 0)
+
+        per_column[cname] = {
+            "declared_type": decl,
+            "storage_classes": counts,
+            "has_mixed_storage_classes": mixed_numeric_text,
+            "numeric_affinity_with_text": bool(has_text and (has_num or is_decl_num)),
+        }
+
+    return {
+        "table": table_name,
+        "columns": per_column,
+        "mixed_columns": mixed_columns,
+        "numeric_with_text_columns": numeric_with_text_columns,
+        "total_text_in_numeric_cells": total_text_in_numeric,
+        "total_blob_cells": total_blob_cells,
+    }
+
+
+def audit_sqlite_table_typeof(path: Path, table_name: Optional[str] = None) -> Dict[str, Any]:
+    """Read-only SQLite typeof() storage-class audit for a single table."""
+    uri = f"file:{Path(path).as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        cur = conn.cursor()
+        tables = [
+            str(r[0])
+            for r in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        if not tables:
+            return {
+                "table": None,
+                "columns": {},
+                "mixed_columns": [],
+                "numeric_with_text_columns": [],
+                "total_text_in_numeric_cells": 0,
+                "total_blob_cells": 0,
+            }
+        chosen = table_name if (table_name and table_name in tables) else tables[0]
+        q_tbl = chosen.replace('"', '""')
+        pragma = cur.execute(f'PRAGMA table_info("{q_tbl}")').fetchall()
+        schema = [
+            {"cid": r[0], "name": r[1], "type": r[2], "notnull": bool(r[3]), "default": r[4], "pk": bool(r[5])}
+            for r in pragma
+        ]
+        return _audit_sqlite_typeof_on_conn(cur, chosen, schema)
+    finally:
+        conn.close()
+
+
+def _load_sqlite_table(
+    path: Path, table_name: Optional[str]
+) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
     uri = f"file:{path.as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
         cur = conn.cursor()
         tables = [
-            r[0]
-            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()
+            str(r[0])
+            for r in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
         ]
         if not tables:
-            return [], [], {"tables_available": [], "table_used": None}
+            return [], [], {"tables_available": [], "table_used": None, "sqlite_typeof_audit": {}}, []
         chosen = table_name if (table_name and table_name in tables) else tables[0]
-        pragma = cur.execute(f'PRAGMA table_info("{chosen}")').fetchall()
+        q_tbl = chosen.replace('"', '""')
+        pragma = cur.execute(f'PRAGMA table_info("{q_tbl}")').fetchall()
         schema = [
             {"cid": r[0], "name": r[1], "type": r[2], "notnull": bool(r[3]), "default": r[4], "pk": bool(r[5])}
             for r in pragma
         ]
+        typeof_audit = _audit_sqlite_typeof_on_conn(cur, chosen, schema)
+        mixed_num_text_set = set(typeof_audit["numeric_with_text_columns"])
         headers = [c["name"] for c in schema]
         rows: List[Dict[str, Any]] = []
-        for idx, rec in enumerate(cur.execute(f'SELECT * FROM "{chosen}"').fetchall(), start=1):
-            cell_map = {h: ("" if v is None else str(v)) for h, v in zip(headers, rec)}
+        for idx, rec in enumerate(cur.execute(f'SELECT * FROM "{q_tbl}"').fetchall(), start=1):
+            cell_map: Dict[str, str] = {}
+            row_faults: List[str] = []
+            for h, v in zip(headers, rec):
+                if v is None:
+                    cell_map[h] = ""
+                elif isinstance(v, (bytes, bytearray)):
+                    cell_map[h] = f"<BLOB:{len(v)}B>"
+                    if "sqlite_blob_cell" not in row_faults:
+                        row_faults.append("sqlite_blob_cell")
+                else:
+                    if isinstance(v, str) and h in mixed_num_text_set:
+                        if "sqlite_mixed_storage_class" not in row_faults:
+                            row_faults.append("sqlite_mixed_storage_class")
+                    cell_map[h] = str(v)
             rows.append(
                 {
                     "raw_row_id": idx,
                     "source_line_number": idx,
                     "raw_cells": dict(cell_map),
                     "cells": dict(cell_map),
-                    "storage_faults": [],
+                    "storage_faults": row_faults,
                     "overflow_cells": [],
                 }
             )
-        return headers, rows, {"tables_available": tables, "table_used": chosen, "sqlite_schema": schema}
+        db_faults: List[Dict[str, Any]] = []
+        if typeof_audit["mixed_columns"]:
+            db_faults.append(
+                {
+                    "type": "sqlite_mixed_storage_classes",
+                    "table": chosen,
+                    "mixed_columns": typeof_audit["mixed_columns"],
+                    "numeric_with_text_columns": typeof_audit["numeric_with_text_columns"],
+                    "total_text_in_numeric_cells": typeof_audit["total_text_in_numeric_cells"],
+                    "total_blob_cells": typeof_audit["total_blob_cells"],
+                }
+            )
+        db_meta = {
+            "tables_available": tables,
+            "table_used": chosen,
+            "sqlite_schema": schema,
+            "sqlite_typeof_audit": typeof_audit,
+        }
+        return headers, rows, db_meta, db_faults
     finally:
         conn.close()
 

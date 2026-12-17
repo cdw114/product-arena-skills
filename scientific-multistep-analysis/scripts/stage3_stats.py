@@ -38,6 +38,7 @@ from common_io import (
     is_missing_value,
     load_tabular_file,
     normalize_col_name,
+    parse_task_md_hints,
     read_json,
     try_parse_float,
     utc_now_iso,
@@ -465,6 +466,10 @@ def two_sample_tests(g1: Sequence[float], g2: Sequence[float], alpha: float = 0.
             p_mw = norm_sf_two_tailed(max(0.0, z_mw))
         u_stat = u1
 
+    # Hedges' g 95% CI (Hedges & Olkin asymptotic SE)
+    se_g = math.sqrt((n1 + n2) / (n1 * n2) + (hedges_g * hedges_g) / (2.0 * (n1 + n2))) if (n1 > 0 and n2 > 0) else 0.0
+    hedges_g_ci95 = [round(hedges_g - 1.959964 * se_g, 6), round(hedges_g + 1.959964 * se_g, 6)]
+
     return {
         "status": "ok",
         "mean_diff": round(diff, 6),
@@ -488,6 +493,7 @@ def two_sample_tests(g1: Sequence[float], g2: Sequence[float], alpha: float = 0.
         "effect_sizes": {
             "cohens_d": round(cohens_d, 6),
             "hedges_g": round(hedges_g, 6),
+            "hedges_g_ci95": hedges_g_ci95,
             "rank_biserial_r": round(rank_biserial, 6),
         },
     }
@@ -719,7 +725,7 @@ def analyze_group_comparison(
         out["selection_rationale"] = (
             "Selected Kruskal-Wallis H test because at least one group violated normality, min_group_n < 6, or had zero variance."
         )
-        posthoc_family = "mann_whitney_u"
+        posthoc_family = "dunn"
     elif not equal_var and omni["welch_anova"].get("status") == "ok":
         out["selected_primary_test"] = "welch_anova"
         out["primary_statistic"] = omni["welch_anova"]["statistic"]
@@ -728,7 +734,7 @@ def analyze_group_comparison(
         out["selection_rationale"] = (
             "Selected Welch's ANOVA because groups passed normality but Brown-Forsythe rejected variance homogeneity."
         )
-        posthoc_family = "welch_t"
+        posthoc_family = "games_howell_welch"
     else:
         out["selected_primary_test"] = "one_way_anova"
         out["primary_statistic"] = omni["one_way_anova"]["statistic"]
@@ -737,9 +743,24 @@ def analyze_group_comparison(
         out["selection_rationale"] = (
             "Selected classic One-Way ANOVA because all groups passed normality and Brown-Forsythe variance homogeneity."
         )
-        posthoc_family = "welch_t"
+        posthoc_family = "tukey_student"
 
     out["significant_at_alpha"] = bool(out["primary_p_value"] < alpha)
+
+    # Precompute pooled average ranks for Dunn's post-hoc when Kruskal-Wallis was selected
+    dunn_mean_ranks: Dict[str, float] = {}
+    dunn_var_factor = 0.0
+    if posthoc_family == "dunn":
+        all_v = [x for g in valid_names for x in grouped[g]]
+        n_tot_d = len(all_v)
+        ranks_all, ties_all = average_ranks(all_v)
+        pos_d = 0
+        for g in valid_names:
+            ng = len(grouped[g])
+            dunn_mean_ranks[g] = sum(ranks_all[pos_d:pos_d + ng]) / ng
+            pos_d += ng
+        tie_corr = sum(t ** 3 - t for t in ties_all) / (12.0 * (n_tot_d - 1.0)) if n_tot_d > 1 else 0.0
+        dunn_var_factor = (n_tot_d * (n_tot_d + 1.0)) / 12.0 - tie_corr
 
     # Pairwise post-hoc comparisons with Holm-Bonferroni & BH-FDR
     pairs = list(itertools.combinations(valid_names, 2))
@@ -747,27 +768,45 @@ def analyze_group_comparison(
     raw_ps = []
     for g1, g2 in pairs:
         pt = two_sample_tests(grouped[g1], grouped[g2], alpha)
-        if posthoc_family == "mann_whitney_u":
-            raw_p = pt["mann_whitney_u"]["p_value"]
-            stat_v = pt["mann_whitney_u"]["statistic_u1"]
+        if posthoc_family == "dunn":
+            n1, n2 = len(grouped[g1]), len(grouped[g2])
+            se_dunn = math.sqrt(max(0.0, dunn_var_factor * (1.0 / n1 + 1.0 / n2)))
+            z_dunn = (dunn_mean_ranks[g1] - dunn_mean_ranks[g2]) / se_dunn if se_dunn > 0 else 0.0
+            raw_p = norm_sf_two_tailed(z_dunn)
+            stat_v = round(z_dunn, 6)
             eff_name = "rank_biserial_r"
             eff_val = pt["mann_whitney_u"]["rank_biserial_r"]
+            ci95_diff = pt["welch_t"]["ci95_diff"]
+            eff_ci95 = None
+        elif posthoc_family == "tukey_student":
+            raw_p = pt["student_t"]["p_value"]
+            stat_v = pt["student_t"]["statistic"]
+            eff_name = "hedges_g"
+            eff_val = pt["effect_sizes"]["hedges_g"]
+            ci95_diff = pt["student_t"]["ci95_diff"]
+            eff_ci95 = pt["effect_sizes"].get("hedges_g_ci95")
         else:
             raw_p = pt["welch_t"]["p_value"]
             stat_v = pt["welch_t"]["statistic"]
             eff_name = "hedges_g"
             eff_val = pt["effect_sizes"]["hedges_g"]
+            ci95_diff = pt["welch_t"]["ci95_diff"]
+            eff_ci95 = pt["effect_sizes"].get("hedges_g_ci95")
         raw_ps.append(raw_p)
-        pair_results.append({
+        item_pw: Dict[str, Any] = {
             "group_a": g1,
             "group_b": g2,
             "method": posthoc_family,
             "mean_diff": pt["mean_diff"],
+            "ci95_diff": ci95_diff,
             "statistic": stat_v,
             "p_raw": raw_p,
             "effect_size_name": eff_name,
             "effect_size": eff_val,
-        })
+        }
+        if eff_ci95 is not None:
+            item_pw["effect_size_ci95"] = eff_ci95
+        pair_results.append(item_pw)
 
     holm_ps, bh_ps = adjust_pvalues(raw_ps)
     for item, hp, bp in zip(pair_results, holm_ps, bh_ps):
@@ -1032,6 +1071,42 @@ def analyze_ols_regression(
     f_p = f_sf(f_stat, df_reg, df_res) if mse > 0 else (0.0 if ss_reg > 0 else 1.0)
     tc = t_crit_two_tailed(df_res, alpha)
 
+    # Leverage h_ii, HC3 heteroscedasticity-robust sandwich covariance, and Cook's distance
+    h_vals: List[float] = []
+    meat_hc3 = [[0.0] * p for _ in range(p)]
+    high_influence = 0
+    max_cooks_d = 0.0
+    cooks_thresh = 4.0 / n
+    for row, e in zip(x_rows, resids):
+        h_ii = sum(row[a] * sum(xtx_inv[a][b] * row[b] for b in range(p)) for a in range(p))
+        h_vals.append(h_ii)
+        denom = (1.0 - h_ii) ** 2
+        if denom > 1e-12:
+            w_hc3 = (e * e) / denom
+            for a in range(p):
+                wa = w_hc3 * row[a]
+                for b in range(p):
+                    meat_hc3[a][b] += wa * row[b]
+            if mse > 0:
+                d_i = (e * e / (p * mse)) * (h_ii / denom)
+                if d_i > max_cooks_d:
+                    max_cooks_d = d_i
+                if d_i > cooks_thresh:
+                    high_influence += 1
+
+    # Sandwich V_HC3 = (X^T X)^-1 @ meat_hc3 @ (X^T X)^-1
+    tmp_hc3 = [[sum(xtx_inv[i][k] * meat_hc3[k][j] for k in range(p)) for j in range(p)] for i in range(p)]
+    v_hc3 = [[sum(tmp_hc3[i][k] * xtx_inv[k][j] for k in range(p)) for j in range(p)] for i in range(p)]
+
+    # Predictor & response SDs for standardized regression coefficients (beta_std)
+    y_sd = math.sqrt(ss_tot / (n - 1)) if (n > 1 and ss_tot > 0) else 0.0
+    x_sds = [0.0]
+    for j in range(1, p):
+        xj = [row[j] for row in x_rows]
+        mxj = sum(xj) / n
+        vxj = sum((v - mxj) ** 2 for v in xj) / (n - 1) if n > 1 else 0.0
+        x_sds.append(math.sqrt(max(0.0, vxj)))
+
     names = ["(intercept)"] + list(active_features)
     coef_table = []
     for i, nm in enumerate(names):
@@ -1039,30 +1114,25 @@ def analyze_ols_regression(
         se_b = math.sqrt(max(0.0, var_b))
         t_b = betas[i] / se_b if se_b > 0 else 0.0
         p_b = t_sf_two_tailed(t_b, df_res) if se_b > 0 else 1.0
+        se_hc3 = math.sqrt(max(0.0, v_hc3[i][i]))
+        t_hc3 = betas[i] / se_hc3 if se_hc3 > 0 else 0.0
+        p_hc3 = t_sf_two_tailed(t_hc3, df_res) if se_hc3 > 0 else 1.0
+        std_beta = round(betas[i] * (x_sds[i] / y_sd), 6) if (i > 0 and y_sd > 0) else None
         coef_table.append({
             "term": nm,
-            "estimate": round(betas[i], 6),
-            "std_error": round(se_b, 6),
+            "estimate": round(betas[i], 8),
+            "standardized_beta": std_beta,
+            "std_error": round(se_b, 8),
             "t_stat": round(t_b, 6),
             "p_value": p_b,
-            "ci95_low": round(betas[i] - tc * se_b, 6),
-            "ci95_high": round(betas[i] + tc * se_b, 6),
+            "ci95_low": round(betas[i] - tc * se_b, 8),
+            "ci95_high": round(betas[i] + tc * se_b, 8),
+            "se_hc3": round(se_hc3, 8),
+            "t_hc3": round(t_hc3, 6),
+            "p_hc3": p_hc3,
+            "ci95_hc3_low": round(betas[i] - tc * se_hc3, 8),
+            "ci95_hc3_high": round(betas[i] + tc * se_hc3, 8),
         })
-
-    # Cook's distance (leverage h_ii = x_i^T (X^T X)^{-1} x_i)
-    high_influence = 0
-    max_cooks_d = 0.0
-    cooks_thresh = 4.0 / n
-    if mse > 0:
-        for row, e in zip(x_rows, resids):
-            h_ii = sum(row[a] * sum(xtx_inv[a][b] * row[b] for b in range(p)) for a in range(p))
-            denom = (1.0 - h_ii) ** 2
-            if denom > 1e-12:
-                d_i = (e * e / (p * mse)) * (h_ii / denom)
-                if d_i > max_cooks_d:
-                    max_cooks_d = d_i
-                if d_i > cooks_thresh:
-                    high_influence += 1
 
     # VIF for multi-predictor models (via correlation matrix inversion)
     vifs: Dict[str, Optional[float]] = {}
@@ -1224,56 +1294,133 @@ def analyze_categorical_contingency(
 # Auto-plan discovery & Canonical Metrics Ledger construction
 # ======================================================================
 
-def infer_default_plan(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """When no explicit analysis_plan.json is provided, infer sensible scientific analyses."""
+def _is_monotonic_row_id(col_name: str, vals: Sequence[float]) -> bool:
+    """Detect synthetic 1..N / 0..N-1 sequential row IDs so they are not modeled as scientific predictors."""
+    low = normalize_col_name(col_name)
+    if len(vals) < 5:
+        return False
+    id_like = low in ("id", "row_id", "record_id", "sample_id", "index", "idx", "seq") or low.endswith("_id")
+    if not id_like:
+        return False
+    diffs = {round(vals[i + 1] - vals[i], 6) for i in range(len(vals) - 1)}
+    return diffs == {1.0}
+
+
+def infer_default_plan(
+    columns: Sequence[str],
+    rows: Sequence[Dict[str, Any]],
+    task_hints: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Infer a comprehensive multi-dimensional scientific analysis plan (guided by task.md hints when available)."""
     numeric_cols: List[str] = []
     categorical_cols: List[str] = []
+    n_rows = len(rows)
+
+    hint_norms = {
+        normalize_col_name(t)
+        for t in ((task_hints or {}).get("mentioned_tokens") or [])
+        if normalize_col_name(t)
+    }
+
     for c in columns:
         if c.startswith("_"):
             continue
         non_null = [r.get(c) for r in rows if not is_missing_value(r.get(c))]
         if not non_null:
             continue
-        num_ok = 0
+        parsed_nums: List[float] = []
         for v in non_null:
             fv, ok = try_parse_float(v)
             if ok and fv is not None:
-                num_ok += 1
+                parsed_nums.append(fv)
         distinct = len(set(str(v).strip() for v in non_null))
-        if num_ok == len(non_null):
-            # Integer column with very few distinct values (2..6) and named like class/group/species/target
-            low = c.lower()
-            if distinct <= 6 and any(k in low for k in ("class", "group", "species", "cultivar", "label", "category", "treatment", "cohort", "type")):
+        low = c.lower()
+        if len(parsed_nums) == len(non_null):
+            if distinct <= 1:
+                continue
+            if _is_monotonic_row_id(c, parsed_nums):
+                continue
+            if distinct <= 6 and any(
+                k in low for k in (
+                    "class", "group", "species", "cultivar", "label",
+                    "category", "treatment", "cohort", "type", "arm", "cluster",
+                )
+            ):
                 categorical_cols.append(c)
-            elif distinct > 1:
+            else:
                 numeric_cols.append(c)
-        elif 2 <= distinct <= 12:
+        elif 2 <= distinct <= 12 and (n_rows == 0 or distinct < max(12, int(0.6 * n_rows))):
             categorical_cols.append(c)
 
+    # Prioritize semantic columns explicitly referenced in task.md while de-prioritizing opaque key/code columns
+    def _is_key_or_code_col(col: str) -> bool:
+        cl = normalize_col_name(col)
+        return cl in ("id", "code", "key", "uuid") or cl.endswith(("_id", "_code", "_key", "_uuid"))
+
+    def _cat_priority(col: str) -> Tuple[int, int]:
+        nc = normalize_col_name(col)
+        in_hint = 0 if (nc and nc in hint_norms) else 1
+        is_key = 1 if _is_key_or_code_col(col) else 0
+        return (is_key, in_hint)
+
+    def _num_priority(col: str) -> Tuple[int, int]:
+        nc = normalize_col_name(col)
+        in_hint = 0 if (nc and nc in hint_norms) else 1
+        return (in_hint, 0)
+
+    cat_ordered = sorted(categorical_cols, key=_cat_priority)
+    num_ordered = sorted(numeric_cols, key=_num_priority)
+
     group_comparisons = []
-    if categorical_cols and numeric_cols:
-        gcol = categorical_cols[0]
-        for ncol in numeric_cols[:6]:
+    if cat_ordered and num_ordered:
+        gcol = cat_ordered[0]
+        for ncol in num_ordered[:8]:
             group_comparisons.append({"group_col": gcol, "value_col": ncol})
+        # Also compare the primary outcome across up to 2 additional semantic grouping columns
+        primary_num = num_ordered[0]
+        extra_added = 0
+        for alt_g in cat_ordered[1:]:
+            if extra_added >= 2:
+                break
+            if _is_key_or_code_col(alt_g):
+                continue
+            group_comparisons.append({"group_col": alt_g, "value_col": primary_num})
+            extra_added += 1
 
     correlations = []
-    for a, b in itertools.combinations(numeric_cols[:6], 2):
+    for a, b in itertools.combinations(num_ordered[:8], 2):
         correlations.append({"col_x": a, "col_y": b})
 
+    # Always fit multiple OLS on primary continuous response when >= 2 non-constant numeric columns exist
     regressions = []
-    if not categorical_cols and len(numeric_cols) >= 2:
-        # Use last numeric column as default response (standard scientific tabular convention)
-        regressions.append({
-            "target": numeric_cols[-1],
-            "features": numeric_cols[:-1][:8],
-        })
+    if len(numeric_cols) >= 2:
+        response_kw = ("strength", "yield", "response", "target", "outcome", "score", "efficiency", "fe_co", "mae", "error", "rate", "activity")
+        target_cand = None
+        for c in num_ordered:
+            if any(k in c.lower() for k in response_kw):
+                target_cand = c
+                break
+        if target_cand is None:
+            # Standard scientific tabular convention: last continuous numeric column
+            target_cand = numeric_cols[-1]
+        feats = [c for c in numeric_cols if c != target_cand][:10]
+        if feats:
+            regressions.append({
+                "target": target_cand,
+                "features": feats,
+            })
+
+    # Automatically test categorical association when >= 2 low-cardinality categorical columns exist
+    categorical_tests = []
+    if len(cat_ordered) >= 2:
+        categorical_tests.append({"col_a": cat_ordered[0], "col_b": cat_ordered[1]})
 
     return {
         "alpha": 0.05,
         "group_comparisons": group_comparisons,
         "correlations": correlations,
         "regressions": regressions,
-        "categorical_tests": [],
+        "categorical_tests": categorical_tests,
     }
 
 
@@ -1373,6 +1520,14 @@ def build_metrics_ledger(
     for sens in stats_report.get("sensitivity_checks", []):
         sk = normalize_col_name(sens.get("key", "check"))
         put(f"sensitivity.{sk}.conclusion_stable", sens.get("conclusion_stable"), "stage3_stats", "raw_vs_clean")
+
+    if stats_report.get("overall_robustness_verdict"):
+        put(
+            "sensitivity.overall_robustness_verdict",
+            stats_report["overall_robustness_verdict"],
+            "stage3_stats",
+            "3way_sensitivity_matrix",
+        )
 
     return {
         "schema_version": "1.0",
@@ -1624,6 +1779,200 @@ def run_stats_suite(
                     ),
                 })
 
+    # 3-Way Sensitivity Robustness Matrix (Cleaned vs Raw vs IQR-Outlier-Filtered vs Deduplicated)
+    def _filter_iqr_outliers(in_rows: Sequence[Dict[str, Any]], check_cols: Sequence[str]) -> Tuple[List[Dict[str, Any]], int]:
+        bounds: Dict[str, Tuple[float, float]] = {}
+        for col in check_cols:
+            vs = sorted(
+                fv for r in in_rows
+                for fv, ok in (try_parse_float(r.get(col)),)
+                if ok and fv is not None
+            )
+            if len(vs) < 6:
+                continue
+            q25 = percentile_linear(vs, 0.25)
+            q75 = percentile_linear(vs, 0.75)
+            iqr = (q75 - q25) if (q25 is not None and q75 is not None) else 0.0
+            if iqr > 0:
+                bounds[col] = (q25 - 1.5 * iqr, q75 + 1.5 * iqr)
+        if not bounds:
+            return list(in_rows), 0
+        kept = []
+        removed = 0
+        for r in in_rows:
+            is_out = False
+            for col, (lo, hi) in bounds.items():
+                fv, ok = try_parse_float(r.get(col))
+                if ok and fv is not None and (fv < lo or fv > hi):
+                    is_out = True
+                    break
+            if is_out:
+                removed += 1
+            else:
+                kept.append(r)
+        return kept, removed
+
+    def _dedup_exact_rows(in_rows: Sequence[Dict[str, Any]], data_cols: Sequence[str]) -> Tuple[List[Dict[str, Any]], int]:
+        seen_s = set()
+        kept = []
+        removed = 0
+        for r in in_rows:
+            sig = tuple("" if is_missing_value(r.get(c)) else str(r.get(c)).strip() for c in data_cols)
+            if sig in seen_s:
+                removed += 1
+                continue
+            seen_s.add(sig)
+            kept.append(r)
+        return kept, removed
+
+    data_cols_only = [c for c in cols if not c.startswith("_")]
+    dedup_rows, n_dedup_removed = _dedup_exact_rows(rows, data_cols_only)
+    dedup_basis = "exact_full_row"
+    if n_dedup_removed == 0 and len(data_cols_only) >= 5:
+        # Exclude monotonic surrogate row-ID columns to catch measurement replicates (e.g. Concrete DB with PK)
+        non_id_cols: List[str] = []
+        for c in data_cols_only:
+            vals_c = [fv for r in rows for fv, ok in (try_parse_float(r.get(c)),) if ok and fv is not None]
+            if len(vals_c) == len(rows) and _is_monotonic_row_id(c, vals_c):
+                continue
+            non_id_cols.append(c)
+        if len(non_id_cols) < len(data_cols_only) and len(non_id_cols) >= 4:
+            cand_rows, cand_rm = _dedup_exact_rows(rows, non_id_cols)
+            if cand_rm > 0:
+                dedup_rows, n_dedup_removed = cand_rows, cand_rm
+                dedup_basis = "non_id_measurement_replicates"
+    raw_sens_by_key = {s["key"]: s for s in sensitivity}
+    sensitivity_matrix: List[Dict[str, Any]] = []
+
+    for gc in gc_results[:5]:
+        if gc.get("status") != "ok":
+            continue
+        gcol, vcol = gc["group_col"], gc["value_col"]
+        key = f"{vcol}_by_{gcol}"
+        primary_sig = bool(gc["significant_at_alpha"])
+        entry: Dict[str, Any] = {
+            "type": "group_comparison",
+            "key": key,
+            "primary_test": gc["selected_primary_test"],
+            "primary_p": gc["primary_p_value"],
+            "primary_significant": primary_sig,
+        }
+        unstable_axes: List[str] = []
+
+        if key in raw_sens_by_key:
+            rs = raw_sens_by_key[key]
+            entry["vs_raw"] = {
+                "raw_p": rs["raw_p"],
+                "raw_significant": rs["raw_significant"],
+                "stable": rs["conclusion_stable"],
+            }
+            if not rs["conclusion_stable"]:
+                unstable_axes.append("cleaning")
+
+        no_out_rows, n_out_rm = _filter_iqr_outliers(rows, [vcol])
+        if n_out_rm > 0 and len(no_out_rows) >= 6:
+            gc_no = analyze_group_comparison(no_out_rows, gcol, vcol, alpha)
+            if gc_no.get("status") == "ok":
+                st_out = (bool(gc_no["significant_at_alpha"]) == primary_sig)
+                entry["vs_no_outliers"] = {
+                    "rows_removed": n_out_rm,
+                    "test": gc_no["selected_primary_test"],
+                    "p_value": gc_no["primary_p_value"],
+                    "significant": gc_no["significant_at_alpha"],
+                    "stable": st_out,
+                }
+                if not st_out:
+                    unstable_axes.append("outliers")
+        else:
+            entry["vs_no_outliers"] = {"rows_removed": 0, "stable": True, "note": "No IQR outliers present."}
+
+        if n_dedup_removed > 0 and len(dedup_rows) >= 6:
+            gc_dd = analyze_group_comparison(dedup_rows, gcol, vcol, alpha)
+            if gc_dd.get("status") == "ok":
+                st_dd = (bool(gc_dd["significant_at_alpha"]) == primary_sig)
+                entry["vs_deduplicated"] = {
+                    "rows_removed": n_dedup_removed,
+                    "dedup_basis": dedup_basis,
+                    "test": gc_dd["selected_primary_test"],
+                    "p_value": gc_dd["primary_p_value"],
+                    "significant": gc_dd["significant_at_alpha"],
+                    "stable": st_dd,
+                }
+                if not st_dd:
+                    unstable_axes.append("duplicates")
+        else:
+            entry["vs_deduplicated"] = {"rows_removed": 0, "stable": True, "note": "No exact duplicates present."}
+
+        entry["robustness_verdict"] = (
+            "robust" if not unstable_axes else (f"sensitive_to_{unstable_axes[0]}" if len(unstable_axes) == 1 else "mixed_sensitivity")
+        )
+        sensitivity_matrix.append(entry)
+
+    for reg in reg_results[:2]:
+        if reg.get("status") != "ok":
+            continue
+        tgt = reg["target"]
+        feats = reg["features"]
+        key = f"ols_{tgt}"
+        primary_sig = bool(reg["f_p_value"] < alpha)
+        entry = {
+            "type": "ols_regression",
+            "key": key,
+            "primary_r2": reg["r_squared"],
+            "primary_f_p": reg["f_p_value"],
+            "primary_significant": primary_sig,
+        }
+        unstable_axes = []
+        no_out_rows, n_out_rm = _filter_iqr_outliers(rows, [tgt] + list(feats))
+        if n_out_rm > 0 and len(no_out_rows) > len(feats) + 2:
+            reg_no = analyze_ols_regression(no_out_rows, tgt, feats, alpha)
+            if reg_no.get("status") == "ok":
+                r2_delta = round(reg_no["r_squared"] - reg["r_squared"], 6)
+                st_out = (bool(reg_no["f_p_value"] < alpha) == primary_sig) and (abs(r2_delta) <= 0.15)
+                entry["vs_no_outliers"] = {
+                    "rows_removed": n_out_rm,
+                    "r_squared": reg_no["r_squared"],
+                    "r2_delta": r2_delta,
+                    "f_p_value": reg_no["f_p_value"],
+                    "stable": st_out,
+                }
+                if not st_out:
+                    unstable_axes.append("outliers")
+        else:
+            entry["vs_no_outliers"] = {"rows_removed": 0, "stable": True, "note": "No IQR outliers present."}
+
+        if n_dedup_removed > 0 and len(dedup_rows) > len(feats) + 2:
+            reg_dd = analyze_ols_regression(dedup_rows, tgt, feats, alpha)
+            if reg_dd.get("status") == "ok":
+                r2_delta = round(reg_dd["r_squared"] - reg["r_squared"], 6)
+                st_dd = (bool(reg_dd["f_p_value"] < alpha) == primary_sig) and (abs(r2_delta) <= 0.10)
+                entry["vs_deduplicated"] = {
+                    "rows_removed": n_dedup_removed,
+                    "dedup_basis": dedup_basis,
+                    "r_squared": reg_dd["r_squared"],
+                    "r2_delta": r2_delta,
+                    "f_p_value": reg_dd["f_p_value"],
+                    "stable": st_dd,
+                }
+                if not st_dd:
+                    unstable_axes.append("duplicates")
+        else:
+            entry["vs_deduplicated"] = {"rows_removed": 0, "stable": True, "note": "No exact duplicates present."}
+
+        entry["robustness_verdict"] = (
+            "robust" if not unstable_axes else (f"sensitive_to_{unstable_axes[0]}" if len(unstable_axes) == 1 else "mixed_sensitivity")
+        )
+        sensitivity_matrix.append(entry)
+
+    verdicts = [e["robustness_verdict"] for e in sensitivity_matrix]
+    if not verdicts:
+        overall_robustness = "not_applicable"
+    elif all(v == "robust" for v in verdicts):
+        overall_robustness = "robust"
+    else:
+        non_rob = sorted(set(v for v in verdicts if v != "robust"))
+        overall_robustness = non_rob[0] if len(non_rob) == 1 else "mixed_sensitivity"
+
     return {
         "stage": "stage3_stats",
         "generated_at": utc_now_iso(),
@@ -1640,9 +1989,74 @@ def run_stats_suite(
         "regressions": reg_results,
         "categorical_tests": cat_results,
         "sensitivity_checks": sensitivity,
+        "sensitivity_matrix": sensitivity_matrix,
+        "overall_robustness_verdict": overall_robustness,
         "warnings": warnings,
         "exceptions": exceptions,
     }
+
+
+def merge_analysis_plans(
+    base_plan: Dict[str, Any],
+    patch_plan: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Incrementally merge a compact user patch_plan (<1 KB) onto an inferred default plan,
+    placing user-requested analyses first while preserving non-duplicate defaults.
+    """
+    merged: Dict[str, Any] = {
+        "alpha": float(patch_plan.get("alpha", base_plan.get("alpha", 0.05))),
+        "group_comparisons": [],
+        "correlations": [],
+        "regressions": [],
+        "categorical_tests": [],
+    }
+
+    seen_gc = set()
+    for src in (patch_plan.get("group_comparisons") or [], base_plan.get("group_comparisons") or []):
+        for item in src:
+            if not isinstance(item, dict):
+                continue
+            key = (str(item.get("group_col") or ""), str(item.get("value_col") or ""))
+            if key[0] and key[1] and key not in seen_gc:
+                seen_gc.add(key)
+                merged["group_comparisons"].append(dict(item))
+
+    seen_corr = set()
+    for src in (patch_plan.get("correlations") or [], base_plan.get("correlations") or []):
+        for item in src:
+            if not isinstance(item, dict):
+                continue
+            cx, cy = str(item.get("col_x") or ""), str(item.get("col_y") or "")
+            key = tuple(sorted((cx, cy)))
+            if cx and cy and key not in seen_corr:
+                seen_corr.add(key)
+                merged["correlations"].append(dict(item))
+
+    seen_reg = set()
+    for src in (patch_plan.get("regressions") or [], base_plan.get("regressions") or []):
+        for item in src:
+            if not isinstance(item, dict):
+                continue
+            tgt = str(item.get("target") or "")
+            feats = tuple(sorted(str(f) for f in (item.get("features") or [])))
+            key = (tgt, feats)
+            if tgt and feats and key not in seen_reg:
+                seen_reg.add(key)
+                merged["regressions"].append(dict(item))
+
+    seen_cat = set()
+    for src in (patch_plan.get("categorical_tests") or [], base_plan.get("categorical_tests") or []):
+        for item in src:
+            if not isinstance(item, dict):
+                continue
+            ca, cb = str(item.get("col_a") or ""), str(item.get("col_b") or "")
+            key = tuple(sorted((ca, cb)))
+            if ca and cb and key not in seen_cat:
+                seen_cat.add(key)
+                merged["categorical_tests"].append(dict(item))
+
+    return merged
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1651,7 +2065,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--input", required=True, help="Cleaned dataset path (CSV/TSV/JSON/SQLite or db::table)")
     parser.add_argument("--raw-input", default=None, help="Optional raw dataset path for raw-vs-cleaned sensitivity checks")
-    parser.add_argument("--plan", default=None, help="Optional analysis_plan.json specifying comparisons/correlations/regressions")
+    parser.add_argument("--plan", default=None, help="Optional analysis_plan.json (set merge_with_defaults:true for incremental merge)")
+    parser.add_argument("--plan-patch", default=None, help="Optional compact incremental plan patch JSON merged onto auto-inferred defaults")
+    parser.add_argument("--manifest", default=None, help="Optional Stage 0 stage0_manifest.json for task.md keyword guidance")
     parser.add_argument("--cleaning-audit", default=None, help="Optional stage2_cleaning_audit.json to include cleaning metrics in ledger")
     parser.add_argument("--out-stats", required=True, help="Output JSON path for stage3_stats.json")
     parser.add_argument("--out-ledger", required=True, help="Output JSON path for metrics_ledger.json")
@@ -1666,13 +2082,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     loaded = _load(args.input)
     raw_loaded = _load(args.raw_input) if args.raw_input else None
 
+    task_hints = None
+    if args.manifest and Path(args.manifest).exists():
+        m_obj = read_json(args.manifest)
+        t_paths = list(m_obj.get("task_md_paths") or []) + list(m_obj.get("workorder_files") or [])
+        if t_paths:
+            task_hints = parse_task_md_hints(t_paths)
+
     if args.plan and Path(args.plan).exists():
-        plan = read_json(args.plan)
+        user_plan = read_json(args.plan)
+        if isinstance(user_plan, dict) and user_plan.get("merge_with_defaults"):
+            default_plan = infer_default_plan(loaded["columns"], loaded["rows"], task_hints=task_hints)
+            plan = merge_analysis_plans(default_plan, user_plan)
+        else:
+            plan = user_plan
     else:
-        plan = infer_default_plan(loaded["columns"], loaded["rows"])
+        plan = infer_default_plan(loaded["columns"], loaded["rows"], task_hints=task_hints)
+
+    if args.plan_patch and Path(args.plan_patch).exists():
+        patch_obj = read_json(args.plan_patch)
+        if isinstance(patch_obj, dict):
+            plan = merge_analysis_plans(plan, patch_obj)
 
     cleaning_audit = read_json(args.cleaning_audit) if (args.cleaning_audit and Path(args.cleaning_audit).exists()) else None
     report = run_stats_suite(loaded, plan, raw_loaded=raw_loaded, cleaning_audit=cleaning_audit)
+    if task_hints:
+        report["task_hints"] = task_hints
     ledger = build_metrics_ledger(report, cleaning_audit=cleaning_audit)
 
     write_json(args.out_stats, report)
@@ -1682,6 +2117,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"[stage3_stats] backend={report['math_backend']} rows={report['row_count']} "
         f"group_tests={len(report['group_comparisons'])} corrs={len(report['correlations'])} "
         f"ols={len(report['regressions'])} sensitivity={len(report['sensitivity_checks'])} "
+        f"robustness={report['overall_robustness_verdict']} "
         f"ledger_metrics={ledger['metric_count']} exceptions={len(report['exceptions'])}"
     )
     return 0

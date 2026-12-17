@@ -14,8 +14,14 @@ from typing import Any
 
 _META_KEYS = {
     "$schema", "$id", "$defs", "definitions", "type", "properties",
-    "required", "required_fields", "fields", "schema", "description",
-    "title", "additionalProperties", "artifacts",
+    "required", "required_fields", "required_keys", "required_top_level_keys",
+    "allowed_keys", "allowed_top_level_keys", "fields", "schema",
+    "result_json", "result_schema", "expected_files",
+    "description", "title", "additionalProperties", "artifacts",
+}
+_EMPTY_LIST_OK_KEYS = {
+    "exceptions", "warnings", "uncertainty", "omissions", "errors", "issues",
+    "change_log", "change_records", "missing_materials", "cannot_determine", "execution_failures",
 }
 _TYPES: dict[str, type | tuple[type, ...]] = {
     "object": dict,
@@ -365,6 +371,8 @@ def classify_input_files(case: dict[str, Any], input_dir: Path) -> dict[str, Any
     discovered_papers: list[Path] = []
     discovered_decks: list[Path] = []
     discovered_images: list[Path] = []
+    discovered_materials: list[Path] = []
+    discovered_workorders: list[Path] = []
     if input_dir.is_dir():
         for p in sorted(input_dir.rglob("*")):
             if not p.is_file():
@@ -374,6 +382,14 @@ def classify_input_files(case: dict[str, Any], input_dir: Path) -> dict[str, Any
                 continue
             rp = p.resolve()
             ext = rp.suffix.lower()
+            if ext == ".json" and ("workorder" in name_low or "work_order" in name_low or "work-order" in name_low):
+                if rp not in discovered_workorders:
+                    discovered_workorders.append(rp)
+                continue
+            if name_low == "material.json":
+                if rp not in discovered_materials:
+                    discovered_materials.append(rp)
+                continue
             if ext in DECK_EXTENSIONS:
                 if rp not in declared_templates and rp not in declared_starting_decks:
                     discovered_decks.append(rp)
@@ -384,17 +400,32 @@ def classify_input_files(case: dict[str, Any], input_dir: Path) -> dict[str, Any
                 if rp not in declared_papers:
                     discovered_papers.append(rp)
 
+    # Also visit material.json and slide-workorder.json to discover declared paper/template/starting-deck paths
+    for extra_json in (*discovered_materials, *discovered_workorders):
+        try:
+            ej_data = read_json(extra_json)
+            if isinstance(ej_data, (dict, list)):
+                visit(ej_data, extra_json.stem)
+        except Exception:
+            pass
+
     for d in discovered_decks:
         nl = d.name.lower()
         if any(tok in nl for tok in ("start", "initial", "draft", "existing", "current", "adapt", "edit", "base_deck")):
-            declared_starting_decks.append(d)
+            if d not in declared_starting_decks:
+                declared_starting_decks.append(d)
         elif any(tok in nl for tok in ("template", "master", "theme", "style", "模板")):
-            declared_templates.append(d)
+            if d not in declared_templates:
+                declared_templates.append(d)
         else:
             # Ambiguous pptx: inspect later (0 slides => template; >=1 slides => could be template or starting deck)
-            declared_templates.append(d)
+            if d not in declared_templates:
+                declared_templates.append(d)
 
-    all_papers = declared_papers + discovered_papers
+    all_papers = [p for p in (declared_papers + discovered_papers) if p not in discovered_workorders]
+    # Keep material.json only as fallback paper source if no primary PDF/XML/MD/TXT paper exists
+    if not all_papers and discovered_materials:
+        all_papers = list(discovered_materials)
     # Prefer PDF > XML > TEX > MD > TXT > JSON for primary paper
     rank = {".pdf": 0, ".xml": 1, ".tex": 2, ".md": 3, ".txt": 4, ".html": 5, ".htm": 5, ".json": 6}
     all_papers_sorted = sorted(all_papers, key=lambda p: (0 if p in declared_papers else 1, rank.get(p.suffix.lower(), 9), p.name))
@@ -407,6 +438,8 @@ def classify_input_files(case: dict[str, Any], input_dir: Path) -> dict[str, Any
         "starting_deck_pptx": str(declared_starting_decks[0]) if declared_starting_decks else None,
         "all_starting_decks": [str(p) for p in declared_starting_decks],
         "input_images": [str(p) for p in (declared_assets + discovered_images)],
+        "material_json": str(discovered_materials[0]) if discovered_materials else None,
+        "workorder_jsons": [str(p) for p in discovered_workorders],
     }
 
 
@@ -477,9 +510,11 @@ def contract_field_specs(case: dict[str, Any] | None) -> tuple[list[str], dict[s
         if not isinstance(schema, dict):
             return
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-        req_list = schema.get("required")
-        if not isinstance(req_list, list):
-            req_list = schema.get("required_fields") if isinstance(schema.get("required_fields"), list) else None
+        req_list: list[Any] | None = None
+        for rk in ("required", "required_keys", "required_fields", "required_top_level_keys"):
+            if isinstance(schema.get(rk), list):
+                req_list = schema.get(rk)
+                break
 
         if isinstance(req_list, list):
             for key in req_list:
@@ -526,18 +561,49 @@ def contract_field_specs(case: dict[str, Any] | None) -> tuple[list[str], dict[s
         plain = {k: v for k, v in contract.items() if k not in _META_KEYS}
         if plain:
             collect_declared_map(plain)
-        schema = contract.get("schema") if isinstance(contract.get("schema"), dict) else contract
-        collect_schema(schema, "", include_props_if_no_req=True)
+        for sub_k in ("schema", "result_json", "result_schema"):
+            if isinstance(contract.get(sub_k), dict):
+                collect_schema(contract[sub_k], "", include_props_if_no_req=True)
+        collect_schema(contract, "", include_props_if_no_req=True)
         if "fields" in contract:
             collect_declared_map(contract.get("fields"))
     elif contract is not None:
         collect_list(contract)
 
-    for key in ("output_fields", "required_fields", "expected_fields"):
+    for key in ("output_fields", "required_fields", "expected_fields", "required_keys", "required_top_level_keys"):
         if case.get(key) is not None:
             collect_declared_map(case.get(key))
 
     return required_paths, specs
+
+
+def strict_allowed_top_keys(case: dict[str, Any] | None) -> set[str] | None:
+    """When output_contract sets additionalProperties: false, return exact allowed top-level key set."""
+    if not isinstance(case, dict):
+        return None
+    contract = case.get("output_contract")
+    containers: list[dict[str, Any]] = []
+    if isinstance(contract, dict):
+        containers.append(contract)
+        for sub_k in ("schema", "result_json", "result_schema"):
+            if isinstance(contract.get(sub_k), dict):
+                containers.append(contract[sub_k])
+    if not any(c.get("additionalProperties") is False for c in containers):
+        return None
+
+    for c in containers:
+        for ak in ("allowed_top_level_keys", "allowed_keys"):
+            val = c.get(ak)
+            if isinstance(val, list) and val:
+                return {str(k).strip() for k in val if isinstance(k, str) and k.strip()}
+
+    req_paths, specs = contract_field_specs(case)
+    allowed: set[str] = set()
+    for p in list(req_paths) + list(specs.keys()):
+        top = p.split(".", 1)[0].strip()
+        if top:
+            allowed.add(top)
+    return allowed or None
 
 
 def get_nested(obj: dict[str, Any], path: str) -> tuple[bool, Any]:
@@ -577,6 +643,54 @@ def project_contract_aliases(
     run_status = result_doc.get("run_status", {})
     ev = result_doc.get("evidence", {})
     render_rec = res.get("render_and_version_record", {})
+    ed_pres = res.get("editable_presentation", {})
+    render_inner = render_rec.get("render") if isinstance(render_rec.get("render"), dict) else {}
+
+    pptx_path = ed_pres.get("pptx_path")
+    pdf_path = render_rec.get("pdf_preview_path")
+    preview_pngs = render_rec.get("preview_pngs") or []
+    if pdf_path:
+        export_art: Any = pdf_path
+        if specs.get("export_artifact", {}).get("type") == "object":
+            export_art = {
+                "pdf_path": pdf_path,
+                "preview_pngs": preview_pngs,
+                "render_status": render_inner.get("render_status", "ok"),
+            }
+    else:
+        export_art = {
+            "pdf_path": None,
+            "preview_pngs": preview_pngs,
+            "render_status": render_inner.get("render_status") or "renderer_unavailable",
+            "reason": render_inner.get("notes") or render_inner.get("error") or "LibreOffice (soffice) unavailable in runtime; no PDF fabricated.",
+        }
+
+    editable_src: Any = pptx_path
+    if not editable_src:
+        editable_src = {
+            "pptx_path": None,
+            "status": run_status.get("status"),
+            "reason": run_status.get("reason") or "editable pptx unavailable",
+        }
+    elif specs.get("editable_source", {}).get("type") == "object":
+        editable_src = ed_pres
+
+    content_map_val = res.get("page_evidence_map") or res.get("slides") or []
+    compliance_val = result_doc.get("compliance_checks") or {
+        "evidence_audit": ev.get("verification") or {},
+        "geometry_audit": render_rec.get("geometry_audit") or {},
+        "template_compliance": render_rec.get("template_compliance") or {},
+        "png_visual_audit": render_rec.get("png_visual_audit") or {},
+        "render_status": render_inner.get("render_status") or "not_run",
+    }
+    exceptions_val = list(run_status.get("problems") or [])
+
+    slides_list = res.get("slides") or []
+    per_slide_sec = []
+    for s in slides_list:
+        sn = s.get("speaker_notes")
+        tsec = sn.get("time_allocation_sec") if isinstance(sn, dict) else None
+        per_slide_sec.append({"slide_number": s.get("slide_number"), "time_allocation_sec": tsec})
 
     alias_map: dict[str, Any] = {
         "status": run_status.get("status"),
@@ -584,27 +698,48 @@ def project_contract_aliases(
         "sources": result_doc.get("sources"),
         "changes": result_doc.get("change_log"),
         "change_log": result_doc.get("change_log"),
+        "change_records": result_doc.get("change_log"),
         "paper_title": result_doc.get("input", {}).get("paper_title"),
         "title": res.get("deck_title") or result_doc.get("input", {}).get("paper_title"),
         "deck_title": res.get("deck_title"),
         "summary": res.get("narrative_summary"),
         "narrative_arc": res.get("narrative_arc"),
-        "presentation_path": res.get("editable_presentation", {}).get("pptx_path"),
-        "pptx_path": res.get("editable_presentation", {}).get("pptx_path"),
-        "editable_presentation": res.get("editable_presentation"),
-        "slides": res.get("slides"),
+        "plan": {
+            "deck_title": res.get("deck_title"),
+            "narrative_summary": res.get("narrative_summary"),
+            "narrative_arc": res.get("narrative_arc"),
+            "slide_count": res.get("slide_count"),
+            "slides": slides_list,
+        },
+        "editable_source": editable_src,
+        "export_artifact": export_art,
+        "content_map": content_map_val,
+        "claim_source_map": content_map_val,
+        "compliance_checks": compliance_val,
+        "exceptions": exceptions_val,
+        "missing_materials": (result_doc.get("uncertainty") or {}).get("missing_materials", []) if isinstance(result_doc.get("uncertainty"), dict) else [],
+        "cannot_determine": (result_doc.get("uncertainty") or {}).get("cannot_determine", []) if isinstance(result_doc.get("uncertainty"), dict) else [],
+        "execution_failures": (result_doc.get("uncertainty") or {}).get("execution_failures", []) if isinstance(result_doc.get("uncertainty"), dict) else [],
+        "time_allocation": {
+            "duration_minutes": (result_doc.get("input", {}).get("constraints") or {}).get("duration_minutes"),
+            "per_slide_sec": per_slide_sec,
+        },
+        "presentation_path": pptx_path,
+        "pptx_path": pptx_path,
+        "editable_presentation": ed_pres,
+        "slides": slides_list,
         "slide_count": res.get("slide_count"),
         "speaker_notes": res.get("speaker_notes"),
-        "speaker_notes_path": res.get("editable_presentation", {}).get("speaker_notes_md"),
+        "speaker_notes_path": ed_pres.get("speaker_notes_md"),
         "evidence_map": res.get("page_evidence_map"),
         "page_evidence_map": res.get("page_evidence_map"),
-        "evidence_map_path": res.get("editable_presentation", {}).get("evidence_map_md"),
+        "evidence_map_path": ed_pres.get("evidence_map_md"),
         "render_record": render_rec,
         "render_and_version_record": render_rec,
-        "pdf_preview_path": render_rec.get("pdf_preview_path"),
-        "preview_pdf": render_rec.get("pdf_preview_path"),
-        "preview_images": render_rec.get("preview_pngs"),
-        "preview_pngs": render_rec.get("preview_pngs"),
+        "pdf_preview_path": pdf_path,
+        "preview_pdf": pdf_path,
+        "preview_images": preview_pngs,
+        "preview_pngs": preview_pngs,
         "template_compliance": render_rec.get("template_compliance"),
         "artifacts": render_rec.get("artifacts"),
         "verification": ev.get("verification"),
@@ -617,7 +752,7 @@ def project_contract_aliases(
     for path in all_keys:
         if "." in path:
             continue
-        if path in _RESERVED_TOP:
+        if path in _RESERVED_TOP and path != "uncertainty":
             continue
         if path in alias_map and alias_map[path] is not None:
             if path not in result_doc or result_doc[path] is None:
@@ -629,8 +764,12 @@ def project_contract_aliases(
                 continue
             if "." in k:
                 set_nested(result_doc, k, v)
-            elif k not in _RESERVED_TOP:
+            elif k not in _RESERVED_TOP or k == "uncertainty":
                 result_doc[k] = v
+
+    allowed_top = strict_allowed_top_keys(case)
+    if allowed_top is not None:
+        result_doc = {k: v for k, v in result_doc.items() if k in allowed_top}
 
     return result_doc
 
@@ -667,6 +806,15 @@ def validate_contract(
             missing.append(path)
         elif isinstance(val, str) and not val.strip():
             missing.append(path)
+        elif isinstance(val, list) and not val and path.split(".")[-1].lower() not in _EMPTY_LIST_OK_KEYS:
+            # Legitimate empty lists for exceptions/warnings/uncertainty/errors/issues always pass
+            pass
+
+    allowed_top = strict_allowed_top_keys(case)
+    if allowed_top is not None:
+        extra_keys = sorted(k for k in result_doc.keys() if k not in allowed_top)
+        if extra_keys:
+            schema_errors.append(f"disallowed extra top-level keys (additionalProperties=false): {extra_keys}")
 
     for path, spec in specs.items():
         exists, val = get_nested(result_doc, path)
@@ -701,7 +849,7 @@ def validate_contract(
 
 
 def parse_case_bundle(case_path: Path, task_md_path: Path | None = None) -> dict[str, Any]:
-    """Load case.json and optional task.md into a unified normalized intake summary."""
+    """Load case.json, optional task.md, material.json, and slide-workorder.json into a unified intake summary."""
     case = read_json(case_path) if case_path.is_file() else {}
     input_dir = case_path.parent
     if task_md_path is None:
@@ -709,21 +857,74 @@ def parse_case_bundle(case_path: Path, task_md_path: Path | None = None) -> dict
         task_md_path = cand if cand.is_file() else None
     task_md = read_text(task_md_path) if (task_md_path and task_md_path.is_file()) else ""
 
+    files = classify_input_files(case, input_dir)
+
+    # Parse optional material.json and artifacts/slide-workorder.json directives and merge into effective constraints
+    material_doc: dict[str, Any] = {}
+    if files.get("material_json") and Path(files["material_json"]).is_file():
+        try:
+            raw_m = read_json(Path(files["material_json"]))
+            if isinstance(raw_m, dict):
+                material_doc = raw_m
+        except Exception:
+            pass
+
+    workorder_docs: list[dict[str, Any]] = []
+    for wp in files.get("workorder_jsons") or []:
+        if Path(wp).is_file():
+            try:
+                raw_w = read_json(Path(wp))
+                if isinstance(raw_w, dict):
+                    workorder_docs.append(raw_w)
+            except Exception:
+                pass
+
+    merged_case: dict[str, Any] = dict(case)
+    extra_text_parts: list[str] = [task_md]
+    workorder_directives: dict[str, Any] = {}
+    for src_doc in (material_doc, *workorder_docs):
+        if not src_doc:
+            continue
+        for ck in (
+            "audience", "target_audience", "duration_minutes", "duration", "talk_minutes",
+            "slide_count", "total_slides", "slide_count_min", "slide_count_max", "slide_count_target",
+            "min_slides", "max_slides", "target_slides", "language", "lang", "constraints",
+        ):
+            if ck in src_doc and ck not in merged_case:
+                merged_case[ck] = src_doc[ck]
+            elif ck == "constraints" and isinstance(src_doc.get("constraints"), dict):
+                merged_case["constraints"] = {**src_doc["constraints"], **(merged_case.get("constraints") if isinstance(merged_case.get("constraints"), dict) else {})}
+        for dk in (
+            "mode", "requested_mode", "request_mode", "operation", "source_preservation",
+            "preserve_slides", "keep_slides", "locked_terms", "terminology", "template_inheritance",
+            "required_sections", "total_slide_count", "total_slides",
+        ):
+            if dk in src_doc:
+                workorder_directives[dk] = src_doc[dk]
+        if isinstance(src_doc.get("total_slide_count"), int) and "slide_count_target" not in merged_case:
+            merged_case["slide_count"] = {"exact": src_doc["total_slide_count"]}
+        elif isinstance(src_doc.get("total_slides"), int) and "slide_count_target" not in merged_case:
+            merged_case["slide_count"] = {"exact": src_doc["total_slides"]}
+        extra_text_parts.append(json.dumps(src_doc, ensure_ascii=False)[:2000])
+
     case_id = (
         case.get("case_id")
         or case.get("id")
+        or material_doc.get("case_id")
         or input_dir.name
         or "unknown-case"
     )
-    constraints = _extract_numeric_constraint(case, task_md)
-    files = classify_input_files(case, input_dir)
-    expected_pptx = detect_expected_pptx_filename(case, task_md)
+    constraints = _extract_numeric_constraint(merged_case, "\n".join(extra_text_parts))
+    expected_pptx = detect_expected_pptx_filename(merged_case, "\n".join(extra_text_parts))
     req_paths, specs = contract_field_specs(case)
 
     return {
         "case_id": str(case_id),
         "case_json_path": str(case_path.resolve()) if case_path.is_file() else None,
         "task_md_path": str(task_md_path.resolve()) if (task_md_path and task_md_path.is_file()) else None,
+        "material_json_path": files.get("material_json"),
+        "workorder_paths": files.get("workorder_jsons", []),
+        "workorder_directives": workorder_directives,
         "case_raw": case,
         "task_md_excerpt": task_md[:3000],
         "constraints": constraints,
@@ -732,5 +933,115 @@ def parse_case_bundle(case_path: Path, task_md_path: Path | None = None) -> dict
         "output_contract_summary": {
             "required_paths": req_paths,
             "declared_specs_count": len(specs),
+            "strict_additional_properties": strict_allowed_top_keys(case) is not None,
         },
     }
+
+
+FIGURE_PATH_KEYS: tuple[str, ...] = ("image_path", "asset_path", "path", "file_path", "file", "src")
+FIGURE_LAYOUT_ROLES: frozenset[str] = frozenset({"text_plus_figure", "figure_focus", "multi_figure"})
+_VALID_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"})
+
+
+def _normalize_visual_ref_key(ref_id: str) -> str:
+    s = re.sub(r"\s+", " ", str(ref_id or "").strip().lower())
+    m = re.match(r"^(?:(doc\d+:)\s*)?(?:(extended\s+data|supplementary|s)\s+)?(?:fig(?:ure)?\.?|图)\s*([a-z]?\d+)$", s)
+    if m:
+        doc_p = m.group(1) or ""
+        pref = (m.group(2) or "").strip()
+        return f"{doc_p}{pref + ' ' if pref else ''}fig:{m.group(3)}"
+    m2 = re.match(r"^(?:(doc\d+:)\s*)?(?:(extended\s+data|supplementary|s)\s+)?(?:table|tab\.?|表)\s*([a-z]?\d+)$", s)
+    if m2:
+        doc_p = m2.group(1) or ""
+        pref = (m2.group(2) or "").strip()
+        return f"{doc_p}{pref + ' ' if pref else ''}tab:{m2.group(3)}"
+    return s
+
+
+def _is_valid_image_file(p: Path) -> bool:
+    try:
+        if not p.is_file() or p.stat().st_size <= 0:
+            return False
+        if p.suffix.lower() in _VALID_IMAGE_EXTS:
+            return True
+        head = p.read_bytes()[:12]
+        return head.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF8", b"BM", b"II*\x00", b"MM\x00*", b"RIFF"))
+    except Exception:
+        return False
+
+
+def resolve_figure_image_path(
+    fspec: dict[str, Any],
+    work_dir: Path | None = None,
+    visual_registry: list[dict[str, Any]] | None = None,
+) -> tuple[Path | None, str | None, str | None]:
+    """Resolve a slide figure entry to an existing image file.
+
+    Returns (resolved_path, source_key_or_method, error_reason).
+    1. Checks path alias keys in order: image_path, asset_path, path, file_path, file, src.
+       Supports both absolute paths and paths relative to work_dir (or work_dir/assets).
+       If an explicit non-empty path is given and does not exist / is invalid, fails explicitly.
+    2. If no path field is supplied (omitted/empty), looks up ref_id in visual_registry
+       (or work_dir/visuals.json / work_dir/paper_index.json).
+    """
+    explicit_key: str | None = None
+    explicit_raw: str | None = None
+    for k in FIGURE_PATH_KEYS:
+        val = fspec.get(k)
+        if isinstance(val, str) and val.strip():
+            explicit_key = k
+            explicit_raw = val.strip()
+            break
+
+    if explicit_raw is not None:
+        raw_p = Path(explicit_raw)
+        candidates: list[Path] = [raw_p]
+        if not raw_p.is_absolute() and work_dir is not None:
+            candidates.append(work_dir / raw_p)
+            candidates.append(work_dir / "assets" / raw_p)
+        for cand in candidates:
+            if _is_valid_image_file(cand):
+                return cand.resolve(), explicit_key, None
+        return None, explicit_key, f"explicit {explicit_key}={explicit_raw!r} does not exist or is not a valid image file"
+
+    rid = str(fspec.get("ref_id") or "").strip()
+    if not rid:
+        return None, None, "figure entry lacks both image_path (or alias) and ref_id"
+
+    reg = list(visual_registry) if visual_registry else []
+    if not reg and work_dir is not None:
+        for fname in ("visuals.json", "paper_index.json"):
+            jp = work_dir / fname
+            if jp.is_file():
+                try:
+                    data = read_json(jp)
+                    if isinstance(data, list):
+                        reg = data
+                        break
+                    if isinstance(data, dict):
+                        reg = data.get("visual_registry") or data.get("visuals") or []
+                        if reg:
+                            break
+                except Exception:
+                    pass
+
+    want_key = _normalize_visual_ref_key(rid)
+    for entry in reg:
+        if not isinstance(entry, dict):
+            continue
+        erid = str(entry.get("ref_id") or "").strip()
+        eraw = str(entry.get("raw_ref_id") or "").strip()
+        if _normalize_visual_ref_key(erid) == want_key or (eraw and _normalize_visual_ref_key(eraw) == want_key):
+            crop = entry.get("crop") if isinstance(entry.get("crop"), dict) else {}
+            for ck in ("crop_path", "asset_path", "image_path", "path"):
+                cp_val = crop.get(ck) or entry.get(ck)
+                if isinstance(cp_val, str) and cp_val.strip():
+                    cp = Path(cp_val.strip())
+                    cands = [cp]
+                    if not cp.is_absolute() and work_dir is not None:
+                        cands.extend([work_dir / cp, work_dir / "assets" / cp])
+                    for c in cands:
+                        if _is_valid_image_file(c):
+                            return c.resolve(), f"ref_id_auto_lookup:{erid}", None
+
+    return None, None, f"no image_path/asset_path provided and no cropped asset found for ref_id={rid!r}"

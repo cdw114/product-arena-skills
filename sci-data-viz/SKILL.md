@@ -5,203 +5,104 @@ description: End-to-end verifiable scientific data visualization Skill for tabul
 
 # Scientific Data Visualization (`sci-data-viz`)
 
-Turn raw research tables and SQLite databases into **publication-ready, independently verifiable scientific figures** with full provenance, explicit cleaning rules, assumption-checked statistics, standalone captions, reproducible code, and contract-compliant `/app/output/result.json`.
+Turn raw research tables and SQLite databases into **publication-ready, independently verifiable scientific figures** with full provenance, explicit cleaning rules, assumption-checked statistics, standalone captions, cross-directory reproducible code, and contract-compliant `/app/output/result.json`.
 
-## Scope & Non-Goals
+- **In scope**: Inspection (CSV/TSV/JSON/JSONL/multi-sheet Excel/SQLite), non-silent cleaning & sensitivity checks, read-only SQLite querying, assumption-checked statistics (Holm-Bonferroni), chart selection + anti-pattern rejection, CVD/grayscale-audited encoding, ≥300 DPI PNG + TrueType PDF + editable SVG export, captions, reproducible code, and raw-data-to-figure verification.
+- **Out of scope**: Experimental design, new statistical theory, full manuscript prose, or decorative retouching. Never fabricate measurements or unverified software state.
 
-- **In scope**: Data inspection (CSV/TSV/JSON/JSONL/SQLite/Excel), non-silent cleaning & sensitivity checks, read-only SQLite querying, statistical assumption testing & multiplicity-adjusted comparisons, data-driven chart selection & anti-pattern rejection, CVD/grayscale-audited encoding, publication-grade export (PNG ≥300 DPI + TrueType PDF + editable SVG), standalone captions, reproducible Python scripts, and element-to-source numerical fidelity verification.
-- **Out of scope**: Experimental design, novel statistical estimator invention, full manuscript writing, or artistic/decorative raster retouching. Never fabricate missing scientific measurements or unverified software state.
+## 6 Hard Invariants (Never Violate)
 
-## Hard Invariants (Never Violate)
+1. **Read actual files first**: Inspect `/input/case.json`, `/input/task.md`, `/input/material.json`, `/input/artifacts/*` (workorders/contracts), `environment/resources.yaml`, and actual data/SQLite files before assuming schema, units, or row counts.
+2. **Never silently drop or mutate data**: Keep raw rows by default; log missingness, sentinels, mixed-type coercions, exact duplicates, and IQR/MAD outliers in `change_log` and report raw-vs-deduplicated sensitivity.
+3. **Save early, finalize atomically**: Write an honest early partial `/app/output/result.json` before rendering, then atomically finalize after verification.
+4. **Always pair chart selection with rejected anti-patterns**: Document both WHY each chart/encoding fits and WHY anti-patterns (dynamite bars, pie charts, truncated baselines, `jet`/rainbow colormaps, bridging time gaps) are rejected.
+5. **Every plotted number must reconcile (`<= 1e-4`)**: Show units (or log `unit_absent_in_source`), exact per-group `n`, explicit error-bar definitions, assumption-checked tests, and pass `verify_figure.py`.
+6. **Zero hidden font/library assumptions**: Probe CJK/Latin fonts and libraries first; auto-promote CJK fonts when text contains Chinese, convert sub/superscripts & symbols (`CO₂`, `M⊙`, `mA·cm⁻²`) to MathTeX, and gracefully fall back to `stdlib_svg.py` when Matplotlib is absent.
 
-1. **Read actual files first**: Inspect `/input/case.json`, `/input/task.md`, `environment/resources.yaml`, and every actual CSV/SQLite file before writing analysis or plotting code. Never trust domain labels without verifying actual column names, units, row counts, and table schemas.
-2. **Never silently drop or mutate data**: Report exact counts of missing values, sentinel codes, mixed-type coercions, exact duplicate rows, and IQR/MAD outliers. Keep raw observations by default unless the task explicitly specifies filtering; when duplicates or outliers exist, report sensitivity (before vs after).
-3. **Save honest partial deliverables early**: After Step 1 and Step 3, write an early `/app/output/result.json` (`--mode partial`), then refine and atomically finalize after rendering and verification (`--mode final`).
-4. **Always pair chart choice with anti-pattern rejections**: Explain both WHY the selected chart and encoding match the data/goal and WHY common anti-patterns (e.g., dynamite bar+error plots for continuous distributions, pie charts for multi-category comparison, truncated bar baselines, rainbow/`jet` colormaps, dual y-axes, silently bridging missing time gaps) are rejected.
-5. **Every plotted number and annotation must be verifiable**: Include units (or explicitly state dimensionless / unit absent in source), exact `n` per group, explicit error-bar definitions (`mean ± 95% CI`, `median + IQR`, `SD`, `SEM`), statistical tests with multiplicity correction (`Holm-Bonferroni`), and pass `verify_figure.py` with numerical fidelity error `<= 1e-4`.
-6. **Zero hidden assumptions on fonts or libraries**: Check available CJK/Latin fonts before rendering Chinese labels; if no CJK font exists in the container, either install/select a valid font or use ASCII/English axis labels with a full Chinese caption and record an explicit note in `uncertainty` so zero □□□ tofu boxes appear.
+## Runtime Paths
 
-## Directory Convention at Runtime
-
-- Skill scripts live at `${SKILL_DIR}/scripts/` (typically `/skills/weekly-skill/scripts/`).
-- Input files live at `/input/` (`/input/case.json`, `/input/task.md`, data files, SQLite DBs).
-- Intermediate work files (profiles, plans, diagnostic CVD sheets) go to `/app/work/`.
-- Final deliverables (`result.json`, `.png`, `.pdf`, `.svg`, `plot_*.py`, `*_manifest.json`, `*_caption.md`, cleaned CSVs, `verification_report.json`) go to `/app/output/`.
+- Scripts: `SKILL_SCRIPTS=/skills/weekly-skill/scripts` (or `<this_skill_dir>/scripts`). Prefer `python3 -B` (fallback `python -B`).
+- Inputs: `/input/` (recursive: `case.json`, `task.md`, `material.json`, `artifacts/*`, CSV/Excel/SQLite).
+- Work: `/app/work/` (`case_profile.json`, `viz_plan.json`, `figure_spec.json`, `spec_patch.json`, `*_cvd_audit.png`).
+- Deliverables: `/app/output/` (`result.json`, `*.png`/`*.pdf`/`*.svg`, `*_manifest.json`, `*_caption.md`, `reproduce_figure.py`, `plot_*.py`, `cleaned_data.csv`, `summary_stats.json`, `verification_report.json`).
 
 ---
 
-## Standard 6-Step Execution Workflow
+## Step 1 — 1-Command End-to-End Baseline
 
-Set `SKILL_SCRIPTS=/skills/weekly-skill/scripts` (or the actual directory containing this `SKILL.md`'s `scripts/`).
-
-### Step 1 — Inspect Actual Case Inputs, SQLite Schemas & Environment
+Run one command to execute all 6 stages deterministically (recursive inspection, `task.md`/workorder-aware multi-panel Nature/Science composite planning, read-only SQLite + auditable cleaning + stats, ≥300 DPI PNG/PDF/SVG + bilingual caption + `reproduce_figure.py`, independent verification with 1-shot layout reflow, and contract-compliant `result.json`):
 
 ```bash
-python3 "${SKILL_SCRIPTS}/inspect_case.py" \
+PY=$(command -v python3 || command -v python)
+$PY -B "${SKILL_SCRIPTS}/run_viz_pipeline.py" \
   --input-dir /input \
-  --out /app/work/case_profile.json
+  --out /app/output \
+  --work /app/work
 ```
 
-Review the printed JSON summary immediately:
-- Exact `case_id` and `output_contract` required fields.
-- Actual CSV/TSV/JSON files and SQLite tables, row counts, column names, inferred types, detected units, exact duplicates, missingness, and outliers.
-- Installed packages (`numpy`, `pandas`, `scipy`, `matplotlib`, `PIL`) and `available_cjk_fonts`.
-- Also read `/input/task.md` and `/input/case.json` in full so every specific question, SQL requirement, target variable, or custom output contract field is captured.
+## Step 2 — MANDATORY Task Audit & `< 1.2 KB` Incremental Refinement (DO NOT SKIP!)
 
-### Step 2 — Plan Chart Selection, Visual Encoding & Journal Export Spec
+> **Official budget is 64 calls / 16,384 output+reasoning tokens per response. NEVER submit right after Step 1 without reading `/input/task.md` in full, and NEVER rewrite the full `figure_spec.json` or `viz_plan.json` (risks 16K token truncation)!**
+
+1. **Read `/input/task.md`, `/input/case.json`, `/input/material.json`, and `/input/artifacts/*` in full**, and inspect the JSON printed by Step 1 (`contract_audit`, `auto_synthesized_custom_keys`, `defects`, `verification_summary`).
+2. **Apply all task-specific requirements in 1 refinement call** using a compact **10–25 line (`< 1.2 KB`) `/app/work/spec_patch.json`** (deep-merges `title`, `journal_preset`, `language`, `cleaning_rules`, `sql`, `caption_context`, and individual `panels` by ID/index) and/or a compact `--extra-fields-json` for any domain-specific `output_contract` keys listed in `auto_synthesized_custom_keys`:
 
 ```bash
-python3 "${SKILL_SCRIPTS}/recommend_viz.py" \
-  --profile /app/work/case_profile.json \
-  --goal auto \
-  --journal auto \
-  --figure-id fig1_main \
-  --out /app/work/viz_plan.json \
-  --spec-out /app/work/figure_spec.json
+$PY -B "${SKILL_SCRIPTS}/run_viz_pipeline.py" \
+  --input-dir /input --out /app/output --work /app/work \
+  --spec-patch /app/work/spec_patch.json \
+  --extra-fields-json /app/work/extra_fields.json
 ```
 
-Optional overrides when `task.md` specifies exact variables, SQLite table, goal, or journal:
-- `--table <sqlite_table>`, `--dataset-index <idx>`
-- `--goal comparison|correlation_or_regression|distribution|trend|multivariate_grouped|multivariate_regression|ranking_or_composition`
-- `--x <col> --y <col> --hue <col>`
-- `--journal nature_single|nature_1_5col|nature_double|science_single|science_double|cell_double|ieee_single|ieee_double|acs_single|report_wide`
-- `--language zh|en`
-
-**Tailor `/app/work/figure_spec.json`** to match the exact scientific questions in `/input/task.md`:
-- Update `title`, panel `x`/`y`/`hue`/`features`, explicit units (`x_unit`, `y_unit`), SQL query (`data_source.sql`), explicit `cleaning_rules`, and `caption_context`!
-- Note on automatic guardrails: `recommend_viz.py` automatically skips zero-variance constant numeric columns and refuses binding high-cardinality categorical columns (`> 7` categories) to `hue` (preventing CVD/grayscale palette wrap-around). Check `viz_plan.json`'s `encoding_guardrails_applied` and `cleaning_suggestions` before rendering!
-- **Explicit `cleaning_rules` schema** (apply in BOTH `analyze_and_query.py --rules-json` and `figure_spec.json -> data_source.cleaning_rules` whenever Step 1 reports sentinel codes like `-999`, mixed-type tokens like `87.9*`/`BDL`, or required deduplication; every replacement/drop is logged to `change_log` — never silent):
-
+Minimal `/app/work/spec_patch.json` example (deep-merged without touching other panels):
 ```json
 {
-  "replace_sentinels_with_null": {"去除率 (%)": [-999, "BDL"]},
-  "coerce_numeric_cols": ["去除率 (%)"],
-  "drop_exact_duplicates": false,
-  "drop_missing_cols": ["去除率 (%)"],
-  "filter_equals": {},
-  "filter_in": {},
-  "rename_columns": {},
-  "exclude_iqr_outliers_cols": []
+  "title": "Custom Task Title",
+  "journal_preset": "nature_double",
+  "cleaning_rules": {"replace_sentinels_with_null": {"Value": [-999, "BDL"]}},
+  "panels": {"B": {"x": "Age (day)", "x_scale": "log"}}
 }
 ```
 
-- Supported declarative `chart_type` values in `render_figure.py`:
-  - `group_comparison` (IQR box + raw points + assumption-chosen `mean_ci95` or `median_iqr` + per-group `n` + Holm-Bonferroni significance brackets + redundant color & marker)
-  - `scatter_regression` (scatter or `cividis` hexbin when `n > 500` + OLS fit + 95% confidence band + Pearson `r`, Spearman `rho`, `R^2`, `p`, `n`)
-  - `distribution` (`hist_kde_rug` with median/mean/IQR markers & zero baseline, or bin-free `ecdf`)
-  - `correlation_heatmap` (annotated Pearson/Spearman matrix with zero-centered `RdBu_r`/`PuOr`, `vmin=-1`, `vmax=1`, adaptive text contrast)
-  - `pca_biplot` (standardized z-score PC1 vs PC2 with % variance explained, redundant color+marker groups, and top feature loading vectors)
-  - `profile_standardized` (grouped z-score multi-feature trajectory with IQR ribbon + color/linestyle/marker redundancy for 5–15 features of mixed units)
-  - `time_series` (gap-aware line plot that breaks across missing time intervals + Mann-Kendall trend + redundant markers/linestyles)
-  - `ranked_dot` / `lollipop` / `bar_zero` (horizontal sorted categorical comparison with strict zero baseline & Top-K + `Other` overflow)
-  - `residual_diagnostic` (observed vs predicted / residual calibration with identity reference line, `R^2`, RMSE, MAE)
+Useful direct CLI overrides (combine freely with `--spec-patch`): `--table`, `--sql`, `--goal`, `--x`, `--y`, `--hue`, `--journal`, `--language`, `--figure-id`, `--rules-json`. Full patch schema & examples: [cli_and_spec_reference.md](references/cli_and_spec_reference.md).
 
-### Step 3 — Run Read-Only SQLite Queries, Auditable Cleaning & Statistical Analysis (+ Early Checkpoint)
-
-```bash
-python3 "${SKILL_SCRIPTS}/analyze_and_query.py" \
-  --data "<ACTUAL_DATA_PATH>" \
-  --table "<OPTIONAL_SQLITE_TABLE>" \
-  --group-col "<OPTIONAL_GROUP_COL>" \
-  --x-col "<OPTIONAL_X_COL>" \
-  --y-col "<OPTIONAL_Y_COL>" \
-  --cleaned-csv /app/output/cleaned_data.csv \
-  --out /app/work/analysis_bundle.json
-```
-
-If the case requires specific SQLite queries, pass `--sql "SELECT ..."` (read-only `SELECT`/`WITH`/`PRAGMA` enforced; any failed or 0-row query is explicitly logged in `sql_log` and `uncertainty`).
-
-Immediately write an **early honest partial checkpoint** of `/app/output/result.json`:
-
-```bash
-python3 "${SKILL_SCRIPTS}/build_result.py" \
-  --profile /app/work/case_profile.json \
-  --viz-plan /app/work/viz_plan.json \
-  --analysis /app/work/analysis_bundle.json \
-  --mode partial \
-  --out /app/output/result.json
-```
-
-### Step 4 — Render Publication-Grade Figures, Manifests, Captions & Reproducible Code
-
-```bash
-python3 "${SKILL_SCRIPTS}/render_figure.py" \
-  --spec /app/work/figure_spec.json \
-  --out-dir /app/output
-```
-
-Outputs created under `/app/output/`:
-- `<figure_id>.png` (≥300 DPI verified raster)
-- `<figure_id>.pdf` (vector, TrueType fonttype 42, zero Type 3 bitmap fonts)
-- `<figure_id>.svg` (editable vector text)
-- `<figure_id>_manifest.json` (complete element-to-source audit manifest)
-- `<figure_id>_caption.md` (standalone bilingual caption)
-- `plot_<figure_id>.py` (standalone deterministic reproduction script)
-
-*Multi-figure cases*: Run `render_figure.py` once per figure with distinct `figure_id` (`fig1_*`, `fig2_*`, ...).
-*Bespoke custom charts*: If a case requests a specialized domain plot not among the 9 declarative panel types, write a clean script in `/app/output/plot_<figure_id>.py` that imports `configure_matplotlib`, `despine`, `add_panel_label`, `audit_figure_glyphs`, `audit_figure_layout` from `${SKILL_SCRIPTS}/pub_style.py`, `audit_palette` from `${SKILL_SCRIPTS}/color_audit.py`, and `build_caption` from `${SKILL_SCRIPTS}/caption_builder.py`, and still writes `<figure_id>_manifest.json`.
-
-### Step 5 — Independent Verification Gate (Data Fidelity + Accessibility + Export Specs)
-
-```bash
-python3 "${SKILL_SCRIPTS}/verify_figure.py" \
-  --manifest /app/output/fig1_main_manifest.json \
-  --work-dir /app/work \
-  --out /app/output/verification_report.json
-```
-
-Inspect `overall_status` and `defects`:
-- **Numerical fidelity (`max_numerical_relative_error <= 1e-4`)**: Independently reloads raw CSV/SQLite, verifies SHA-256, reapplies `cleaning_rules`, and recomputes every panel's plotted statistics. Any mismatch is a hard fail — fix immediately!
-- **Export spec**: Verifies PNG pixel dimensions, DPI ≥ 300, physical mm width, border ink clipping, PDF TrueType embedding (zero `/Type3`), and valid SVG.
-- **CVD & grayscale readability**: Computes CIEDE2000 under Deuteranopia/Protanopia/Tritanopia and WCAG grayscale $\Delta L^*$, verifying redundant markers/linestyles when needed, and writes a 2×2 diagnostic contact sheet to `/app/work/<figure_id>_cvd_audit.png`.
-- **Fonts & layout**: Checks zero missing glyphs (no tofu □ boxes), minimum rendered font size vs journal floor, zero clipped texts, and zero colliding text boxes.
-- **Repair loop**: If any `fail` or severe `warn` (e.g., clipped text, missing CJK glyph, overlapping labels) occurs, adjust `height_mm`, font/label shortening, or `language`/font fallback in `/app/work/figure_spec.json`, re-run Step 4 and Step 5 until clean!
-
-### Step 6 — Finalize Contract-Compliant `/app/output/result.json`
-
-```bash
-python3 "${SKILL_SCRIPTS}/build_result.py" \
-  --profile /app/work/case_profile.json \
-  --viz-plan /app/work/viz_plan.json \
-  --analysis /app/work/analysis_bundle.json \
-  --manifest /app/output/fig1_main_manifest.json \
-  --verification /app/output/verification_report.json \
-  --mode final \
-  --out /app/output/result.json
-```
-
-If `/input/case.json`'s `output_contract` declares custom top-level keys not auto-mapped (check `_contract_audit.unpopulated_contract_fields` in the printed output!), pass them cleanly via `--extra-fields-json /app/work/extra_contract_fields.json` and re-run Step 6 until `unpopulated_contract_fields` is `[]`!
+3. **Verify rendered figures & standalone replay**: Inspect the rendered PNG(s) visually and confirm `result.json["status"] == "ok"` (or matching contract `status_enum`), `unpopulated_contract_fields == []`, `hard_failed == 0`, `max_numerical_relative_error == 0.0`, and `/app/output/reproduce_figure.py` runs cleanly from any directory.
 
 ---
 
-## Failure Modes & Graceful Handling
+## 3-Way Exception Taxonomy & Verification Policy
 
-| Condition | Automated Behavior & Required Action |
-|---|---|
-| Missing values / sentinel codes (`NA`, `?`, `-999`) | Detected in Step 1 (`potential_numeric_sentinel`); never silently imputed. Enable explicit `replace_sentinels_with_null` in `cleaning_rules` after verifying against the data dictionary; all replacements are logged in `change_log` and `uncertainty`. |
-| Zero-variance constant columns | Detected in Step 1 (`zero_variance_constant`) and automatically skipped from default `x`/`y` auto-selection in Step 2. |
-| Exact duplicate rows | Detected with exact count & indices; kept by default with raw-vs-deduplicated sensitivity table in `analysis_bundle.json`. |
-| Mixed-type numeric columns | Non-numeric tokens flagged with sample values & row indices; coerced to `null` only via explicit `coerce_numeric_cols` rule and logged. |
-| Small sample size (`n < 5` per group) | Suppresses unreliable parametric significance brackets, renders individual raw data points, and emits `small_sample` uncertainty notice. |
-| High cardinality (`> 7` categories) | Automatically dropped from `hue` in `recommend_viz.py` (and safely collapsed to Top-6 + `Other` if manually specified in `render_figure.py`); use horizontal `ranked_dot` or faceting to prevent CVD/grayscale failure. |
-| Large dataset (`n > 500`) | Switches scatter panel to `cividis` hexbin / translucent density + OLS CI band to prevent overplotting. |
-| Irregular time-series gaps | Detects gaps `> 1.8x` median step and inserts `NaN` line breaks instead of silently interpolating across missing periods. |
-| SQLite query failure or empty result | Read-only URI mode (`mode=ro`); `analyze_and_query.py` catches `sqlite3.Error`/`ValueError` cleanly without crashing, writes exact SQL and error to `sql_log` (`status: "error"`) and `uncertainty`, and never fabricates rows. |
-| Missing CJK font in Linux container | Detected in Step 1 and Step 4 (`audit_figure_glyphs`); switch figure axis labels to clear ASCII/English while providing complete Chinese caption & `result.json` summary, and record font note in `uncertainty`. |
-| Missing Matplotlib / SciPy | Automatically degrades to `stdlib_svg.py` (editable vector SVG) and stdlib statistical approximations with explicit backend tags and `uncertainty` notice. |
+`build_result.py` and `verify_figure.py` separate **3 exception classes** explicitly in `result.json` (`missing_materials`, `cannot_determine`, `execution_failures`, plus unified `uncertainty` and blocking `exceptions`):
 
-## Self-Check Before Finishing
+| Class | Meaning & Examples | Impact on `status` |
+|---|---|---|
+| `missing_materials` | Absent data files/columns, missing optional Matplotlib/CJK font causing stdlib SVG fallback, unpopulated contract keys | Soft `warn` unless required contract key is `null` or no data exists |
+| `cannot_determine` | Units absent in headers (`unit_absent_in_source`), small sample (`n < 5`), assumption violations, suspected sentinels, exact duplicates/outliers, high-cardinality guardrails | Never silent; logged transparently without downgrading clean `status` |
+| `execution_failures` | SQLite query error (`mode=ro`), corrupt/blank PNG (`blank_canvas_detected`), `max_numerical_relative_error > 1e-4`, broken script syntax, PUA/mass unrenderable glyphs | **Hard blocking (`blocking=true`)**: populates `exceptions[]` and sets `status="partial"`/`"failed"` |
 
-- [ ] `/app/output/result.json` exists, parses as valid UTF-8 JSON, contains exact `case_id` and every field in `output_contract` (`unpopulated_contract_fields == []`).
-- [ ] Real rendered figure files exist under `/app/output/` (`.png` ≥300 DPI + `.pdf` + `.svg`, or honest stdlib `.svg` fallback).
-- [ ] Standalone reproduction script (`plot_*.py`) and standalone scientific caption (`*_caption.md`) exist under `/app/output/` and match the rendered figures.
-- [ ] `verify_figure.py` passed numerical data fidelity (`max_numerical_relative_error <= 1e-4`), CVD/grayscale readability, font glyph coverage, and export spec checks.
-- [ ] All anomalies (missing values, exact duplicates, outliers, assumption violations, query issues, font fallbacks) are honestly documented in `uncertainty` and `change_log`.
+- Non-blocking soft warnings (safe font fallback, redundant-channel CVD pass, optional raster skipped in stdlib mode, minor layout note) **never** downgrade `result.json["status"]`, while every non-pass check emits an actionable `fix_hint`.
+- When `output_contract` declares `additionalProperties: false`, `build_result.py` prunes non-contract top-level keys strictly and archives full audit details to `/app/work/result_contract_audit.json`.
 
-## References & Resources
+## Modular 6-Script Quick Index (For Multi-Figure or Bespoke Workflows)
 
-- [Chart Decision Matrix & Guardrails](references/chart_decision_matrix.json)
-- [Publication Journal Export Specifications](references/journal_specs.json)
-- [CVD/Grayscale Palettes & Redundant Channels](references/palettes.json)
+| Step | Script | Role |
+|---|---|---|
+| 1 | `scripts/inspect_case.py` | Recursive `/input` scan (`case.json`, `material.json`, `artifacts/*`, CSV/Excel/SQLite), SHA-256, fonts |
+| 2 | `scripts/recommend_viz.py` | Data-driven multi-panel chart selection + anti-pattern rejections + `figure_spec.json` draft |
+| 3 | `scripts/analyze_and_query.py` | Read-only SQLite `SELECT`/`WITH`, auditable `cleaning_rules`, assumption-checked stats & sensitivity |
+| 4 | `scripts/render_figure.py` | Renders 9 declarative chart types (supports `--spec-patch`), PNG/PDF/SVG, manifest, caption, `plot_*.py` |
+| 5 | `scripts/verify_figure.py` | Independent raw-data recomputation (`<= 1e-4`), DPI/blank-canvas/PDF, CIEDE2000 CVD, glyph & layout audit |
+| 6 | `scripts/build_result.py` | Contract mapping (Wenyon list/dict + token synthesizer + `additionalProperties: false`) & 3-way taxonomy |
+
+## Final Self-Check Before Finishing
+
+- [ ] `/app/output/result.json` is valid UTF-8 JSON with exact `case_id`, all `output_contract` fields populated (`unpopulated_contract_fields == []`), and honest `missing_materials` / `cannot_determine` / `execution_failures`.
+- [ ] Real figures (`.png` ≥300 DPI + `.pdf` + `.svg`, or stdlib `.svg`), `*_caption.md`, `reproduce_figure.py`, and `verification_report.json` exist under `/app/output/` with `hard_failed == 0` and `max_numerical_relative_error <= 1e-4`.
+
+## References & Examples
+
+- [CLI, `--spec-patch`, `cleaning_rules` & Chart Types](references/cli_and_spec_reference.md)
+- [16-Item Visualization Rubric & Anti-Pattern Catalog](references/rubric_16_and_antipatterns.md)
 - [Output Contract & Anomaly Taxonomy Guide](references/output_contract_guide.md)
-- [Minimal Runnable End-to-End Example](examples/minimal_example.md)
+- [Chart Decision Matrix](references/chart_decision_matrix.json) | [Journal Specs](references/journal_specs.json) | [CVD Palettes](references/palettes.json)
+- [Minimal Illustrative Example (Synthetic, Non-Benchmark)](examples/minimal_example.md)

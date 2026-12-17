@@ -17,7 +17,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from common import read_json, write_json
-from inspect_case import parse_output_contract
+from inspect_case import parse_output_contract, parse_output_contract_policy
 
 _TYPES = {
     "object": dict,
@@ -54,13 +54,23 @@ def validate_result_against_contract(
     case: Dict[str, Any],
     out_dir: Path,
 ) -> List[str]:
-    """Validate result.json against case_id, output_contract types, and real file existence."""
+    """Validate result.json against case_id, output_contract types, additionalProperties, and real file existence."""
     errors: List[str] = []
+    policy = parse_output_contract_policy(case)
+    specs = policy["specs"]
+    strict_ap = bool(policy.get("strict_additional_properties"))
+    allowed_keys = policy.get("allowed_keys")
+    allowed_set = set(allowed_keys) if isinstance(allowed_keys, list) else None
+
     expected_cid = case.get("case_id") or case.get("id")
-    if expected_cid and result.get("case_id") != expected_cid:
+    check_case_id = (not strict_ap) or (allowed_set is None) or ("case_id" in allowed_set)
+    if check_case_id and expected_cid and result.get("case_id") != expected_cid:
         errors.append(f"case_id mismatch: expected '{expected_cid}', got '{result.get('case_id')}'")
 
-    specs = parse_output_contract(case)
+    if strict_ap and allowed_set is not None:
+        extra_keys = sorted(k for k in result.keys() if k not in allowed_set)
+        if extra_keys:
+            errors.append(f"disallowed extra top-level keys under additionalProperties=false: {extra_keys}")
 
     def check_val(val: Any, spec: Dict[str, Any], field: str) -> None:
         t = spec.get("type")
@@ -117,6 +127,26 @@ def validate_result_against_contract(
         if cval and not _artifact_exists(str(cval), out_dir):
             errors.append(f"{ckey}: file '{cval}' missing or empty")
 
+    # Verify paths referenced inside standard Wenyon alias containers when present
+    ed = result.get("editable_source")
+    if isinstance(ed, dict):
+        for sp in ed.get("svg_files", []) or []:
+            if sp and not _artifact_exists(str(sp), out_dir):
+                errors.append(f"editable_source.svg_files: file '{sp}' missing or empty")
+        for ck in ("style_config_path", "asset_mapping_path"):
+            cv = ed.get(ck)
+            if cv and not _artifact_exists(str(cv), out_dir):
+                errors.append(f"editable_source.{ck}: file '{cv}' missing or empty")
+
+    ex = result.get("export_artifact")
+    if isinstance(ex, dict):
+        for pp in ex.get("png_files", []) or []:
+            if pp and not _artifact_exists(str(pp), out_dir):
+                errors.append(f"export_artifact.png_files: file '{pp}' missing or empty")
+        for sp in ex.get("svg_files", []) or []:
+            if sp and not _artifact_exists(str(sp), out_dir):
+                errors.append(f"export_artifact.svg_files: file '{sp}' missing or empty")
+
     return errors
 
 
@@ -160,12 +190,81 @@ def build_result_payload(
         if f.get("png_path"):
             png_files.append(f["png_path"])
 
-    limitations: List[str] = []
+    missing_materials: List[str] = []
+    cannot_determine: List[str] = []
+    execution_failures: List[str] = []
+
+    def _add_unique(bucket: List[str], msg: str) -> None:
+        m = str(msg).strip()
+        if m and m not in bucket:
+            bucket.append(m)
+
+    # 1. Explicit tri-partite disclosures if upstream artifacts already provided them
+    for src_obj in (asset_mapping, render_manifest, audit_report):
+        if not isinstance(src_obj, dict):
+            continue
+        for m in src_obj.get("missing_materials", []) or []:
+            _add_unique(missing_materials, m)
+        for m in src_obj.get("missing_files", []) or []:
+            _add_unique(missing_materials, m)
+        for u in src_obj.get("cannot_determine", []) or []:
+            _add_unique(cannot_determine, u)
+        for ef in src_obj.get("execution_failures", []) or []:
+            _add_unique(execution_failures, ef)
+
+    # 2. Execution failures from PNG rasterization, image-gen ledger, and audit errors
+    png_pixel_unverified = False
     for f in render_manifest.get("figures", []):
         if f.get("png_status") == "failed":
-            limitations.append(f"{f['figure_id']}: PNG preview rasterization failed ({f.get('png_errors')}).")
-    for w in audit_report.get("warnings", []):
-        limitations.append(f"audit_warning: {w}")
+            _add_unique(
+                execution_failures,
+                f"{f['figure_id']}: PNG preview rasterization failed ({f.get('png_errors')}).",
+            )
+        elif f.get("png_status") == "rendered":
+            pinfo = f.get("png_info") or {}
+            if isinstance(pinfo, dict) and pinfo.get("non_blank") is None:
+                png_pixel_unverified = True
+
+    if png_pixel_unverified:
+        _add_unique(
+            cannot_determine,
+            "png_pixel_analysis: Pillow unavailable; PNG file existence and dimensions verified, "
+            "but pixel-level blankness and background uniformity cannot be determined automatically.",
+        )
+
+    for entry in (image_ledger or []):
+        if isinstance(entry, dict) and str(entry.get("status", "")).lower() in ("failed", "error"):
+            _add_unique(
+                execution_failures,
+                f"image_gen[{entry.get('target', entry.get('id', 'call'))}]: {entry.get('error', 'generation failed')}",
+            )
+
+    for err in audit_report.get("errors", []) or []:
+        err_s = str(err)
+        low = err_s.lower()
+        if any(k in low for k in ("missing", "not found", "does not exist", "broken <use>", "未提供", "缺失")):
+            _add_unique(missing_materials, err_s)
+        _add_unique(execution_failures, err_s)
+
+    for w in audit_report.get("warnings", []) or []:
+        w_s = str(w)
+        low = w_s.lower()
+        if any(k in low for k in ("missing", "not found", "未提供", "缺失")):
+            _add_unique(missing_materials, f"audit_warning: {w_s}")
+        elif any(k in low for k in ("fail", "error", "crash")):
+            _add_unique(execution_failures, f"audit_warning: {w_s}")
+        else:
+            _add_unique(cannot_determine, f"audit_warning: {w_s}")
+
+    limitations: List[str] = []
+    for item in missing_materials + cannot_determine + execution_failures:
+        _add_unique(limitations, item)
+
+    limitation_details: Dict[str, List[str]] = {
+        "missing_materials": missing_materials,
+        "cannot_determine": cannot_determine,
+        "execution_failures": execution_failures,
+    }
 
     status = "completed" if audit_report.get("passed") else "needs_review"
     result: Dict[str, Any] = {
@@ -197,10 +296,52 @@ def build_result_payload(
         },
         "image_generation_runs": image_ledger or [],
         "limitations": limitations,
+        "limitation_details": limitation_details,
+        "missing_materials": missing_materials,
+        "cannot_determine": cannot_determine,
+        "execution_failures": execution_failures,
     }
 
-    # Project common Harbor output_contract aliases cleanly without overriding explicit values
-    contract_specs = parse_output_contract(case)
+    # Project common Harbor / Wenyon output_contract aliases cleanly without overriding explicit values
+    contract_policy = parse_output_contract_policy(case)
+    contract_specs = contract_policy["specs"]
+    change_records: List[Dict[str, Any]] = []
+    for f in render_manifest.get("figures", []):
+        change_records.append(
+            {
+                "figure_id": f.get("figure_id"),
+                "role": f.get("role", "unified"),
+                "layout": f.get("layout"),
+                "svg_path": f.get("svg_path"),
+                "png_path": f.get("png_path"),
+                "terms_replaced": f.get("terms_replaced", 0),
+                "assets_injected": len(f.get("assets_used", []) or []),
+                "preserved_element_count": len(f.get("preserved_elements", []) or []),
+                "style_config_path": style_rel,
+                "asset_mapping_path": mapping_rel,
+            }
+        )
+
+    exceptions_list: List[Any] = list(audit_report.get("errors") or [])
+    editable_source_val: Dict[str, Any] = {
+        "svg_files": svg_files,
+        "style_config_path": style_rel,
+        "asset_mapping_path": mapping_rel,
+    }
+    export_artifact_val: Dict[str, Any] = {
+        "png_files": png_files,
+        "svg_files": svg_files,
+        "figures": figures_clean,
+    }
+    primary_result_val: Dict[str, Any] = {
+        "figures": figures_clean,
+        "svg_files": svg_files,
+        "png_files": png_files,
+        "style_config_path": style_rel,
+        "asset_mapping_path": mapping_rel,
+        "audit_passed": audit_report.get("passed"),
+    }
+
     alias_map: Dict[str, Any] = {
         "unified_figures": figures_clean,
         "output_figures": figures_clean,
@@ -217,6 +358,13 @@ def build_result_payload(
             "style_config_path": style_rel,
             "asset_mapping_path": mapping_rel,
         },
+        "editable_source": editable_source_val,
+        "export_artifact": export_artifact_val,
+        "content_map": figures_clean,
+        "compliance_checks": result["consistency_audit"],
+        "exceptions": exceptions_list,
+        "primary_result": primary_result_val,
+        "change_records": change_records,
         "result": {
             "figures": figures_clean,
             "style_config_path": style_rel,
@@ -235,24 +383,61 @@ def build_result_payload(
         ),
     }
 
+    def _coerce_alias(field_name: str, raw_val: Any, spec: Dict[str, Any]) -> Any:
+        raw_t = spec.get("type")
+        types = [raw_t.lower()] if isinstance(raw_t, str) else (
+            [str(x).lower() for x in raw_t if isinstance(x, str)] if isinstance(raw_t, list) else []
+        )
+        if not types or any(_matches_type(raw_val, t) for t in types):
+            return raw_val
+        t = next((x for x in types if x != "null"), types[0])
+        if t in ("string", "file", "path", "filepath", "artifact"):
+            if field_name == "editable_source":
+                return svg_files[0] if svg_files else style_rel
+            if field_name == "export_artifact":
+                return png_files[0] if png_files else (svg_files[0] if svg_files else style_rel)
+            if field_name == "primary_result":
+                return svg_files[0] if svg_files else style_rel
+            if "asset" in field_name.lower() or "mapping" in field_name.lower():
+                return mapping_rel
+            return style_rel
+        if t == "array":
+            if field_name == "editable_source":
+                return svg_files + [style_rel, mapping_rel]
+            if field_name == "export_artifact":
+                items_t = str((spec.get("items") or {}).get("type") or "").lower() if isinstance(spec.get("items"), dict) else ""
+                if items_t == "object":
+                    return figures_clean
+                return png_files if png_files else svg_files
+            if field_name == "compliance_checks":
+                return list(audit_report.get("figures", []) or [])
+            if field_name == "primary_result":
+                return figures_clean
+        if t == "object":
+            if field_name == "content_map":
+                return {item["figure_id"]: item for item in figures_clean}
+            if field_name == "exceptions":
+                return {"errors": exceptions_list, "warnings": list(audit_report.get("warnings") or [])}
+            if field_name == "change_records":
+                return {
+                    "figures": change_records,
+                    "style_config_path": style_rel,
+                    "asset_mapping_path": mapping_rel,
+                }
+        return raw_val
+
     for field, spec in contract_specs.items():
         if field in result:
             continue
         if field in alias_map:
-            val = alias_map[field]
-            # Respect file-type expectation if contract expects a single file path string
-            t = str(spec.get("type") or "").lower()
-            if t in ("string", "file", "path", "filepath", "artifact") and isinstance(val, dict):
-                if "style" in field.lower():
-                    val = style_rel
-                elif "asset" in field.lower() or "mapping" in field.lower():
-                    val = mapping_rel
-                else:
-                    val = style_rel
-            result[field] = val
+            result[field] = _coerce_alias(field, alias_map[field], spec)
 
     if patch:
         result.update(patch)
+
+    if contract_policy.get("strict_additional_properties") and isinstance(contract_policy.get("allowed_keys"), list):
+        allowed_set = set(contract_policy["allowed_keys"])
+        result = {k: v for k, v in result.items() if k in allowed_set}
 
     return result
 
@@ -272,6 +457,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     out_dir = Path(args.out)
     case = read_json(args.case) if args.case and Path(args.case).exists() else {}
+    if args.case and isinstance(case, dict) and "output_contract" not in case:
+        mat_cand = Path(args.case).parent / "material.json"
+        if mat_cand.exists():
+            try:
+                mat_data = read_json(mat_cand)
+                if isinstance(mat_data, dict):
+                    if "output_contract" in mat_data:
+                        case = {**case, "output_contract": mat_data["output_contract"]}
+                    if not case.get("case_id") and mat_data.get("case_id"):
+                        case = {**case, "case_id": mat_data["case_id"]}
+            except Exception:
+                pass
     res_path = out_dir / "result.json"
 
     if args.validate_only:
@@ -311,7 +508,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     write_json(res_path, result)
 
     errs = validate_result_against_contract(result, case, out_dir)
-    print(f"[finalize_result] wrote {res_path} valid={len(errs) == 0} status={result['status']} errors={len(errs)}")
+    status_display = result.get("status", "completed" if audit.get("passed") else "needs_review")
+    print(f"[finalize_result] wrote {res_path} valid={len(errs) == 0} status={status_display} errors={len(errs)}")
     for e in errs:
         print(f"  ERROR: {e}")
     return 0 if not errs else 1

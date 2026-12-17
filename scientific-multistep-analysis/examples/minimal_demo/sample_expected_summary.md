@@ -1,6 +1,7 @@
-# Illustrative Expected Output Summary (Synthetic Demo Only)
+# Illustrative Expected Output Summary (Synthetic Demo Only / 合成示意输出，非正式案例结果)
 
-> **Label**: This is an **illustrative example output** for the 19-row synthetic `examples/minimal_demo/sample_experiment.csv` dataset. Actual numbers on any user or Harbor case must always be computed live by Stages 0–5.
+> **重要声明 / Label**：本文档仅为 19 行合成示例 `examples/minimal_demo/sample_experiment.csv` 的**示意输出结构，绝非官方正式评测案例结果**。  
+> This is an **illustrative example output** for the 19-row synthetic `examples/minimal_demo/sample_experiment.csv` dataset. Actual numbers on any user or Harbor case must always be computed live by Stages 0–5.
 
 ## Expected Stage Progression
 1. **Stage 1 (`stage1_profile.json`)**:

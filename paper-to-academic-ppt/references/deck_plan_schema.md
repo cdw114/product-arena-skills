@@ -77,8 +77,9 @@ Write `/app/work/deck_plan.json` starting from the generated `/app/work/deck_pla
 - `section_header`: Optional transition divider for longer talks (≥ 14 slides)
 - `content_single`: Single-column structured assertions (`bullets`)
 - `two_content` / `comparison`: Side-by-side comparison (`bullets` left + `right_bullets` right)
-- `text_plus_figure`: Left synthesized bullets + right cropped figure (`figures` length 1)
-- `multi_figure`: Optional compact top bullets (≤ 3) + 2 or 3 side-by-side cropped figures (`figures` length 2–3)
+- `text_plus_figure`: Left synthesized bullets + right cropped figure (`figures` length 1; **must** resolve via canonical `"image_path"` — aliases `asset_path`/`path`/`file_path`/`file`/`src` or `ref_id` lookup from `paper_index.json` are supported, while missing/broken images trigger a hard build error)
+- `figure_focus`: Optional compact top bullets (≤ 2) + full-width dominant cropped figure (`figures` length 1; same hard image-existence requirement)
+- `multi_figure`: Optional compact top bullets (≤ 3) + 2 or 3 side-by-side cropped figures (`figures` length 2–3; same hard image-existence requirement)
 - `table_focus`: Optional compact top bullets (≤ 3) + distilled native editable `table` (`headers`, `rows`, `highlight_row`, `caption`)
 
 ### Edit / Adapt Mode (`action` field)

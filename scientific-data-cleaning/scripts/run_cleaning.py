@@ -1,13 +1,16 @@
 """Unified CLI entrypoint for the scientific-data-cleaning Skill.
 
 Subcommands:
-  discover       Stage 0: Inspect /input, detect encoding/storage faults, lock contract.
+  auto-clean     One-command zero-handwritten-rule end-to-end orchestrator:
+                 discover -> smart compile-rules -> clean -> before/after summary ->
+                 report -> diagnostics plots -> reproduce_cleaning.py -> verify -> package.
+  discover       Stage 0: Inspect /input, detect encoding/storage/SQLite typeof() faults, lock contract.
   compile-rules  Stage 1: Compile or validate declarative cleaning_rules.json.
   clean          Stage 2: Execute deterministic cleaning pipeline from rules.
   report         Stage 2.5: Generate zero-drift quality_report.json & quality_report.md.
   verify         Stage 3: Independently verify reconciliation & scientific invariants.
   package        Stage 4: Build & verify /app/output/result.json against output_contract.
-  run            One-command reproducible execution: clean -> report -> verify -> package.
+  run            One-command reproducible execution from explicit rules: clean -> report -> verify -> package.
   check-package  Audit Skill submission directory against Harbor constraints.
 """
 
@@ -26,6 +29,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import auto_clean  # noqa: E402
 import case_discovery  # noqa: E402
 import clean_engine  # noqa: E402
 import quality_report  # noqa: E402
@@ -75,8 +79,8 @@ _SECRET_PATTERNS = [
 def _cmd_run(argv: List[str]) -> int:
     parser = argparse.ArgumentParser(description="Run full reproducible pipeline: clean -> report -> verify -> package.")
     parser.add_argument("--rules", required=True, help="Path to validated cleaning_rules.json.")
-    parser.add_argument("--out-dir", required=True, help="Output directory (e.g. /app/output).")
-    parser.add_argument("--work-dir", default=None, help="Optional work directory (e.g. /app/work).")
+    parser.add_argument("--out-dir", "--out", dest="out_dir", required=True, help="Output directory (e.g. /app/output).")
+    parser.add_argument("--work-dir", "--work", dest="work_dir", default=None, help="Optional work directory (e.g. /app/work).")
     parser.add_argument("--case-json", default=None, help="Optional /input/case.json for output_contract.")
     parser.add_argument("--extra-fields", default=None, help="Optional JSON file with extra contract fields.")
     parser.add_argument("--partial-reason", action="append", default=None, help="Optional honest limitation string.")
@@ -96,6 +100,7 @@ def _cmd_run(argv: List[str]) -> int:
         case_json_path=Path(args.case_json) if args.case_json else None,
         extra_fields=extra if isinstance(extra, dict) else None,
         partial_reasons=args.partial_reason,
+        work_dir=Path(args.work_dir) if args.work_dir else None,
     )
     summary = {
         "status": pkg["status"],
@@ -212,6 +217,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = argv[0]
     rest = argv[1:]
     dispatch = {
+        "auto-clean": auto_clean.main,
         "discover": case_discovery.main,
         "compile-rules": rule_compiler.main,
         "clean": clean_engine.main,

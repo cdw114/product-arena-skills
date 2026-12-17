@@ -419,11 +419,20 @@ def verify_output_dir(
         if case_json_path and case_json_path.exists():
             case_data = read_yaml_or_json(case_json_path)
             contract = extract_contract_summary(case_data if isinstance(case_data, dict) else {})
-            if res.get("case_id") != contract["case_id"]:
+            allowed_fields = contract.get("allowed_result_fields") or []
+            addl_allowed = contract.get("additional_properties_allowed", True)
+            if (addl_allowed or "case_id" in allowed_fields) and res.get("case_id") != contract["case_id"]:
                 c8_issues.append(f"result.json case_id={res.get('case_id')!r} != case.json case_id={contract['case_id']!r}")
             for req_f in contract["required_result_fields"]:
                 if req_f not in res or res[req_f] is None:
                     c8_issues.append(f"Missing or null required output_contract field in result.json: '{req_f}'")
+            if not addl_allowed and allowed_fields:
+                extra_keys = sorted(set(res.keys()) - set(allowed_fields))
+                if extra_keys:
+                    c8_issues.append(f"result.json contains disallowed extra keys under additionalProperties=false: {extra_keys}")
+            allowed_st = contract.get("allowed_status_values") or []
+            if allowed_st and "status" in res and res["status"] not in allowed_st:
+                c8_issues.append(f"result.json status={res['status']!r} not in allowed status enum {allowed_st}")
             for req_file in contract["required_output_files"]:
                 cand = out_dir / req_file
                 if not cand.exists() or cand.stat().st_size == 0:

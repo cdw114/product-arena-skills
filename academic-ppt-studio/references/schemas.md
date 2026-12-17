@@ -225,10 +225,12 @@ Edits ONLY specified slides/notes; all untouched slides, masters, layouts, theme
 
 ## 4. `/app/output/result.json` Alignment Rule
 
-Always copy ALL required top-level fields, nesting, enums, and exact `case_id` from `/input/case.json`'s `output_contract`. When `output_contract` does not forbid extra metadata (or alongside contract-defined fields), include/reference:
+Always copy ALL required top-level fields, nesting, enums, and exact `case_id` from `/input/case.json`'s `output_contract` (supporting official list-style `["case_id","status","editable_source","export_artifact","content_map","compliance_checks","exceptions"]`, flat dicts, and JSON Schema contracts). Key root fields:
 - `case_id`: exact verbatim match with `/input/case.json`
-- `status`: `"completed" | "partial" | "failed"` (honest; mark `"partial"` if rendering unavailable or source material missing)
-- `deliverables`: paths to promoted `deck.pptx`, `deck.pdf`, `preview-*.png`, `speaker_notes.md`, `evidence_map.json`, `render_report.json`, `versions.json`, `audit_report.json`
-- `evidence_map` / `sources`: per-slide mapping to exact source files, pages, sections, figures, and tables
-- `change_records`: summary of build/edit/rollback revisions and blast-radius verification
-- `uncertainty`: explicit list of missing materials, font substitutions, OCR caveats, unverified stats, or renderer limitations
+- `status`: `"completed" | "partial" | "failed"` (honest; mark `"completed"` when PPTX build/edit and all structural/factual/contract audits pass with `error_count == 0`, recording `renderer_unavailable` honestly in `export_artifact`/`render_status`/`uncertainty` without downgrading `status` to `"partial"`; mark `"partial"` only if critical required source inputs are missing, or `"failed"` if audit/build failed)
+- `editable_source`: verified path to promoted `/app/output/presentation.pptx` (or contract-specified `.pptx`)
+- `export_artifact`: verified PDF export object (`{"pdf_path": "/app/output/presentation.pdf", "preview_pngs": [...], "render_status": "ok"}`) when LibreOffice succeeds, or honest non-empty fallback `{"pdf_path": null, "preview_pngs": [], "render_status": "renderer_unavailable", "reason": "..."}`
+- `content_map`: per-slide mapping (role, layout, title, claim, verified sources, visuals, seconds, changes)
+- `compliance_checks`: structured verification summary (template inheritance, slide count & time, factual/evidence audit, visual render audit, output contract compliance)
+- `exceptions`: list of blocking exceptions (`[]` when clean — valid empty list!)
+- `deliverables` / `change_records` / `uncertainty`: promoted artifact paths, revision/blast-radius records, and explicit limitations/caveats

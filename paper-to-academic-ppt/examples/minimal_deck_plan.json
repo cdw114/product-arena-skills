@@ -1,6 +1,6 @@
 {
   "is_example": true,
-  "note": "Illustrative minimal deck_plan.json showing assertion-evidence structure, attribution, and non-repetitive speaker notes.",
+  "note": "ILLUSTRATIVE EXAMPLE ONLY (仅示意接口与调用流程，不冒充正式测试案例结果; NOT a formal benchmark result) — minimal deck_plan.json showing assertion-evidence structure, attribution, and non-repetitive speaker notes.",
   "schema_version": "deck-plan/v1",
   "deck_title": "Gaussian Error Linear Units (GELUs): Probabilistic Gating for Deep Networks",
   "language": "en",

@@ -24,6 +24,94 @@ SUPERSCRIPT_MAP = str.maketrans(
 _SUB_RUN_RE = re.compile(r"[₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ]+")
 _SUP_RUN_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ]+")
 _MATH_SEG_RE = re.compile(r"(\$[^$]+\$)")
+_ASTRO_SUB_RE = re.compile(r"\b([MLR])([⊙☉⊕♁])")
+
+# Rare astronomy/physics symbols frequently missing in Arial/CJK TrueType fonts -> crisp upright MathTeX
+ALWAYS_MATHTEX_SYMBOLS = {
+    "⊙": r"$\odot$",
+    "☉": r"$\odot$",
+    "⊕": r"$\oplus$",
+    "♁": r"$\oplus$",
+    "⊗": r"$\otimes$",
+    "ℏ": r"$\hbar$",
+    "ℓ": r"$\ell$",
+    "∝": r"$\propto$",
+    "∓": r"$\mp$",
+    "∇": r"$\nabla$",
+    "∂": r"$\partial$",
+}
+
+# Fallback MathTeX map used whenever the primary active TrueType font lacks a symbol glyph
+PRIMARY_FALLBACK_SYMBOLS = {
+    "·": r"$\cdot$",
+    "⋅": r"$\cdot$",
+    "±": r"$\pm$",
+    "×": r"$\times$",
+    "÷": r"$\div$",
+    "≤": r"$\leq$",
+    "≥": r"$\geq$",
+    "≈": r"$\approx$",
+    "≠": r"$\neq$",
+    "∞": r"$\infty$",
+    "°": r"$^\circ$",
+    "′": r"$^\prime$",
+    "″": r"$^{\prime\prime}$",
+    "→": r"$\rightarrow$",
+    "←": r"$\leftarrow$",
+    "↔": r"$\leftrightarrow$",
+    "Å": r"$\mathrm{\AA}$",
+    "Å": r"$\mathrm{\AA}$",
+    "α": r"$\alpha$",
+    "β": r"$\beta$",
+    "γ": r"$\gamma$",
+    "δ": r"$\delta$",
+    "ε": r"$\varepsilon$",
+    "ζ": r"$\zeta$",
+    "η": r"$\eta$",
+    "θ": r"$\theta$",
+    "κ": r"$\kappa$",
+    "λ": r"$\lambda$",
+    "μ": r"$\mu$",
+    "µ": r"$\mu$",
+    "ν": r"$\nu$",
+    "ξ": r"$\xi$",
+    "π": r"$\pi$",
+    "ρ": r"$\rho$",
+    "σ": r"$\sigma$",
+    "τ": r"$\tau$",
+    "φ": r"$\varphi$",
+    "ϕ": r"$\phi$",
+    "χ": r"$\chi$",
+    "ψ": r"$\psi$",
+    "ω": r"$\omega$",
+    "Γ": r"$\Gamma$",
+    "Δ": r"$\Delta$",
+    "Θ": r"$\Theta$",
+    "Λ": r"$\Lambda$",
+    "Ξ": r"$\Xi$",
+    "Π": r"$\Pi$",
+    "Σ": r"$\Sigma$",
+    "Φ": r"$\Phi$",
+    "Ψ": r"$\Psi$",
+    "Ω": r"$\Omega$",
+}
+
+
+def contains_cjk_text(obj: Any) -> bool:
+    """Recursively detect whether any string value contains CJK / fullwidth East Asian characters."""
+    if obj is None:
+        return False
+    if isinstance(obj, str):
+        for ch in obj:
+            cp = ord(ch)
+            if (0x3400 <= cp <= 0x9FFF) or (0xF900 <= cp <= 0xFAFF) or (0x3000 <= cp <= 0x30FF) or (0xFF00 <= cp <= 0xFFEF):
+                return True
+        return False
+    if isinstance(obj, dict):
+        return any(contains_cjk_text(v) for v in obj.values())
+    if isinstance(obj, (list, tuple, set)):
+        return any(contains_cjk_text(v) for v in obj)
+    return False
 
 
 def ensure_writable_mplconfigdir() -> str:
@@ -76,39 +164,31 @@ def normalize_mpl_text(text: Any, primary_charmap: Optional[Set[int]] = None) ->
         return s
 
     def _transform_plain(seg: str) -> str:
-        # Always convert Unicode sub/superscript runs to MathTeX so PNG and Type42 PDF never fall back to LastResort
+        # 1. Astronomical solar/earth subscripted units (e.g. M⊙ -> M$_{\odot}$, R⊕ -> R$_{\oplus}$)
+        seg = _ASTRO_SUB_RE.sub(
+            lambda m: f"{m.group(1)}$_{{\\odot}}$" if m.group(2) in ("⊙", "☉") else f"{m.group(1)}$_{{\\oplus}}$",
+            seg,
+        )
+        # 2. Always convert Unicode sub/superscript runs to MathTeX so PNG and Type42 PDF never fall back to LastResort
         seg = _SUB_RUN_RE.sub(lambda m: "$_{" + m.group(0).translate(SUBSCRIPT_MAP) + "}$", seg)
         seg = _SUP_RUN_RE.sub(lambda m: "$^{" + m.group(0).translate(SUPERSCRIPT_MAP) + "}$", seg)
-        if primary_charmap is not None:
-            sym_fallbacks = {
-                "·": r"$\cdot$",
-                "⋅": r"$\cdot$",
-                "±": r"$\pm$",
-                "×": r"$\times$",
-                "μ": r"$\mu$",
-                "µ": r"$\mu$",
-                "ρ": r"$\rho$",
-                "α": r"$\alpha$",
-                "β": r"$\beta$",
-                "η": r"$\eta$",
-                "Δ": r"$\Delta$",
-                "≤": r"$\leq$",
-                "≥": r"$\geq$",
-                "°": r"$^\circ$",
-            }
-            out_chars: List[str] = []
-            # Walk outside newly inserted $...$ spans
-            for part in _MATH_SEG_RE.split(seg):
-                if part.startswith("$") and part.endswith("$"):
-                    out_chars.append(part)
-                else:
-                    for ch in part:
-                        if ch in sym_fallbacks and ord(ch) not in primary_charmap:
-                            out_chars.append(sym_fallbacks[ch])
+        # 3. Convert rare astronomy/physics symbols + any Greek/math symbol absent from primary active font
+        out_chars: List[str] = []
+        for part in _MATH_SEG_RE.split(seg):
+            if part.startswith("$") and part.endswith("$"):
+                out_chars.append(part)
+            else:
+                for ch in part:
+                    if ch in ALWAYS_MATHTEX_SYMBOLS:
+                        out_chars.append(ALWAYS_MATHTEX_SYMBOLS[ch])
+                    elif primary_charmap is not None and ch in PRIMARY_FALLBACK_SYMBOLS and ord(ch) not in primary_charmap:
+                        if ch == "Å" and ord("Å") in primary_charmap:
+                            out_chars.append("Å")
                         else:
-                            out_chars.append(ch)
-            seg = "".join(out_chars)
-        return seg
+                            out_chars.append(PRIMARY_FALLBACK_SYMBOLS[ch])
+                    else:
+                        out_chars.append(ch)
+        return "".join(out_chars)
 
     pieces = _MATH_SEG_RE.split(s)
     out = []
@@ -177,8 +257,9 @@ def format_p_value(p: Optional[float]) -> str:
 def configure_matplotlib(
     preset: str = "nature_double",
     language: str = "en",
+    contains_cjk: bool = False,
 ) -> Dict[str, Any]:
-    """Apply journal typography, vector font embedding, and CJK-safe font stack."""
+    """Apply journal typography, vector font embedding, and text-driven CJK-safe font stack."""
     ensure_writable_mplconfigdir()
     import matplotlib as mpl  # type: ignore
     from matplotlib import font_manager  # type: ignore
@@ -194,7 +275,8 @@ def configure_matplotlib(
             n for n in available if any(tok in n.lower() for tok in ("cjk", "han", "hei", "yahei", "wqy", "noto sans sc"))
         )[:3]
 
-    if language == "zh" and chosen_cjk:
+    # Text-driven CJK promotion: even when language=='en', promote CJK font if rendered labels contain CJK glyphs
+    if (language == "zh" or contains_cjk) and chosen_cjk:
         font_stack = chosen_cjk[:2] + chosen_latin[:2] + ["DejaVu Sans"]
     else:
         font_stack = chosen_latin[:2] + chosen_cjk[:1] + ["DejaVu Sans"]

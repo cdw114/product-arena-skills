@@ -30,6 +30,7 @@
 - **正态性核查**：各组 Shapiro-Wilk ($W, p$)、偏度 ($G_1$)、超额峰度 ($G_2$) 及大样本实用正态判断。
 - **方差齐性核查**：Brown-Forsythe Levene 检验（`center=median`）$F(df_1, df_2), p$ 与最大/最小方差比。
 - **方法决策链**：依据上述假设检验结果选择主检验，绝不事后挑选最小 $p$ 值。
+- **明确否决的常见误用检验**：`{{rejected_methods}}`（如为何拒绝三组两两未校正 $t$ 检验或异方差下的等方差检验）。
 
 ---
 
@@ -51,8 +52,10 @@
 
 ---
 
-## 6. 结果解读、不确定性与需人工确认事项
+## 6. 结果解读、三分法异常说明与复现方式
 
 - **科研结论表述**：明确区分统计显著性与实际效应大小，指出 95% CI 刻画总体参数估计精度而非个体取值范围。
-- **需人工确认事项**：`{{human_confirmations}}`
-- **适用边界与复现方式**：运行随附 `reproduce_analysis.py` 可完整复算全部数字。
+- **材料与数据缺失说明 (`missing_materials`)**：`{{missing_materials}}`
+- **无法判断与需人工确认事项 (`cannot_determine`)**：`{{cannot_determine}}`
+- **运行与查询失败说明 (`execution_failures`)**：`{{execution_failures}}`
+- **适用边界与异地复现方式**：在任意目录运行 `python3 -B <output_dir>/reproduce_analysis.py` 可逐字节复算全部数字。

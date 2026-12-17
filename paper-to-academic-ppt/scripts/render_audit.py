@@ -310,14 +310,17 @@ def audit_pptx_geometry(pptx_path: Path) -> dict[str, Any]:
 
 
 def audit_preview_pngs(png_paths: list[str]) -> dict[str, Any]:
-    """Inspect rendered slide PNG previews for blank slides, severe edge clipping, or overcrowding."""
+    """Inspect rendered slide PNG previews for blank slides, low contrast, or edge clipping (non-blocking warnings)."""
     if not png_paths:
         return {"checked": False, "reason": "no_preview_pngs", "slides": [], "warnings": []}
     try:
         from PIL import Image  # type: ignore
+    except ImportError:
+        return {"checked": False, "reason": "pillow_unavailable", "slides": [], "warnings": []}
+    try:
         import numpy as np  # type: ignore
     except ImportError:
-        return {"checked": False, "reason": "pillow_or_numpy_unavailable", "slides": [], "warnings": []}
+        np = None  # type: ignore
 
     slides_metrics: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -327,26 +330,48 @@ def audit_preview_pngs(png_paths: list[str]) -> dict[str, Any]:
         if not p.is_file():
             continue
         with Image.open(p).convert("RGB") as im:
-            arr = np.asarray(im, dtype=np.float32)
-            h, w, _ = arr.shape
-            std = float(arr.std())
-            # Estimate canvas background from side/bottom margins outside top header accent band
-            y_lo, y_hi = int(h * 0.20), int(h * 0.86)
-            samples = np.concatenate([
-                arr[y_lo:y_hi, :6].reshape(-1, 3),
-                arr[y_lo:y_hi, -6:].reshape(-1, 3),
-                arr[-6:, int(w * 0.15):int(w * 0.85)].reshape(-1, 3),
-            ], axis=0)
-            bg = np.median(samples, axis=0)
-            diff = np.abs(arr - bg).mean(axis=2)
-            ink_ratio = float((diff > 18.0).mean())
+            w, h = im.size
+            if np is not None:
+                arr = np.asarray(im, dtype=np.float32)
+                std = float(arr.std())
+                y_lo, y_hi = int(h * 0.20), int(h * 0.86)
+                samples = np.concatenate([
+                    arr[y_lo:y_hi, :6].reshape(-1, 3),
+                    arr[y_lo:y_hi, -6:].reshape(-1, 3),
+                    arr[-6:, int(w * 0.15):int(w * 0.85)].reshape(-1, 3),
+                ], axis=0)
+                bg = np.median(samples, axis=0)
+                diff = np.abs(arr - bg).mean(axis=2)
+                ink_ratio = float((diff > 18.0).mean())
+                fg_diffs = diff[diff > 18.0]
+                fg_p90_diff = float(np.percentile(fg_diffs, 90)) if fg_diffs.size > 20 else 0.0
+                right_edge_ink = float((diff[int(h * 0.10):int(h * 0.92), -4:] > 25.0).mean())
+                bottom_edge_ink = float((diff[-4:, int(w * 0.05):int(w * 0.95)] > 25.0).mean())
+            else:
+                # Lightweight pure-Pillow downsample fallback when numpy is absent
+                small = im.resize((max(32, w // 4), max(24, h // 4)))
+                sw_s, sh_s = small.size
+                px = list(small.getdata())
+                border = [px[y * sw_s] for y in range(sh_s // 5, (sh_s * 4) // 5)] + [px[(sh_s - 1) * sw_s + x] for x in range(sw_s // 5, (sw_s * 4) // 5)]
+                bg_r = sorted(c[0] for c in border)[len(border) // 2]
+                bg_g = sorted(c[1] for c in border)[len(border) // 2]
+                bg_b = sorted(c[2] for c in border)[len(border) // 2]
+                diffs = [(abs(c[0] - bg_r) + abs(c[1] - bg_g) + abs(c[2] - bg_b)) / 3.0 for c in px]
+                mean_d = sum(diffs) / max(1, len(diffs))
+                std = (sum((d - mean_d) ** 2 for d in diffs) / max(1, len(diffs))) ** 0.5
+                fg = sorted(d for d in diffs if d > 18.0)
+                ink_ratio = len(fg) / max(1, len(diffs))
+                fg_p90_diff = fg[int(len(fg) * 0.9)] if len(fg) > 10 else 0.0
+                r_col = [diffs[y * sw_s + (sw_s - 1)] for y in range(int(sh_s * 0.10), int(sh_s * 0.92))]
+                b_row = [diffs[(sh_s - 1) * sw_s + x] for x in range(int(sw_s * 0.05), int(sw_s * 0.95))]
+                right_edge_ink = sum(1 for d in r_col if d > 25.0) / max(1, len(r_col))
+                bottom_edge_ink = sum(1 for d in b_row if d > 25.0) / max(1, len(b_row))
 
-            # Check right/bottom extreme 4px content margins (excluding top master bar) for possible text/image clipping
-            right_edge_ink = float((diff[int(h * 0.10):int(h * 0.92), -4:] > 25.0).mean())
-            bottom_edge_ink = float((diff[-4:, int(w * 0.05):int(w * 0.95)] > 25.0).mean())
-
-            if std < 2.5 or ink_ratio < 0.008:
-                warnings.append({"slide_number": idx, "code": "blank_rendered_slide", "detail": f"Rendered slide {idx} looks nearly blank (ink={ink_ratio:.3f}, std={std:.1f})."})
+            # Avoid false positives on minimalist cover slides (e.g. 99% solid bg + 1 short crisp title line)
+            if ink_ratio < 0.0006 or (std < 1.8 and ink_ratio < 0.0018):
+                warnings.append({"slide_number": idx, "code": "blank_rendered_slide", "detail": f"Rendered slide {idx} looks nearly blank (ink={ink_ratio:.4f}, std={std:.1f})."})
+            elif ink_ratio >= 0.005 and fg_p90_diff < 24.0:
+                warnings.append({"slide_number": idx, "code": "low_contrast_rendered_slide", "detail": f"Rendered slide {idx} foreground contrast is low (p90_rgb_diff={fg_p90_diff:.1f}); inspect dark/light text visibility."})
             if right_edge_ink > 0.35 or bottom_edge_ink > 0.45:
                 warnings.append({"slide_number": idx, "code": "edge_clip_suspect", "detail": f"Rendered slide {idx} has heavy pixels touching right/bottom edge (R={right_edge_ink:.2f}, B={bottom_edge_ink:.2f}); inspect preview."})
 
@@ -355,6 +380,7 @@ def audit_preview_pngs(png_paths: list[str]) -> dict[str, Any]:
                 "path": str(p.resolve()),
                 "size_px": [int(w), int(h)],
                 "ink_ratio": round(ink_ratio, 4),
+                "fg_p90_rgb_diff": round(fg_p90_diff, 1),
                 "right_edge_ink": round(right_edge_ink, 4),
                 "bottom_edge_ink": round(bottom_edge_ink, 4),
             })

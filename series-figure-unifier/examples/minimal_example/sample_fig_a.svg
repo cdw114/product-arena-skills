@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="220" viewBox="0 0 640 220">
+  <style>.title { font-family: "Comic Sans MS"; fill: #CC3300; }</style>
+  <rect x="0" y="0" width="640" height="220" fill="#FFFDF7"/>
+  <text class="title" x="320" y="34" font-size="18" font-weight="700" text-anchor="middle">Sample A: Horizontal Synthesis</text>
+  <g data-node-id="n1" data-stage-id="prep">
+    <rect x="50" y="70" width="210" height="100" rx="2" fill="#FFE4D6" stroke="#FF4500" stroke-width="3"/>
+    <text x="155" y="112" font-family="Comic Sans MS" font-size="14" font-weight="700" fill="#661100" text-anchor="middle">Sample Prep</text>
+    <text x="155" y="138" font-family="Comic Sans MS" font-size="12" fill="#661100" text-anchor="middle">350 °C, 2 h</text>
+  </g>
+  <line x1="260" y1="120" x2="376" y2="120" stroke="#FF4500" stroke-width="3"/>
+  <g data-node-id="n2" data-stage-id="char">
+    <rect x="380" y="70" width="210" height="100" rx="2" fill="#FFE4D6" stroke="#FF4500" stroke-width="3"/>
+    <text x="485" y="112" font-family="Comic Sans MS" font-size="14" font-weight="700" fill="#661100" text-anchor="middle">Characterization</text>
+    <text x="485" y="138" font-family="Comic Sans MS" font-size="12" fill="#661100" text-anchor="middle">XRD &amp; TEM</text>
+  </g>
+</svg>

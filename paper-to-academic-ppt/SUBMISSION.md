@@ -19,27 +19,30 @@
 
 本作品 `paper-to-academic-ppt`（纯 UTF-8 文本包，无任何二进制文件或凭证）采用 **“确定性解析与审计工具链 + 约束驱动的叙事规划（`deck_plan.json`）”** 双层架构，专为官方 DeepSeek Harness 预算（64 轮请求 / 900 秒 / 单次 16384 tokens）优化，用极低轮次完成全流程闭环：
 
-### 关键流程与调用方式
+### 关键流程与调用方式（3 步极速防截断闭环）
 
 ```sh
-# 1. 解析真实论文、自动识别图表类型并裁切原图、深度解析母版/版式/字体，同时写入早期检查点
-python -B "$SKILL_DIR/scripts/run.py" prepare --case /input/case.json --work /app/work --out /app/output
+# 1. 解析真实论文（含 SI/作者勘误、material.json、slide-workorder.json）、自动裁切原图与解析母版，
+#    并自动生成带实图路径与 pX:bY 锚点的结构初稿 work/deck_plan.draft.json
+python3 -B "$SKILL_DIR/scripts/run.py" prepare --case /input/case.json --work /app/work --out /app/output
 
-# 2. 按需精读目录、章节、图表注册表与模板约束（避免上下文冗余）
-python -B "$SKILL_DIR/scripts/run.py" inspect --work /app/work --overview
-python -B "$SKILL_DIR/scripts/run.py" inspect --work /app/work --visuals
-python -B "$SKILL_DIR/scripts/run.py" inspect --work /app/work --template
-# 若多子图自动裁切需微调，支持一键精确重裁：
-python -B "$SKILL_DIR/scripts/run.py" crop --work /app/work --page 3 --bbox 0.05,0.08,0.95,0.52 --name fig1_clean.png
+# 2. 按需精读目录/图表，编写仅 30–50 行（< 2 KB）的 /app/work/plan_patch.json 精修每页主张与要点
+#    （严禁重写 22 KB 全量 JSON，规避 DeepSeek 16,384 输出+推理 Token 截断，且无损继承实图路径/表格/锚点）
+python3 -B "$SKILL_DIR/scripts/run.py" inspect --work /app/work --overview
+python3 -B "$SKILL_DIR/scripts/run.py" inspect --work /app/work --visuals
+# 可选单独合并预览、重拟初稿或精确重裁：
+python3 -B "$SKILL_DIR/scripts/run.py" patch-plan --work /app/work --patch /app/work/plan_patch.json
+python3 -B "$SKILL_DIR/scripts/run.py" crop --work /app/work --page 3 --bbox 0.05,0.08,0.95,0.52 --name fig1_clean.png
 
-# 3. 依据 references/deck_plan_schema.md 编写 /app/work/deck_plan.json，然后一键构建、渲染并全维审计
-python -B "$SKILL_DIR/scripts/run.py" build --work /app/work --out /app/output
-
-# 4. 最终产物与 Harbor output_contract 核查
-python -B "$SKILL_DIR/scripts/run.py" check --out /app/output --case /input/case.json
+# 3. 一键应用小补丁、全维审计、构建可编辑 presentation.pptx、导出 presentation.pdf + PNG 预览与契约终检
+python3 -B "$SKILL_DIR/scripts/run.py" build --work /app/work --out /app/output --patch /app/work/plan_patch.json
+python3 -B "$SKILL_DIR/scripts/run.py" check --out /app/output --case /input/case.json
 ```
 
 ### 核心技术创新点
+
+- **防 16K 截断小补丁精修 + 带图带锚点自动草拟引擎（`plan_drafter.py` + `patch-plan` / `build --patch`）**：`prepare` 自动结合论文结构、实裁图注册表、提取表格与 `material.json`/`slide-workorder.json` 约束生成 `deck_plan.draft.json`（标记 `_auto_draft_unrefined: true` 防偷懒直交）；Agent 只需编写 **< 2 KB（30–50 行）** 的 `plan_patch.json` 精修各页主张标题、要点与讲解提示，经 `build --patch` 无损继承已绑定的 `figures[].image_path`、提取表、`evidence[]`（`pX:bY` + 原文摘录）与时长分配，将单次输出 Token 压降 **~90%**，彻底消除 16,384-token 截断风险。
+- **官方 Wenyon 契约全兼容与三分法异常显式披露（`contract_utils.py` + `run.py`）**：完整支持列表型/字典型/嵌套 JSON Schema `output_contract`（自动投影 `editable_source`/`export_artifact`/`content_map`/`compliance_checks`/`exceptions` 等全部官方根字段，合法空数组 `exceptions: []` 100% 判通过，支持 `additionalProperties: false` 严格裁剪），并在 `result.json` 与 `evidence_map.md` 中严格按官方三分法显式区分 `missing_materials`（材料缺失）、`cannot_determine`（无法判断/疑点）与 `execution_failures`（运行失败）。
 
 - **多后端论文索引与视觉类型防混淆注册表（`paper_extract.py` + `run.py`）**：支持 PDF（PyMuPDF / pdfplumber + PyMuPDF 词距 booktabs 表回退 / pypdf / pdftotext / Tesseract OCR 降级）、JATS XML（含嵌套 `<list-item>`/`<disp-quote>` 协议步骤与结构化 `<table>` 全量提取）、Markdown、LaTeX 与纯文本；支持配套补充材料（SI）与作者勘误（Author Correction）多文档联合索引（`doc2:p{page}:b{block}` 锚点并主动抛出勘误告警）；结合 PDF 书签 TOC（自动剔除图注书签）与顶刊合并标题拆分提供干净章节索引；自动过滤期刊页眉细线与异栏正文干扰以实现多子图/单双栏精准裁切。
 - **母版/版式原生 `.pptx` 构建与已有讲稿改版引擎（`template_inspect.py` + `deck_builder.py`）**：直接读取并继承模板的 SlideMaster、SlideLayouts、主题色、固定品牌元素与页脚；以占位符对象身份（`ph._element`）取代易碰撞的整数 `idx` 跟踪并在重复 `idx` 版式上显式锁定几何坐标 `<a:xfrm>`，规避深色/异构模板双 `idx=0` 占位符重叠与残留空框；按母版背景亮度自动适配深色模板原生表格/图注/结论条高对比配色；支持 `create_from_template` 与 `adapt_starting_deck`（按页 `keep_existing` / `update_existing` / `create_new`）。
@@ -92,6 +95,24 @@ python -B "$SKILL_DIR/scripts/run.py" check --out /app/output --case /input/case
 | **PDF 书签 TOC 启用与顶刊章节去噪（P1-5）** | `07_Planck.pdf`（67 页）、`09_AlphaFold3.pdf`（70 页）、`12_Willow.pdf`、`15_CO2-to-ethylene.pdf` | `Planck`（52 节）、`AlphaFold 3`（8 节）、`Willow`（8 节）均走干净 TOC（剔除图注书签，0 噪音/公式伪章节）；`CO2` 拆出 14 节（含 `Results`/`Discussion`/`Methods`）；`Planck` 对超出 24 张裁切上限的 31 项显式发出 `skipped_limit` 告警 |
 | **Supplementary 范围引用、Lancet 小数与有符号降幅审计（P1-6/7）** | `15_CO2-to-ethylene.pdf`（`Supplementary Figs. 16-17`、`(-87.7%)`）与 `08_RECOVERY.pdf`（`1·59`） | 均零误报（0 errors、0 warnings），同时保留纯标准库 14/14 项对抗注入拦截零回归 |
 | **三线表 booktabs 多列提取（P2）** | `02_Attention.pdf`（Table 1–4） | PyMuPDF 词距解析回退成功提取 4/4 张多列表（`6×4`、`13×5`、`26×13`、`13×3`，全部 `low_confidence_single_col: false`） |
+| **插图路径别名解析与缺图硬阻断（R3 P1+）** | `06_M87.pdf`（53 页 22 MB）+ `template.pptx`（含 `asset_path`/`src`/缺省路径自动回查 + 3 组负对照） | 正例 3/3 张黑洞实测图真实嵌入（`1.27 MB`，`build`/`check` 全 `RC=0`、`success`）；3 组负对照（坏显式路径、图版式空 `figures[]`、未裁切 `skipped_limit` 引用）全部触发 `build` 硬阻断（`RC=1`、`status: partial`） |
+| **同页堆叠双图上界隔离与仓储封面标题修复（R3 P1/P2）** | `06_M87.pdf` p.1/p.7/p.11/p.19 + `13_AlphaGeometry.pdf` p.2 | 同页兄妹图注硬上界使 `M87 p.7` `Fig. 1`（`y=0.063..0.503`）与 `Fig. 2`（`y=0.585..0.790`）彻底分离，ApJL 顶页眉零侵入（目检 6/6 张完整）；仓储封面页准确提取真论文标题而非作者行 |
+| **中英数量级等价校验（R3 P2）** | 英文 `10 million` / `100 million` / `1.5 billion` ↔ 中文 `1000 万` / `1 亿` / `15 亿` | 纯标准库与完整环境均零误报，且错误夸大（如 `5000 万`）依然作为 `Ungrounded numeric value` 硬拦截 |
+| **零编辑 `draft-plan` 一键成稿（方案 A 升级）** | `06_M87.pdf`（53 页 4:3 中文）、`13_AlphaGeometry.pdf` + 80 页 SI（深色 16:9 双语）、`02_Attention.pdf`（深色双 `idx=0` 含原生表）、`05_AdS-CFT.pdf`（零插图）、`17_Ru-PCN-PEI.xml`（纯标准库） | 5/5 篇跨学科论文 `prepare -> deck_plan.draft.json` **零手动修改直接 `build -> check` 全通过**：M87 7 页嵌 4 图（`13/13` 锚点、`853 KB`）、AlphaGeometry 深色 7 页嵌 4 图（`13/13` 锚点、`822 KB`）、Attention 深色 7 页嵌 3 图 + 1 原生表（`14/14` 锚点、0 警告）、AdS-CFT 6 页（`11/11` 锚点、0 警告）、XML 纯标准库 6 页含 1 表（`11/11` 锚点、0 警告） |
+| **超长巨型 PDF 压力实测（本地只读验证）** | `11_MACE.pdf`（153 页 84 MB，62 节 / 3993 块 / 91 图表） | 17–26 s 内稳定完成索引与前 24 张自动裁切（`Fig. 1`/`Fig. 2` 完整无截断），对超出上限的 67 项显式披露 `skipped_limit` 与按需重裁命令，无 OOM/超时 |
+| **防 16K 截断小补丁精修 + 官方 Wenyon 契约与三分法异常（双环境）** | `13_AlphaGeometry.pdf` + `dark_16x9_verified.pptx` + Wenyon 列表契约 / `additionalProperties: false` 严格三分法契约；纯标准库 `17_Ru-PCN-PEI.xml` 字典键补丁 | `1,828 B` `plan_patch.json` 较 `18,710 B` 初稿压缩 **90.2%**，`patch-plan` / `build --patch` / `check` 全 `RC=0`、`status: success`，无损继承 4/4 张实图、全部 `pX:bY` 锚点与配速且清除未精修标志；纯标准库 `783 B` 补丁保留全部提取表并将模板缺失/CIF 疑点/无 `python-pptx` 分别归入 `missing_materials` / `cannot_determine` / `execution_failures`；负对照（缺失补丁 / 坏图路径）均硬阻断 `RC=1` |
+
+### 跨学科真实论文能力对照：基础流程 vs 加载 `paper-to-academic-ppt` 闭环（本地公开论文实测）
+
+> 注：以下对照全部基于本地公开论文与真实 Office 模板实测结果，用于量化 Skill 在效率、嵌图保真、模板继承与证据可追溯性上的工程增益，非平台隐藏评测分数。
+
+| 评估维度 | 常规基础脚本 / 无 Skill 流程 | 加载 `paper-to-academic-ppt`（含 `draft-plan` 与七维审计） |
+|---|---|---|
+| **冷启动到首版可交付 `.pptx`** | 需手读全文 + 手动裁图 + 从零编写数百行大纲，易超轮次或漏配图表 | 1 条 `prepare` 自动完成索引、裁图、母版解析并产出可直建 `deck_plan.draft.json`，3 步即可闭环交付 |
+| **真实嵌图可靠性（`06_M87` 53 页）** | 路径字段别名或漏填易静默丢图、产出半页空白稿仍返回成功 | 兼容 6 种路径别名 + `ref_id` 自动回查，缺图/坏路径/图版式空图硬阻断 `RC=1`，实测 4/4 张图真实嵌入 |
+| **复杂多子图与同页双图裁切（`M87`/`Willow`/`CO2`/`MACE`）** | 易切入期刊页眉、跨栏正文或吞并同页上方图注 | 动态页眉避让 + 兄妹图注硬上界 + 矢量坐标轴字形保护，逐张目检 100% 独立完整 |
+| **深色/异构母版与多文档勘误（`AlphaGeometry`/`Willow`）** | 易因双 `idx=0` 占位符重叠、暗底暗字或忽略配套作者勘误而失分 | 对象身份追踪 + 坐标锁定 + 深色表高对比自适应 + `doc2:` 配套 SI/勘误联合索引与告警 |
+| **软硬分级与像素级导出巡检** | 非致命告警易自伤降级 `status`，或无渲染器时伪造预览 | 硬错误阻断 `RC=1`，非致命告警与 `renderer_unavailable` 诚实记录绝不自伤 `status`；有 `soffice` 时自动做空白/低对比/边缘裁切像素巡检 |
 
 ### 同输入对照：朴素基线稿 vs Skill 闭环稿（以 `02_Attention.pdf` 同模板为例）
 

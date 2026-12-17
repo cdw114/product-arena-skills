@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import statistics
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from __init__ import SKILL_NAME, SKILL_VERSION
-from encoding_io import list_xlsx_sheets, load_table, read_yaml_or_json, write_json_utf8
+from case_discovery import classify_sqlite_table_role, classify_xlsx_sheet_role
+from encoding_io import list_sqlite_tables, list_xlsx_sheets, load_table, read_yaml_or_json, write_json_utf8
+from units import TEMPERATURE_UNITS, canonicalize_unit, get_unit_dimension
 
 VALID_DTYPES = {
     "string",
@@ -310,6 +314,7 @@ def _merge_column_spec(columns: Dict[str, Dict[str, Any]], name: str, spec: Dict
             "non_negative": False,
             "allowed_values": None,
             "sentinels": [],
+            "suspected_sentinels": [],
             "date_format": None,
             "decimal_mark": ".",
             "strip_footnote_markers": False,
@@ -503,11 +508,26 @@ def _merge_metric_spec(metrics: Dict[str, Dict[str, Any]], name: str, spec: Dict
 def _ingest_workorder_obj(obj: Any, meta: Dict[str, Any], columns: Dict[str, Dict[str, Any]], metrics: Dict[str, Dict[str, Any]]) -> None:
     if not isinstance(obj, dict):
         return
+    # Recurse into common nested containers (e.g. /input/material.json or /input/artifacts/cleaning-workorder.json).
+    for nested_key in ("workorder", "work_order", "cleaning_workorder", "cleaning_rules", "cleaning_spec", "rules", "constraints"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            _ingest_workorder_obj(nested, meta, columns, metrics)
+    for dict_key in ("dictionary", "data_dictionary"):
+        if isinstance(obj.get(dict_key), (dict, list)):
+            _ingest_dictionary_obj({"columns": obj[dict_key]} if isinstance(obj[dict_key], list) else obj[dict_key], columns, meta)
+    for qc_key in ("qc_rules", "metric_rules", "per_metric_rules", "unit_rules"):
+        if isinstance(obj.get(qc_key), (dict, list)):
+            _ingest_qc_rules_obj({"metrics": obj[qc_key]} if isinstance(obj[qc_key], list) else obj[qc_key], metrics, columns, meta)
+
     for pk_key in ("primary_key", "primary_keys", "dedup_key", "unique_key"):
         if obj.get(pk_key):
             meta["primary_key"] = [str(x) for x in _as_list(obj[pk_key])]
+    for out_fn_key in ("output_filename", "cleaned_filename", "cleaned_table_filename"):
+        if obj.get(out_fn_key):
+            meta["output_filename"] = str(obj[out_fn_key])
+            break
     for key in (
-        "output_filename",
         "output_schema_mode",
         "on_conflict",
         "on_qc_fail_default",
@@ -527,7 +547,14 @@ def _ingest_workorder_obj(obj: Any, meta: Dict[str, Any], columns: Dict[str, Dic
         if obj.get(key) is not None:
             meta[key] = obj[key]
     if isinstance(obj.get("deduplication"), dict):
+        if "drop_exact_duplicates" in obj["deduplication"]:
+            meta["_explicit_drop_exact_dups"] = True
         meta["deduplication"].update(obj["deduplication"])
+    if obj.get("drop_exact_duplicates") is not None:
+        meta["_explicit_drop_exact_dups"] = True
+        meta["deduplication"]["drop_exact_duplicates"] = bool(obj["drop_exact_duplicates"])
+    if obj.get("keyless_duplicate_policy") is not None:
+        meta["deduplication"]["keyless_duplicate_policy"] = str(obj["keyless_duplicate_policy"])
     if isinstance(obj.get("composite_splits"), list):
         meta["composite_splits"].extend(normalize_composite_split(x) for x in obj["composite_splits"])
     if isinstance(obj.get("cross_checks"), list):
@@ -557,12 +584,549 @@ def _ingest_csv_table_as_records(path: Path) -> List[Dict[str, str]]:
     return [r["cells"] for r in tbl["rows"]]
 
 
+_MD_RANGE_BRACKET_RE = re.compile(
+    r"[\[\(]\s*([-+]?\d+(?:\.\d+)?)\s*[,;~–-]\s*([-+]?\d+(?:\.\d+)?)\s*[\]\)]"
+)
+_MD_RANGE_DASH_RE = re.compile(
+    r"^\s*([-+]?\d+(?:\.\d+)?)\s*(?:\.\.|~|–|—|to|-)\s*([-+]?\d+(?:\.\d+)?)\s*$",
+    re.IGNORECASE,
+)
+_MD_GE_RE = re.compile(r"(?:>=|≥|>)\s*([-+]?\d+(?:\.\d+)?)")
+_MD_LE_RE = re.compile(r"(?:<=|≤|<)\s*([-+]?\d+(?:\.\d+)?)")
+
+
+def _parse_range_text(val: str) -> Tuple[Optional[float], Optional[float]]:
+    s = str(val or "").strip().strip("`")
+    if not s:
+        return None, None
+    m = _MD_RANGE_BRACKET_RE.search(s)
+    if m:
+        return _maybe_float(m.group(1)), _maybe_float(m.group(2))
+    m2 = _MD_RANGE_DASH_RE.match(s)
+    if m2:
+        return _maybe_float(m2.group(1)), _maybe_float(m2.group(2))
+    mn, mx = None, None
+    m_ge = _MD_GE_RE.search(s)
+    if m_ge:
+        mn = _maybe_float(m_ge.group(1))
+    m_le = _MD_LE_RE.search(s)
+    if m_le:
+        mx = _maybe_float(m_le.group(1))
+    return mn, mx
+
+
+def _ingest_markdown_dictionary(md_text: str, columns: Dict[str, Dict[str, Any]], meta: Dict[str, Any]) -> int:
+    """Extract column dictionary specs from GFM Markdown tables."""
+    lines = md_text.splitlines()
+    parsed = 0
+    i = 0
+    while i < len(lines) - 1:
+        line = lines[i].strip()
+        next_line = lines[i + 1].strip()
+        if line.startswith("|") and "|" in line[1:] and re.match(r"^\|?[\s:\-|]+\|?$", next_line) and "---" in next_line:
+            raw_hdrs = [c.strip().strip("`*").strip() for c in line.strip("|").split("|")]
+            hdr_low = [h.lower() for h in raw_hdrs]
+            col_key_aliases = {
+                "column", "column_name", "canonical_name", "field", "field_name",
+                "col_name", "variable", "name", "列名", "字段", "字段名", "变量",
+            }
+            meta_key_aliases = {
+                "dtype", "type", "data_type", "unit", "target_unit", "canonical_unit",
+                "min", "max", "min_value", "max_value", "range", "bounds", "aliases",
+                "sentinels", "missing_codes", "pk", "primary_key", "is_pk", "role",
+                "description", "meaning", "类型", "单位", "值域", "范围", "别名", "哨兵", "主键", "说明",
+            }
+            if (set(hdr_low) & col_key_aliases) and (set(hdr_low) & meta_key_aliases):
+                hdr_map = {
+                    "列名": "column_name",
+                    "字段": "column_name",
+                    "字段名": "column_name",
+                    "变量": "column_name",
+                    "类型": "dtype",
+                    "单位": "target_unit",
+                    "值域": "range",
+                    "范围": "range",
+                    "别名": "aliases",
+                    "哨兵": "sentinels",
+                    "主键": "is_pk",
+                    "说明": "description",
+                }
+                norm_hdrs = [hdr_map.get(h, h) for h in hdr_low]
+                j = i + 2
+                records: List[Dict[str, Any]] = []
+                while j < len(lines):
+                    row_l = lines[j].strip()
+                    if not row_l.startswith("|"):
+                        break
+                    cells = [c.strip().strip("`").strip() for c in row_l.strip("|").split("|")]
+                    if len(cells) < len(norm_hdrs):
+                        cells.extend([""] * (len(norm_hdrs) - len(cells)))
+                    rec: Dict[str, Any] = {}
+                    for hk, cv in zip(norm_hdrs, cells):
+                        if cv and cv not in ("-", "—", "n/a", "N/A"):
+                            rec[hk] = cv
+                    if rec.get("range") or rec.get("bounds"):
+                        mn, mx = _parse_range_text(str(rec.get("range") or rec.get("bounds")))
+                        if mn is not None and "min_value" not in rec and "min" not in rec:
+                            rec["min_value"] = mn
+                        if mx is not None and "max_value" not in rec and "max" not in rec:
+                            rec["max_value"] = mx
+                    if rec:
+                        records.append(rec)
+                    j += 1
+                parsed += _ingest_dictionary_obj(records, columns, meta)
+                i = j
+                continue
+        i += 1
+    return parsed
+
+
+# --- Smart rule inference helpers (used by auto-clean and compile-rules --smart-infer) ---
+
+_STRONG_ID_COL_RE = re.compile(
+    r"(?:^|[_\-\s])(id|uid|uuid|pk|sample_id|study_id|station_id|record_id|row_id|patient_id|"
+    r"subject_id|specimen_id|batch_id|run_id|trial_id|case_id|sample_no|record_no|serial_no|"
+    r"编号|样品编号|样本编号|序号|流水号)$",
+    re.IGNORECASE,
+)
+_CATEGORY_OR_ID_COL_RE = re.compile(
+    r"(?:^|[_\-\s])(id|uid|uuid|code|zip|postal|species|class|variety|cultivar|label|target_class|"
+    r"category|group|arm|cohort|batch|site|station|study|author|journal|region|country|sex|gender|"
+    r"status|grade|stage|type|name|unit|units|metric|analyte|parameter|notes?|comment|"
+    r"编号|物种|类别|品种|分组|批次|单位|指标|备注)$",
+    re.IGNORECASE,
+)
+_NEGATIVE_ALLOWED_COL_RE = re.compile(
+    r"(?:^|[_\-\s])(temp|temperature|celsius|fahrenheit|deg_?c|deg_?f|potential|overpotential|"
+    r"voltage|volt|mv|current|current_density|delta|diff|difference|change|shift|log|log10|ln|"
+    r"zscore|z_score|residual|bias|error|err|lat|latitude|lon|longitude|coord|elevation|altitude|"
+    r"depth_signed|enthalpy|entropy|gibbs|energy_change|charge|spin|skew|corr|correlation|coef|"
+    r"slope|beta|effect|score|index|profit|return|growth|rate_of_change|balance|net_|"
+    r"温度|电势|电位|电压|电流|差值|变化|增量|残差|误差|坐标|纬度|经度|海拔|焓|熵|电荷|增长率)(?:$|[_\-\s\d\(])",
+    re.IGNORECASE,
+)
+_PERCENT_COL_RE = re.compile(
+    r"(?:\(\s*%\s*\)|\[\s*%\s*\]|(?:^|[_\-\s])(percent|percentage|pct|purity|recovery|yield|"
+    r"humidity|efficiency|accuracy|mortality|prevalence|rate_pct|alcohol|百分比|占比|纯度|回收率|收率|准确率|湿度)(?:$|[_\-\s\d\(]))",
+    re.IGNORECASE,
+)
+_NON_NEG_PHYSICAL_COL_RE = re.compile(
+    r"(?:^|[_\-\s])(mass|weight|cement|slag|blast_furnace_slag|fly_ash|ash|water|superplasticizer|"
+    r"coarse_aggregate|fine_aggregate|aggregate|dosage|dose|conc|concentration|strength|"
+    r"compressive_strength|tensile_strength|modulus|density|viscosity|pressure|mpa|kpa|"
+    r"length|width|height|area|volume|diameter|radius|thickness|sepal|petal|age|duration|"
+    r"days?|count|sample_size|n_total|n_sub|malic|alcalinity|alkalinity|magnesium|"
+    r"phenols?|flavanoids?|flavonoids?|proanthocyanins?|color_intensity|hue|proline|od280|"
+    r"absorbance|flux|luminosity|intensity|wavelength|frequency|bandwidth|distance|"
+    r"浓度|质量|重量|强度|抗压强度|密度|粘度|长度|宽度|高度|面积|体积|直径|半径|厚度|龄期|天数|数量|样本量)(?:$|[_\-\s\d\(])",
+    re.IGNORECASE,
+)
+_PH_COL_RE = re.compile(r"(?:^|[_\-\s])ph(?:$|[_\-\s\(])", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?)?$")
+_HEADER_UNIT_PAREN_RE = re.compile(r"[\(\[]([^\)\]]{1,32})[\)\]]\s*$")
+_NUM_EXTRACT_RE = re.compile(r"^[<>≤≥]?\s*([-+]?\d+(?:[.,·]\d+)?(?:[eE][-+]?\d+)?)")
+_CANDIDATE_SENTINEL_HIGH: Set[float] = {
+    -99999.0, -9999.0, -9999.9, -999.0, -999.9, -8888.0, -888.0,
+    9999.0, 99999.0, 8888.0, 88888.0,
+}
+_CANDIDATE_SENTINEL_CAUTIOUS: Set[float] = {-99.0, 999.0}
+
+
+def _normalize_header_unit_token(raw_u: str) -> Optional[str]:
+    s = str(raw_u or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if re.search(r"kg\s*(?:in\s+a\s+|per\s+|/\s*)m\^?3", low):
+        return "kg/m^3"
+    if low in ("day", "days", "d", "天"):
+        return "d"
+    if low in ("hour", "hours", "hr", "hrs"):
+        return "h"
+    if low in ("minute", "minutes", "min", "mins"):
+        return "min"
+    if low in ("second", "seconds", "sec", "secs"):
+        return "s"
+    if low in ("percent", "pct", "%", "vol%", "abv"):
+        return "%"
+    if low in ("celsius", "degc", "deg c", "°c", "℃"):
+        return "°C"
+    canon = str(canonicalize_unit(s).get("canonical") or "")
+    if canon and (get_unit_dimension(canon) is not None or canon in TEMPERATURE_UNITS):
+        return canon
+    return None
+
+
+def _infer_unit_from_header(header: str) -> Optional[str]:
+    m = _HEADER_UNIT_PAREN_RE.search(header.strip())
+    if m:
+        u = _normalize_header_unit_token(m.group(1))
+        if u:
+            return u
+    low = header.strip().lower()
+    suffix_map = [
+        ("_mpa", "MPa"),
+        ("_kpa", "kPa"),
+        ("_gpa", "GPa"),
+        ("_kg_m3", "kg/m^3"),
+        ("_mg_l", "mg/L"),
+        ("_ug_l", "μg/L"),
+        ("_ng_ml", "ng/mL"),
+        ("_g_l", "g/L"),
+        ("_mmol_l", "mmol/L"),
+        ("_umol_l", "μmol/L"),
+        ("_cm", "cm"),
+        ("_mm", "mm"),
+        ("_um", "μm"),
+        ("_nm", "nm"),
+        ("_kg", "kg"),
+        ("_mg", "mg"),
+        ("_pct", "%"),
+        ("_percent", "%"),
+        ("_days", "d"),
+        ("_day", "d"),
+        ("_degc", "°C"),
+        ("_celsius", "°C"),
+    ]
+    for suf, unit_val in suffix_map:
+        if low.endswith(suf):
+            return unit_val
+    return None
+
+
+def _try_parse_sample_float(val: str) -> Tuple[Optional[float], bool]:
+    """Return (float_value_or_None, is_integer_like) for smart dtype/sentinel profiling."""
+    s = str(val or "").strip()
+    if not s:
+        return None, False
+    # Normalize unicode minus, middle-dot decimal, fullwidth digits.
+    s = s.replace("\u2212", "-").replace("\u2013", "-")
+    s = re.sub(r"(?<=\d)\u00b7(?=\d)", ".", s)
+    # Remove thousands commas when unambiguous (e.g. 1,234.5)
+    if re.match(r"^[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", s):
+        s = s.replace(",", "")
+    try:
+        fv = float(s)
+        is_int = bool(re.match(r"^[-+]?\d+$", s))
+        return fv, is_int
+    except ValueError:
+        pass
+    # Also allow numeric with trailing known unit (e.g. '12.5 mg/L', '35 MPa') or leading '<'
+    m = _NUM_EXTRACT_RE.match(s)
+    if m:
+        rest = s[m.end():].strip().rstrip("*†‡")
+        if not rest or _normalize_header_unit_token(rest) is not None:
+            num_tok = m.group(1).replace("·", ".")
+            if "," in num_tok and "." not in num_tok:
+                num_tok = num_tok.replace(",", ".")
+            try:
+                fv = float(num_tok)
+                is_int = ("." not in num_tok and "e" not in num_tok.lower())
+                return fv, is_int
+            except ValueError:
+                pass
+    return None, False
+
+
+def _detect_distribution_confirmed_sentinels(nums: List[float], already_declared: Set[float]) -> List[Dict[str, Any]]:
+    """Detect undeclared numeric sentinels (e.g. -999, 9999) ONLY when strongly separated from core distribution."""
+    if len(nums) < 6:
+        return []
+    distinct_present = set(nums)
+    candidates = [
+        c for c in sorted(_CANDIDATE_SENTINEL_HIGH | _CANDIDATE_SENTINEL_CAUTIOUS)
+        if c in distinct_present and c not in already_declared
+    ]
+    if not candidates:
+        return []
+
+    found: List[Dict[str, Any]] = []
+    n_total = len(nums)
+    for cand in candidates:
+        cand_cnt = sum(1 for x in nums if x == cand)
+        if cand_cnt == 0 or (cand_cnt / n_total) >= 0.5:
+            continue
+        core = sorted(x for x in nums if x != cand)
+        if len(core) < 5:
+            continue
+        c_min, c_max = core[0], core[-1]
+        # Never flag a value inside the observed core range (e.g. Proline=999 in [278, 1680]).
+        if c_min <= cand <= c_max:
+            continue
+        p01 = core[max(0, int(len(core) * 0.01))]
+        p99 = core[min(len(core) - 1, int(len(core) * 0.99))]
+        robust_span = max(p99 - p01, 1e-9)
+        q1 = core[len(core) // 4]
+        med = statistics.median(core)
+        q3 = core[(3 * len(core)) // 4]
+        iqr = max(q3 - q1, 0.0)
+        mad = statistics.median(abs(x - med) for x in core)
+        scale = max(iqr, mad, 1.0)
+        gap = (c_min - cand) if cand < c_min else (cand - c_max)
+
+        if cand in _CANDIDATE_SENTINEL_CAUTIOUS:
+            min_gap = max(3.0 * robust_span, 10.0 * scale)
+        else:
+            min_gap = max(0.5 * robust_span, 5.0 * scale)
+
+        if gap > min_gap:
+            found.append(
+                {
+                    "value": int(cand) if cand == int(cand) else cand,
+                    "count": cand_cnt,
+                    "core_min": round(c_min, 6),
+                    "core_max": round(c_max, 6),
+                    "core_median": round(med, 6),
+                    "gap_from_core": round(gap, 6),
+                    "rationale": (
+                        f"Undeclared sentinel candidate {cand:g} ({cand_cnt} row(s)) lies far outside core "
+                        f"[{c_min:g}, {c_max:g}] (gap={gap:.3g} > threshold={min_gap:.3g}); preserved for review."
+                    ),
+                }
+            )
+    return found
+
+
+def _apply_smart_inference(
+    rules: Dict[str, Any],
+    manifest: Dict[str, Any],
+    *,
+    explicit_dtype_cols: Set[str],
+    explicit_drop_exact_dups: bool,
+    drop_keyless_duplicates: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    """Conservative, transparent rule inference for auto-clean and --smart-infer."""
+    audit: List[Dict[str, Any]] = []
+    columns = rules.get("columns", {})
+    long_schema = rules.get("long_schema", {})
+    is_long_layout = rules.get("layout") == "long_per_metric"
+    long_val_col = long_schema.get("value_column") if is_long_layout else None
+    long_metric_col = long_schema.get("metric_column") if is_long_layout else None
+    long_unit_col = long_schema.get("unit_column") if is_long_layout else None
+
+    # Build alias -> canonical lookup.
+    alias_to_canon: Dict[str, str] = {}
+    for cname, cspec in columns.items():
+        alias_to_canon[cname.strip().lower()] = cname
+        for a in cspec.get("aliases", []):
+            alias_to_canon[str(a).strip().lower()] = cname
+
+    # Collect raw sample values & SQLite schema hints across inputs.
+    col_samples: Dict[str, List[str]] = {c: [] for c in columns}
+    sqlite_decl_types: Dict[str, str] = {}
+    missing_tokens_low = {
+        tok.strip().lower()
+        for grp in ("not_detected", "below_lod_tokens", "missing_explicit", "excel_errors")
+        for tok in rules.get("sentinels", {}).get(grp, [])
+    }
+    declared_global_nums: Set[float] = set()
+    for tok in rules.get("sentinels", {}).get("numeric_sentinels", []):
+        fv = _maybe_float(tok)
+        if fv is not None:
+            declared_global_nums.add(fv)
+
+    for inp in rules.get("inputs", []):
+        tp = Path(str(inp["path"]))
+        if not tp.exists():
+            continue
+        try:
+            tbl = load_table(
+                tp,
+                sheet=inp.get("sheet"),
+                sqlite_table=inp.get("sqlite_table"),
+                delimiter=inp.get("delimiter"),
+                encoding=inp.get("encoding"),
+            )
+        except Exception:
+            continue
+        for scol in tbl.get("encoding_info", {}).get("sqlite_schema", []):
+            cname = alias_to_canon.get(str(scol["name"]).strip().lower(), str(scol["name"]))
+            if scol.get("type"):
+                sqlite_decl_types[cname] = str(scol["type"]).upper()
+        for r in tbl["rows"]:
+            for h, v in r["cells"].items():
+                cname = alias_to_canon.get(h.strip().lower(), h)
+                if cname in col_samples:
+                    col_samples[cname].append(str(v))
+
+    # 1. Dtype, unit, physically safe range, and distribution-confirmed suspected sentinel inference.
+    for cname, cspec in columns.items():
+        raw_vals = col_samples.get(cname, [])
+        non_empty = [v.strip() for v in raw_vals if v.strip() != ""]
+        non_missing = [v for v in non_empty if v.lower() not in missing_tokens_low]
+
+        # 1a. Dtype inference when not explicitly set by dictionary/workorder.
+        if cname not in explicit_dtype_cols and cname not in (long_metric_col, long_unit_col):
+            has_leading_zero_id = any(re.match(r"^0\d{2,}$", v) for v in non_missing)
+            if _STRONG_ID_COL_RE.search(cname) or has_leading_zero_id:
+                cspec["dtype"] = "id"
+                audit.append({"column": cname, "field": "dtype", "value": "id", "source": "inferred_id_protection"})
+            elif _CATEGORY_OR_ID_COL_RE.search(cname):
+                pass
+            elif non_missing:
+                date_hits = sum(1 for v in non_missing if _ISO_DATE_RE.match(v))
+                if date_hits / len(non_missing) >= 0.85:
+                    cspec["dtype"] = "date"
+                    audit.append({"column": cname, "field": "dtype", "value": "date", "source": "inferred_from_values"})
+                else:
+                    parsed_nums: List[float] = []
+                    int_hits = 0
+                    for v in non_missing:
+                        fv, is_int = _try_parse_sample_float(v)
+                        if fv is not None:
+                            parsed_nums.append(fv)
+                            if is_int:
+                                int_hits += 1
+                    decl_t = sqlite_decl_types.get(cname, "")
+                    sql_num_hint = any(tok in decl_t for tok in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC"))
+                    num_ratio = len(parsed_nums) / len(non_missing)
+                    if num_ratio >= 0.80 or (sql_num_hint and num_ratio >= 0.60):
+                        if int_hits == len(parsed_nums) and "REAL" not in decl_t and "FLOA" not in decl_t:
+                            inferred_dt = "integer"
+                        else:
+                            inferred_dt = "decimal"
+                        cspec["dtype"] = inferred_dt
+                        audit.append(
+                            {
+                                "column": cname,
+                                "field": "dtype",
+                                "value": inferred_dt,
+                                "source": "inferred_from_values_and_schema",
+                                "numeric_ratio": round(num_ratio, 4),
+                            }
+                        )
+
+        is_num_col = cspec.get("dtype") in ("integer", "float", "decimal", "number")
+        if not is_num_col or cname == long_val_col:
+            continue
+
+        # 1b. Primary unit inference from column header when unset.
+        if not cspec.get("target_unit") and not cspec.get("unit_column"):
+            inferred_u = _infer_unit_from_header(cname)
+            if inferred_u:
+                cspec["target_unit"] = inferred_u
+                audit.append(
+                    {
+                        "column": cname,
+                        "field": "target_unit",
+                        "value": inferred_u,
+                        "source": "inferred_from_column_header",
+                    }
+                )
+
+        # Collect plain numeric distribution (excluding unscaled embedded-unit strings like '42000 kPa'
+        # or censored '<0.5') for distribution-confirmed sentinel verification.
+        col_nums: List[float] = []
+        for v in non_missing:
+            vs = v.strip().replace("\u2212", "-").replace("\u2013", "-")
+            vs = re.sub(r"(?<=\d)\u00b7(?=\d)", ".", vs)
+            if re.match(r"^[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", vs):
+                vs = vs.replace(",", "")
+            try:
+                col_nums.append(float(vs))
+            except ValueError:
+                pass
+
+        # 1c. Physically safe valid range inference (strictly advisory flag_only, NEVER negative-allowed cols!).
+        if cspec.get("min_value") is None and cspec.get("max_value") is None:
+            if not _NEGATIVE_ALLOWED_COL_RE.search(cname):
+                if _PH_COL_RE.search(cname):
+                    cspec["min_value"] = 0.0
+                    cspec["max_value"] = 14.0
+                    cspec["on_qc_fail"] = "flag_only"
+                    audit.append(
+                        {"column": cname, "field": "bounds", "value": [0.0, 14.0], "on_qc_fail": "flag_only", "source": "inferred_physical_pH"}
+                    )
+                elif _PERCENT_COL_RE.search(cname) and not re.search(r"(?:change|growth|delta|diff|return|error|bias)", cname, re.IGNORECASE):
+                    cspec["min_value"] = 0.0
+                    cspec["max_value"] = 100.0
+                    cspec["on_qc_fail"] = "flag_only"
+                    audit.append(
+                        {"column": cname, "field": "bounds", "value": [0.0, 100.0], "on_qc_fail": "flag_only", "source": "inferred_percentage_range"}
+                    )
+                elif _NON_NEG_PHYSICAL_COL_RE.search(cname):
+                    cspec["min_value"] = 0.0
+                    cspec["non_negative"] = True
+                    cspec["on_qc_fail"] = "flag_only"
+                    audit.append(
+                        {"column": cname, "field": "bounds", "value": [0.0, None], "on_qc_fail": "flag_only", "source": "inferred_non_negative_physical"}
+                    )
+
+        # 1d. Distribution-confirmed suspected sentinel detection (preserved for review, NEVER blindly deleted!).
+        col_declared_nums = set(declared_global_nums)
+        for tok in cspec.get("sentinels", []):
+            fv = _maybe_float(tok)
+            if fv is not None:
+                col_declared_nums.add(fv)
+        suspected = _detect_distribution_confirmed_sentinels(col_nums, col_declared_nums)
+        if suspected:
+            cspec["suspected_sentinels"] = [item["value"] for item in suspected]
+            for item in suspected:
+                audit.append(
+                    {
+                        "column": cname,
+                        "field": "suspected_sentinels",
+                        "value": item["value"],
+                        "count": item["count"],
+                        "core_range": [item["core_min"], item["core_max"]],
+                        "action": "flag_for_review_preserve_value",
+                        "source": "distribution_deviation_confirmed",
+                    }
+                )
+
+    # 2. Keyless duplicate-row sensitivity retention policy (protects Iris 150 / Concrete 1030 replicate rows).
+    dedup = rules.setdefault("deduplication", {})
+    pk_cols = dedup.get("primary_key", [])
+    has_id_col = any(
+        (cspec.get("dtype") == "id") or (_STRONG_ID_COL_RE.search(cname) is not None)
+        for cname, cspec in columns.items()
+    )
+    if drop_keyless_duplicates is True:
+        dedup["drop_exact_duplicates"] = True
+        dedup["keyless_duplicate_policy"] = "drop"
+    elif drop_keyless_duplicates is False:
+        dedup["drop_exact_duplicates"] = False
+        dedup["keyless_duplicate_policy"] = "flag_and_preserve_with_sensitivity"
+        audit.append(
+            {
+                "column": "*",
+                "field": "deduplication.keyless_duplicate_policy",
+                "value": "flag_and_preserve_with_sensitivity",
+                "source": "explicit_preserve_keyless_duplicates",
+            }
+        )
+    elif not pk_cols and not has_id_col and not explicit_drop_exact_dups:
+        dedup["drop_exact_duplicates"] = False
+        dedup["keyless_duplicate_policy"] = "flag_and_preserve_with_sensitivity"
+        audit.append(
+            {
+                "column": "*",
+                "field": "deduplication.keyless_duplicate_policy",
+                "value": "flag_and_preserve_with_sensitivity",
+                "source": "inferred_keyless_table_no_id_column",
+                "rationale": (
+                    "No primary_key or identifier column found; preserving exact duplicate rows with explicit audit flags "
+                    "and before/after sensitivity comparison so genuine replicate/biological observations (e.g. Iris/Concrete) "
+                    "are not silently destroyed."
+                ),
+            }
+        )
+    else:
+        dedup.setdefault("keyless_duplicate_policy", "drop")
+
+    return audit
+
+
 def compile_rules(
     manifest_path: Optional[Path] = None,
     input_tables: Optional[List[Path]] = None,
     dictionary_paths: Optional[List[Path]] = None,
     qc_rule_paths: Optional[List[Path]] = None,
     workorder_paths: Optional[List[Path]] = None,
+    *,
+    smart_infer: bool = False,
+    primary_table: Optional[str] = None,
+    drop_keyless_duplicates: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Compile an explicit cleaning_rules.json from manifest and/or explicit rule files."""
     manifest: Dict[str, Any] = {}
@@ -573,6 +1137,7 @@ def compile_rules(
     table_paths = [Path(p) for p in (input_tables or role_index.get("data_table", []) + role_index.get("database", []))]
     dict_paths = [Path(p) for p in (dictionary_paths or role_index.get("dictionary", []))]
     rule_paths = [Path(p) for p in (qc_rule_paths or role_index.get("qc_rules", []))]
+    material_paths = [Path(p) for p in role_index.get("material", [])]
     wo_paths = [Path(p) for p in (workorder_paths or role_index.get("workorder", []))]
 
     columns: Dict[str, Dict[str, Any]] = {}
@@ -618,6 +1183,7 @@ def compile_rules(
         "cross_checks": [],
         "composite_splits": [],
         "target_units_override": {},
+        "_explicit_drop_exact_dups": False,
     }
 
     provenance_files: List[str] = []
@@ -637,11 +1203,26 @@ def compile_rules(
             n_parsed = _ingest_dictionary_obj(recs, columns, meta)
         elif dp.suffix.lower() in (".json", ".yaml", ".yml"):
             n_parsed = _ingest_dictionary_obj(read_yaml_or_json(dp), columns, meta)
+        elif dp.suffix.lower() in (".md", ".markdown"):
+            n_parsed = _ingest_markdown_dictionary(dp.read_text(encoding="utf-8", errors="replace"), columns, meta)
         else:
             compiler_warnings.append(f"Unsupported dictionary format '{dp.suffix}' for {dp}; review manually and edit cleaning_rules.json.")
             continue
         if n_parsed == 0:
             compiler_warnings.append(f"Dictionary file {dp} yielded 0 parsed column specs; check header names (expected canonical_name/column_name/field_name/name).")
+
+    if smart_infer and not columns:
+        # Opportunistically extract Markdown dictionary tables from task.md or markdown_doc files if present.
+        md_candidates: List[Path] = []
+        if manifest.get("task_md_path"):
+            md_candidates.append(Path(str(manifest["task_md_path"])))
+        for mp in role_index.get("markdown_doc", []):
+            md_candidates.append(Path(str(mp)))
+        for mp in md_candidates:
+            if mp.exists():
+                n_md = _ingest_markdown_dictionary(mp.read_text(encoding="utf-8", errors="replace"), columns, meta)
+                if n_md > 0:
+                    provenance_files.append(str(mp))
 
     for rp in rule_paths:
         if not rp.exists():
@@ -659,6 +1240,13 @@ def compile_rules(
         if n_parsed == 0:
             compiler_warnings.append(f"QC rules file {rp} yielded 0 parsed metric/column rules; review manually.")
 
+    for mp in material_paths:
+        if not mp.exists():
+            continue
+        provenance_files.append(str(mp))
+        if mp.suffix.lower() in (".json", ".yaml", ".yml"):
+            _ingest_workorder_obj(read_yaml_or_json(mp), meta, columns, metrics)
+
     for wp in wo_paths:
         if not wp.exists():
             continue
@@ -668,55 +1256,272 @@ def compile_rules(
         else:
             compiler_warnings.append(f"Non-JSON/YAML workorder file '{wp.name}' requires manual review into cleaning_rules.json.")
 
-    # Also inspect raw headers from profiled tables (including ALL non-empty XLSX sheets) conservatively.
+    # Also inspect raw headers from profiled tables (including ALL non-empty XLSX sheets & SQLite tables).
     input_specs: List[Dict[str, Any]] = []
     profiles_by_path: Dict[str, List[Dict[str, Any]]] = {}
     for p_item in manifest.get("table_profiles", []):
         if isinstance(p_item, dict) and p_item.get("source_path"):
             profiles_by_path.setdefault(str(p_item["source_path"]), []).append(p_item)
 
-    # Expand multi-sheet XLSX files into explicit (path, sheet_name, profile) work items so Sheet 2+ are never dropped.
-    expanded_tables: List[Tuple[Path, Optional[str], Optional[Dict[str, Any]]]] = []
+    # First pass over SQLite databases to auto-ingest any embedded dictionary_table / qc_rules_table before expanding data tables.
+    skipped_tables: List[Dict[str, Any]] = []
+    sqlite_data_items_by_path: Dict[str, List[Tuple[Path, Optional[str], Optional[str], Optional[Dict[str, Any]]]]] = {}
     for tp in table_paths:
+        if tp.suffix.lower() not in (".sqlite", ".sqlite3", ".db"):
+            continue
+        profs = [p for p in profiles_by_path.get(str(tp), []) if "load_error" not in p]
+        if not profs and tp.exists():
+            try:
+                t_names = list_sqlite_tables(tp)
+                raw_objs = []
+                for tname in t_names:
+                    tbl = load_table(tp, sqlite_table=tname)
+                    raw_objs.append((tname, tbl))
+                non_empty_multi = sum(1 for _, t in raw_objs if t["empty_status"] == "non_empty" and len(t["headers"]) >= 2)
+                for tname, tbl in raw_objs:
+                    is_self_multi = tbl["empty_status"] == "non_empty" and len(tbl["headers"]) >= 2
+                    has_other = (non_empty_multi - (1 if is_self_multi else 0)) >= 1
+                    t_role, t_reason = classify_sqlite_table_role(
+                        tname,
+                        tbl["headers"],
+                        tbl["raw_data_row_count"],
+                        tbl["empty_status"],
+                        total_tables=len(raw_objs),
+                        has_other_data_table=has_other,
+                    )
+                    profs.append(
+                        {
+                            "source_path": str(tp),
+                            "sqlite_table": tname,
+                            "table_role": t_role,
+                            "skip_reason": t_reason,
+                            "headers": tbl["headers"],
+                            "raw_data_row_count": tbl["raw_data_row_count"],
+                            "empty_status": tbl["empty_status"],
+                            "layout_hint": "long_per_metric" if metrics else "wide",
+                        }
+                    )
+            except Exception as exc:
+                compiler_warnings.append(f"Failed to enumerate SQLite tables in {tp}: {exc}")
+
+        data_profs: List[Dict[str, Any]] = []
+        for pr in profs:
+            tname = str(pr.get("sqlite_table") or pr.get("encoding_info", {}).get("table_used") or "")
+            t_role = str(pr.get("table_role") or "data_table")
+            if t_role == "dictionary_table" and tp.exists():
+                tbl_d = load_table(tp, sqlite_table=tname)
+                n_p = _ingest_dictionary_obj([r["cells"] for r in tbl_d["rows"]], columns, meta)
+                provenance_files.append(f"{tp}::{tname}")
+                skipped_tables.append(
+                    {
+                        "path": str(tp),
+                        "table": tname,
+                        "table_role": "dictionary_table",
+                        "column_count": len(pr.get("headers", [])),
+                        "row_count": int(pr.get("raw_data_row_count", 0)),
+                        "reason": f"Ingested as SQLite dictionary metadata table ({n_p} column spec(s)) and excluded from data merge.",
+                    }
+                )
+                compiler_warnings.append(
+                    f"Ingested SQLite metadata table '{tname}' in {tp.name} as data dictionary ({n_p} column spec(s))."
+                )
+            elif t_role == "qc_rules_table" and tp.exists():
+                tbl_q = load_table(tp, sqlite_table=tname)
+                n_q = _ingest_qc_rules_obj([r["cells"] for r in tbl_q["rows"]], metrics, columns, meta)
+                provenance_files.append(f"{tp}::{tname}")
+                skipped_tables.append(
+                    {
+                        "path": str(tp),
+                        "table": tname,
+                        "table_role": "qc_rules_table",
+                        "column_count": len(pr.get("headers", [])),
+                        "row_count": int(pr.get("raw_data_row_count", 0)),
+                        "reason": f"Ingested as SQLite QC rules table ({n_q} rule(s)) and excluded from data merge.",
+                    }
+                )
+                compiler_warnings.append(
+                    f"Ingested SQLite metadata table '{tname}' in {tp.name} as QC rules ({n_q} rule(s))."
+                )
+            elif t_role in ("documentation_table", "empty_table"):
+                skipped_tables.append(
+                    {
+                        "path": str(tp),
+                        "table": tname,
+                        "table_role": t_role,
+                        "column_count": len(pr.get("headers", [])),
+                        "row_count": int(pr.get("raw_data_row_count", 0)),
+                        "reason": pr.get("skip_reason") or f"Excluded {t_role}.",
+                    }
+                )
+                compiler_warnings.append(f"Skipped SQLite {t_role} '{tname}' in {tp.name}: {pr.get('skip_reason')}")
+            else:
+                data_profs.append(pr)
+
+        if data_profs:
+            if primary_table and any(str(p.get("sqlite_table")) == primary_table for p in data_profs):
+                chosen_profs = [p for p in data_profs if str(p.get("sqlite_table")) == primary_table]
+                for p_oth in data_profs:
+                    if p_oth not in chosen_profs:
+                        skipped_tables.append(
+                            {
+                                "path": str(tp),
+                                "table": str(p_oth.get("sqlite_table")),
+                                "table_role": "auxiliary_table",
+                                "column_count": len(p_oth.get("headers", [])),
+                                "row_count": int(p_oth.get("raw_data_row_count", 0)),
+                                "reason": f"Excluded because --primary-table='{primary_table}' was selected.",
+                            }
+                        )
+            elif len(data_profs) == 1:
+                chosen_profs = data_profs
+            else:
+                # Select largest data table as anchor; include schema-compatible shards (Jaccard >= 0.5),
+                # and disclose schema-disjoint auxiliary lookup tables without sparse vertical mixing.
+                anchor = max(data_profs, key=lambda p: (int(p.get("raw_data_row_count", 0)), len(p.get("headers", []))))
+                anchor_hdrs = {h.strip().lower() for h in anchor.get("headers", [])}
+                chosen_profs = []
+                for pr in data_profs:
+                    ph = {h.strip().lower() for h in pr.get("headers", [])}
+                    union_n = len(anchor_hdrs | ph)
+                    jacc = (len(anchor_hdrs & ph) / union_n) if union_n else 0.0
+                    if pr is anchor or jacc >= 0.5:
+                        chosen_profs.append(pr)
+                    else:
+                        tname = str(pr.get("sqlite_table"))
+                        skipped_tables.append(
+                            {
+                                "path": str(tp),
+                                "table": tname,
+                                "table_role": "auxiliary_disjoint_schema_table",
+                                "column_count": len(pr.get("headers", [])),
+                                "row_count": int(pr.get("raw_data_row_count", 0)),
+                                "reason": (
+                                    f"Schema-disjoint auxiliary SQLite table (header Jaccard={jacc:.2f} vs primary table "
+                                    f"'{anchor.get('sqlite_table')}'); excluded from vertical union."
+                                ),
+                            }
+                        )
+                        compiler_warnings.append(
+                            f"Excluded schema-disjoint SQLite auxiliary table '{tname}' in {tp.name} "
+                            f"(kept primary '{anchor.get('sqlite_table')}'; pass --primary-table to override)."
+                        )
+            sqlite_data_items_by_path[str(tp)] = [
+                (tp, None, str(pr.get("sqlite_table") or "") or None, pr) for pr in chosen_profs
+            ]
+        else:
+            sqlite_data_items_by_path[str(tp)] = [(tp, None, None, None)]
+
+    # Snapshot columns that already received an explicit dtype from dictionary/qc_rules/workorder/SQLite metadata.
+    explicit_dtype_cols: Set[str] = set(columns.keys())
+
+    # Expand multi-sheet XLSX & SQLite files into explicit (path, sheet_name, sqlite_table, profile) work items.
+    dict_alias_lower: set = set()
+    for cname, cspec in columns.items():
+        dict_alias_lower.add(cname.strip().lower())
+        for a in cspec.get("aliases", []):
+            dict_alias_lower.add(str(a).strip().lower())
+
+    skipped_sheets: List[Dict[str, Any]] = []
+    expanded_tables: List[Tuple[Path, Optional[str], Optional[str], Optional[Dict[str, Any]]]] = []
+    for tp in table_paths:
+        if tp.suffix.lower() in (".sqlite", ".sqlite3", ".db"):
+            expanded_tables.extend(sqlite_data_items_by_path.get(str(tp), [(tp, None, None, None)]))
+            continue
         profs = [p for p in profiles_by_path.get(str(tp), []) if "load_error" not in p]
         if tp.suffix.lower() in (".xlsx", ".xlsm"):
             if not profs and tp.exists():
                 try:
                     for sname in list_xlsx_sheets(tp):
                         tbl = load_table(tp, sheet=sname)
+                        cell_lens = [
+                            len(str(v).strip())
+                            for r in tbl["rows"][:40]
+                            for v in r["cells"].values()
+                            if str(v).strip()
+                        ]
+                        avg_len = (sum(cell_lens) / len(cell_lens)) if cell_lens else 0.0
                         profs.append(
                             {
                                 "source_path": str(tp),
                                 "sheet_name": tbl["encoding_info"].get("sheet_used") or sname,
                                 "headers": tbl["headers"],
+                                "raw_data_row_count": tbl["raw_data_row_count"],
                                 "empty_status": tbl["empty_status"],
+                                "sample_avg_cell_len": round(avg_len, 2),
                                 "layout_hint": "long_per_metric" if metrics else "wide",
                             }
                         )
                 except Exception as exc:
                     compiler_warnings.append(f"Failed to enumerate sheets in {tp}: {exc}")
             if profs:
-                non_empty_profs = [p for p in profs if p.get("empty_status") == "non_empty"]
-                empty_profs = [p for p in profs if p.get("empty_status") != "non_empty"]
-                if non_empty_profs:
-                    if empty_profs:
-                        skipped_names = [str(p.get("sheet_name") or "?") for p in empty_profs]
-                        compiler_warnings.append(f"Skipped empty/header-only sheet(s) in {tp.name}: {skipped_names}")
-                    for pr in non_empty_profs:
-                        expanded_tables.append((tp, pr.get("sheet_name") or pr.get("encoding_info", {}).get("sheet_used"), pr))
+                if primary_table and any(str(p.get("sheet_name")) == primary_table for p in profs):
+                    for pr in profs:
+                        sname = str(pr.get("sheet_name") or "")
+                        if sname == primary_table:
+                            expanded_tables.append((tp, sname, None, pr))
+                        else:
+                            skipped_sheets.append(
+                                {
+                                    "path": str(tp),
+                                    "sheet": sname,
+                                    "sheet_role": "non_selected_sheet",
+                                    "column_count": len(pr.get("headers", [])),
+                                    "row_count": int(pr.get("raw_data_row_count", 0)),
+                                    "reason": f"Excluded because --primary-table='{primary_table}' was selected.",
+                                }
+                            )
+                    continue
+                multi_col_non_empty_cnt = sum(
+                    1 for p in profs if p.get("empty_status") == "non_empty" and len(p.get("headers", [])) >= 2
+                )
+                kept_profs: List[Dict[str, Any]] = []
+                for pr in profs:
+                    sname = str(pr.get("sheet_name") or pr.get("encoding_info", {}).get("sheet_used") or "")
+                    hdrs = pr.get("headers", [])
+                    is_self_multi = pr.get("empty_status") == "non_empty" and len(hdrs) >= 2
+                    has_other_multi = (multi_col_non_empty_cnt - (1 if is_self_multi else 0)) >= 1
+                    s_role, s_reason = classify_xlsx_sheet_role(
+                        sname,
+                        hdrs,
+                        int(pr.get("raw_data_row_count", 0)),
+                        str(pr.get("empty_status", "non_empty")),
+                        total_sheets=len(profs),
+                        has_other_multi_col_data_sheet=has_other_multi,
+                        dict_alias_lower=dict_alias_lower if dict_alias_lower else None,
+                        sample_avg_cell_len=float(pr.get("sample_avg_cell_len", 0.0)),
+                    )
+                    if s_role == "data_sheet":
+                        kept_profs.append(pr)
+                    else:
+                        skipped_sheets.append(
+                            {
+                                "path": str(tp),
+                                "sheet": sname,
+                                "sheet_role": s_role,
+                                "column_count": len(hdrs),
+                                "row_count": int(pr.get("raw_data_row_count", 0)),
+                                "reason": s_reason,
+                            }
+                        )
+                        compiler_warnings.append(
+                            f"Skipped {s_role} '{sname}' in {tp.name} ({len(hdrs)} col(s), {pr.get('raw_data_row_count', 0)} row(s)): {s_reason}"
+                        )
+                if kept_profs:
+                    for pr in kept_profs:
+                        expanded_tables.append((tp, pr.get("sheet_name") or pr.get("encoding_info", {}).get("sheet_used"), None, pr))
                 else:
                     first_pr = profs[0]
-                    expanded_tables.append((tp, first_pr.get("sheet_name") or first_pr.get("encoding_info", {}).get("sheet_used"), first_pr))
+                    expanded_tables.append((tp, first_pr.get("sheet_name") or first_pr.get("encoding_info", {}).get("sheet_used"), None, first_pr))
             else:
-                expanded_tables.append((tp, None, None))
+                expanded_tables.append((tp, None, None, None))
         else:
-            expanded_tables.append((tp, None, profs[0] if profs else None))
+            expanded_tables.append((tp, None, None, profs[0] if profs else None))
 
     used_table_ids: Dict[str, int] = {}
-    for idx, (tp, sheet_name, prof) in enumerate(expanded_tables):
+    for idx, (tp, sheet_name, sql_tbl_name, prof) in enumerate(expanded_tables):
         if prof is None and tp.exists():
             try:
-                tbl = load_table(tp, sheet=sheet_name)
+                tbl = load_table(tp, sheet=sheet_name, sqlite_table=sql_tbl_name)
                 headers = tbl["headers"]
                 layout_hint = "long_per_metric" if metrics else "wide"
             except Exception:
@@ -772,6 +1577,9 @@ def compile_rules(
         elif sheet_name:
             safe_sh = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(sheet_name)).strip("_") or f"sheet_{idx + 1}"
             base_tid = safe_sh
+        elif sql_tbl_name:
+            safe_st = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(sql_tbl_name)).strip("_") or f"sqlite_{idx + 1}"
+            base_tid = safe_st
         else:
             base_tid = f"table_{idx + 1}"
         cnt = used_table_ids.get(base_tid, 0) + 1
@@ -783,7 +1591,7 @@ def compile_rules(
                 "table_id": table_id,
                 "path": str(tp),
                 "sheet": sheet_name,
-                "sqlite_table": None,
+                "sqlite_table": sql_tbl_name,
                 "delimiter": None,
                 "encoding": None,
             }
@@ -835,6 +1643,8 @@ def compile_rules(
             "preserve_raw_provenance": True,
         },
         "inputs": input_specs,
+        "skipped_sheets": skipped_sheets,
+        "skipped_tables": skipped_tables,
         "io_options": {
             "repair_mojibake": bool(meta["repair_mojibake"]),
             "skip_preamble": bool(meta["skip_preamble"]),
@@ -856,7 +1666,16 @@ def compile_rules(
         "composite_splits": meta["composite_splits"],
         "cross_checks": meta["cross_checks"],
         "deduplication": dedup_cfg,
+        "inferred_rules_audit": [],
     }
+    if smart_infer:
+        rules["inferred_rules_audit"] = _apply_smart_inference(
+            rules,
+            manifest,
+            explicit_dtype_cols=explicit_dtype_cols,
+            explicit_drop_exact_dups=bool(meta.get("_explicit_drop_exact_dups")),
+            drop_keyless_duplicates=drop_keyless_duplicates,
+        )
     return rules
 
 
@@ -999,6 +1818,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dictionary", action="append", default=None, help="Explicit data dictionary path (repeatable).")
     parser.add_argument("--qc-rules", action="append", default=None, help="Explicit per-metric unit/QC rules path (repeatable).")
     parser.add_argument("--workorder", action="append", default=None, help="Explicit cleaning workorder path (repeatable).")
+    parser.add_argument("--smart-infer", action="store_true", help="Enable conservative smart inference (dtypes, units, safe bounds, suspected sentinels, keyless dedup policy).")
+    parser.add_argument("--primary-table", default=None, help="Optional explicit SQLite table or XLSX sheet name.")
     parser.add_argument("--out", default=None, help="Output path for compiled cleaning_rules.json.")
     parser.add_argument("--validate", default=None, help="Validate an existing cleaning_rules.json and exit 0/2.")
     args = parser.parse_args(argv)
@@ -1018,6 +1839,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         dictionary_paths=[Path(x) for x in args.dictionary] if args.dictionary else None,
         qc_rule_paths=[Path(x) for x in args.qc_rules] if args.qc_rules else None,
         workorder_paths=[Path(x) for x in args.workorder] if args.workorder else None,
+        smart_infer=bool(args.smart_infer),
+        primary_table=args.primary_table,
     )
     out_path = Path(args.out)
     write_json_utf8(out_path, rules)

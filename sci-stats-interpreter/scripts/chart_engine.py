@@ -92,6 +92,15 @@ def recommend_chart(
         rejected = [
             "Single R^2 summary bar: conceals non-linearity, variance fanning, and high-leverage points.",
         ]
+    elif design == "correlation_heatmap":
+        chart = "diverging_correlation_heatmap_with_annotations"
+        why = (
+            "Multivariate pairwise correlation structure across continuous features is best summarized by "
+            "a diverging colorblind-safe heatmap annotated with exact coefficients and multiplicity-adjusted significance."
+        )
+        rejected = [
+            "Unordered raw number wall without visual contrast: hides collinear blocks and negative/positive directionality.",
+        ]
     elif design == "categorical_contingency":
         chart = "grouped_proportion_bar_with_wilson_95ci"
         why = (
@@ -510,6 +519,91 @@ def _render_scatter_fallback(
     ]
 
 
+def _render_heatmap_fallback(
+    columns: Sequence[str],
+    matrix: Sequence[Sequence[Optional[float]]],
+    title: str,
+    subtitle: str,
+    out_stem: Path,
+) -> List[Dict[str, Any]]:
+    """Pure-Python SVG + PNG diverging correlation heatmap fallback."""
+    k = len(columns)
+    if k < 2:
+        return []
+    cell = max(36, min(64, int(520 / k)))
+    ml, mr, mt, mb = 140, 40, 85, 110
+    w = ml + k * cell + mr
+    h = mt + k * cell + mb
+
+    def _corr_rgb(val: Optional[float]) -> Tuple[int, int, int]:
+        if val is None or not is_finite(val):
+            return (235, 235, 235)
+        v = max(-1.0, min(1.0, float(val)))
+        if v >= 0.0:
+            r = int(255 - (255 - 213) * v)
+            g = int(255 - (255 - 94) * v)
+            b = int(255 - 255 * v)
+            return (r, g, b)
+        av = -v
+        r = int(255 - 255 * av)
+        g = int(255 - (255 - 114) * av)
+        b = int(255 - (255 - 178) * av)
+        return (r, g, b)
+
+    svg: List[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+        f'<text x="{w/2:.1f}" y="30" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="bold" fill="#1a1a1a">{html.escape(title)}</text>',
+        f'<text x="{w/2:.1f}" y="52" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#444444">{html.escape(subtitle[:120])}</text>',
+    ]
+    can = _SimpleCanvas(w, h)
+    can.text(16, 14, title[:85], (20, 20, 20), scale=1)
+    can.text(16, 32, subtitle[:95], (70, 70, 70), scale=1)
+
+    for i in range(k):
+        for j in range(k):
+            val = matrix[i][j]
+            rgb = _corr_rgb(val)
+            hex_c = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+            x0 = ml + j * cell
+            y0 = mt + i * cell
+            svg.append(f'<rect x="{x0}" y="{y0}" width="{cell}" height="{cell}" fill="{hex_c}" stroke="#ffffff" stroke-width="1"/>')
+            can.rect(x0, y0, x0 + cell - 1, y0 + cell - 1, fill=rgb, stroke=(255, 255, 255))
+            if val is not None and is_finite(val):
+                txt_col = "#ffffff" if abs(float(val)) > 0.58 else "#111111"
+                txt_rgb = (255, 255, 255) if abs(float(val)) > 0.58 else (20, 20, 20)
+                lbl = f"{float(val):.2f}"
+                svg.append(
+                    f'<text x="{x0 + cell/2:.1f}" y="{y0 + cell/2 + 4:.1f}" text-anchor="middle" '
+                    f'font-family="DejaVu Sans, Arial, sans-serif" font-size="10" fill="{txt_col}">{lbl}</text>'
+                )
+                can.text(x0 + max(2, (cell - len(lbl) * 6) // 2), y0 + cell // 2 - 3, lbl, txt_rgb)
+
+    for i, col in enumerate(columns):
+        short_c = str(col)[:18]
+        yc = mt + i * cell + cell / 2 + 4
+        svg.append(f'<text x="{ml - 8}" y="{yc:.1f}" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" fill="#222222">{html.escape(short_c)}</text>')
+        can.text(8, int(yc) - 7, short_c[:18], (30, 30, 30))
+        xc = ml + i * cell + cell / 2
+        yt = mt + k * cell + 14
+        svg.append(
+            f'<text x="{xc:.1f}" y="{yt:.1f}" transform="rotate(35 {xc:.1f} {yt:.1f})" '
+            f'text-anchor="start" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" fill="#222222">{html.escape(short_c)}</text>'
+        )
+        can.text(int(xc) - 12, int(yt), short_c[:6], (30, 30, 30))
+
+    svg.append("</svg>")
+    svg_path = out_stem.with_suffix(".svg")
+    png_path = out_stem.with_suffix(".png")
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    svg_path.write_text("\n".join(svg), encoding="utf-8")
+    can.save_png(png_path)
+    return [
+        {"path": str(svg_path), "format": "svg", "backend": "stdlib_svg", "sha256": sha256_file(svg_path)},
+        {"path": str(png_path), "format": "png", "backend": "stdlib_png", "sha256": sha256_file(png_path)},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Matplotlib environment & CJK font detection / glyph audit helpers
 # ---------------------------------------------------------------------------
@@ -710,6 +804,8 @@ def render_analysis_chart(
         label_texts.extend(str(k) for k in payload["row_proportions"].keys())
     if "col_levels" in payload and isinstance(payload["col_levels"], (list, tuple)):
         label_texts.extend(str(c) for c in payload["col_levels"])
+    if "columns" in payload and isinstance(payload["columns"], (list, tuple)):
+        label_texts.extend(str(c) for c in payload["columns"])
     all_text = " ".join(label_texts)
 
     files: List[Dict[str, Any]] = []
@@ -719,7 +815,18 @@ def render_analysis_chart(
     if mpl_ok:
         font_audit = _configure_matplotlib_fonts(plt, all_text)
         rng = random.Random(seed)
-        fig, ax = plt.subplots(figsize=(8.6, 5.4), dpi=300)
+        if design == "ols_regression":
+            fig, axes = plt.subplots(1, 2, figsize=(10.6, 4.8), dpi=300)
+            ax = axes[0]
+            ax_res = axes[1]
+        elif design == "correlation_heatmap":
+            k_hm = max(3, len(payload.get("columns", [])))
+            side = max(6.2, min(11.0, 0.72 * k_hm + 2.8))
+            fig, ax = plt.subplots(figsize=(side, side * 0.88), dpi=300)
+            ax_res = None
+        else:
+            fig, ax = plt.subplots(figsize=(8.6, 5.4), dpi=300)
+            ax_res = None
         if design in ("two_independent_groups", "k_independent_groups"):
             grouped: Dict[str, List[float]] = payload["grouped"]
             names = list(grouped.keys())
@@ -802,7 +909,7 @@ def render_analysis_chart(
             ax.set_xticklabels([f"{c1}\n(n={len(x1)})", f"{c2}\n(n={len(x2)})"])
             ax.set_ylabel(ylabel)
             ax.legend(frameon=False)
-        elif design in ("bivariate_correlation", "ols_regression"):
+        elif design == "bivariate_correlation":
             xs, ys = payload["xs"], payload["ys"]
             ax.scatter(xs, ys, s=20, color=OKABE_ITO[0], alpha=0.6, edgecolors="none")
             mx, my = mean(xs), mean(ys)
@@ -816,6 +923,45 @@ def render_analysis_chart(
                 ax.legend(frameon=False)
             ax.set_xlabel(xlabel)
             ax.set_ylabel(ylabel)
+        elif design == "ols_regression":
+            xs, ys = payload["xs"], payload["ys"]
+            ax.scatter(xs, ys, s=20, color=OKABE_ITO[0], alpha=0.58, edgecolors="none")
+            lo_v = min(min(xs), min(ys))
+            hi_v = max(max(xs), max(ys))
+            ax.plot([lo_v, hi_v], [lo_v, hi_v], color="#D55E00", linestyle="--", linewidth=2.0, label="Ideal fit (y = x)")
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel(ylabel)
+            ax.set_title("Observed vs. Predicted", fontsize=10.5)
+            ax.legend(frameon=False, loc="best")
+            ax.grid(axis="both", linestyle="--", alpha=0.32)
+            if ax_res is not None:
+                resids = [y - x for x, y in zip(xs, ys)]
+                ax_res.scatter(xs, resids, s=20, color=OKABE_ITO[2], alpha=0.58, edgecolors="none")
+                ax_res.axhline(0.0, color="#D55E00", linestyle="--", linewidth=1.8)
+                ax_res.set_xlabel(xlabel)
+                ax_res.set_ylabel("Residual (Observed - Predicted)")
+                ax_res.set_title("Residuals vs. Fitted (Heteroscedasticity Check)", fontsize=10.5)
+                ax_res.grid(axis="both", linestyle="--", alpha=0.32)
+        elif design == "correlation_heatmap":
+            cols_hm = list(payload["columns"])
+            mat_hm = payload["matrix"]
+            k_hm = len(cols_hm)
+            arr = [[0.0 if (v is None or not is_finite(v)) else float(v) for v in row] for row in mat_hm]
+            im = ax.imshow(arr, cmap="RdBu_r", vmin=-1.0, vmax=1.0, aspect="auto")
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label=payload.get("metric_label", "Spearman rho"))
+            ax.set_xticks(list(range(k_hm)))
+            ax.set_yticks(list(range(k_hm)))
+            ax.set_xticklabels(cols_hm, rotation=32, ha="right", fontsize=9 if k_hm <= 9 else 7.5)
+            ax.set_yticklabels(cols_hm, fontsize=9 if k_hm <= 9 else 7.5)
+            fsize = 8.5 if k_hm <= 7 else (7.0 if k_hm <= 11 else 5.8)
+            for i in range(k_hm):
+                for j in range(k_hm):
+                    val = mat_hm[i][j]
+                    if val is not None and is_finite(val):
+                        txt_c = "#ffffff" if abs(float(val)) > 0.58 else "#111111"
+                        ax.text(j, i, f"{float(val):.2f}", ha="center", va="center", color=txt_c, fontsize=fsize)
+            ax.spines["top"].set_visible(True)
+            ax.spines["right"].set_visible(True)
         elif design == "categorical_contingency":
             row_props = payload["row_proportions"]
             r_levels = list(row_props.keys())
@@ -838,11 +984,19 @@ def render_analysis_chart(
                 ax.set_xticklabels(r_levels)
             ax.set_xlabel(xlabel)
             ax.set_ylabel(f"Proportion of {c0} (with 95% Wilson CI)")
-        ax.set_title(f"{title}\n{subtitle}", fontsize=11, pad=12)
-        ax.grid(axis="y", linestyle="--", alpha=0.35)
+        if design == "ols_regression":
+            fig.suptitle(f"{title}\n{subtitle}", fontsize=11, y=0.99)
+        elif design == "correlation_heatmap":
+            ax.set_title(f"{title}\n{subtitle}", fontsize=11, pad=12)
+        else:
+            ax.set_title(f"{title}\n{subtitle}", fontsize=11, pad=12)
+            ax.grid(axis="y", linestyle="--", alpha=0.35)
         with warnings.catch_warnings(record=True) as caught_warns:
             warnings.simplefilter("always")
-            fig.tight_layout()
+            if design == "ols_regression":
+                fig.tight_layout(rect=[0, 0, 1, 0.90])
+            else:
+                fig.tight_layout()
             for ext in ("png", "svg", "pdf"):
                 out_p = stem.with_suffix(f".{ext}")
                 fig.savefig(out_p, dpi=300)
@@ -860,6 +1014,8 @@ def render_analysis_chart(
             files = _render_group_fallback({c1: payload["x1"], c2: payload["x2"]}, title, subtitle, ylabel, stem, seed=seed)
         elif design in ("bivariate_correlation", "ols_regression"):
             files = _render_scatter_fallback(payload["xs"], payload["ys"], title, subtitle, xlabel, ylabel, stem)
+        elif design == "correlation_heatmap":
+            files = _render_heatmap_fallback(payload["columns"], payload["matrix"], title, subtitle, stem)
         elif design == "categorical_contingency":
             row_props = payload["row_proportions"]
             c0 = payload["col_levels"][0]

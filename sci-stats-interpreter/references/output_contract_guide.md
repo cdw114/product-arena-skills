@@ -6,8 +6,8 @@
 
 | 路径 | 角色 | 注意事项 |
 |---|---|---|
-| `/skills/weekly-skill` (`$SKILL_DIR`) | 已安装的本 Skill 只读目录 | 运行脚本统一使用 `python -B "$SKILL_DIR/scripts/run_stat_audit.py"`，禁止往 Skill 目录写入临时文件 |
-| `/input/case.json` 与 `/input/task.md` | 案例输入与输出契约定义 | 必须先读取真实文件内容，禁止仅凭文件名或旧标签臆测数据结构 |
+| `/skills/weekly-skill` (`$SKILL_DIR`) | 已安装的本 Skill 只读目录 | 运行脚本统一使用 `python3 -B "$SKILL_DIR/scripts/run_stat_audit.py"`（或 `PY=$(command -v python3 || command -v python)`），禁止往 Skill 目录写入临时文件 |
+| `/input/case.json`、`/input/task.md`、`/input/material.json` 与 `/input/artifacts/*` | 案例输入、工单与输出契约定义 | `inspect` 与 `auto-suite` 会递归扫描全部子目录，禁止仅凭文件名臆测数据结构 |
 | `/input/*` | 原始数据文件（CSV/TSV/JSON/SQLite/数据字典） | 严格只读，首先记录原始 SHA-256 哈希快照 |
 | `/app/work` | 中间工作目录 | 存放 `intake_manifest.json`、中间 SQL 导出表、分析计划 `plan.json`、`verification_report.json` |
 | `/app/output` | 最终交付产物目录 | 必须包含合法 RFC-8259 的 `result.json`（含 `case_id` 与全部原始 `output_contract` 字段）及可复核产物 |
@@ -19,7 +19,7 @@
 执行 `run_stat_audit.py run` 后自动生成并校验以下文件：
 
 1. `result.json`：主结构化交付文件，包含：
-   - `case_id`、`skill`、`status`（`completed` / `completed_with_caveats` / `partial` / `failed`）
+   - `case_id`、`skill`、`status`（`completed` / `partial` / `failed`；支持遵循 `output_contract.status_enum`；非致命提醒不降级 `completed`）
    - `summary`、`sources`（含每个原始文件 SHA-256 与 SQLite 查询记录）
    - `analysis_results`（主检验、效应量、95% CI、事后检验、敏感性稳健结论、结果解读）
    - `descriptive_and_cleaning_summary`（原始/清洗/去重样本量、清洗规则、缺失/重复/异常审计）
@@ -45,10 +45,10 @@
 
 1. 先运行 `inspect` 查看 `output_contract.required_keys`：
    ```bash
-   python -B "$SKILL_DIR/scripts/run_stat_audit.py" inspect --input-dir /input --out /app/work/intake_manifest.json
+   python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" inspect --input-dir /input --out /app/work/intake_manifest.json
    ```
-2. `run` 会自动填充常见标准键与别名键（如 `findings`、`statistical_results`、`interpretation`、`cleaning_log`、`anomalies`、`evidence`、`charts` 等），并在 `result.json["output_contract_audit"]["missing_custom_keys"]` 中明确列出尚未自动映射的定制键。
-3. 若 `missing_custom_keys` 非空，将根据真实计算结果整理的定制键值写入 `/app/work/extra_fields.json`，然后加参数 `--extra-fields-json /app/work/extra_fields.json` 重新执行 `run`，最后运行 `verify` 确认 `all_pass == true` 且 `missing_custom_keys == []`！
+2. `auto-suite` 与 `run` 会自动填充官方列表型/字典型 `output_contract` 标准根字段（`primary_result`/`main_result`/`analysis_results`/`results`、`editable_source`/`cleaned_table`、`export_artifact`/`deliverables`/`figure_artifacts`、`content_map`/`evidence_map`/`provenance`、`compliance_checks`/`quality_checks`/`validation_checks`、`exceptions`/`errors`（无异常时为合法空数组 `[]`）、`change_records`/`changes`、`uncertainty`/`limitations` 等），并对未预置的领域定制键提供基于真实计算结果的关键词语义自动合成（终端显式列出 `auto_synthesized_keys` 供复核）；若 `output_contract` 显式声明 `additionalProperties: false` 或 `allowed_top_level_keys`，会严格裁剪 `result.json` 顶层键并在 `verify` 同步校验。
+3. 若需针对 `auto_synthesized_keys` 或 `missing_custom_keys` 做精细定制，将根据真实计算结果整理的键值写入 `/app/work/extra_fields.json`，然后加参数 `--extra-fields-json /app/work/extra_fields.json` 重新执行 `auto-suite` 或 `run`，最后运行 `verify` 确认 `all_pass == true`。
 
 ---
 

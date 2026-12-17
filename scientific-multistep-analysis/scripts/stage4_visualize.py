@@ -167,6 +167,20 @@ def format_axis_label(col: str, column_units: Dict[str, Dict[str, Any]]) -> str:
     return f"{col} ({unit})"
 
 
+_UNICODE_SUB_MAP = str.maketrans("₀₁₂₃₄₅₆₇₈₉₊₋", "0123456789+-")
+_UNICODE_SUP_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+
+
+def _mpl_safe_text(text: str) -> str:
+    """Convert Unicode sub/superscript runs to MathTeX so CJK-first font stacks never draw tofu boxes."""
+    if not text or "$" in text:
+        return text
+    import re as _re
+    s = _re.sub(r"[₀-₉₊₋]+", lambda m: f"$_{{{m.group(0).translate(_UNICODE_SUB_MAP)}}}$", text)
+    s = _re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+", lambda m: f"$^{{{m.group(0).translate(_UNICODE_SUP_MAP)}}}$", s)
+    return s
+
+
 def _fmt_p(p: Optional[float]) -> str:
     if p is None:
         return "p = N/A"
@@ -438,10 +452,10 @@ def _render_mpl_group_box(
         ax.scatter([idx], [sum(vs) / len(vs)], marker="D", color="#111827", s=34, zorder=4, label="Mean" if idx == 1 else None)
 
     ax.set_xticks(range(1, len(labels) + 1))
-    ax.set_xticklabels(labels, fontsize=9)
-    ax.set_xlabel(xlabel, fontsize=10, fontweight="bold")
-    ax.set_ylabel(ylabel, fontsize=10, fontweight="bold")
-    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
+    ax.set_xticklabels([_mpl_safe_text(lb) for lb in labels], fontsize=9, linespacing=1.45)
+    ax.set_xlabel(_mpl_safe_text(xlabel), fontsize=10, fontweight="bold")
+    ax.set_ylabel(_mpl_safe_text(ylabel), fontsize=10, fontweight="bold")
+    ax.set_title(_mpl_safe_text(f"{title}\n{subtitle}"), fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -476,9 +490,9 @@ def _render_mpl_scatter(
         y_line = [slope * x + intercept for x in x_line]
         ax.plot(x_line, y_line, color="#D55E00", linewidth=2.2, label=f"OLS fit (y = {slope:.3g}x + {intercept:.3g})")
         ax.legend(frameon=False, fontsize=9)
-    ax.set_xlabel(xlabel, fontsize=10, fontweight="bold")
-    ax.set_ylabel(ylabel, fontsize=10, fontweight="bold")
-    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
+    ax.set_xlabel(_mpl_safe_text(xlabel), fontsize=10, fontweight="bold")
+    ax.set_ylabel(_mpl_safe_text(ylabel), fontsize=10, fontweight="bold")
+    ax.set_title(_mpl_safe_text(f"{title}\n{subtitle}"), fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
     ax.grid(True, linestyle="--", alpha=0.3)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -505,16 +519,59 @@ def _render_mpl_heatmap(
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Correlation")
     ax.set_xticks(range(k))
     ax.set_yticks(range(k))
-    ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8.5)
-    ax.set_yticklabels(labels, fontsize=8.5)
+    ax.set_xticklabels([_mpl_safe_text(lb) for lb in labels], rotation=35, ha="right", fontsize=8.5)
+    ax.set_yticklabels([_mpl_safe_text(lb) for lb in labels], fontsize=8.5)
     for i in range(k):
         for j in range(k):
             v = matrix[i][j]
             ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=8.5,
                     color="white" if abs(v) > 0.55 else "#111827", fontweight="bold")
-    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
+    ax.set_title(_mpl_safe_text(f"{title}\n{subtitle}"), fontsize=11, fontweight="bold", pad=12, linespacing=1.35)
     fig.text(0.02, 0.01, footnote, fontsize=8, color="#4B5563")
     fig.tight_layout(rect=[0, 0.04, 1, 1])
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=300)
+    fig.savefig(out_svg)
+    plt.close(fig)
+
+
+def _render_mpl_ols_diag(
+    y_pred: Sequence[float],
+    y_obs: Sequence[float],
+    resids: Sequence[float],
+    title: str,
+    subtitle: str,
+    target_label: str,
+    footnote: str,
+    out_png: Path,
+    out_svg: Path,
+) -> None:
+    """Two-panel publication OLS diagnostic: (a) Observed vs Predicted, (b) Residuals vs Fitted."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 4.6), dpi=300)
+    ax1.scatter(y_pred, y_obs, color="#0072B2", alpha=0.55, s=18, edgecolors="none")
+    lo = min(min(y_pred), min(y_obs))
+    hi = max(max(y_pred), max(y_obs))
+    ax1.plot([lo, hi], [lo, hi], color="#D55E00", linestyle="--", linewidth=1.8, label="1:1 identity")
+    ax1.set_xlabel(_mpl_safe_text(f"Predicted {target_label}"), fontsize=9.5, fontweight="bold")
+    ax1.set_ylabel(_mpl_safe_text(f"Observed {target_label}"), fontsize=9.5, fontweight="bold")
+    ax1.set_title("(a) Observed vs Predicted", fontsize=10, fontweight="bold")
+    ax1.legend(frameon=False, fontsize=8.5)
+    ax1.grid(True, linestyle="--", alpha=0.3)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    ax2.scatter(y_pred, resids, color="#009E73", alpha=0.55, s=18, edgecolors="none")
+    ax2.axhline(0.0, color="#D55E00", linestyle="--", linewidth=1.6)
+    ax2.set_xlabel(_mpl_safe_text(f"Fitted {target_label}"), fontsize=9.5, fontweight="bold")
+    ax2.set_ylabel("Residual (Observed - Fitted)", fontsize=9.5, fontweight="bold")
+    ax2.set_title("(b) Residuals vs Fitted", fontsize=10, fontweight="bold")
+    ax2.grid(True, linestyle="--", alpha=0.3)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    fig.suptitle(_mpl_safe_text(f"{title}\n{subtitle}"), fontsize=11, fontweight="bold", y=0.96, linespacing=1.35)
+    fig.text(0.02, 0.015, footnote, fontsize=8, color="#4B5563")
+    fig.tight_layout(rect=[0, 0.05, 1, 0.88])
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=300)
     fig.savefig(out_svg)
@@ -540,10 +597,13 @@ def generate_figures(
             "message": "matplotlib is not installed; rendered publication vector SVGs via stdlib fallback (png_path=None).",
         })
 
-    # 1. Top group comparisons (up to 2)
+    # 1. Top group comparisons (up to 2; cap at 1 when both correlation heatmap and OLS diagnostics need slots)
     valid_gcs = [g for g in stats_report.get("group_comparisons", []) if g.get("status") == "ok"]
     valid_gcs.sort(key=lambda g: g.get("primary_p_value") if g.get("primary_p_value") is not None else 1.0)
-    for gc in valid_gcs[:2]:
+    ok_corrs_pre = [c for c in stats_report.get("correlations", []) if c.get("status") == "ok"]
+    has_reg_pre = any(r.get("status") == "ok" for r in stats_report.get("regressions", []))
+    group_limit = 1 if (has_reg_pre and len(ok_corrs_pre) >= 3 and max_figures <= 4) else 2
+    for gc in valid_gcs[:group_limit]:
         if len(figures) >= max_figures:
             break
         gcol, vcol = gc["group_col"], gc["value_col"]
@@ -715,6 +775,87 @@ def generate_figures(
                 "anti_distortion_checks": {
                     "n_annotated": True,
                     "symmetric_color_scale": True,
+                    "same_source_as_ledger": True,
+                },
+            })
+
+    # 4. OLS Observed-vs-Predicted & Residuals diagnostic plot when regression succeeded
+    ok_regs = [r for r in stats_report.get("regressions", []) if r.get("status") == "ok"]
+    if ok_regs and len(figures) < max_figures:
+        top_reg = ok_regs[0]
+        tgt = top_reg["target"]
+        feats = top_reg.get("features") or []
+        coef_map = {c["term"]: float(c["estimate"]) for c in top_reg.get("coefficients", []) if "term" in c}
+        intercept = coef_map.get("(intercept)", 0.0)
+        y_obs, y_pred, resids = [], [], []
+        for r in rows:
+            yv, yok = try_parse_float(r.get(tgt))
+            if not yok or yv is None:
+                continue
+            yh = intercept
+            ok_all = True
+            for fc in feats:
+                fv, fok = try_parse_float(r.get(fc))
+                if not fok or fv is None:
+                    ok_all = False
+                    break
+                yh += coef_map.get(fc, 0.0) * fv
+            if ok_all:
+                y_obs.append(yv)
+                y_pred.append(yh)
+                resids.append(yv - yh)
+        if len(y_obs) >= 5:
+            tgt_label = format_axis_label(tgt, column_units)
+            fig_id = f"fig_ols_diagnostic_{_safe_filename(tgt)}"
+            title = f"OLS Model Diagnostics: {tgt_label}"
+            diag = top_reg.get("diagnostics") or {}
+            subtitle = (
+                f"n={len(y_obs)}, k={len(feats)} | R^2={top_reg['r_squared']:.4f} "
+                f"(Adj-R^2={top_reg['adj_r_squared']:.4f}), RMSE={top_reg['rmse']:.4f}, "
+                f"Cook's D > 4/n: {diag.get('high_influence_count', 0)}"
+            )
+            footnote = "Left: observed vs predicted with 1:1 identity line; Right: residuals vs fitted values."
+            svg_p = out_dir / f"{fig_id}.svg"
+            png_p = out_dir / f"{fig_id}.png" if _HAS_MPL else None
+            if _HAS_MPL and png_p is not None:
+                _render_mpl_ols_diag(y_pred, y_obs, resids, title, subtitle, tgt_label, footnote, png_p, svg_p)
+            else:
+                _render_svg_scatter(
+                    y_pred, y_obs, title, subtitle,
+                    f"Predicted {tgt_label}", f"Observed {tgt_label}",
+                    "Blue markers=observed vs OLS fitted; orange line=calibration trend.",
+                    svg_p,
+                )
+            tk = normalize_col_name(tgt)
+            figures.append({
+                "figure_id": fig_id,
+                "chart_type": "ols_calibration_and_residuals",
+                "title": title,
+                "renderer": renderer,
+                "svg_path": str(svg_p),
+                "svg_sha256": sha256_file(svg_p),
+                "png_path": str(png_p) if (png_p and png_p.exists()) else None,
+                "png_sha256": sha256_file(png_p) if (png_p and png_p.exists()) else None,
+                "source_dataset": loaded["source_path"],
+                "source_sha256": loaded["sha256"],
+                "columns_used": [tgt] + list(feats),
+                "axis_labels": {
+                    "x": f"Predicted {tgt_label}",
+                    "y": f"Observed {tgt_label}",
+                    "predictors": [format_axis_label(c, column_units) for c in feats],
+                },
+                "unit_annotations": {c: column_units[c] for c in [tgt] + list(feats) if c in column_units},
+                "n_plotted": len(y_obs),
+                "error_bar_definition": "Observed vs OLS fitted calibration + residual scatter",
+                "bound_metric_ids": [
+                    f"ols.{tk}.n",
+                    f"ols.{tk}.r_squared",
+                    f"ols.{tk}.adj_r_squared",
+                    f"ols.{tk}.rmse",
+                ],
+                "anti_distortion_checks": {
+                    "n_annotated": True,
+                    "raw_distribution_visible": True,
                     "same_source_as_ledger": True,
                 },
             })

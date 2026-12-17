@@ -699,6 +699,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         loaded_items.append((label, loaded))
         prof = profile_table(loaded, key_cols=key_cols)
         prof["label"] = label
+        if loaded.get("source_type") == "sqlite" and tname:
+            db_meta = list_sqlite_objects(path)
+            t_meta = db_meta.get("tables", {}).get(tname) or db_meta.get("views", {}).get(tname)
+            if isinstance(t_meta, dict):
+                prof["sqlite_storage_types"] = t_meta.get("storage_types", {})
+                anoms = t_meta.get("type_affinity_anomalies", [])
+                if anoms:
+                    prof["sqlite_type_affinity_anomalies"] = anoms
+                    for an in anoms:
+                        prof["warnings"].append({
+                            "code": "SQLITE_TYPE_AFFINITY_ANOMALY",
+                            "table": tname,
+                            "column": an.get("column"),
+                            "declared_type": an.get("declared_type"),
+                            "storage_classes": an.get("storage_classes"),
+                            "message": an.get("message"),
+                        })
         if dict_payload is not None:
             prof["dictionary_reconciliation"] = reconcile_dictionary(prof, dict_payload, loaded["rows"])
         tables_out.append(prof)

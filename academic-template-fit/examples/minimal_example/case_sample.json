@@ -1,0 +1,19 @@
+{
+  "case_id": "minimal-example-demo",
+  "output_contract": {
+    "required_keys": [
+      "case_id",
+      "status",
+      "deliverable_pptx",
+      "evidence_map_path"
+    ],
+    "expected_files": [
+      "minimal_demo.pptx",
+      "evidence.json",
+      "template_mapping_report.json",
+      "result.json"
+    ],
+    "deliverable_filename": "minimal_demo.pptx",
+    "additionalProperties": false
+  }
+}

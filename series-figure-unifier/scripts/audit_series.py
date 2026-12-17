@@ -27,12 +27,14 @@ if str(HERE) not in sys.path:
 
 from asset_unifier import compute_allowed_hex_set
 from common import (
+    apply_plan_patch,
     color_distance,
     find_remaining_term_aliases,
     inspect_image_file,
     inspect_svg_file,
     load_terms_csv,
     normalize_color,
+    normalize_terms_text,
     read_json,
     write_json,
 )
@@ -198,12 +200,18 @@ def audit_series(
         joined_text = _norm_ws(" ".join(sinfo["texts"]))
         missing_labels: List[str] = []
         for n in expected_nodes:
-            lbl = _norm_ws(str(n.get("label") or ""))
+            raw_lbl = str(n.get("label") or "")
+            if term_rules and raw_lbl:
+                raw_lbl = normalize_terms_text(raw_lbl, term_rules)[0]
+            lbl = _norm_ws(raw_lbl)
             if lbl and lbl not in joined_text:
                 missing_labels.append(lbl)
         missing_preserved: List[str] = []
         for pres in fig.get("preserved_elements", []) or []:
-            ps = _norm_ws(str(pres))
+            raw_ps = str(pres)
+            if term_rules and raw_ps:
+                raw_ps = normalize_terms_text(raw_ps, term_rules)[0]
+            ps = _norm_ws(raw_ps)
             if ps and ps not in joined_text:
                 missing_preserved.append(ps)
         remaining_aliases = find_remaining_term_aliases(joined_text, term_rules) if term_rules else {}
@@ -262,7 +270,7 @@ def audit_series(
             else:
                 fig_warnings.append(f"{fid}: non-tier font sizes used: {off_sizes}")
 
-        # 7. Geometry: node overlap & viewBox bounds check
+        # 7. Geometry: node overlap, viewBox bounds & text-vs-container overflow check
         vb = sinfo["viewBox"] or [0.0, 0.0, sinfo["width"] or 0.0, sinfo["height"] or 0.0]
         parsed_boxes = [(n["node_id"], _parse_bbox(n.get("bbox"))) for n in sinfo["nodes"]]
         overlaps: List[str] = []
@@ -277,12 +285,24 @@ def audit_series(
                 nid_j, bj = parsed_boxes[j]
                 if bj and _boxes_overlap(bi, bj):
                     overlaps.append(f"{nid_i}<->{nid_j}")
-        geom_ok = not overlaps and not clipped
-        frep["checks"]["geometry"] = {"overlaps": overlaps, "clipped_nodes": clipped, "ok": geom_ok}
+        text_overflows = sinfo.get("text_overflows", [])
+        geom_ok = not overlaps and not clipped and not text_overflows
+        frep["checks"]["geometry"] = {
+            "overlaps": overlaps,
+            "clipped_nodes": clipped,
+            "text_overflows": text_overflows,
+            "ok": geom_ok,
+        }
         if overlaps:
             fig_errors.append(f"{fid}: overlapping node boxes: {overlaps}")
         if clipped:
             fig_errors.append(f"{fid}: nodes clipped outside viewBox: {clipped}")
+        if text_overflows:
+            brief_ov = [
+                f"{ov['node_id']}('{ov['text'][:32]}', est_w={ov['est_width']}/box_w={ov['box_width']}, h_ov={ov['horiz_overflow_px']}, v_ov={ov['vert_overflow_px']})"
+                for ov in text_overflows
+            ]
+            fig_errors.append(f"{fid}: text overflows host container: {brief_ov}")
 
         # 8. PNG preview check
         want_png = require_png or bool(fig.get("render_png", False))
@@ -373,6 +393,7 @@ def audit_series(
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Audit generated figure series for asset, style, terminology, and content compliance.")
     ap.add_argument("--plan", required=True, help="Path to series_plan.json")
+    ap.add_argument("--plan-patch", default=None, help="Optional compact JSON patch applied to --plan before auditing")
     ap.add_argument("--style", required=True, help="Path to style_config.json")
     ap.add_argument("--mapping", default=None, help="Optional path to asset_mapping.json")
     ap.add_argument("--terms", default=None, help="Optional path to terms.csv to verify zero residual aliases")
@@ -382,6 +403,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     plan = read_json(args.plan)
+    if args.plan_patch:
+        plan = apply_plan_patch(plan, read_json(args.plan_patch))
     style = read_json(args.style)
     mapping = read_json(args.mapping) if args.mapping and Path(args.mapping).exists() else {"assets": {}, "stage_to_asset": {}}
     term_rules = load_terms_csv(args.terms) if args.terms else []

@@ -1,9 +1,9 @@
-"""Check an agent-written result and its deck against actual inputs. Never synthesize scientific answers."""
+"""Check an agent-written result, template fidelity, and deck against actual inputs. Never synthesize scientific answers."""
 from pathlib import Path
 import sys, json, hashlib, fnmatch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from deck import parse_contract, ENV_PARTIAL_HINTS
+from deck import parse_contract, discover_inputs, ENV_PARTIAL_HINTS, check_template_fidelity, pkg, slides, related
 
 
 def load(p):
@@ -32,22 +32,69 @@ def _matches_type(val, tname):
 
 
 def _is_env_partial_render(r):
-    if r.get('status') != 'partial' or r.get('pdf_sha256'):
+    if r.get('pdf_sha256'):
         return False
-    if r.get('renderer_missing'):
+    if r.get('renderer_unavailable') or r.get('renderer_missing') or r.get('status') == 'renderer_unavailable':
         return True
+    if r.get('status') != 'partial':
+        return False
     iss = r.get('issues') or []
     if not iss:
         return False
     return all(isinstance(x, str) and any(h in x.lower() for h in ENV_PARTIAL_HINTS) for x in iss)
 
 
+def _resolve_template_path(explicit_tmpl, case, case_path, ev, out):
+    candidates = []
+    if explicit_tmpl:
+        candidates.append(Path(explicit_tmpl))
+    if isinstance(ev, dict):
+        tf = ev.get('template_fidelity') or {}
+        if tf.get('template_path'):
+            candidates.append(Path(tf['template_path']))
+    if isinstance(case, dict) and case.get('template'):
+        tp = Path(case['template'])
+        candidates.append(tp if tp.is_absolute() else case_path.parent / tp)
+    replay_path = out / 'replay.json'
+    if replay_path.is_file():
+        try:
+            rp = load(replay_path)
+            if isinstance(rp, dict) and rp.get('template'):
+                tp = Path(rp['template'])
+                candidates.extend([tp, case_path.parent / tp, out.parent / tp])
+        except Exception:
+            pass
+    try:
+        discovered = discover_inputs(case_path, inspect_decks=False)
+        if discovered.get('target_template'):
+            candidates.append(Path(discovered['target_template']))
+    except Exception:
+        pass
+    for c in candidates:
+        if c and c.is_file():
+            return c.resolve()
+    return None
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    strict_render = '--strict-render' in argv
-    pos = [a for a in argv if a != '--strict-render']
+    strict_render = False
+    explicit_tmpl = None
+    pos = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == '--strict-render':
+            strict_render = True
+            i += 1
+        elif argv[i] == '--template' and i + 1 < len(argv):
+            explicit_tmpl = argv[i + 1]
+            i += 2
+        else:
+            pos.append(argv[i])
+            i += 1
+
     if len(pos) < 2:
-        sys.exit('Usage: python3 -B verify.py CASE_JSON OUT_DIR [--strict-render]')
+        sys.exit('Usage: python3 -B verify.py CASE_JSON OUT_DIR [--template TEMPLATE.pptx] [--strict-render]')
 
     case_path, out = Path(pos[0]), Path(pos[1])
     errors = []
@@ -58,7 +105,8 @@ def main(argv=None):
             errors.append(msg)
 
     if not case_path.exists():
-        print(json.dumps({'status': 'fail', 'errors': [f'case file not found: {case_path}'], 'warnings': [], 'review': [f'case file not found: {case_path}']}, ensure_ascii=False, indent=2))
+        msg = f'case file not found: {case_path}'
+        print(json.dumps({'status': 'fail', 'errors': [msg], 'warnings': [], 'review': [msg]}, ensure_ascii=False, indent=2))
         return 1
 
     case = load(case_path)
@@ -92,7 +140,8 @@ def main(argv=None):
 
     # 1. Contract compliance checks
     if isinstance(result, dict):
-        err('case_id' in case and result.get('case_id') == case['case_id'], 'case_id missing or changed')
+        if contract.get('allowed_keys') is None or 'case_id' in contract['allowed_keys']:
+            err('case_id' in case and result.get('case_id') == case['case_id'], 'case_id missing or changed')
 
         if contract['free_text']:
             warnings.append('read free-text output_contract and compare by hand')
@@ -100,7 +149,10 @@ def main(argv=None):
             for key in contract['required_keys']:
                 err(key in result, 'missing contract key: ' + key)
                 if key in result:
-                    err(result[key] not in (None, ''), 'empty contract field: ' + key)
+                    val = result[key]
+                    # Legal empty lists (e.g. exceptions:[], warnings:[], omissions:[], uncertainty:[]) are valid populated values
+                    is_empty = (val is None) or (isinstance(val, str) and not val.strip())
+                    err(not is_empty, 'empty contract field: ' + key)
 
             props = contract.get('properties', {})
             for key, pspec in props.items():
@@ -126,10 +178,28 @@ def main(argv=None):
                 err(not extra_keys, f'disallowed extra top-level keys: {extra_keys}')
 
         # Verify file-path-like values in result.json exist on disk
+        path_keys = (
+            'deliverable_pptx', 'pptx_path', 'deck_path', 'presentation_path',
+            'output_pptx', 'pdf_path', 'rendered_pdf', 'editable_source', 'presentation',
+        )
         for fk, fv in result.items():
+            if fk == 'export_artifact':
+                if isinstance(fv, str) and fv.strip() and not fv.strip().lower().startswith('renderer_unavailable'):
+                    p_obj = Path(fv)
+                    exists = (out / fv).is_file() or p_obj.is_file()
+                    err(exists, f'referenced artifact missing for {fk}: {fv}')
+                elif isinstance(fv, dict):
+                    pp_val = fv.get('pdf_path')
+                    if isinstance(pp_val, str) and pp_val.strip():
+                        p_obj = Path(pp_val)
+                        exists = (out / pp_val).is_file() or p_obj.is_file()
+                        err(exists, f'referenced artifact missing for export_artifact.pdf_path: {pp_val}')
+                    elif strict_render:
+                        errors.append('strict-render: export_artifact has no pdf_path')
+                continue
             if not isinstance(fv, str) or not fv.strip():
                 continue
-            if fk.endswith('_path') or fk in ('deliverable_pptx', 'pptx_path', 'deck_path', 'presentation_path', 'output_pptx', 'pdf_path', 'rendered_pdf'):
+            if fk.endswith('_path') or fk in path_keys:
                 p_obj = Path(fv)
                 exists = (out / fv).is_file() or p_obj.is_file()
                 err(exists, f'referenced artifact missing for {fk}: {fv}')
@@ -143,38 +213,97 @@ def main(argv=None):
                 fp = out / ef
                 err(fp.is_file() and fp.stat().st_size > 0, f'expected deliverable missing or empty: {ef}')
 
-    # 2. Evidence & PPTX deliverable integrity checks
+    # 2. Evidence, PPTX integrity, and live template master/layout/theme SHA-256 fidelity check
     deck_name = 'deck.pptx'
+    blocking_build_flags = []
+    template_fidelity_out = {'checked': False, 'ok': None}
+
     if isinstance(ev, dict):
         deck_name = ev.get('deck_filename', 'deck.pptx')
         deck_path = out / deck_name
         err(ev.get('case_id') == case.get('case_id'), 'plan case_id mismatch')
-        if contract.get('deliverable_filename'):
-            want_name = contract['deliverable_filename'].replace('\\', '/').lstrip('/')
+        want_deliv = contract.get('deliverable_filename')
+        if not want_deliv:
+            try:
+                want_deliv = discover_inputs(case_path, inspect_decks=False).get('deliverable_filename')
+            except Exception:
+                want_deliv = None
+        if want_deliv:
+            want_name = want_deliv.replace('\\', '/').lstrip('/')
             err(deck_name == want_name or (out / want_name).is_file(), f'deliverable filename mismatch: built {deck_name}, contract expects {want_name}')
+            if deck_name != want_name and (out / want_name).is_file():
+                err(digest(out / want_name) == ev.get('deck_sha256'), f'{want_name} differs from evidence')
         if deck_path.is_file():
             err(digest(deck_path) == ev.get('deck_sha256'), f'{deck_name} differs from evidence')
+            tmpl_file = _resolve_template_path(explicit_tmpl, case, case_path, ev, out)
+            if tmpl_file is not None:
+                try:
+                    tf = check_template_fidelity(pkg(tmpl_file), pkg(deck_path), template_path=tmpl_file)
+                    template_fidelity_out = {
+                        'checked': True,
+                        'template_resolved': str(tmpl_file),
+                        'parts_checked': tf['parts_checked'],
+                        'parts_matched': tf['parts_matched'],
+                        'mismatched_parts': tf['mismatched_parts'],
+                        'missing_parts': tf['missing_parts'],
+                        'chain_errors': tf['chain_errors'],
+                        'ok': tf['ok'],
+                    }
+                    if not tf['ok']:
+                        errors.append(
+                            f"template fidelity failed: mismatched={tf['mismatched_parts']} missing={tf['missing_parts']} chain={tf['chain_errors']}"
+                        )
+                except Exception as e:
+                    errors.append(f'template fidelity check error: {e}')
+            else:
+                # Template file not reachable on disk: still verify internal slide->layout->master->theme links
+                try:
+                    bp = pkg(deck_path)
+                    chain_errs = []
+                    for sp in slides(bp):
+                        lays = related(bp, sp, 'slideLayout')
+                        if not lays or not related(bp, lays[0], 'slideMaster'):
+                            chain_errs.append(sp)
+                    ev_tf = ev.get('template_fidelity') or {}
+                    template_fidelity_out = {
+                        'checked': False,
+                        'reason': 'source template file unavailable for direct re-compare',
+                        'evidence_recorded_ok': ev_tf.get('ok'),
+                        'evidence_parts_matched': ev_tf.get('parts_matched'),
+                        'internal_chain_ok': not chain_errs,
+                        'ok': (not chain_errs) and (ev_tf.get('ok') is not False),
+                    }
+                    err(not chain_errs, f'broken slide-layout-master chain on slides: {chain_errs}')
+                except Exception as e:
+                    errors.append(f'deck internal structure error: {e}')
         else:
             errors.append(f'missing built presentation: {deck_name}')
+
         err(bool(ev.get('inputs')), 'no input hashes')
+        blocking_build_flags.extend(ev.get('flags', []))
         errors.extend(ev.get('flags', []))
 
         for p in ev.get('pages', []):
             k = str(p['page']) + ' '
-            errors.extend(k + f for f in p.get('flags', []))
+            pflags = [k + f for f in p.get('flags', [])]
+            blocking_build_flags.extend(pflags)
+            errors.extend(pflags)
             for field in ('sources', 'notes', 'claim'):
                 err(bool(p.get(field)), k + 'missing ' + field)
-            # Non-blocking advisories aligned with deck.py build
             for adv_field in ('changes', 'uncertainty'):
                 if not str(p.get(adv_field) or '').strip():
                     warnings.append(k + 'missing ' + adv_field)
             for v in p.get('visuals', []):
                 err(bool(v.get('source') and v.get('caption')), k + 'visual missing source or caption')
 
-    # 3. Render & preview parity checks (honest partial degradation vs stale/tampered export)
+    # Guard against claiming full completion when real blocking build flags exist
+    claims_full = isinstance(result, dict) and str(result.get('status', '')).lower() in ('completed', 'success', 'ok', 'passed')
+    if blocking_build_flags and claims_full:
+        errors.append(f"dishonest result status '{result.get('status')}': blocking build flags remain")
+
+    # 3. Render & preview parity checks (honest renderer_unavailable vs stale/tampered/blank export)
     render_status = 'missing'
     render_path = out / 'render.json'
-    honest_partial_status = isinstance(result, dict) and str(result.get('status', '')).lower() in ('partial', 'needs_review', 'degraded')
 
     if render_path.exists() and isinstance(ev, dict):
         r = load(render_path)
@@ -183,9 +312,7 @@ def main(argv=None):
         pdf_name = r.get('pdf_filename') or ev.get('pdf_filename') or str(Path(deck_name).with_suffix('.pdf')).replace('\\', '/')
 
         if _is_env_partial_render(r) and not strict_render:
-            warnings.append('render partial (' + '; '.join(str(x) for x in r.get('issues', [])) + '): editable PPTX verified, PDF/PNG previews unavailable')
-            if isinstance(result, dict) and 'status' in result and not honest_partial_status:
-                errors.append(f"dishonest result status '{result.get('status')}': render is partial due to missing renderer")
+            warnings.append('renderer_unavailable (' + '; '.join(str(x) for x in r.get('issues', [])) + '): editable PPTX and template fidelity verified, PDF/PNG previews unavailable')
         else:
             errors.extend(str(x) for x in r.get('issues', []))
             pdf_path = out / pdf_name
@@ -194,15 +321,18 @@ def main(argv=None):
             for p in r.get('pages', []):
                 f = out / p['preview']
                 err(f.is_file() and digest(f) == p.get('sha256'), 'preview ' + f.name + ' missing/changed')
+            va = r.get('visual_audit') or {}
+            if va.get('blank_pages'):
+                errors.append(f"blank/collapsed rendered preview pages: {va['blank_pages']}")
     elif isinstance(ev, dict):
-        if honest_partial_status and not strict_render:
-            warnings.append('no render log (render not executed); result honestly marked partial')
-        else:
+        if strict_render:
             errors.append('no render log')
+        else:
+            warnings.append('no render log (render not executed); editable PPTX and template fidelity verified')
 
     if errors:
         overall = 'fail'
-    elif render_status == 'partial' or render_status == 'missing':
+    elif render_status in ('renderer_unavailable', 'partial', 'missing') and not claims_full:
         overall = 'partial'
     else:
         overall = 'pass'
@@ -213,12 +343,15 @@ def main(argv=None):
         'warnings': warnings,
         'review': errors,
         'render_status': render_status,
+        'template_fidelity': template_fidelity_out,
+        'issue_classification': ev.get('issue_classification') if isinstance(ev, dict) else None,
         'contract': {
             'required_keys': contract['required_keys'],
+            'allowed_keys': contract['allowed_keys'],
             'expected_files': contract['expected_files'],
             'deliverable_filename': contract['deliverable_filename'],
         },
-        'note': 'Structural and contract verification only. Confirm scientific sources and inspect rendered pages.',
+        'note': 'Structural, template-fidelity, and contract verification. Confirm scientific sources and inspect rendered pages.',
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 1 if errors else 0

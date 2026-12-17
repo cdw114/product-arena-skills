@@ -23,7 +23,65 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from color_audit import audit_palette  # noqa: E402
-from data_io import load_tabular, profile_table  # noqa: E402
+from data_io import is_missing_token, load_tabular, profile_table, try_parse_float  # noqa: E402
+from stats_engine import correlation_and_ols  # noqa: E402
+
+
+def _rank_predictors_by_correlation(
+    rows: List[Dict[str, Any]],
+    candidates: List[str],
+    target: str,
+) -> List[str]:
+    """Rank candidate continuous predictors by |Spearman rho| with target (strongest first)."""
+    if not rows or len(candidates) <= 1:
+        return list(candidates)
+    scored = []
+    for idx, col in enumerate(candidates):
+        xs, ys = [], []
+        for r in rows:
+            fx, okx = try_parse_float(r.get(col))
+            fy, oky = try_parse_float(r.get(target))
+            if okx and oky and fx is not None and fy is not None:
+                xs.append(fx)
+                ys.append(fy)
+        if len(xs) >= 5:
+            res = correlation_and_ols(xs, ys)
+            rho = abs(float(res.get("spearman_rho", 0.0))) if "spearman_rho" in res else 0.0
+        else:
+            rho = 0.0
+        scored.append((-rho, idx, col))
+    scored.sort()
+    return [c for _, _, c in scored]
+
+
+def _rank_features_by_group_eta2(
+    rows: List[Dict[str, Any]],
+    candidates: List[str],
+    group_col: str,
+) -> List[str]:
+    """Rank continuous features by between-group variance ratio (eta^2) across group_col."""
+    if not rows or len(candidates) <= 1 or not group_col:
+        return list(candidates)
+    scored = []
+    for idx, col in enumerate(candidates):
+        grouped: Dict[str, List[float]] = {}
+        all_vals: List[float] = []
+        for r in rows:
+            gv = r.get(group_col)
+            fv, ok = try_parse_float(r.get(col))
+            if not is_missing_token(gv) and ok and fv is not None:
+                grouped.setdefault(str(gv).strip(), []).append(fv)
+                all_vals.append(fv)
+        if len(grouped) >= 2 and len(all_vals) >= 4:
+            gm = sum(all_vals) / len(all_vals)
+            ss_tot = sum((x - gm) ** 2 for x in all_vals)
+            ss_bet = sum(len(vs) * ((sum(vs) / len(vs)) - gm) ** 2 for vs in grouped.values())
+            eta2 = ss_bet / ss_tot if ss_tot > 0 else 0.0
+        else:
+            eta2 = 0.0
+        scored.append((-eta2, idx, col))
+    scored.sort()
+    return [c for _, _, c in scored]
 
 
 def _load_ref(name: str) -> Dict[str, Any]:
@@ -108,6 +166,7 @@ def recommend_for_profile(
     journal: str = "auto",
     language: str = "en",
     figure_id: str = "fig1_main",
+    rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     matrix = _load_ref("chart_decision_matrix.json")
     journal_specs = _load_ref("journal_specs.json")["presets"]
@@ -118,6 +177,15 @@ def recommend_for_profile(
     num_cols = list(prof["numeric_columns"])
     cat_cols = list(prof["categorical_columns"])
     dt_cols = list(prof["datetime_columns"])
+
+    # Optionally load rows lazily to rank features by real data signal (correlation / eta^2)
+    sample_rows = rows
+    if sample_rows is None and ds.get("path") and Path(ds["path"]).exists():
+        try:
+            loaded_tmp = load_tabular(ds["path"], fmt=ds.get("format"), table=ds.get("table"))
+            sample_rows = loaded_tmp.get("rows") or []
+        except Exception:
+            sample_rows = []
 
     max_hues = int(matrix.get("encoding_guardrails", {}).get("max_categorical_hues", 7))
     guardrail_actions: List[Dict[str, Any]] = []
@@ -156,21 +224,22 @@ def recommend_for_profile(
             high_card_cats.append({"column": c, "n_distinct": nd})
 
     chosen_hue: Optional[str] = None
+    explicit_high_card_hue = False
     if hue_col and hue_col in [c["name"] for c in prof["columns"]]:
         h_nd = int(_col_meta(prof, hue_col).get("n_distinct", 0))
+        chosen_hue = hue_col
         if h_nd > max_hues:
+            # Never silently drop an explicitly task-specified grouping column; adapt visual encoding safely!
+            explicit_high_card_hue = True
             guardrail_actions.append(
                 {
-                    "rule": "high_cardinality_hue_dropped",
+                    "rule": "high_cardinality_hue_adapted",
                     "column": hue_col,
                     "n_distinct": h_nd,
                     "max_categorical_hues": max_hues,
-                    "reason": f"Dropped '{hue_col}' ({h_nd} categories > {max_hues} hue threshold) from color hue encoding to prevent palette wrap-around and CVD/grayscale failure; use horizontal ranked_dot (Top-K + Other) or faceting instead.",
+                    "reason": f"Preserved task-requested grouping column '{hue_col}' ({h_nd} categories > {max_hues} hue limit) by adapting encoding (single-color position encoding on group_comparison / Top-6 + Other with CVD-safe palette & redundant markers on scatter/PCA).",
                 }
             )
-            chosen_hue = None
-        else:
-            chosen_hue = hue_col
     elif group_candidates:
         chosen_hue = group_candidates[0]
     elif high_card_cats:
@@ -179,7 +248,7 @@ def recommend_for_profile(
                 "rule": "high_cardinality_hue_dropped",
                 "columns": high_card_cats,
                 "max_categorical_hues": max_hues,
-                "reason": f"Excluded high-cardinality categorical column(s) (> {max_hues} categories) from hue encoding to guarantee CVD/grayscale legibility; recommend faceting or horizontal ranked_dot (Top-K + Other).",
+                "reason": f"Excluded unrequested high-cardinality categorical column(s) (> {max_hues} categories) from scatter hue encoding to guarantee CVD/grayscale legibility; paired with horizontal ranked_dot summary where appropriate.",
             }
         )
 
@@ -251,17 +320,16 @@ def recommend_for_profile(
             return "log"
         return "linear"
 
-    # Determine palette & redundant channels
+    # Determine palette & redundant channels (cap at 7 to guarantee CVD/grayscale audit pass)
     n_groups = _col_meta(prof, chosen_hue).get("n_distinct", 1) if chosen_hue else 1
-    if n_groups <= 3:
+    eff_groups = min(n_groups, 7)
+    if eff_groups <= 3:
         pal_key = "high_contrast_3"
-    elif n_groups <= 7:
-        pal_key = "okabe_ito"
     else:
-        pal_key = "tol_muted"
-    active_colors = palettes["categorical"][pal_key]["colors"][: max(1, min(n_groups, 8))]
-    active_markers = palettes["redundant_channels"]["markers"][: max(1, min(n_groups, 8))]
-    active_linestyles = palettes["redundant_channels"]["linestyles"][: max(1, min(n_groups, 8))]
+        pal_key = "okabe_ito"
+    active_colors = palettes["categorical"][pal_key]["colors"][: max(1, eff_groups)]
+    active_markers = palettes["redundant_channels"]["markers"][: max(1, eff_groups)]
+    active_linestyles = palettes["redundant_channels"]["linestyles"][: max(1, eff_groups)]
     pal_audit = audit_palette(active_colors, markers=active_markers, linestyles=active_linestyles)
 
     # Build panels & rationale per inferred goal
@@ -316,7 +384,8 @@ def recommend_for_profile(
         rejections.extend(r_grp["rejected"])
         rejections.extend(r_mv["rejected"])
 
-        primary_y = y_col or feature_num_cols[0]
+        ranked_feats = _rank_features_by_group_eta2(sample_rows or [], feature_num_cols, chosen_hue) if chosen_hue else list(feature_num_cols)
+        primary_y = y_col or ranked_feats[0]
         # Panel A: PCA biplot (shows all features jointly with group separation + top loadings)
         panels.append(
             {
@@ -328,7 +397,7 @@ def recommend_for_profile(
                 "palette": pal_key,
             }
         )
-        # Panel B: Group comparison with raw points, IQR/CI, n, and Holm-adjusted significance
+        # Panel B: Group comparison on top discriminating feature with raw points, IQR/CI, n, and Holm-adjusted significance
         panels.append(
             {
                 "panel_id": "B",
@@ -344,7 +413,7 @@ def recommend_for_profile(
                 "palette": pal_key,
             }
         )
-        # Panel C: Standardized multi-feature group profile OR correlation heatmap
+        # Panel C: Standardized multi-feature group profile OR top-2 discriminating features scatter
         if len(feature_num_cols) >= 6:
             panels.append(
                 {
@@ -365,7 +434,7 @@ def recommend_for_profile(
                 }
             )
         else:
-            second_y = feature_num_cols[1] if len(feature_num_cols) > 1 else primary_y
+            second_y = next((c for c in ranked_feats if c != primary_y), feature_num_cols[1] if len(feature_num_cols) > 1 else primary_y)
             panels.append(
                 {
                     "panel_id": "C",
@@ -406,9 +475,9 @@ def recommend_for_profile(
         rejections.extend(r_mv["rejected"])
 
         target_y = y_col or feature_num_cols[-1]
-        predictor_x = x_col or feature_num_cols[0]
-        if predictor_x == target_y and len(feature_num_cols) >= 2:
-            predictor_x = feature_num_cols[0]
+        cand_preds = [c for c in feature_num_cols if c != target_y]
+        ranked_preds = _rank_predictors_by_correlation(sample_rows or [], cand_preds, target_y)
+        predictor_x = x_col if (x_col and x_col != target_y) else (ranked_preds[0] if ranked_preds else feature_num_cols[0])
 
         panels.append(
             {
@@ -446,8 +515,8 @@ def recommend_for_profile(
                 "palette": pal_key,
             }
         )
-        # Panel D: Second predictor relationship (or ranked correlations)
-        other_predictors = [c for c in feature_num_cols if c not in (target_y, predictor_x)]
+        # Panel D: Second strongest correlated predictor relationship
+        other_predictors = [c for c in ranked_preds if c not in (target_y, predictor_x)]
         if other_predictors:
             pred2 = other_predictors[0]
             panels.append(
@@ -535,6 +604,23 @@ def recommend_for_profile(
                 "palette": pal_key,
             }
         )
+        # If an unrequested high-cardinality category was excluded from scatter hue, summarize it cleanly in Panel B!
+        if not chosen_hue and high_card_cats:
+            hc_col = high_card_cats[0]["column"]
+            panels.append(
+                {
+                    "panel_id": "B",
+                    "chart_type": "ranked_dot",
+                    "x": hc_col,
+                    "y": ry,
+                    "x_label": _col_meta(prof, hc_col)["base_name"],
+                    "y_label": _col_meta(prof, ry)["base_name"],
+                    "y_unit": _col_meta(prof, ry).get("detected_unit"),
+                    "include_zero_baseline": True,
+                    "top_k": 10,
+                    "palette": pal_key,
+                }
+            )
 
     elif inferred_goal == "distribution":
         rule = _rule_by_id("single_variable_distribution")

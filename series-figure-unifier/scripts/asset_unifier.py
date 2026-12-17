@@ -625,6 +625,22 @@ def normalize_asset_spec_input(raw_spec: Dict[str, Any]) -> Tuple[List[Dict[str,
                 entry.setdefault("asset_id", str(aid))
                 if not entry.get("source_path") and entry.get("file"):
                     entry["source_path"] = entry["file"]
+                # Harvest per-asset stage / stages / required_counts if provided inside asset entry
+                per_stages = entry.get("stages") if isinstance(entry.get("stages"), list) else (
+                    [entry["stage"]] if isinstance(entry.get("stage"), str) else (
+                        [entry["stage_id"]] if isinstance(entry.get("stage_id"), str) else []
+                    )
+                )
+                for st in per_stages:
+                    if st and st not in stage_to_asset:
+                        stage_to_asset[str(st)] = {"asset_id": str(aid), "default_count": 1}
+                per_rc = entry.get("required_counts")
+                if isinstance(per_rc, dict):
+                    for fid_k, cnt_v in per_rc.items():
+                        try:
+                            required_counts.setdefault(str(fid_k), {})[str(aid)] = int(cnt_v)
+                        except (TypeError, ValueError):
+                            pass
                 assets_list.append(entry)
     elif raw_assets is None:
         # Flat map shorthand: {"sample_tube": "sample_tube.svg"}

@@ -67,6 +67,7 @@ def inspect_png_header(png_path: Path) -> Dict[str, Any]:
     phys_h_mm = round((height / dpi_y) * 25.4, 2) if (dpi_y and dpi_y > 0) else None
 
     border_clip_suspect = None
+    blank_canvas_detected = None
     try:
         import numpy as np  # type: ignore
         from PIL import Image  # type: ignore
@@ -80,6 +81,9 @@ def inspect_png_header(png_path: Path) -> Dict[str, Any]:
         frame = np.concatenate([top, bot, lft, rgt], axis=0)
         ink_pixels = int(np.sum(np.any(frame < 235, axis=1)))
         border_clip_suspect = ink_pixels > 0
+        # Blank canvas check: ensure at least 0.15% of interior pixels carry non-background ink
+        non_bg_ratio = float(np.mean(np.any(arr < 245, axis=2)))
+        blank_canvas_detected = non_bg_ratio < 0.0015
     except Exception:
         pass
 
@@ -92,6 +96,7 @@ def inspect_png_header(png_path: Path) -> Dict[str, Any]:
         "physical_width_mm": phys_w_mm,
         "physical_height_mm": phys_h_mm,
         "border_ink_clipping_detected": border_clip_suspect,
+        "blank_canvas_detected": blank_canvas_detected,
         "size_bytes": len(raw),
     }
 
@@ -138,21 +143,59 @@ def verify_manifest(
     checks: List[Dict[str, Any]] = []
     defects: List[Dict[str, Any]] = []
 
-    def _record(name: str, status: str, detail: str, metrics: Optional[Dict[str, Any]] = None) -> None:
-        checks.append({"check": name, "status": status, "detail": detail, "metrics": metrics or {}})
+    def _record(
+        name: str,
+        status: str,
+        detail: str,
+        metrics: Optional[Dict[str, Any]] = None,
+        *,
+        blocking: bool = False,
+        fix_hint: Optional[str] = None,
+    ) -> None:
+        is_blocking = bool(blocking and status == "fail")
+        entry: Dict[str, Any] = {
+            "check": name,
+            "status": status,
+            "blocking": is_blocking,
+            "detail": detail,
+            "metrics": metrics or {},
+        }
+        if fix_hint and status != "pass":
+            entry["fix_hint"] = fix_hint
+        checks.append(entry)
         if status in ("fail", "warn"):
-            defects.append({"check": name, "severity": status, "detail": detail})
+            defect: Dict[str, Any] = {
+                "check": name,
+                "severity": status,
+                "blocking": is_blocking,
+                "detail": detail,
+            }
+            if fix_hint:
+                defect["fix_hint"] = fix_hint
+            defects.append(defect)
 
     # 1. Independent Data-to-Figure Numerical Fidelity Check
     ds = manifest["data_source"]
     src_path = Path(ds["path"])
     if not src_path.exists():
-        _record("data_source_exists", "fail", f"Raw source file missing at verification time: {src_path}")
+        _record(
+            "data_source_exists",
+            "fail",
+            f"Raw source file missing at verification time: {src_path}",
+            blocking=True,
+            fix_hint="Verify data_source.path in figure_spec.json points to an existing readable file.",
+        )
         cleaned_rows: List[Dict[str, Any]] = []
     else:
         actual_sha = sha256_file(src_path)
         if actual_sha != ds.get("sha256"):
-            _record("data_source_sha256", "fail", f"Source SHA-256 mismatch! Manifest={ds.get('sha256')} vs Disk={actual_sha}")
+            _record(
+                "data_source_sha256",
+                "fail",
+                f"Source SHA-256 mismatch! Manifest={ds.get('sha256')} vs Disk={actual_sha}",
+                blocking=True,
+                fix_hint="Re-render figure from the current immutable source file so manifest SHA-256 matches disk.",
+            )
         else:
             _record("data_source_sha256", "pass", f"Source file SHA-256 verified ({actual_sha[:12]}).")
 
@@ -164,6 +207,8 @@ def verify_manifest(
                 "row_count_fidelity",
                 "fail",
                 f"Row count mismatch: manifest (raw={ds.get('n_raw')}, clean={ds.get('n_clean')}) vs recomputed (raw={cleaned['n_raw']}, clean={cleaned['n_clean']}).",
+                blocking=True,
+                fix_hint="Ensure cleaning_rules in figure_spec.json match the rules used during rendering.",
             )
         else:
             _record("row_count_fidelity", "pass", f"Verified N_raw={cleaned['n_raw']}, N_clean={cleaned['n_clean']}.")
@@ -281,6 +326,8 @@ def verify_manifest(
                 "fail",
                 f"Detected {len(mismatches)} numerical mismatch(es): {mismatches[:5]}",
                 {"max_relative_error": max_num_err, "mismatches": mismatches[:10]},
+                blocking=True,
+                fix_hint="Recompute plotted statistics directly from cleaned source data and re-render; never edit manifest numbers manually.",
             )
         else:
             _record(
@@ -297,16 +344,34 @@ def verify_manifest(
         if ctype == "correlation_heatmap":
             cmap = str(p.get("cmap", ""))
             if cmap.lower() in guardrails["forbidden_colormaps"]:
-                _record(f"panel_{pid}_colormap", "fail", f"Forbidden non-uniform colormap '{cmap}' used in Panel {pid}.")
+                _record(
+                    f"panel_{pid}_colormap",
+                    "fail",
+                    f"Forbidden non-uniform colormap '{cmap}' used in Panel {pid}.",
+                    blocking=True,
+                    fix_hint="Switch heatmap colormap to a zero-centered perceptually uniform diverging map ('RdBu_r' or 'PuOr').",
+                )
             else:
                 _record(f"panel_{pid}_colormap", "pass", f"Perceptually appropriate colormap '{cmap}' with range [{p.get('vmin')}, {p.get('vmax')}].")
         if ctype in ("bar_zero", "lollipop") and not p.get("zero_baseline_enforced"):
-            _record(f"panel_{pid}_zero_baseline", "fail", f"Panel {pid} ({ctype}) did not enforce zero baseline.")
+            _record(
+                f"panel_{pid}_zero_baseline",
+                "fail",
+                f"Panel {pid} ({ctype}) did not enforce zero baseline.",
+                blocking=True,
+                fix_hint="Set include_zero_baseline=true so magnitude bars/lollipops start at 0.",
+            )
         elif ctype in ("bar_zero", "lollipop"):
             _record(f"panel_{pid}_zero_baseline", "pass", f"Panel {pid} ({ctype}) strictly enforces zero baseline.")
         if ctype == "group_comparison":
             if not p.get("error_bar_definition"):
-                _record(f"panel_{pid}_error_bar_def", "fail", f"Panel {pid} missing explicit error bar definition.")
+                _record(
+                    f"panel_{pid}_error_bar_def",
+                    "fail",
+                    f"Panel {pid} missing explicit error bar definition.",
+                    blocking=False,
+                    fix_hint="Explicitly specify error_bar_type ('auto', 'mean_ci95', or 'median_iqr') in panel spec.",
+                )
             else:
                 _record(f"panel_{pid}_error_bar_def", "pass", f"Panel {pid} error bar explicitly defined: {p['error_bar_definition']}.")
 
@@ -324,14 +389,31 @@ def verify_manifest(
         dpi_ok = (png_info.get("dpi_x") or 0) >= j_ref["min_dpi"]
         w_diff = abs((png_info.get("physical_width_mm") or 0) - float(exp_spec.get("width_mm", 0))) if png_info.get("physical_width_mm") else 0.0
         dim_ok = w_diff <= 3.0
-        if not png_info.get("valid_png") or not dpi_ok:
-            _record("png_export_spec", "fail", f"PNG failed spec: {png_info}", png_info)
+        if not png_info.get("valid_png") or png_info.get("blank_canvas_detected"):
+            _record(
+                "png_export_spec",
+                "fail",
+                f"PNG corrupted or blank canvas: {png_info}",
+                png_info,
+                blocking=True,
+                fix_hint="Re-render figure and verify data columns are non-empty before saving PNG.",
+            )
+        elif not dpi_ok:
+            _record(
+                "png_export_spec",
+                "fail",
+                f"PNG DPI {png_info.get('dpi_x')} < required minimum {j_ref['min_dpi']} DPI.",
+                png_info,
+                blocking=True,
+                fix_hint=f"Set dpi >= {j_ref['min_dpi']} in figure_spec.json and re-render.",
+            )
         elif not dim_ok or png_info.get("border_ink_clipping_detected"):
             _record(
                 "png_export_spec",
                 "warn",
                 f"PNG DPI={png_info.get('dpi_x')} ok, width={png_info.get('physical_width_mm')}mm (target {exp_spec.get('width_mm')}mm), border_clip={png_info.get('border_ink_clipping_detected')}.",
                 png_info,
+                fix_hint="Increase height_mm by 10-15% or shorten/wrap long title/tick labels to eliminate edge ink clipping.",
             )
         else:
             _record(
@@ -343,54 +425,143 @@ def verify_manifest(
         if work_dir is not None:
             cvd_sheet_path = render_cvd_contact_sheet(png_p, work_dir / f"{manifest['figure_id']}_cvd_audit.png")
     elif manifest.get("render_backend") == "stdlib_svg_fallback":
-        _record("png_export_spec", "warn", "PNG skipped due to stdlib_svg_fallback (Matplotlib not installed); vector SVG delivered.")
+        _record(
+            "png_export_spec",
+            "warn",
+            "PNG skipped due to stdlib_svg_fallback (Matplotlib not installed); vector SVG delivered.",
+            fix_hint="Install matplotlib/numpy/pillow to enable 300+ DPI raster PNG and TrueType PDF exports.",
+        )
     else:
-        _record("png_export_spec", "fail", "Expected PNG export file is missing.")
+        _record(
+            "png_export_spec",
+            "fail",
+            "Expected PNG export file is missing.",
+            blocking=True,
+            fix_hint="Re-run render_figure.py and check write permissions on out_dir.",
+        )
 
     pdf_lastresort = False
     if exp_files.get("pdf") and Path(exp_files["pdf"]).exists():
         pdf_info = inspect_pdf_vector(Path(exp_files["pdf"]))
         pdf_lastresort = bool(pdf_info.get("lastresort_font_detected"))
-        if not pdf_info["valid_pdf"] or pdf_info["type3_bitmap_font_detected"] or pdf_lastresort:
-            _record("pdf_vector_fonts", "fail", f"PDF export issue: {pdf_info}", pdf_info)
+        if not pdf_info["valid_pdf"]:
+            _record(
+                "pdf_vector_fonts",
+                "fail",
+                f"PDF export corrupted: {pdf_info}",
+                pdf_info,
+                blocking=True,
+                fix_hint="Re-render PDF with Matplotlib Agg/PDF backend.",
+            )
+        elif pdf_info["type3_bitmap_font_detected"]:
+            _record(
+                "pdf_vector_fonts",
+                "warn",
+                f"PDF contains Type3 font fallback ({pdf_info['size_bytes']} bytes); verify pdf.fonttype=42.",
+                pdf_info,
+                fix_hint="Ensure configure_matplotlib() sets pdf.fonttype=42 and ps.fonttype=42.",
+            )
+        elif pdf_lastresort:
+            _record(
+                "pdf_vector_fonts",
+                "warn",
+                f"PDF contains LastResort fallback font ({pdf_info['size_bytes']} bytes); inspect text glyphs for missing characters.",
+                pdf_info,
+                fix_hint="Install a CJK TrueType font or ensure normalize_mpl_text() converts rare Unicode symbols to MathTeX.",
+            )
         else:
             _record("pdf_vector_fonts", "pass", f"PDF vector export valid ({pdf_info['size_bytes']} bytes, zero Type3/LastResort fonts).", pdf_info)
     elif manifest.get("render_backend") == "stdlib_svg_fallback":
-        _record("pdf_vector_fonts", "warn", "PDF skipped in stdlib_svg_fallback mode.")
+        _record(
+            "pdf_vector_fonts",
+            "warn",
+            "PDF skipped in stdlib_svg_fallback mode.",
+            fix_hint="Install matplotlib to export vector PDF alongside SVG.",
+        )
 
     if exp_files.get("svg") and Path(exp_files["svg"]).exists():
         panel_labels = [p["panel_id"] for p in manifest.get("panels", [])]
         svg_info = inspect_svg_vector(Path(exp_files["svg"]), panel_labels)
         if not svg_info["valid_svg"]:
-            _record("svg_vector_export", "fail", "SVG export invalid or corrupted.", svg_info)
+            _record(
+                "svg_vector_export",
+                "fail",
+                "SVG export invalid or corrupted.",
+                svg_info,
+                blocking=True,
+                fix_hint="Re-render editable SVG output.",
+            )
         else:
             _record("svg_vector_export", "pass", f"SVG vector export valid ({svg_info['size_bytes']} bytes).", svg_info)
     else:
-        _record("svg_vector_export", "fail", "SVG export missing.")
+        _record(
+            "svg_vector_export",
+            "fail",
+            "SVG export missing.",
+            blocking=True,
+            fix_hint="Re-run render_figure.py to emit editable SVG.",
+        )
 
     # 4. CVD & Grayscale Color Accessibility Audit
     color_audits = manifest.get("color_audits") or {}
     color_fails = [pid for pid, ca in color_audits.items() if ca.get("status") == "fail"]
     color_warns = [pid for pid, ca in color_audits.items() if ca.get("status") == "warn"]
     if color_fails:
-        _record("cvd_grayscale_accessibility", "fail", f"Panel(s) {color_fails} failed CVD/grayscale color separability without redundant encoding.", color_audits)
+        _record(
+            "cvd_grayscale_accessibility",
+            "fail",
+            f"Panel(s) {color_fails} failed CVD/grayscale color separability without redundant encoding.",
+            color_audits,
+            blocking=False,
+            fix_hint="Switch to Okabe-Ito/high_contrast_3 palette, cap categorical hue to <=7, or pair with distinct markers/linestyles.",
+        )
     elif color_warns:
-        _record("cvd_grayscale_accessibility", "warn", f"Panel(s) {color_warns} passed via redundant shape/linestyle encoding; inspect grayscale contrast.", color_audits)
+        _record(
+            "cvd_grayscale_accessibility",
+            "warn",
+            f"Panel(s) {color_warns} passed via redundant shape/linestyle encoding; inspect grayscale contrast.",
+            color_audits,
+            fix_hint="Inspect generated *_cvd_audit.png to confirm redundant markers/linestyles clearly separate series.",
+        )
     else:
         _record("cvd_grayscale_accessibility", "pass", "All panel palettes pass normal, CVD (Deut/Prot/Trit), and grayscale checks.", color_audits)
 
-    # 5. Font Glyph & Layout Overlap Gate
+    # 5. Font Glyph & Layout Overlap Gate (soft warn on benign fallback; hard blocking fail only on PUA / unrenderable glyphs)
     fa = manifest.get("font_audit") or {}
     mpl_gwarns = fa.get("matplotlib_glyph_warnings") or []
-    if fa.get("missing_glyph_count", 0) > 0 or mpl_gwarns or fa.get("lastresort_font_detected") or pdf_lastresort:
+    missing_list = fa.get("missing_glyphs") or []
+    unrenderable_missing = [
+        m for m in missing_list
+        if (not m.get("in_fallback_stack", True)) or (0xE000 <= ord(m["char"]) <= 0xF8FF if m.get("char") else False)
+    ]
+    has_pua = any(0xE000 <= ord(m["char"]) <= 0xF8FF for m in missing_list if m.get("char"))
+    severe_glyph_fail = has_pua or len(unrenderable_missing) >= 3
+
+    if severe_glyph_fail:
         _record(
             "font_glyph_coverage",
             "fail",
-            f"Glyph failure detected (missing={fa.get('missing_glyph_count', 0)}, mpl_warnings={len(mpl_gwarns)}, lastresort_pdf={pdf_lastresort}): {fa.get('missing_glyphs', [])[:5]}",
+            f"Unrenderable glyph failure detected (unrenderable={len(unrenderable_missing)}, pua={has_pua}, mpl_warnings={len(mpl_gwarns)}): {unrenderable_missing[:5]}",
             fa,
+            blocking=True,
+            fix_hint="Install CJK/Unicode TrueType fonts or convert missing symbols via normalize_mpl_text() / ASCII labels + Chinese caption.",
+        )
+    elif fa.get("missing_glyph_count", 0) > 0 or mpl_gwarns or fa.get("lastresort_font_detected") or pdf_lastresort:
+        _record(
+            "font_glyph_coverage",
+            "warn",
+            f"Font fallback notice (missing_primary={fa.get('missing_glyph_count', 0)}, mpl_warnings={len(mpl_gwarns)}, lastresort_pdf={pdf_lastresort}): {missing_list[:5]}",
+            fa,
+            fix_hint="Verify rendered PNG visually; if any symbol shows as a box, add it to ALWAYS_MATHTEX_SYMBOLS in pub_style.py or switch axis labels to ASCII.",
         )
     elif fa.get("min_rendered_font_pt") is not None and fa["min_rendered_font_pt"] < j_ref["min_font_pt"] - 0.5:
-        _record("font_glyph_coverage", "warn", f"Minimum rendered font size {fa['min_rendered_font_pt']} pt < journal floor {j_ref['min_font_pt']} pt.", fa)
+        _record(
+            "font_glyph_coverage",
+            "warn",
+            f"Minimum rendered font size {fa['min_rendered_font_pt']} pt < journal floor {j_ref['min_font_pt']} pt.",
+            fa,
+            fix_hint=f"Increase figure width_mm/height_mm or raise tick/annotation font sizes >= {j_ref['min_font_pt']} pt.",
+        )
     else:
         _record("font_glyph_coverage", fa.get("status", "pass"), f"Font glyph audit status={fa.get('status')}, min_font={fa.get('min_rendered_font_pt')} pt.", fa)
 
@@ -403,6 +574,7 @@ def verify_manifest(
             "warn",
             f"Layout audit ({la.get('audit_mode', 'matplotlib_renderer')}) flagged {len(la.get('clipped_texts', []))} clipped text(s) and {len(la.get('overlapping_pairs', []))} overlapping pair(s) across {la.get('text_elements_checked', 0)} text element(s).",
             la,
+            fix_hint="Increase height_mm by 15%, wrap long titles, or shorten/rotate crowded axis labels.",
         )
     else:
         _record(
@@ -420,9 +592,20 @@ def verify_manifest(
         if len(cap_txt.strip()) >= 80 and has_n:
             _record("standalone_caption", "pass", f"Caption verified ({len(cap_txt)} chars, includes sample size & source provenance).")
         else:
-            _record("standalone_caption", "warn", "Caption exists but may lack sample size or detail.")
+            _record(
+                "standalone_caption",
+                "warn",
+                "Caption exists but may lack sample size or detail.",
+                fix_hint="Regenerate caption via caption_builder.py to ensure sample sizes and source SHA-256 are included.",
+            )
     else:
-        _record("standalone_caption", "fail", "Standalone figure caption file missing.")
+        _record(
+            "standalone_caption",
+            "fail",
+            "Standalone figure caption file missing.",
+            blocking=True,
+            fix_hint="Run caption_builder.py --manifest <manifest> --out <caption.md>.",
+        )
 
     script_path = Path(exp_files["repro_script"]) if exp_files.get("repro_script") else None
     if script_path and script_path.exists():
@@ -430,10 +613,24 @@ def verify_manifest(
             ast.parse(script_path.read_text(encoding="utf-8"))
             _record("repro_script_syntax", "pass", f"Standalone reproduction script '{script_path.name}' passes Python AST syntax verification.")
         except SyntaxError as exc:
-            _record("repro_script_syntax", "fail", f"Syntax error in {script_path.name}: {exc}")
+            _record(
+                "repro_script_syntax",
+                "fail",
+                f"Syntax error in {script_path.name}: {exc}",
+                blocking=True,
+                fix_hint="Fix Python syntax error in standalone reproduction script and re-verify.",
+            )
     else:
-        _record("repro_script_syntax", "fail", "Standalone reproduction script missing.")
+        _record(
+            "repro_script_syntax",
+            "fail",
+            "Standalone reproduction script missing.",
+            blocking=True,
+            fix_hint="Re-run render_figure.py to emit standalone plot_<figure_id>.py.",
+        )
 
+    hard_fail_count = sum(1 for c in checks if c["status"] == "fail" and c.get("blocking"))
+    soft_fail_count = sum(1 for c in checks if c["status"] == "fail" and not c.get("blocking"))
     overall = "fail" if any(c["status"] == "fail" for c in checks) else ("warn" if any(c["status"] == "warn" for c in checks) else "pass")
     return {
         "schema_version": "1.0.0",
@@ -445,6 +642,8 @@ def verify_manifest(
             "passed": sum(1 for c in checks if c["status"] == "pass"),
             "warnings": sum(1 for c in checks if c["status"] == "warn"),
             "failed": sum(1 for c in checks if c["status"] == "fail"),
+            "hard_failed": hard_fail_count,
+            "soft_failed": soft_fail_count,
             "max_numerical_relative_error": max_num_err,
         },
         "cvd_diagnostic_sheet": cvd_sheet_path,

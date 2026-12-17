@@ -37,6 +37,9 @@ from common import (
     IMAGE_EXTS,
     SVG_EXTS,
     SVG_NS,
+    _join_elem_text,
+    apply_matrix_point,
+    apply_plan_patch,
     blend_with_white,
     color_distance,
     compute_element_ctms,
@@ -51,6 +54,7 @@ from common import (
     parse_svg_transform,
     probe_svg_renderers,
     read_json,
+    shape_local_bbox,
     transform_rect_bbox,
     wrap_text_lines,
     write_json,
@@ -608,8 +612,8 @@ def compose_figure_svg(
         if horizontal_card:
             icon_col_w = (min(130.0, max(icon_box + 16, total_icons * 38.0)) if total_icons > 0 else 0.0)
             text_w = max(120.0, target_w - icon_col_w - 36.0)
-            t_lines = wrap_text_lines(lbl, text_w, typo["node_title_size"], max_lines=3)
-            s_lines = wrap_text_lines(sub, text_w, typo["node_body_size"], max_lines=5)
+            t_lines = wrap_text_lines(lbl, text_w, typo["node_title_size"], max_lines=3, bold=True, font_family=ff)
+            s_lines = wrap_text_lines(sub, text_w, typo["node_body_size"], max_lines=5, font_family=ff)
             text_h = (
                 len(t_lines) * typo["node_title_size"] * lh
                 + (8.0 if s_lines else 0.0)
@@ -621,8 +625,8 @@ def compose_figure_svg(
             return h, t_lines, s_lines
         else:
             text_w = max(110.0, target_w - 28.0)
-            t_lines = wrap_text_lines(lbl, text_w, typo["node_title_size"], max_lines=3)
-            s_lines = wrap_text_lines(sub, text_w, typo["node_body_size"], max_lines=5)
+            t_lines = wrap_text_lines(lbl, text_w, typo["node_title_size"], max_lines=3, bold=True, font_family=ff)
+            s_lines = wrap_text_lines(sub, text_w, typo["node_body_size"], max_lines=5, font_family=ff)
             icon_h = (icon_box + 16.0) if total_icons > 0 else 0.0
             if total_icons >= 5:
                 icon_h = icon_box * 1.65
@@ -1153,6 +1157,364 @@ def _apply_terms_to_elem(elem: ET.Element, term_rules: List[Dict[str, str]]) -> 
     return total
 
 
+def _fit_container_texts_in_svg(
+    root: ET.Element,
+    size_tiers: List[float],
+    strict_sizes: bool,
+    canvas_w: float,
+    canvas_h: float,
+) -> int:
+    """
+    Auto-wrap & vertically center <text> elements inside host containers (<rect>/<ellipse>/<polygon>,
+    resolved via same-<g> or spatial containment under cumulative CTM) whenever text overflows
+    its container width or height (e.g. after terminology expansion).
+    Respects locked font-size tiers (size_tiers) when stepping down so zero off_tier_sizes occur.
+    Returns count of wrapped/adapted <text> elements.
+    """
+    ctms = compute_element_ctms(root)
+    parent_map: Dict[int, ET.Element] = {id(ch): par for par in root.iter() for ch in par}
+
+    def _in_def(el: ET.Element) -> bool:
+        cur = el
+        while id(cur) in parent_map:
+            cur = parent_map[id(cur)]
+            if cur.tag.split("}", 1)[-1] in ("defs", "symbol", "marker", "clipPath"):
+                return True
+        return False
+
+    def _parse_num(raw: Optional[str], default: float = 0.0) -> float:
+        if not raw:
+            return default
+        m = re.match(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+))", str(raw))
+        return float(m.group(1)) if m else default
+
+    # 1. Discover host container shapes (node groups first, then standalone non-bg shapes)
+    # Each container entry: {key_id, group_elem, shape_elem, shape_tag, local_box, world_box, texts}
+    containers: Dict[int, Dict[str, Any]] = {}
+    group_to_container: Dict[int, int] = {}
+
+    _LAYER_GROUP_IDS = {
+        "figure-edges", "figure-header", "figure-legend",
+        "figure-annotations", "figure-panels", "figure-nodes",
+    }
+    for elem in root.iter():
+        if _in_def(elem):
+            continue
+        tag = elem.tag.split("}", 1)[-1]
+        if tag == "g" and not elem.attrib.get("data-asset-id"):
+            if (elem.attrib.get("id") or "") in _LAYER_GROUP_IDS:
+                continue
+            if any(ch.tag.split("}", 1)[-1] == "g" and ch.attrib.get("data-node-id") for ch in elem):
+                continue
+            shapes = [ch for ch in elem if ch.tag.split("}", 1)[-1] in ("rect", "ellipse", "polygon")]
+            if not shapes:
+                continue
+            best_sh = None
+            best_lb = None
+            best_wb = None
+            best_area = 0.0
+            for sh in shapes:
+                lb = shape_local_bbox(sh)
+                if not lb:
+                    continue
+                wb = transform_rect_bbox(*lb, ctms.get(id(sh), IDENTITY_MATRIX))
+                is_bg = canvas_w > 0 and canvas_h > 0 and wb[2] >= canvas_w * 0.95 and wb[3] >= canvas_h * 0.95
+                if not is_bg and wb[2] >= 60.0 and wb[3] >= 32.0 and wb[2] * wb[3] > best_area:
+                    best_area = wb[2] * wb[3]
+                    best_sh, best_lb, best_wb = sh, lb, wb
+            if best_sh is not None and best_lb is not None and best_wb is not None:
+                cid = id(best_sh)
+                containers[cid] = {
+                    "group": elem,
+                    "shape": best_sh,
+                    "shape_tag": best_sh.tag.split("}", 1)[-1],
+                    "local_box": best_lb,
+                    "world_box": best_wb,
+                    "texts": [],
+                }
+                group_to_container[id(elem)] = cid
+
+    # Also register standalone non-background shapes not already in containers
+    for elem in root.iter():
+        if _in_def(elem) or id(elem) in containers:
+            continue
+        tag = elem.tag.split("}", 1)[-1]
+        if tag in ("rect", "ellipse", "polygon"):
+            lb = shape_local_bbox(elem)
+            if not lb:
+                continue
+            wb = transform_rect_bbox(*lb, ctms.get(id(elem), IDENTITY_MATRIX))
+            is_bg = canvas_w > 0 and canvas_h > 0 and wb[2] >= canvas_w * 0.95 and wb[3] >= canvas_h * 0.95
+            if not is_bg and wb[2] >= 60.0 and wb[3] >= 32.0:
+                containers[id(elem)] = {
+                    "group": parent_map.get(id(elem)),
+                    "shape": elem,
+                    "shape_tag": tag,
+                    "local_box": lb,
+                    "world_box": wb,
+                    "texts": [],
+                }
+
+    # 2. Assign every visible <text> to its host container (same <g> first, then spatial containment)
+    for elem in root.iter():
+        if _in_def(elem) or elem.tag.split("}", 1)[-1] != "text":
+            continue
+        full_txt = _join_elem_text(elem)
+        if not full_txt:
+            continue
+        host_cid: Optional[int] = None
+        cur = elem
+        while id(cur) in parent_map:
+            cur = parent_map[id(cur)]
+            if id(cur) in group_to_container:
+                host_cid = group_to_container[id(cur)]
+                break
+        if host_cid is None:
+            tx = _parse_num(elem.attrib.get("x"), 0.0)
+            ty = _parse_num(elem.attrib.get("y"), 0.0)
+            wtx, wty = apply_matrix_point(tx, ty, ctms.get(id(elem), IDENTITY_MATRIX))
+            best_area = float("inf")
+            for cid, cinfo in containers.items():
+                bx, by, bw, bh = cinfo["world_box"]
+                if bx <= wtx <= bx + bw and by <= wty <= by + bh:
+                    area = bw * bh
+                    if area < best_area:
+                        best_area = area
+                        host_cid = cid
+        if host_cid is not None:
+            containers[host_cid]["texts"].append(elem)
+
+    tiers_sorted = sorted({float(s) for s in size_tiers if s > 0}) or [12.0, 14.0, 20.0]
+    adapted_count = 0
+
+    for cid, cinfo in containers.items():
+        texts: List[ET.Element] = cinfo["texts"]
+        if not texts:
+            continue
+        sh_tag = cinfo["shape_tag"]
+        bx, by, bw, bh = cinfo["world_box"]
+        # Use inscribed safe interior for ellipses/polygons
+        inset_factor = 0.82 if sh_tag == "ellipse" else (0.86 if sh_tag == "polygon" else 1.0)
+        eff_bw = bw * inset_factor
+        eff_bh = bh * inset_factor
+        pad_x = max(10.0, min(14.0, eff_bw * 0.06))
+        inner_w_world = max(40.0, eff_bw - 2.0 * pad_x)
+
+        # Compute text metrics in world space to decide if reflow is needed
+        items: List[Dict[str, Any]] = []
+        needs_reflow = False
+        for t in texts:
+            txt_str = _join_elem_text(t)
+            if not txt_str:
+                continue
+            fs = _parse_num(t.attrib.get("font-size"), tiers_sorted[0])
+            ff = t.attrib.get("font-family", "")
+            fw = str(t.attrib.get("font-weight", ""))
+            is_bold = fw in ("700", "bold", "600", "800")
+            tmat = ctms.get(id(t), IDENTITY_MATRIX)
+            sx = max(1e-6, math.hypot(tmat[0], tmat[1]))
+            sy = max(1e-6, math.hypot(tmat[2], tmat[3]))
+            tx_loc = _parse_num(t.attrib.get("x"), 0.0)
+            ty_loc = _parse_num(t.attrib.get("y"), 0.0)
+            wtx, wty = apply_matrix_point(tx_loc, ty_loc, tmat)
+            anchor = (t.attrib.get("text-anchor") or "start").strip().lower()
+
+            # Check existing line widths (respecting existing <tspan> lines if already wrapped)
+            tspans = [ch for ch in t if ch.tag.split("}", 1)[-1] == "tspan"]
+            cur_lines = [
+                " ".join("".join(ts.itertext()).split()) for ts in tspans if " ".join("".join(ts.itertext()).split())
+            ] if tspans else [txt_str]
+            cur_max_w = max(
+                (estimate_text_width(ln, fs, bold=is_bold, font_family=ff) * sx for ln in cur_lines),
+                default=0.0,
+            )
+            if anchor == "middle":
+                lx, rx = wtx - cur_max_w / 2.0, wtx + cur_max_w / 2.0
+            elif anchor == "end":
+                lx, rx = wtx - cur_max_w, wtx
+            else:
+                lx, rx = wtx, wtx + cur_max_w
+
+            # Trigger reflow if line exceeds inner_w_world or grazes container border
+            if cur_max_w > inner_w_world or lx < bx + 3.0 or rx > bx + bw - 3.0:
+                needs_reflow = True
+            items.append(
+                {
+                    "elem": t,
+                    "text": txt_str,
+                    "orig_fs": fs,
+                    "ff": ff,
+                    "bold": is_bold,
+                    "sx": sx,
+                    "sy": sy,
+                    "tmat": tmat,
+                    "tx_loc": tx_loc,
+                    "ty_loc": ty_loc,
+                    "wtx": wtx,
+                    "wty": wty,
+                    "anchor": anchor,
+                }
+            )
+
+        if not needs_reflow or not items:
+            continue
+
+        # Sort texts top-to-bottom by world y
+        items.sort(key=lambda it: it["wty"])
+
+        # Determine top clear boundary below any top-inside <use> icons in the same group
+        grp = cinfo["group"]
+        top_bound_world = by + (bh - eff_bh) / 2.0 + 6.0
+        bot_bound_world = by + bh - (bh - eff_bh) / 2.0 - 6.0
+        if grp is not None:
+            for ch in grp:
+                if ch.tag.split("}", 1)[-1] == "use":
+                    ux = _parse_num(ch.attrib.get("x"), 0.0)
+                    uy = _parse_num(ch.attrib.get("y"), 0.0)
+                    uw = _parse_num(ch.attrib.get("width"), 0.0)
+                    uh = _parse_num(ch.attrib.get("height"), 0.0)
+                    uwb = transform_rect_bbox(ux, uy, uw, uh, ctms.get(id(ch), IDENTITY_MATRIX))
+                    # Only reserve top zone if icon sits in top half of container
+                    if uwb[1] + uwb[3] <= by + bh * 0.48:
+                        top_bound_world = max(top_bound_world, uwb[1] + uwb[3] + 5.0)
+
+        avail_h_world = max(24.0, bot_bound_world - top_bound_world)
+
+        def _layout_attempt(fs_list: List[float], lh_mult: float, block_gap: float) -> Tuple[List[List[str]], float, bool]:
+            wrapped_all: List[List[str]] = []
+            total_h = 0.0
+            all_width_ok = True
+            for idx_it, it in enumerate(items):
+                fs_use = fs_list[idx_it]
+                local_max_w = inner_w_world / it["sx"]
+                lines = wrap_text_lines(
+                    it["text"], local_max_w, fs_use, max_lines=0, bold=it["bold"], font_family=it["ff"]
+                )
+                if not lines:
+                    lines = [it["text"]]
+                max_lw = max(estimate_text_width(ln, fs_use, bold=it["bold"], font_family=it["ff"]) * it["sx"] for ln in lines)
+                if max_lw > bw - 4.0:
+                    all_width_ok = False
+                wrapped_all.append(lines)
+                step_w = fs_use * lh_mult * it["sy"]
+                blk_h = fs_use * it["sy"] + max(0, len(lines) - 1) * step_w
+                total_h += blk_h
+                if idx_it > 0:
+                    total_h += block_gap
+            return wrapped_all, total_h, all_width_ok
+
+        # Build progressive candidate (fs_list, lh_mult, block_gap) keeping strictly within locked tiers first
+        base_fs = [it["orig_fs"] for it in items]
+        candidates: List[Tuple[List[float], float, float]] = [
+            (base_fs, 1.24, 6.0),
+            (base_fs, 1.15, 4.0),
+        ]
+        # Step down along locked tiers (never introduces off-tier font sizes!)
+        for tier_cap in reversed(tiers_sorted):
+            capped = [min(f, tier_cap) for f in base_fs]
+            if capped != base_fs:
+                candidates.append((capped, 1.22, 5.0))
+                candidates.append((capped, 1.12, 3.5))
+        # Final tightest fit at smallest locked tier
+        min_tier = tiers_sorted[0]
+        candidates.append(([min(f, min_tier) for f in base_fs], 1.06, 2.5))
+        if not strict_sizes and min_tier > 9.0:
+            for extra_sz in (10.0, 9.0):
+                if extra_sz < min_tier:
+                    candidates.append(([min(f, extra_sz) for f in base_fs], 1.12, 3.0))
+
+        chosen_fs = base_fs
+        chosen_lh = 1.22
+        chosen_gap = 5.0
+        chosen_lines: List[List[str]] = []
+        chosen_total_h = 0.0
+        for fs_cand, lh_cand, gap_cand in candidates:
+            w_lines, tot_h, w_ok = _layout_attempt(fs_cand, lh_cand, gap_cand)
+            chosen_fs, chosen_lh, chosen_gap, chosen_lines, chosen_total_h = fs_cand, lh_cand, gap_cand, w_lines, tot_h
+            if w_ok and tot_h <= avail_h_world:
+                break
+
+        # Place the wrapped text stack vertically centered inside [top_bound_world, bot_bound_world]
+        # Convert target world y back into each <text>'s local coordinate system cleanly
+        start_y_world = top_bound_world + max(0.0, (avail_h_world - chosen_total_h) / 2.0)
+        cur_top_w = start_y_world
+        center_x_world = bx + bw / 2.0
+
+        for idx_it, it in enumerate(items):
+            t_elem: ET.Element = it["elem"]
+            lines = chosen_lines[idx_it]
+            fs_use = chosen_fs[idx_it]
+            sy = it["sy"]
+            sx = it["sx"]
+            a, b, c, d, e, f = it["tmat"]
+
+            # Update font-size cleanly (attribute + style if present)
+            fs_str = f"{fs_use:g}"
+            t_elem.attrib["font-size"] = fs_str
+            if "style" in t_elem.attrib:
+                st_parts = []
+                for seg in t_elem.attrib["style"].split(";"):
+                    if ":" not in seg:
+                        continue
+                    sk, sv = seg.split(":", 1)
+                    if sk.strip().lower() == "font-size":
+                        sv = fs_str
+                    st_parts.append(f"{sk.strip()}:{sv.strip()}")
+                t_elem.attrib["style"] = ";".join(st_parts)
+
+            # Determine local x (keep centered at box center when middle-anchored or overflowing)
+            anchor = it["anchor"]
+            if anchor == "middle":
+                target_wx = center_x_world
+            elif anchor == "end":
+                target_wx = bx + bw - pad_x
+            else:
+                # If start-anchored text would overflow right edge even after wrapping, switch to centered
+                max_lw = max(estimate_text_width(ln, fs_use, bold=it["bold"], font_family=it["ff"]) * sx for ln in lines)
+                if it["wtx"] + max_lw > bx + bw - 3.0:
+                    anchor = "middle"
+                    t_elem.attrib["text-anchor"] = "middle"
+                    target_wx = center_x_world
+                else:
+                    target_wx = it["wtx"]
+
+            baseline_w = cur_top_w + fs_use * 0.85 * sy
+            # Invert 2D affine matrix (assuming non-singular) to get exact local (x, y)
+            det = a * d - b * c
+            if abs(det) > 1e-9:
+                lx = (d * (target_wx - e) - c * (baseline_w - f)) / det
+                ly = (-b * (target_wx - e) + a * (baseline_w - f)) / det
+            else:
+                lx, ly = it["tx_loc"], it["ty_loc"]
+
+            t_elem.attrib["x"] = f"{lx:.1f}"
+            t_elem.attrib["y"] = f"{ly:.1f}"
+
+            # Clear old children & text, write clean single-line text or multi-line <tspan> stack
+            for ch in list(t_elem):
+                t_elem.remove(ch)
+            if len(lines) == 1:
+                t_elem.text = lines[0]
+            else:
+                t_elem.text = None
+                step_loc = fs_use * chosen_lh
+                for l_idx, ln_txt in enumerate(lines):
+                    dy_str = "0" if l_idx == 0 else f"{step_loc:.1f}"
+                    ts_el = ET.SubElement(
+                        t_elem,
+                        f"{{{SVG_NS}}}tspan",
+                        {"x": f"{lx:.1f}", "dy": dy_str},
+                    )
+                    ts_el.text = ln_txt
+
+            step_w = fs_use * chosen_lh * sy
+            blk_h = fs_use * sy + max(0, len(lines) - 1) * step_w
+            cur_top_w += blk_h + chosen_gap
+            adapted_count += 1
+
+    return adapted_count
+
+
 def restyle_existing_svg(
     src_svg: Path,
     dst_svg: Path,
@@ -1529,6 +1891,10 @@ def restyle_existing_svg(
                         )
             usage_records.append({"node_id": nid, "stage_id": stage_id, "asset_id": aid, "count": cnt})
 
+    # 5. Auto-wrap & center any container <text> elements that overflow after term expansion or font snapping
+    strict_sizes = bool(typo.get("strict_font_sizes", False))
+    wrapped_texts = _fit_container_texts_in_svg(root, size_tiers, strict_sizes, canvas_w, canvas_h)
+
     # Record orientation on root <svg> (preferring world-space transformed node centers)
     orient = pre_info.get("inferred_orientation") or pre_info.get("declared_orientation") or "horizontal"
     if len(world_centers) >= 2:
@@ -1550,6 +1916,7 @@ def restyle_existing_svg(
     write_text(dst_svg, '<?xml version="1.0" encoding="UTF-8"?>\n' + xml_out + "\n")
     post_info = inspect_svg_file(dst_svg)
     post_info["terms_replaced"] = terms_replaced
+    post_info["wrapped_texts"] = wrapped_texts
     post_info["assets_used"] = usage_records
     post_info["orientation"] = orient
     return post_info
@@ -2050,6 +2417,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_comp = sub.add_parser("compose", help="Compose all figures in series_plan.json.")
     p_comp.add_argument("--plan", required=True, help="Path to series_plan.json")
+    p_comp.add_argument(
+        "--plan-patch",
+        default=None,
+        help="Optional compact (<1.5 KB) JSON patch file to override/add a single figure or node text without rewriting the full plan",
+    )
+    p_comp.add_argument(
+        "--save-merged-plan",
+        default=None,
+        help="Optional output path to persist the patched plan (defaults to <work>/series_plan_patched.json when --plan-patch is used)",
+    )
     p_comp.add_argument("--style", required=True, help="Path to style_config.json")
     p_comp.add_argument("--mapping", default=None, help="Optional path to asset_mapping.json")
     p_comp.add_argument("--terms", default=None, help="Optional path to terms.csv")
@@ -2205,6 +2582,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "compose":
         plan = read_json(args.plan)
+        merged_plan_path: Optional[str] = None
+        if args.plan_patch:
+            patch_data = read_json(args.plan_patch)
+            plan = apply_plan_patch(plan, patch_data)
+            if args.save_merged_plan:
+                mp = Path(args.save_merged_plan)
+            elif args.work:
+                mp = Path(args.work) / "series_plan_patched.json"
+            else:
+                mp = Path(args.out) / "series_plan_patched.json"
+            write_json(mp, plan)
+            merged_plan_path = str(mp)
+            print(f"[render_series] applied --plan-patch {args.plan_patch} -> merged_plan={mp}")
         style = read_json(args.style)
         term_rules = load_terms_csv(args.terms) if args.terms else []
         if term_rules:
@@ -2273,6 +2663,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "figures": figures_out,
             "renderers_probed": probe_svg_renderers(),
         }
+        if args.plan_patch:
+            manifest["plan_patch_applied"] = str(args.plan_patch)
+            manifest["merged_plan_path"] = merged_plan_path
         if args.work:
             write_json(Path(args.work) / "render_manifest.json", manifest)
         else:

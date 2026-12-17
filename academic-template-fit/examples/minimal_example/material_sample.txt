@@ -1,0 +1,4 @@
+Line 1: Synthetic Catalyst Benchmark Example (illustrative only; not formal test data).
+Line 2: Sample A achieved 92.4 +/- 0.8% selectivity at 25 deg C (n = 3 replicates).
+Line 3: Control B achieved 78.1 +/- 1.2% selectivity under identical 25 deg C conditions (n = 3).
+Line 4: Limitation: single-temperature synthetic fixture; high-temperature stability untested.

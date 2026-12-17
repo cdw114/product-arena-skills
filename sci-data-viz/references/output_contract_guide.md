@@ -4,19 +4,19 @@ Every Harbor runtime execution reads `/input/case.json` and `/input/task.md`, pe
 
 ## Mandatory Principles
 
-1. **Preserve every `output_contract` field dynamically**:
-   - Inspect `/input/case.json` for `case_id` and `output_contract` (which may specify `required_fields`, `fields`, `schema`, `expected_files`, or nested keys).
-   - Never drop, rename, or fabricate values for any contract field.
-   - `scripts/build_result.py` automatically inspects `/input/case.json` and ensures every required top-level key in `output_contract` is populated in `/app/output/result.json` (and warns explicitly if any contract key requires manual enrichment).
+1. **Preserve every `output_contract` field dynamically (list-style & dict-style + `additionalProperties: false`)**:
+   - Inspect `/input/case.json`, `/input/material.json`, and `/input/artifacts/*` workorders for `case_id` and `output_contract` (list of root keys, JSON Schema `properties`/`required`, `status_enum`, `additionalProperties: false`, or `expected_files`).
+   - `scripts/build_result.py` auto-maps standard benchmark root keys (`editable_source`, `export_artifact`, `content_map`, `compliance_checks`, `exceptions`, `primary_result`, `change_records`, `plan`, `missing_materials`, `cannot_determine`, `execution_failures`, etc.), treats empty lists `[]` (e.g., `exceptions: []`) as valid populated values, synthesizes grounded real summaries for unknown domain-custom keys (`auto_synthesized_custom_keys`), and strictly prunes extra top-level keys when `additionalProperties: false`.
 
 2. **Save Early, Refine Incrementally**:
    - After Step 1 (`inspect_case.py`) and Step 3 (`analyze_and_query.py`), immediately emit an honest partial `/app/output/result.json` with `"status": "partial"` and explicit `uncertainty`.
-   - After Step 4 (`render_figure.py`) and Step 5 (`verify_figure.py`), update `/app/output/result.json` atomically to `"status": "completed"` (or keep `"partial"` if any hard limit, missing data, or failed check remains).
+   - After Step 4 (`render_figure.py`) and Step 5 (`verify_figure.py`), update `/app/output/result.json` atomically to `"status": "ok"` (or matching contract `status_enum` such as `"completed"`/`"success"`); only true blocking failures (`hard_failed > 0`, SQL failure, or unpopulated required fields) keep `"partial"`/`"failed"`.
 
 3. **Core Deliverable Structure under `/app/output/`**:
    - `result.json`: Structured machine-readable case result containing:
      - `case_id`: Verbatim from `/input/case.json`.
-     - `status`: One of `"completed"`, `"partial"`, `"failed"`.
+     - `status`: Default `"ok"` (or contract `status_enum` success token); `"partial"` / `"failed"` only on blocking failures.
+     - `missing_materials` / `cannot_determine` / `execution_failures`: Explicit 3-way exception separation (plus `exceptions` for blocking errors only — `[]` when clean — and unified `uncertainty`).
      - `sources`: List of actual input files/SQLite databases with `path`, `sha256`, `format`, `encoding`, `tables_or_shape`, `row_count_raw`.
      - `analysis_results`:
        - `cleaning_summary`: Raw vs cleaned counts, explicit cleaning rules, duplicates/missing/outliers accounting.

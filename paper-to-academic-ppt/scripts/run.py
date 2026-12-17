@@ -26,6 +26,7 @@ from contract_utils import (  # noqa: E402
 from deck_builder import build_presentation  # noqa: E402
 from evidence_audit import audit_deck_plan  # noqa: E402
 from paper_extract import crop_pdf_region, extract_paper, search_paper_index  # noqa: E402
+from plan_drafter import apply_plan_patch, draft_deck_plan  # noqa: E402
 from render_audit import audit_pptx_geometry, audit_preview_pngs, render_pptx_previews  # noqa: E402
 from template_inspect import discover_installed_fonts, inspect_pptx  # noqa: E402
 
@@ -38,7 +39,101 @@ def _write_markdown(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _render_evidence_map_md(deck_plan: dict[str, Any], ev_audit: dict[str, Any], paper_index: dict[str, Any]) -> str:
+def _build_limitation_taxonomy(
+    intake: dict[str, Any],
+    paper_index: dict[str, Any],
+    template_info: dict[str, Any] | None = None,
+    build_rec: dict[str, Any] | None = None,
+    ev_audit: dict[str, Any] | None = None,
+    geom_audit: dict[str, Any] | None = None,
+    render_rec: dict[str, Any] | None = None,
+    deck_plan: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    """Explicit 3-way classification required by rubric: missing_materials / cannot_determine / execution_failures."""
+    missing_materials: list[str] = []
+    cannot_determine: list[str] = []
+    execution_failures: list[str] = []
+
+    files = intake.get("files") or {}
+    if not files.get("primary_paper"):
+        missing_materials.append("Primary source paper file not found in input directory or case.json.")
+    if template_info and not template_info.get("available"):
+        missing_materials.append("No template .pptx/.potx supplied; standalone fallback styling used.")
+    miss_fonts = (
+        (build_rec or {}).get("template_missing_fonts")
+        or ((template_info or {}).get("fonts_audit") or {}).get("missing_fonts")
+        or []
+    )
+    if miss_fonts:
+        missing_materials.append(f"Template font(s) not installed in runtime environment: {miss_fonts}")
+
+    for w in paper_index.get("warnings") or []:
+        wl = str(w).lower()
+        if "skipped_limit" in wl:
+            missing_materials.append(str(w))
+        elif any(k in wl for k in ("scanned", "formula-as-image", "author correction", "erratum", "ocr", "fallback text-only")):
+            cannot_determine.append(str(w))
+        elif any(k in wl for k in ("failed", "encrypted", "cannot open", "no pdf text extractor")):
+            execution_failures.append(str(w))
+
+    if paper_index.get("extract_status") == "refused":
+        ref_r = str(paper_index.get("refusal_reason") or "source_extraction_refused")
+        if "not_found" in ref_r or "no_primary_paper" in ref_r:
+            missing_materials.append(f"Extraction refused due to missing source: {ref_r}")
+        else:
+            execution_failures.append(f"Source paper extraction refused: {ref_r}")
+
+    for berr in (build_rec or {}).get("errors") or []:
+        det = str(berr.get("detail") or berr)
+        if berr.get("code") in ("missing_figure_image", "figure_role_without_figures", "figure_slide_no_image_embedded"):
+            missing_materials.append(det)
+        else:
+            execution_failures.append(det)
+
+    if build_rec and build_rec.get("status") == "pptx_lib_unavailable":
+        execution_failures.append(f"PPTX generation skipped: {build_rec.get('error')}")
+    if render_rec:
+        rstat = render_rec.get("render_status")
+        if rstat == "failed":
+            execution_failures.append(f"Office PDF/PNG export failed: {render_rec.get('error')}")
+        elif rstat == "renderer_unavailable":
+            cannot_determine.append("Visual Office PDF/PNG export could not be verified because LibreOffice (soffice) is unavailable in runtime.")
+    if ev_audit and not ev_audit.get("passed"):
+        for err in (ev_audit.get("errors") or [])[:8]:
+            execution_failures.append(f"Evidence audit error (slide {err.get('slide_number', '-')}): {err.get('detail')}")
+    if geom_audit and geom_audit.get("reopened_cleanly") and not geom_audit.get("passed"):
+        for iss in (geom_audit.get("issues") or [])[:8]:
+            execution_failures.append(f"PPTX geometry issue (slide {iss.get('slide_number', '-')}): {iss.get('detail')}")
+
+    if deck_plan:
+        for u in deck_plan.get("uncertainty_declared") or []:
+            if str(u).strip():
+                cannot_determine.append(str(u).strip())
+        for fk, reason in (deck_plan.get("case_output_reasons") or {}).items():
+            cannot_determine.append(f"{fk}: {reason}")
+
+    def _dedup(items: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for it in items:
+            if it and it not in seen:
+                seen.add(it)
+                out.append(it)
+        return out
+
+    return {
+        "missing_materials": _dedup(missing_materials),
+        "cannot_determine": _dedup(cannot_determine),
+        "execution_failures": _dedup(execution_failures),
+    }
+
+
+def _render_evidence_map_md(
+    deck_plan: dict[str, Any],
+    ev_audit: dict[str, Any],
+    paper_index: dict[str, Any],
+    taxonomy: dict[str, list[str]] | None = None,
+) -> str:
     lines = [
         f"# Page-Level Evidence Map — {deck_plan.get('deck_title') or paper_index.get('paper_title', 'Presentation')}",
         "",
@@ -80,6 +175,14 @@ def _render_evidence_map_md(deck_plan: dict[str, Any], ev_audit: dict[str, Any],
                     + f"\"{str(ev.get('quote', '')).strip()}\""
                 )
         lines.append("")
+    if taxonomy:
+        lines.extend([
+            "## Explicit Limitation & Exception Classification",
+            f"- **Missing Materials (`missing_materials`)**: {taxonomy.get('missing_materials') or ['None']}",
+            f"- **Cannot Determine / Caveats (`cannot_determine`)**: {taxonomy.get('cannot_determine') or ['None']}",
+            f"- **Execution Failures (`execution_failures`)**: {taxonomy.get('execution_failures') or ['None']}",
+            "",
+        ])
     return "\n".join(lines)
 
 
@@ -150,11 +253,19 @@ def _make_starter_plan(intake: dict[str, Any], paper_index: dict[str, Any], temp
                 "ref_id": v["ref_id"],
                 "page": v["page"],
                 "auto_visual_type": v["auto_visual_type"],
+                "image_path": v.get("crop", {}).get("crop_path"),
                 "crop_path": v.get("crop", {}).get("crop_path"),
                 "caption_anchor": v["caption_anchor"],
             }
             for v in vis_list[:15]
         ],
+        "figure_entry_canonical_example": {
+            "ref_id": "Fig. 1",
+            "page": 1,
+            "visual_type": "experimental_or_quantitative_plot",
+            "image_path": "/app/work/assets/fig_1_p1.png",
+            "caption": "Short figure description",
+        },
         "slides": [
             {
                 "slide_number": 1,
@@ -202,6 +313,7 @@ def _write_checkpoint_result(
     problems: list[str],
 ) -> None:
     case = intake["case_raw"]
+    tax = _build_limitation_taxonomy(intake, paper_index, template_info=template_info)
     doc: dict[str, Any] = {
         "case_id": intake["case_id"],
         "status": status,
@@ -253,6 +365,9 @@ def _write_checkpoint_result(
         },
         "evidence": {"anchor_format": "p{page}:b{block}", "verification": {"anchors_checked": 0, "anchors_ok": 0, "anchors_failed": 0}},
         "uncertainty": {
+            "missing_materials": tax["missing_materials"],
+            "cannot_determine": tax["cannot_determine"],
+            "execution_failures": tax["execution_failures"],
             "extraction_warnings": paper_index.get("warnings", []),
             "missing_template_fonts": template_info.get("fonts_audit", {}).get("missing_fonts", []),
             "agent_declared": [],
@@ -376,7 +491,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     # Disambiguate when a single pptx with existing slides was provided in an edit/adapt task
     if template_info.get("available") and not starting_deck_info and template_info.get("existing_slides_count", 0) > 0:
         task_low = (intake.get("task_md_excerpt") or "").lower()
-        if any(k in task_low for k in ("adapt", "edit existing", "revise deck", "starting deck", "修改现有", "改版", "优化原")):
+        wo_mode = str((intake.get("workorder_directives") or {}).get("requested_mode") or (intake.get("workorder_directives") or {}).get("mode") or "").lower()
+        if (
+            any(k in task_low for k in ("adapt", "edit existing", "revise deck", "starting deck", "修改现有", "改版", "优化原"))
+            or any(k in wo_mode for k in ("adapt", "edit", "revise", "update"))
+        ):
             starting_deck_info = template_info
             intake["files"]["starting_deck_pptx"] = tmpl_path
 
@@ -388,10 +507,19 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     starter_plan = _make_starter_plan(intake, paper_index, template_info)
     write_json(work_dir / "deck_plan.template.json", starter_plan)
 
+    draft_plan_path: str | None = None
+    draft_meta: dict[str, Any] | None = None
     if paper_index.get("extract_status") == "refused":
         reason = paper_index.get("refusal_reason") or "unreadable_source_paper"
         _write_checkpoint_result(out_dir, intake, paper_index, template_info, env_info, "refused", reason, paper_index.get("warnings", []))
     else:
+        try:
+            draft_obj, draft_meta = draft_deck_plan(intake, paper_index, template_info, work_dir=work_dir)
+            dp = work_dir / "deck_plan.draft.json"
+            write_json(dp, draft_obj)
+            draft_plan_path = str(dp.resolve())
+        except Exception as exc:
+            draft_meta = {"error": f"draft_plan_failed: {exc}"}
         _write_checkpoint_result(
             out_dir, intake, paper_index, template_info, env_info,
             "partial", "prepare_complete_awaiting_deck_plan_and_build",
@@ -418,13 +546,18 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             for l in template_info.get("layouts", [])
         ],
         "starting_deck_slides": (starting_deck_info.get("existing_slides_count", 0) if starting_deck_info else 0),
+        "material_json_path": intake.get("material_json_path"),
+        "workorder_paths": intake.get("workorder_paths", []),
+        "workorder_directives": intake.get("workorder_directives", {}),
         "missing_template_fonts": template_info.get("fonts_audit", {}).get("missing_fonts", []),
         "office_renderer": env_info["binaries"].get("soffice") or env_info["binaries"].get("libreoffice"),
+        "draft_plan_path": draft_plan_path,
+        "draft_plan_summary": draft_meta,
         "warnings": paper_index.get("warnings", []),
         "next_step": (
             f"Source paper extraction was refused ({paper_index.get('refusal_reason')}). Retain the honest refused checkpoint in `{out_dir / 'result.json'}`, verify with `run.py check --out {out_dir}`, and do NOT fabricate slides or run build."
             if paper_index.get("extract_status") == "refused"
-            else f"Inspect paper with `run.py inspect --work {work_dir} --overview`, write `{work_dir / 'deck_plan.json'}`, then run `run.py build --work {work_dir} --out {out_dir}`."
+            else f"Review and refine `{work_dir / 'deck_plan.draft.json'}` (using `run.py inspect --work {work_dir} --overview/--visuals/--section` as needed) into `{work_dir / 'deck_plan.json'}`, then run `run.py build --work {work_dir} --out {out_dir}`."
         ),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -529,13 +662,43 @@ def cmd_build(args: argparse.Namespace) -> int:
     env_doc = read_json(work_dir / "environment.json")
 
     plan_path = Path(args.plan).resolve() if args.plan else (work_dir / "deck_plan.json")
-    if not plan_path.is_file():
-        print(json.dumps({"error": f"deck_plan.json not found at {plan_path}"}, ensure_ascii=False), file=sys.stderr)
-        return 1
-    deck_plan = read_json(plan_path)
+    patch_summary: dict[str, Any] | None = None
+    if getattr(args, "patch", None):
+        patch_path = Path(args.patch).resolve()
+        if not patch_path.is_file():
+            print(json.dumps({"error": f"plan_patch.json not found at {patch_path}"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        if args.plan and plan_path.is_file():
+            base_plan_path = plan_path
+        elif (work_dir / "deck_plan.draft.json").is_file():
+            base_plan_path = work_dir / "deck_plan.draft.json"
+        elif plan_path.is_file():
+            base_plan_path = plan_path
+        else:
+            print(json.dumps({"error": f"No base plan found in {work_dir} to apply patch {patch_path}"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        base_plan = read_json(base_plan_path)
+        patch_obj = read_json(patch_path)
+        deck_plan, patch_summary = apply_plan_patch(base_plan, patch_obj)
+        write_json(work_dir / "deck_plan.json", deck_plan)
+    else:
+        if not plan_path.is_file():
+            print(json.dumps({"error": f"deck_plan.json not found at {plan_path} (write a <2KB plan_patch.json and pass --patch, or create deck_plan.json)"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        deck_plan = read_json(plan_path)
+    is_unrefined_draft = bool(deck_plan.get("_auto_draft_unrefined"))
+    synthesis_reminder: str | None = None
+    if is_unrefined_draft:
+        synthesis_reminder = (
+            "SYNTHESIS_REMINDER: deck_plan still has '_auto_draft_unrefined: true'. "
+            "Before final delivery, read the paper + task.md / material.json / slide-workorder.json, "
+            "rewrite every slide title and bullet into crisp academic assertions (never submit raw excerpt slices), "
+            "remove '_auto_draft_unrefined', save to work/deck_plan.json, and re-run `run.py build`."
+        )
+        print(synthesis_reminder, file=sys.stderr)
 
     # 1. Pre-build scientific/evidence/narrative audit
-    ev_audit = audit_deck_plan(deck_plan, paper_index, intake["constraints"])
+    ev_audit = audit_deck_plan(deck_plan, paper_index, intake["constraints"], work_dir=work_dir)
 
     # 2. Build editable .pptx
     pptx_name = intake.get("expected_pptx_filename") or "presentation.pptx"
@@ -550,6 +713,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         starting_deck_pptx=start_p,
         installed_fonts=env_doc.get("installed_fonts"),
         use_fallback_font_if_missing=bool(args.fallback_fonts),
+        work_dir=work_dir,
+        visual_registry=paper_index.get("visual_registry", []),
     )
     pptx_built = (build_rec.get("status", "ok") == "ok" and output_pptx.is_file())
 
@@ -572,7 +737,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             "preview_pngs": [],
         }
     else:
-        render_rec = render_pptx_previews(output_pptx, out_dir, pdf_name="preview.pdf", dpi=args.dpi)
+        pdf_export_name = f"{output_pptx.stem}.pdf"
+        render_rec = render_pptx_previews(output_pptx, out_dir, pdf_name=pdf_export_name, dpi=args.dpi)
 
     # 4. Post-build .pptx geometry & PNG visual audits
     if pptx_built:
@@ -594,18 +760,27 @@ def cmd_build(args: argparse.Namespace) -> int:
     notes_md = out_dir / "speaker_notes.md"
     render_log_json = out_dir / "render_and_version_log.json"
 
-    _write_markdown(ev_map_md, _render_evidence_map_md(deck_plan, ev_audit, paper_index))
+    limitation_taxonomy = _build_limitation_taxonomy(
+        intake, paper_index, template_info=tmpl_prof.get("template") or {},
+        build_rec=build_rec, ev_audit=ev_audit, geom_audit=geom_audit, render_rec=render_rec, deck_plan=deck_plan,
+    )
+
+    _write_markdown(ev_map_md, _render_evidence_map_md(deck_plan, ev_audit, paper_index, taxonomy=limitation_taxonomy))
     _write_markdown(notes_md, _render_speaker_notes_md(deck_plan))
 
     page_evidence_map = []
     rep_by_num = {r["slide_number"]: r for r in ev_audit.get("slide_reports", [])}
     for idx, sl in enumerate(deck_plan.get("slides", []), start=1):
         rep = rep_by_num.get(idx, {})
+        ns = sl.get("notes_structured") if isinstance(sl.get("notes_structured"), dict) else {}
         page_evidence_map.append({
             "slide_number": idx,
+            "action": sl.get("action") or "create_new",
+            "layout_role": sl.get("layout_role"),
             "title": sl.get("title"),
             "slide_claim": sl.get("slide_claim") or sl.get("title"),
             "narrative_stage": sl.get("narrative_stage"),
+            "time_allocation_sec": ns.get("time_allocation_sec"),
             "figures": [
                 {"ref_id": f.get("ref_id"), "page": f.get("page"), "visual_type": f.get("visual_type"), "caption": f.get("caption")}
                 for f in (sl.get("figures") or []) if isinstance(f, dict)
@@ -631,7 +806,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         {"name": "speaker_notes.md", "path": str(notes_md.resolve()), "sha256": sha256_file(notes_md)},
     ])
     if render_rec.get("pdf_preview_path"):
-        artifacts_list.append({"name": "preview.pdf", "path": render_rec["pdf_preview_path"], "sha256": render_rec.get("pdf_sha256")})
+        artifacts_list.append({"name": Path(render_rec["pdf_preview_path"]).name, "path": render_rec["pdf_preview_path"], "sha256": render_rec.get("pdf_sha256")})
     for p_png in render_rec.get("preview_pngs", []):
         artifacts_list.append({"name": Path(p_png).name, "path": p_png, "sha256": sha256_file(p_png)})
 
@@ -664,8 +839,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     # 6. Determine honest status
     problems: list[str] = []
+    build_errors = build_rec.get("errors", [])
     if not pptx_built:
         problems.append(f"pptx_build_unavailable: {build_rec.get('error')}")
+    if build_errors:
+        problems.append(f"deck_builder failed ({len(build_errors)} error(s)): {build_errors[0].get('detail', '')}")
     if not ev_audit.get("passed"):
         problems.append(f"evidence_audit failed ({len(ev_audit.get('errors', []))} error(s))")
     if pptx_built and not geom_audit.get("passed"):
@@ -688,6 +866,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     change_log = [
         {"stage": "prepare", "detail": f"Extracted paper ({paper_index.get('pages', 0)} pages, {len(paper_index.get('visual_registry', []))} visuals) and inspected template."},
+        *([{"stage": "patch-plan", "detail": f"Applied compact plan patch: slides_patched={patch_summary['slides_patched']}, figures_preserved={patch_summary['figures_preserved']}"}] if patch_summary else []),
         *build_rec.get("change_records", []),
         {"stage": "render", "detail": f"render_status={render_rec.get('render_status')}, previews={len(render_rec.get('preview_pngs', []))}"},
     ]
@@ -771,7 +950,17 @@ def cmd_build(args: argparse.Namespace) -> int:
                 "evidence_audit_passed": ev_audit.get("passed", False),
             },
         },
+        "compliance_checks": {
+            "evidence_audit_passed": ev_audit.get("passed", False),
+            "geometry_audit_passed": geom_audit.get("passed", False),
+            "render_status": render_rec.get("render_status"),
+            "template_compliance": template_compliance,
+            "limitation_taxonomy": limitation_taxonomy,
+        },
         "uncertainty": {
+            "missing_materials": limitation_taxonomy["missing_materials"],
+            "cannot_determine": limitation_taxonomy["cannot_determine"],
+            "execution_failures": limitation_taxonomy["execution_failures"],
             "extraction_warnings": paper_index.get("warnings", []),
             "build_warnings": build_rec.get("warnings", []),
             "evidence_warnings": ev_audit.get("warnings", []),
@@ -787,44 +976,58 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     # Project & validate against Harbor output_contract
     case = intake["case_raw"]
+    final_status_val = status
+    final_reason_val = reason
     result_doc = project_contract_aliases(result_doc, case, case_outputs=deck_plan.get("case_outputs"))
     contract_check = validate_contract(result_doc, case, out_dir, null_reasons=deck_plan.get("case_output_reasons"))
 
     if not contract_check["passed"]:
-        if result_doc["run_status"]["status"] == "success":
-            result_doc["run_status"]["status"] = "partial"
-            result_doc["run_status"]["reason"] = "output_contract_validation_failed"
-            result_doc["status"] = "partial"
-            result_doc["status_reason"] = "output_contract_validation_failed"
-        result_doc["run_status"]["problems"].append(
-            f"contract missing={contract_check['missing_fields']} errors={contract_check['schema_errors']}"
-        )
+        if final_status_val == "success":
+            final_status_val = "partial"
+            final_reason_val = "output_contract_validation_failed"
+            if "run_status" in result_doc and isinstance(result_doc["run_status"], dict):
+                result_doc["run_status"]["status"] = "partial"
+                result_doc["run_status"]["reason"] = "output_contract_validation_failed"
+                result_doc["run_status"]["problems"].append(
+                    f"contract missing={contract_check['missing_fields']} errors={contract_check['schema_errors']}"
+                )
+            if "status" in result_doc:
+                result_doc["status"] = "partial"
+            if "status_reason" in result_doc:
+                result_doc["status_reason"] = "output_contract_validation_failed"
+            if "exceptions" in result_doc and isinstance(result_doc["exceptions"], list):
+                result_doc["exceptions"].append(
+                    f"contract missing={contract_check['missing_fields']} errors={contract_check['schema_errors']}"
+                )
 
     write_json(out_dir / "result.json", result_doc)
 
     validation_report = {
         "generated_at": now_utc_iso(),
         "case_id": intake["case_id"],
-        "final_status": result_doc["run_status"]["status"],
-        "final_reason": result_doc["run_status"]["reason"],
+        "final_status": final_status_val,
+        "final_reason": final_reason_val,
         "evidence_audit": ev_audit,
         "geometry_audit": geom_audit,
         "render": render_rec,
         "png_visual_audit": png_audit,
         "template_compliance": template_compliance,
         "contract_check": contract_check,
+        "build_errors": build_errors,
         "build_warnings": build_rec.get("warnings", []),
+        "unrefined_auto_draft": is_unrefined_draft,
     }
     write_json(out_dir / "validation.json", validation_report)
 
     summary = {
         "stage": "build",
         "case_id": intake["case_id"],
-        "final_status": result_doc["run_status"]["status"],
-        "final_reason": result_doc["run_status"]["reason"],
+        "final_status": final_status_val,
+        "final_reason": final_reason_val,
         "output_pptx": str(output_pptx) if pptx_built else None,
         "pptx_build_status": build_rec.get("status", "ok"),
         "slides_built": build_rec.get("slides_built"),
+        "build_errors": build_errors[:12],
         "evidence_passed": ev_audit.get("passed"),
         "anchors_ok": f"{ev_audit.get('anchors_ok')}/{ev_audit.get('anchors_checked')}",
         "evidence_errors": ev_audit.get("errors", [])[:12],
@@ -832,6 +1035,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "geometry_passed": geom_audit.get("passed"),
         "geometry_issues": geom_audit.get("issues", [])[:10],
         "render_status": render_rec.get("render_status"),
+        "pdf_export_path": render_rec.get("pdf_preview_path"),
         "preview_pngs_count": len(render_rec.get("preview_pngs", [])),
         "png_warnings": png_audit.get("warnings", [])[:8],
         "overflow_risk_slides": template_compliance["overflow_risk_slides"],
@@ -839,8 +1043,67 @@ def cmd_build(args: argparse.Namespace) -> int:
         "contract_missing": contract_check["missing_fields"],
         "contract_errors": contract_check["schema_errors"],
     }
+    if patch_summary:
+        summary["plan_patch_applied"] = patch_summary
+    if synthesis_reminder:
+        summary["synthesis_reminder"] = synthesis_reminder
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0 if result_doc["run_status"]["status"] == "success" else 0
+    hard_fail = bool(build_errors) or (not ev_audit.get("passed")) or (pptx_built and not geom_audit.get("passed"))
+    return 1 if hard_fail else 0
+
+
+def cmd_draft_plan(args: argparse.Namespace) -> int:
+    work_dir = Path(args.work).resolve()
+    intake = read_json(work_dir / "intake.json")
+    paper_index = read_json(work_dir / "paper_index.json")
+    tmpl_prof = read_json(work_dir / "template_profile.json")
+    if paper_index.get("extract_status") == "refused":
+        print(json.dumps({"stage": "draft-plan", "status": "refused", "reason": paper_index.get("refusal_reason")}, ensure_ascii=False, indent=2))
+        return 2
+    out_path = Path(args.out).resolve() if args.out else (work_dir / "deck_plan.draft.json")
+    draft_obj, meta = draft_deck_plan(intake, paper_index, tmpl_prof.get("template") or {}, work_dir=work_dir)
+    write_json(out_path, draft_obj)
+    print(json.dumps({"stage": "draft-plan", "draft_plan_path": str(out_path), **meta}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_patch_plan(args: argparse.Namespace) -> int:
+    work_dir = Path(args.work).resolve()
+    patch_path = Path(args.patch).resolve()
+    if not patch_path.is_file():
+        print(json.dumps({"error": f"plan_patch.json not found at {patch_path}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    if args.base:
+        base_path = Path(args.base).resolve()
+    elif (work_dir / "deck_plan.draft.json").is_file():
+        base_path = work_dir / "deck_plan.draft.json"
+    else:
+        base_path = work_dir / "deck_plan.json"
+    if not base_path.is_file():
+        print(json.dumps({"error": f"Base deck plan not found at {base_path}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    out_path = Path(args.out).resolve() if args.out else (work_dir / "deck_plan.json")
+    base_plan = read_json(base_path)
+    patch_obj = read_json(patch_path)
+    merged, patch_meta = apply_plan_patch(base_plan, patch_obj)
+    write_json(out_path, merged)
+
+    intake = read_json(work_dir / "intake.json")
+    paper_index = read_json(work_dir / "paper_index.json")
+    ev_audit = audit_deck_plan(merged, paper_index, intake["constraints"], work_dir=work_dir)
+    print(json.dumps({
+        "stage": "patch-plan",
+        "base_plan_path": str(base_path),
+        "patch_path": str(patch_path),
+        "output_plan_path": str(out_path),
+        "patch_bytes": patch_path.stat().st_size,
+        "merged_bytes": out_path.stat().st_size,
+        **patch_meta,
+        "self_audit_passed": ev_audit.get("passed"),
+        "self_audit_errors": ev_audit.get("errors", [])[:10],
+        "self_audit_warnings_count": len(ev_audit.get("warnings", [])),
+    }, ensure_ascii=False, indent=2))
+    return 0 if ev_audit.get("passed") else 1
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -851,23 +1114,54 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 1
     result_doc = read_json(res_path)
     case = read_json(Path(args.case)) if (args.case and Path(args.case).is_file()) else None
+    val_doc = read_json(out_dir / "validation.json") if (out_dir / "validation.json").is_file() else {}
     contract_check = validate_contract(
         result_doc, case, out_dir,
-        null_reasons=result_doc.get("uncertainty", {}).get("case_output_reasons"),
+        null_reasons=(result_doc.get("uncertainty") or {}).get("case_output_reasons") if isinstance(result_doc.get("uncertainty"), dict) else None,
     )
-    pptx_p = result_doc.get("result", {}).get("editable_presentation", {}).get("pptx_path")
-    geom = audit_pptx_geometry(Path(pptx_p)) if (pptx_p and Path(pptx_p).is_file()) else {"passed": False, "error": "pptx_missing"}
+    status_val = (
+        (result_doc.get("run_status") or {}).get("status")
+        if isinstance(result_doc.get("run_status"), dict)
+        else result_doc.get("status")
+    ) or val_doc.get("final_status")
+    reason_val = (
+        (result_doc.get("run_status") or {}).get("reason")
+        if isinstance(result_doc.get("run_status"), dict)
+        else result_doc.get("status_reason")
+    ) or val_doc.get("final_reason")
+
+    pptx_p: Any = None
+    if isinstance(result_doc.get("result"), dict):
+        pptx_p = (result_doc["result"].get("editable_presentation") or {}).get("pptx_path")
+    if not pptx_p:
+        ed_src = result_doc.get("editable_source")
+        if isinstance(ed_src, str):
+            pptx_p = ed_src
+        elif isinstance(ed_src, dict):
+            pptx_p = ed_src.get("pptx_path")
+    if not pptx_p:
+        pptx_p = result_doc.get("presentation_path") or result_doc.get("pptx_path")
+    if not pptx_p and (out_dir / "presentation.pptx").is_file():
+        pptx_p = str((out_dir / "presentation.pptx").resolve())
+
+    geom = audit_pptx_geometry(Path(pptx_p)) if (isinstance(pptx_p, str) and Path(pptx_p).is_file()) else {"passed": False, "error": "pptx_missing"}
+    val_build_errors = val_doc.get("build_errors") or []
+    val_ev_errors = (val_doc.get("evidence_audit") or {}).get("errors") or []
     ok = (
-        result_doc.get("run_status", {}).get("status") in ("success", "partial", "cannot_determine", "refused")
+        status_val in ("success", "partial", "cannot_determine", "refused")
         and contract_check["passed"]
-        and (geom.get("passed") if result_doc.get("run_status", {}).get("status") == "success" else True)
+        and not val_build_errors
+        and not val_ev_errors
+        and (geom.get("passed") if status_val == "success" else True)
     )
     report = {
         "passed": ok,
-        "status": result_doc.get("run_status", {}).get("status"),
-        "reason": result_doc.get("run_status", {}).get("reason"),
+        "status": status_val,
+        "reason": reason_val,
         "pptx_reopened_and_valid": geom.get("passed"),
         "pptx_issues": geom.get("issues", []),
+        "build_errors": val_build_errors[:10],
+        "evidence_errors": val_ev_errors[:10],
         "contract_check": contract_check,
         "validation_json_exists": (out_dir / "validation.json").is_file(),
         "evidence_map_exists": (out_dir / "evidence_map.md").is_file(),
@@ -911,10 +1205,23 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--dpi", type=int, default=220)
     sc.set_defaults(func=cmd_crop)
 
+    sd = sub.add_parser("draft-plan", help="Deterministically draft a ready-to-build, evidence-grounded deck_plan.draft.json.")
+    sd.add_argument("--work", required=True)
+    sd.add_argument("--out", help="Output path (default: WORK/deck_plan.draft.json)")
+    sd.set_defaults(func=cmd_draft_plan)
+
+    spp = sub.add_parser("patch-plan", help="Merge a compact (<2 KB) plan_patch.json onto deck_plan.draft.json without losing figures/anchors.")
+    spp.add_argument("--work", required=True)
+    spp.add_argument("--patch", required=True, help="Path to compact plan_patch.json")
+    spp.add_argument("--base", help="Base plan JSON (default: WORK/deck_plan.draft.json)")
+    spp.add_argument("--out", help="Output merged plan JSON (default: WORK/deck_plan.json)")
+    spp.set_defaults(func=cmd_patch_plan)
+
     sb = sub.add_parser("build", help="Audit deck_plan.json, build editable .pptx, render previews, and write all deliverables.")
     sb.add_argument("--work", required=True)
     sb.add_argument("--out", required=True)
     sb.add_argument("--plan", help="Path to deck_plan.json (default: WORK/deck_plan.json)")
+    sb.add_argument("--patch", help="Optional compact (<2 KB) plan_patch.json to merge onto deck_plan.draft.json before building")
     sb.add_argument("--dpi", type=int, default=150)
     sb.add_argument("--fallback-fonts", action="store_true", help="Substitute installed fallback fonts if template fonts are missing.")
     sb.add_argument("--skip-render", action="store_true", help="Skip LibreOffice PDF/PNG rendering (for fast draft geometry checks).")

@@ -1,6 +1,11 @@
 # Exception Handling Playbook (`academic-ppt-studio`)
 
-Every runtime anomaly MUST be classified honestly into `missing`, `uncertain`, or `failed` — never hidden, never patched with fabricated scientific content or fake renders.
+Every runtime anomaly MUST be classified honestly into the three official structured buckets in `audit_report.json` and `result.json` (`exception_breakdown`):
+- `missing_materials`（材料/原图/槽位缺失）
+- `cannot_determine`（位图不可取数/OCR 疑字/字体替换等无法判断项）
+- `execution_failures`（渲染器缺失或转换/运行失败）
+
+Never hide anomalies, never patch missing inputs with fabricated scientific content or fake renders, and never downgrade a clean PPTX delivery's `status` to `"partial"` solely because LibreOffice is unavailable (`renderer_unavailable`).
 
 ## 1. 论文缺图 / 外部图像文件丢失 (`missing_visual`)
 - **Detection**: `extract` finds caption references in text but no corresponding figure asset or PDF page, OR `build`/`edit` logs `missing_visual_file`.

@@ -263,6 +263,14 @@ def build_quality_report(out_dir: Path) -> Dict[str, Any]:
         )
 
     manual_review = cell_audit.get("manual_review_queue", [])
+    before_after_path = out_dir / "before_after_summary.json"
+    before_after_doc: Optional[Dict[str, Any]] = None
+    if before_after_path.exists():
+        try:
+            before_after_doc = json.loads(before_after_path.read_text(encoding="utf-8"))
+        except Exception:
+            before_after_doc = None
+
     report: Dict[str, Any] = {
         "schema_version": "sdc-quality-report/v1",
         "skill": {"name": SKILL_NAME, "version": SKILL_VERSION},
@@ -276,6 +284,10 @@ def build_quality_report(out_dir: Path) -> Dict[str, Any]:
         },
         "row_reconciliation": row_reconciliation,
         "storage_and_encoding": run_manifest["storage_diagnostics"],
+        "skipped_sheets": run_manifest.get("skipped_sheets", []),
+        "skipped_tables": run_manifest.get("skipped_tables", []),
+        "inferred_rules_audit": run_manifest.get("inferred_rules_audit", []),
+        "compiler_warnings": run_manifest.get("compiler_warnings", []),
         "header_mappings": run_manifest["header_mappings"],
         "field_inventory": field_inventory,
         "per_metric_summary": cell_audit.get("per_metric_summary", {}),
@@ -287,17 +299,30 @@ def build_quality_report(out_dir: Path) -> Dict[str, Any]:
             "sample_entries": unit_mapping.get("entries", [])[:30],
         },
         "deduplication_summary": dup_groups.get("counts", {}),
+        "keyless_duplicate_policy": dup_groups.get("keyless_duplicate_policy", "drop"),
+        "before_after_summary_file": "before_after_summary.json" if before_after_doc else None,
+        "before_after_highlights": (
+            {
+                "row_counts": before_after_doc.get("row_counts"),
+                "keyless_duplicate_sensitivity": before_after_doc.get("keyless_duplicate_sensitivity"),
+                "suspected_sentinel_sensitivity": before_after_doc.get("suspected_sentinel_sensitivity"),
+            }
+            if before_after_doc
+            else None
+        ),
         "change_log_summary": {
             "total_events": len(change_log),
             "by_stage": stage_counts,
             "by_action": action_counts,
         },
+        "suspected_sentinels_count": len(cell_audit.get("suspected_sentinels", [])),
         "advisory_outliers_count": len(cell_audit.get("advisory_outliers", [])),
         "manual_review_summary": {
             "total_items": len(manual_review),
             "by_issue": _count_by_key(manual_review, "issue"),
             "items": manual_review,
         },
+        "limitation_taxonomy": build_tripartite_limitations(run_manifest, field_inventory, manual_review),
         "downstream_readiness": {
             "data_granularity": guard.get("data_granularity", "published_aggregate_table"),
             "imputation_performed": bool(guard.get("allow_imputation", False)),
@@ -320,6 +345,116 @@ def build_quality_report(out_dir: Path) -> Dict[str, Any]:
     md_text = render_markdown_report(report)
     (out_dir / "quality_report.md").write_bytes(md_text.encode("utf-8"))
     return report
+
+
+def build_tripartite_limitations(
+    run_manifest: Dict[str, Any],
+    field_inventory: List[Dict[str, Any]],
+    manual_review: List[Dict[str, Any]],
+    *,
+    ver_errors: Optional[List[str]] = None,
+    missing_contract_fields: Optional[List[str]] = None,
+    missing_contract_files: Optional[List[str]] = None,
+    partial_reasons: Optional[List[str]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Classify all gaps/uncertainties/errors strictly into three separate categories:
+    - `missing_materials`: missing inputs, empty/headerless files, all-null columns, missing MW/units/PKs/contract files.
+    - `cannot_determine`: ambiguous formats, PK conflicts, unconfirmed suspected sentinels, keyless duplicate ambiguity,
+      advisory statistical extremes, unknown units, or unparseable cells requiring source adjudication.
+    - `execution_failures`: actual pipeline/verification/IO/tool execution failures (empty `[]` on clean runs).
+    """
+    missing_materials: List[Dict[str, Any]] = []
+    cannot_determine: List[Dict[str, Any]] = []
+    execution_failures: List[Dict[str, Any]] = []
+
+    empty_inputs = [
+        inp for inp in run_manifest.get("inputs", []) if inp.get("empty_status") in ("empty_file", "empty_no_header")
+    ]
+    if empty_inputs:
+        missing_materials.append(
+            {
+                "issue": "empty_or_headerless_input",
+                "count": len(empty_inputs),
+                "paths": [inp.get("path") for inp in empty_inputs],
+                "detail": f"{len(empty_inputs)} input table(s) were empty or had no parseable header.",
+            }
+        )
+
+    all_null_cols = [f["column"] for f in field_inventory if f.get("all_null_column")]
+    if all_null_cols:
+        missing_materials.append(
+            {
+                "issue": "all_null_columns",
+                "count": len(all_null_cols),
+                "columns": all_null_cols,
+                "detail": f"{len(all_null_cols)} column(s) contain 100% missing/null values after cleaning ({', '.join(all_null_cols[:8])}).",
+            }
+        )
+
+    mr_counts = _count_by_key(manual_review, "issue")
+    missing_issue_descriptions = {
+        "requires_molecular_weight": "Molecular weight (`molecular_weight_g_mol`) missing from dictionary/rules; molar <-> mass conversion withheld without guessing.",
+        "missing_source_unit": "Source unit missing/blank on unit-tracked column; numeric value left unconverted.",
+        "missing_primary_key": "Row lacks one or more required primary-key component values.",
+    }
+    cannot_determine_descriptions = {
+        "pk_conflict": "Substantive conflicting values under identical primary key; cannot silently pick a winner without source-publication adjudication (`conflicts.csv`).",
+        "ambiguous_date_format": "Ambiguous numeric date (e.g. MM/DD vs DD/MM) without declared `date_format`; original string preserved.",
+        "ambiguous_unit_medium": "Bare `ppm`/`ppb` with mass-concentration target requires explicit medium density assumption (`custom_unit_factors`).",
+        "unknown_unit": "Unrecognized unit token; left unconverted pending explicit mapping.",
+        "dimension_mismatch": "Incompatible physical dimensions between source unit and target unit; conversion withheld.",
+        "suspected_sentinel_unconfirmed": "Distribution-confirmed sentinel candidate not declared in dictionary; value preserved for manual confirmation without blind deletion.",
+        "keyless_exact_duplicate_preserved": "Exact duplicate rows in keyless dataset without identifier column; cannot confirm whether distinct replicates or duplicated ingestion (preserved with sensitivity table).",
+        "advisory_statistical_extreme": "Advisory IQR/MAD statistical extreme; verify against source publication before any exclusion.",
+        "invalid_parse": "Unparseable source cell; preserved raw in `change_log.jsonl` for source review.",
+        "invalid_excel_error": "Spreadsheet formula error token (e.g. `#DIV/0!`, `#VALUE!`) in source table; nulled without imputation.",
+        "invalid_category": "Category value outside dictionary `allowed_values`; flagged for review.",
+        "ragged_overflow": "Row contained extra cells beyond header width; overflow preserved in audit queue.",
+        "qc_bound_violation": "Value violated physical/domain QC bound; handled per rule without fabricating replacement.",
+        "cross_column_order_violation": "Row violated cross-column ordering constraint; verify against source publication.",
+        "subset_count_violation": "Subset count exceeded total count; verify against source publication.",
+        "cross_column_sum_violation": "Row component sum deviated from target total; verify against source publication.",
+    }
+
+    for iss, cnt in sorted(mr_counts.items()):
+        if iss in missing_issue_descriptions:
+            missing_materials.append({"issue": iss, "count": cnt, "detail": missing_issue_descriptions[iss]})
+        elif iss in cannot_determine_descriptions:
+            cannot_determine.append({"issue": iss, "count": cnt, "detail": cannot_determine_descriptions[iss]})
+        else:
+            cannot_determine.append(
+                {"issue": iss, "count": cnt, "detail": f"{cnt} record(s) flagged `{iss}` requiring source-level adjudication."}
+            )
+
+    if missing_contract_files:
+        missing_materials.append(
+            {
+                "issue": "missing_contract_files",
+                "count": len(missing_contract_files),
+                "files": list(missing_contract_files),
+                "detail": f"Required output_contract file(s) missing or empty: {missing_contract_files}.",
+            }
+        )
+    if missing_contract_fields:
+        missing_materials.append(
+            {
+                "issue": "missing_contract_fields",
+                "count": len(missing_contract_fields),
+                "fields": list(missing_contract_fields),
+                "detail": f"Required output_contract field(s) missing or null: {missing_contract_fields}.",
+            }
+        )
+
+    for err in ver_errors or []:
+        execution_failures.append({"issue": "reconciliation_verification_error", "detail": str(err)})
+    for pr in partial_reasons or []:
+        execution_failures.append({"issue": "explicit_execution_limitation", "detail": str(pr)})
+
+    return {
+        "missing_materials": missing_materials,
+        "cannot_determine": cannot_determine,
+        "execution_failures": execution_failures,
+    }
 
 
 def _count_by_key(items: List[Dict[str, Any]], key: str) -> Dict[str, int]:
@@ -361,13 +496,38 @@ def render_markdown_report(rep: Dict[str, Any]) -> str:
         enc = sd["encoding_info"].get("detected_encoding")
         bom = sd["encoding_info"].get("bom")
         sheet_used = sd["encoding_info"].get("sheet_used")
-        sheet_note = f", sheet=`{sheet_used}`" if sheet_used else ""
+        table_used = sd["encoding_info"].get("table_used")
+        loc_note = f", sheet=`{sheet_used}`" if sheet_used else (f", sqlite_table=`{table_used}`" if table_used else "")
         delim = repr(sd["delimiter_info"].get("delimiter"))
         lines.append(
-            f"- Table `{sd['table_id']}` (`{sd['source_path']}`{sheet_note}): encoding=`{enc}`, bom=`{bom}`, delimiter=`{delim}`, "
+            f"- Table `{sd['table_id']}` (`{sd['source_path']}`{loc_note}): encoding=`{enc}`, bom=`{bom}`, delimiter=`{delim}`, "
             f"line_endings=`{sd['line_endings']}`, mojibake_repairs=`{sd['mojibake_repair_count']}`, "
             f"ragged_rows=`{len(sd['ragged_rows'])}`, preamble=`{len(sd['preamble_lines'])}`, footers=`{len(sd['footer_lines'])}`"
         )
+        typeof_audit = sd["encoding_info"].get("sqlite_typeof_audit")
+        if isinstance(typeof_audit, dict) and typeof_audit.get("mixed_columns"):
+            lines.append(
+                f"  - SQLite `typeof()` mixed storage classes detected on columns `{', '.join(typeof_audit['mixed_columns'])}` "
+                f"(text-in-numeric cells=`{typeof_audit.get('total_text_in_numeric_cells', 0)}`, blob cells=`{typeof_audit.get('total_blob_cells', 0)}`)."
+            )
+
+    if rep.get("skipped_sheets"):
+        lines.append("")
+        lines.append("### Skipped Non-Data Worksheets (Explicitly Excluded from Tabular Merge)")
+        for sk in rep["skipped_sheets"]:
+            lines.append(
+                f"- Sheet `{sk.get('sheet')}` (`{sk.get('path')}`): role=`{sk.get('sheet_role')}`, "
+                f"cols=`{sk.get('column_count')}`, rows=`{sk.get('row_count')}` — {sk.get('reason')}"
+            )
+
+    if rep.get("skipped_tables"):
+        lines.append("")
+        lines.append("### SQLite Metadata / Auxiliary Tables (Excluded from Data Union)")
+        for st in rep["skipped_tables"]:
+            lines.append(
+                f"- Table `{st.get('table')}` (`{st.get('path')}`): role=`{st.get('table_role')}`, "
+                f"cols=`{st.get('column_count')}`, rows=`{st.get('row_count')}` — {st.get('reason')}"
+            )
 
     lines.extend(
         [
@@ -414,17 +574,91 @@ def render_markdown_report(rep: Dict[str, Any]) -> str:
             "",
             f"- Unit conversions: `{uc['successful_conversions']}` succeeded (all round-trip verified: `{uc['all_conversions_round_trip_ok']}`), `{uc['failed_or_unconverted']}` failed/unconverted.",
             f"- Exact duplicates: `{dd.get('exact_duplicate_groups', 0)}` group(s), `{dd.get('exact_duplicate_rows_removed', 0)}` row(s) removed.",
+            f"- Keyless exact duplicates preserved (flagged for sensitivity): `{dd.get('keyless_exact_duplicate_groups', 0)}` group(s), `{dd.get('keyless_exact_duplicate_extra_rows', 0)}` extra row(s) (policy=`{rep.get('keyless_duplicate_policy', 'drop')}`).",
             f"- Consistent near-duplicates: `{dd.get('consistent_near_duplicate_groups', 0)}` group(s), `{dd.get('near_duplicate_rows_removed', 0)}` row(s) merged/removed.",
             f"- Primary-key conflicts: `{dd.get('pk_conflict_groups', 0)}` group(s), `{dd.get('conflict_isolated_rows', 0)}` row(s) isolated to `conflicts.csv`.",
             f"- Total audit log events: `{rep['change_log_summary']['total_events']}`.",
+        ]
+    )
+
+    bah = rep.get("before_after_highlights") or {}
+    k_sens = bah.get("keyless_duplicate_sensitivity") or {}
+    if k_sens.get("has_exact_duplicates") and k_sens.get("per_numeric_column"):
+        lines.extend(
+            [
+                "",
+                "### Duplicate-Row Sensitivity Comparison (With All Rows vs Deduplicated)",
+                "",
+                f"- Policy applied: `{k_sens.get('policy_applied')}` (`with_all_rows_n={k_sens.get('with_all_rows_n')}` vs `deduplicated_n={k_sens.get('deduplicated_n')}`, `duplicate_extra_rows={k_sens.get('duplicate_extra_rows')}`).",
+                "",
+                "| Column | Mean (All Rows) | Mean (Deduplicated) | Rel Diff (%) | Median (All) | Median (Dedup) |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row_s in k_sens["per_numeric_column"][:15]:
+            lines.append(
+                f"| `{row_s['column']}` | {row_s['mean_with_duplicates']} | {row_s['mean_deduplicated']} | "
+                f"{row_s['rel_diff_mean_pct']:.4f}% | {row_s['median_with_duplicates']} | {row_s['median_deduplicated']} |"
+            )
+
+    s_sens = bah.get("suspected_sentinel_sensitivity") or []
+    if s_sens:
+        lines.extend(
+            [
+                "",
+                "### Suspected Undeclared Sentinel Sensitivity (Preserved for Review vs Excluded)",
+                "",
+                "| Column | Suspected Value(s) | Flagged Rows | Mean (Preserved) | Mean (If Excluded) | Median (Preserved) | Median (If Excluded) |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for ss_item in s_sens:
+            w_st = ss_item["with_suspected_preserved"]
+            wo_st = ss_item["if_suspected_excluded"]
+            lines.append(
+                f"| `{ss_item['column']}` | `{ss_item['suspected_sentinel_values']}` | {ss_item['flagged_rows']} | "
+                f"{w_st['mean']} | {wo_st['mean']} | {w_st['median']} | {wo_st['median']} |"
+            )
+
+    lines.extend(
+        [
             "",
-            "## 6. Manual Review & Unresolved Uncertainties",
+            "## 6. Manual Review & Tripartite Limitation Disclosure",
             "",
             f"- Total manual review items: `{rep['manual_review_summary']['total_items']}`",
         ]
     )
     for issue, cnt in sorted(rep["manual_review_summary"]["by_issue"].items()):
         lines.append(f"  - `{issue}`: {cnt}")
+
+    tri = rep.get("limitation_taxonomy") or {
+        "missing_materials": [],
+        "cannot_determine": [],
+        "execution_failures": [],
+    }
+    lines.append("")
+    lines.append("### 6.1 Missing Materials (`missing_materials`)")
+    if tri["missing_materials"]:
+        for item in tri["missing_materials"]:
+            lines.append(f"- `{item.get('issue')}` (count={item.get('count', 1)}): {item.get('detail')}")
+    else:
+        lines.append("- None (0 items).")
+
+    lines.append("")
+    lines.append("### 6.2 Cannot Determine / Source Adjudication Required (`cannot_determine`)")
+    if tri["cannot_determine"]:
+        for item in tri["cannot_determine"]:
+            lines.append(f"- `{item.get('issue')}` (count={item.get('count', 1)}): {item.get('detail')}")
+    else:
+        lines.append("- None (0 items).")
+
+    lines.append("")
+    lines.append("### 6.3 Execution Failures (`execution_failures`)")
+    if tri["execution_failures"]:
+        for item in tri["execution_failures"]:
+            lines.append(f"- `{item.get('issue')}`: {item.get('detail')}")
+    else:
+        lines.append("- None (0 execution failures).")
 
     lines.extend(
         [

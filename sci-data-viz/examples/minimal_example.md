@@ -1,6 +1,7 @@
-# Minimal End-to-End Invocation Example (Illustrative Only)
+# Minimal End-to-End Invocation Example (仅示意示例 · Illustrative Only)
 
-> **Notice**: All input data (`examples/sample_data.csv`, 24 synthetic rows) and outputs shown below are **illustrative examples only** to demonstrate the CLI interface, artifacts, and verification workflow. They are **not** formal platform benchmark cases or pre-computed answers.
+> **示意示例声明 / Illustrative Example Notice**: 本目录中的全部输入数据（`examples/sample_data.csv`，24 行合成数据）与示意输出**仅用于说明 CLI 接口、目录约定与复核流程，绝非正式平台评测案例或预先生成的正式答案**。  
+> All input data (`examples/sample_data.csv`, 24 synthetic rows) and outputs shown below are **illustrative examples only** to demonstrate the CLI interface, artifacts, and verification workflow. They are **not** formal platform benchmark cases or pre-computed answers.
 
 ## 1. Input Files
 
@@ -10,7 +11,22 @@
 
 ## 2. Exact CLI Invocation
 
-Run from the `sci-data-viz/` root directory:
+Run from the `sci-data-viz/` root directory (1-command baseline + optional `< 1.2 KB` `--spec-patch`):
+
+```bash
+# Recommended 1-command pipeline (with optional compact --spec-patch refinement)
+python3 -B scripts/run_viz_pipeline.py \
+  --input-dir examples \
+  --out /tmp/demo_out \
+  --work /tmp/demo_work \
+  --figure-id demo_fig1 \
+  --spec-patch '{"title":"Illustrative Catalyst Yield (Patched Demo)"}'
+
+# Independent cross-directory reproduction test (works from ANY working directory)
+cd /tmp && python3 -B /tmp/demo_out/reproduce_figure.py --out-dir /tmp/demo_replay
+```
+
+Or run the 6 modular stages individually:
 
 ```bash
 # Step 1: Inspect input files, units, anomalies, contract, and environment

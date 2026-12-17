@@ -43,6 +43,7 @@ from pub_style import (  # noqa: E402
     audit_figure_glyphs,
     audit_figure_layout,
     configure_matplotlib,
+    contains_cjk_text,
     despine,
     ensure_writable_mplconfigdir,
     format_axis_label,
@@ -681,6 +682,83 @@ def _weighted_text_len(text: str) -> float:
     return sum(1.8 if ord(ch) > 127 else 1.0 for ch in str(text))
 
 
+def _wrap_title_for_width(
+    title: str,
+    width_mm: float,
+    fontsize_pt: float,
+    min_font_pt: float = 6.0,
+) -> Tuple[str, float]:
+    """Wrap long figure titles cleanly to prevent left/right border clipping on narrow canvases (e.g. 57 mm)."""
+    s = str(title).strip()
+    if not s or "\n" in s:
+        return s, fontsize_pt
+
+    fs = float(fontsize_pt)
+    if width_mm <= 68.0:
+        fs = max(min_font_pt, fs - 0.6)
+
+    # Physical canvas width in pt with 10% left/right safety margin; ~0.58 * fs pt per weighted ASCII char (bold)
+    usable_pt = (width_mm / 25.4) * 72.0 * 0.88
+    max_weight = max(14.0, usable_pt / max(1.0, 0.58 * fs))
+    if _weighted_text_len(s) <= max_weight:
+        return s, fs
+
+    # Tokenize keeping $...$ mathtext chunks atomic, splitting on whitespace for Latin or characters for CJK
+    raw_tokens = []
+    buf = ""
+    in_math = False
+    for ch in s:
+        if ch == "$":
+            buf += ch
+            in_math = not in_math
+        elif not in_math and ch.isspace():
+            if buf:
+                raw_tokens.append(buf)
+                buf = ""
+        elif not in_math and ord(ch) > 127:
+            if buf:
+                raw_tokens.append(buf)
+                buf = ""
+            raw_tokens.append(ch)
+        else:
+            buf += ch
+    if buf:
+        raw_tokens.append(buf)
+
+    lines: List[str] = []
+    cur = ""
+    for tok in raw_tokens:
+        sep = "" if (not cur or ord(tok[0]) > 127 or ord(cur[-1]) > 127) else " "
+        cand = cur + sep + tok
+        if cur and _weighted_text_len(cand) > max_weight:
+            lines.append(cur)
+            cur = tok
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+
+    # Gently shrink fontsize if still wrapped into >2 lines on ultra-narrow canvas
+    if len(lines) >= 3 and width_mm <= 68.0:
+        fs = max(min_font_pt, fs - 0.4)
+    return "\n".join(lines), fs
+
+
+def _detect_rendered_cjk(spec: Dict[str, Any], prepared: Sequence[Dict[str, Any]]) -> bool:
+    """Inspect all strings destined for rendered Matplotlib text (title, axis labels, ticks, legends, features)."""
+    if contains_cjk_text(spec.get("title")):
+        return True
+    for p in prepared:
+        for k in ("x_label_rendered", "y_label_rendered", "colorbar_label", "short_labels", "_groups", "_used_features"):
+            if contains_cjk_text(p.get(k)):
+                return True
+        if "_ordered_groups" in p and contains_cjk_text(list(p["_ordered_groups"].keys())):
+            return True
+        if "_items" in p and contains_cjk_text([it[0] for it in p["_items"]]):
+            return True
+    return False
+
+
 def _place_external_legend(ax: Any, handles_count: int, fig_width_mm: float, ncols_layout: int, fontsize: float) -> None:
     """Place multi-series legends outside the plot area so they never cover curves, points, or PCA loading labels."""
     if handles_count <= 0:
@@ -819,16 +897,28 @@ def _draw_panel_mpl(
                     cur_y += step
                 ax.set_ylim(y_lo, cur_y + 0.08 * span)
 
-        # Place omnibus test + Mean +/- 95% CI cue cleanly above the plot frame (right-aligned) -> ZERO bracket collision!
+        # Place omnibus test + Mean +/- 95% CI cue cleanly above the plot frame (right-aligned) -> ZERO bracket or panel-label collision!
         omni = stats.get("omnibus") or {}
+        _test_labels = {
+            "one_way_anova": "ANOVA",
+            "welch_anova": "Welch ANOVA",
+            "kruskal_wallis": "Kruskal-Wallis",
+            "welch_t": "Welch t",
+            "student_t": "Student t",
+            "mann_whitney_u": "Mann-Whitney U",
+        }
         header_parts = []
         if omni.get("p_value") is not None:
-            test_short = omni.get("primary_test", "").replace("_", " ")
+            raw_t = str(omni.get("primary_test", ""))
+            test_short = _test_labels.get(raw_t, raw_t.replace("_", " ").title())
             header_parts.append(f"{test_short}: {format_p_value(omni['p_value'])}")
         if eb_mode == "mean_ci95":
-            header_parts.append("Diamond: Mean ± 95% CI" if language != "zh" else "菱形误差棒: 均值 ± 95% CI")
+            header_parts.append("Diamond: Mean ± 95% CI" if language != "zh" else "菱形: 均值 ± 95% CI")
         if header_parts:
-            ax.set_title(_txt(" | ".join(header_parts)), loc="right", fontsize=ann_pt, pad=5, color="#333333")
+            panel_w_mm = fig_width_mm / max(1, ncols_layout)
+            joined = " | ".join(header_parts)
+            header_text = "\n".join(header_parts) if (len(header_parts) > 1 and (panel_w_mm < 115.0 or len(joined) > 36)) else joined
+            ax.set_title(_txt(header_text), loc="right", fontsize=max(min_pt, ann_pt - 0.3), pad=5, color="#333333")
 
     elif ctype == "scatter_regression":
         xs = np.asarray(payload["_xs"], dtype=float)
@@ -840,11 +930,32 @@ def _draw_panel_mpl(
         stats = payload["plotted_stats"]
         variant = payload["variant"]
 
+        x_is_log = payload.get("x_scale") == "log"
+        y_is_log = payload.get("y_scale") == "log"
         if len(groups) == 1 and variant == "hexbin_or_alpha_binned" and len(xs) > 500:
-            hb = ax.hexbin(xs, ys, gridsize=26, cmap="cividis", mincnt=1, linewidths=0.15, alpha=0.88, zorder=1)
-            cb = ax.figure.colorbar(hb, ax=ax, pad=0.02, shrink=0.82)
-            cb.set_label(_txt("观测频数" if language == "zh" else "Observation count"), fontsize=ann_pt)
-            cb.ax.tick_params(labelsize=ann_pt)
+            pos_mask = np.ones(len(xs), dtype=bool)
+            if x_is_log:
+                pos_mask &= xs > 0
+            if y_is_log:
+                pos_mask &= ys > 0
+            hx = xs[pos_mask]
+            hy = ys[pos_mask]
+            if len(hx) > 0:
+                hb = ax.hexbin(
+                    hx,
+                    hy,
+                    gridsize=24,
+                    xscale="log" if x_is_log else "linear",
+                    yscale="log" if y_is_log else "linear",
+                    cmap="cividis",
+                    mincnt=1,
+                    linewidths=0.15,
+                    alpha=0.88,
+                    zorder=1,
+                )
+                cb = ax.figure.colorbar(hb, ax=ax, pad=0.02, shrink=0.82)
+                cb.set_label(_txt("观测频数" if language == "zh" else "Observation count"), fontsize=ann_pt)
+                cb.ax.tick_params(labelsize=ann_pt)
         else:
             for gi, g in enumerate(groups):
                 mask = [h == g for h in hs]
@@ -861,14 +972,18 @@ def _draw_panel_mpl(
                     alpha=alpha,
                     edgecolors="#FFFFFF",
                     linewidths=0.35,
-                    label=_txt(f"{_short_label(g, 14)} (n={len(gx)})") if len(groups) > 1 else None,
+                    label=_txt(f"{_short_label(g, 18)} (n={len(gx)})") if len(groups) > 1 else None,
                     zorder=2,
                 )
 
         # OLS trend + exact 95% confidence band for the mean fit
         ols = stats.get("ols")
         if ols and len(xs) >= 3:
-            x_grid = np.linspace(float(np.min(xs)), float(np.max(xs)), 120)
+            if x_is_log:
+                pos_x = xs[xs > 0]
+                x_grid = np.geomspace(float(np.min(pos_x)), float(np.max(pos_x)), 120) if len(pos_x) >= 2 else np.linspace(float(np.min(xs)), float(np.max(xs)), 120)
+            else:
+                x_grid = np.linspace(float(np.min(xs)), float(np.max(xs)), 120)
             y_hat = ols["slope"] * x_grid + ols["intercept"]
             y_pred_obs = ols["slope"] * xs + ols["intercept"]
             s_err = math.sqrt(float(np.sum((ys - y_pred_obs) ** 2)) / max(1, len(xs) - 2))
@@ -1033,7 +1148,7 @@ def _draw_panel_mpl(
                 alpha=0.78,
                 edgecolors="#FFFFFF",
                 linewidths=0.35,
-                label=_txt(f"{_short_label(g, 14)} (n={len(pts)})") if len(groups) > 1 else None,
+                label=_txt(f"{_short_label(g, 18)} (n={len(pts)})") if len(groups) > 1 else None,
                 zorder=2,
             )
 
@@ -1134,14 +1249,17 @@ def _draw_panel_mpl(
                 marker=markers[gi],
                 markersize=4.0,
                 linewidth=jspec["data_line_pt"],
-                label=_txt(f"{_short_label(g, 14)} (n={pr['n']})"),
+                label=_txt(f"{_short_label(g, 18)} (n={pr['n']})"),
                 zorder=3,
             )
         ax.set_xticks(x_idx)
         ax.set_xticklabels(feats, rotation=38, ha="right", fontsize=max(min_pt, body_pt - 0.8))
         ax.set_ylabel(_txt(payload["y_label_rendered"]))
         ax.grid(True, axis="y", linestyle="--", alpha=0.45)
-        ax.legend(frameon=True, facecolor="#FFFFFF", framealpha=0.88, edgecolor="#DDDDDD", loc="best")
+        if len(groups) > 1:
+            _place_external_legend(ax, len(groups), fig_width_mm, ncols_layout, ann_pt)
+        else:
+            ax.legend(frameon=True, facecolor="#FFFFFF", framealpha=0.88, edgecolor="#DDDDDD", loc="best")
 
     elif ctype == "time_series":
         records = payload["_records"]
@@ -1175,7 +1293,7 @@ def _draw_panel_mpl(
                 marker=markers[gi],
                 markersize=3.8,
                 linewidth=jspec["data_line_pt"],
-                label=_txt(f"{_short_label(g, 14)} (n={len(sub)})") if len(groups) > 1 else None,
+                label=_txt(f"{_short_label(g, 18)} (n={len(sub)})") if len(groups) > 1 else None,
             )
 
         if is_dt:
@@ -1236,15 +1354,157 @@ def _draw_panel_mpl(
     }
 
 
-def _emit_repro_script(script_path: Path, spec: Dict[str, Any], skill_scripts_dir: Path) -> None:
-    """Write a clean, standalone, deterministic reproduction script for this figure."""
-    embedded_json_literal = repr(json.dumps(spec, ensure_ascii=False, indent=2))
+def _deep_merge_dict(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(base)
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_dict(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def apply_spec_patch(spec: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep-merge a compact (<1.2 KB) spec_patch.json into figure_spec.json without rewriting the full spec.
+
+    Supports:
+      - Top-level overrides: title, figure_id, journal / journal_preset (auto-updates width/height unless specified),
+        language, width_mm, height_mm, dpi, layout, caption_context
+      - data_source deep merge (plus top-level shortcuts: cleaning_rules, sql, table, sheet)
+      - panels partial merge by dict key ("0"/"A"), list item matching panel_id/index, or dot-path ("panels[0].x")
+    """
+    import copy
+    import re
+
+    merged = copy.deepcopy(spec)
+    if not isinstance(patch, dict) or not patch:
+        return merged
+
+    # 1. Handle dot-path shortcuts like "panels[0].x" or "data_source.sql"
+    remaining: Dict[str, Any] = {}
+    dot_panel_patches: List[Tuple[int, str, Any]] = []
+    for k, v in patch.items():
+        m = re.fullmatch(r"panels\[(\d+)\]\.(.+)", str(k))
+        if m:
+            dot_panel_patches.append((int(m.group(1)), m.group(2), v))
+        elif k.startswith("data_source."):
+            subk = k.split(".", 1)[1]
+            merged.setdefault("data_source", {})[subk] = v
+        else:
+            remaining[k] = v
+
+    # 2. Journal preset shortcut (auto-sync physical dimensions unless patch also overrides width_mm/height_mm)
+    new_preset = remaining.pop("journal_preset", None) or remaining.pop("journal", None)
+    if new_preset:
+        merged["journal_preset"] = str(new_preset)
+        try:
+            jspec = load_journal_spec(str(new_preset))
+            if "width_mm" not in remaining:
+                merged["width_mm"] = jspec["width_mm"]
+            if "height_mm" not in remaining:
+                merged["height_mm"] = jspec["default_height_mm"]
+            if "dpi" not in remaining:
+                merged["dpi"] = jspec["dpi"]
+        except Exception:
+            pass
+
+    # 3. Data-source top-level convenience shortcuts
+    for ds_key in ("cleaning_rules", "sql", "table", "sheet"):
+        if ds_key in remaining:
+            val = remaining.pop(ds_key)
+            ds_obj = merged.setdefault("data_source", {})
+            if isinstance(val, dict) and isinstance(ds_obj.get(ds_key), dict):
+                ds_obj[ds_key] = _deep_merge_dict(ds_obj[ds_key], val)
+            else:
+                ds_obj[ds_key] = val
+
+    def _merge_panel(base_p: Dict[str, Any], delta_p: Dict[str, Any]) -> Dict[str, Any]:
+        out_p = _deep_merge_dict(base_p, delta_p)
+        # Clear stale derived axis labels/units whenever x or y column is replaced without explicit new label/unit
+        for axis in ("x", "y"):
+            if axis in delta_p and delta_p[axis] != base_p.get(axis):
+                if f"{axis}_label" not in delta_p:
+                    out_p.pop(f"{axis}_label", None)
+                if f"{axis}_unit" not in delta_p:
+                    out_p.pop(f"{axis}_unit", None)
+        return out_p
+
+    # 4. Panel partial updates
+    replace_panels = bool(remaining.pop("replace_panels", False))
+    panels_patch = remaining.pop("panels", None)
+    panels = list(merged.get("panels") or [])
+    if panels_patch is not None:
+        if replace_panels and isinstance(panels_patch, list):
+            panels = copy.deepcopy(panels_patch)
+        elif isinstance(panels_patch, dict):
+            for key, pdelta in panels_patch.items():
+                if not isinstance(pdelta, dict):
+                    continue
+                idx_match = None
+                if str(key).isdigit() and 0 <= int(key) < len(panels):
+                    idx_match = int(key)
+                else:
+                    for pi, p in enumerate(panels):
+                        if str(p.get("panel_id", "")).upper() == str(key).upper():
+                            idx_match = pi
+                            break
+                if idx_match is not None:
+                    panels[idx_match] = _merge_panel(panels[idx_match], pdelta)
+                else:
+                    new_p = dict(pdelta)
+                    new_p.setdefault("panel_id", str(key))
+                    panels.append(new_p)
+        elif isinstance(panels_patch, list):
+            for item in panels_patch:
+                if not isinstance(item, dict):
+                    continue
+                pdelta = dict(item)
+                idx_hint = pdelta.pop("index", None)
+                pid_hint = pdelta.get("panel_id")
+                idx_match = None
+                if isinstance(idx_hint, int) and 0 <= idx_hint < len(panels):
+                    idx_match = idx_hint
+                elif pid_hint is not None:
+                    for pi, p in enumerate(panels):
+                        if str(p.get("panel_id", "")).upper() == str(pid_hint).upper():
+                            idx_match = pi
+                            break
+                if idx_match is not None:
+                    panels[idx_match] = _merge_panel(panels[idx_match], pdelta)
+                else:
+                    panels.append(pdelta)
+
+    for idx, field_name, val in dot_panel_patches:
+        if 0 <= idx < len(panels):
+            panels[idx] = _merge_panel(panels[idx], {field_name: val})
+    merged["panels"] = panels
+
+    # 5. Deep-merge remaining keys (title, language, layout, caption_context, data_source, etc.)
+    for k, v in remaining.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dict(merged[k], v)
+        else:
+            merged[k] = v
+
+    return merged
+
+
+def _emit_repro_script(script_path: Path, spec: Dict[str, Any], skill_scripts_dir: Path, resolved_data_path: Optional[str] = None) -> None:
+    """Write a clean, standalone, deterministic reproduction script runnable from ANY working directory."""
+    import copy
+
+    spec_to_embed = copy.deepcopy(spec)
+    if resolved_data_path:
+        spec_to_embed.setdefault("data_source", {})["path"] = str(Path(resolved_data_path).resolve())
+    embedded_json_literal = repr(json.dumps(spec_to_embed, ensure_ascii=False, indent=2))
+    data_basename = Path(spec_to_embed.get("data_source", {}).get("path", "")).name
     code = f'''#!/usr/bin/env python3
 """Standalone reproducible plotting script for figure '{spec.get("figure_id", "figure")}'.
 
 Generated deterministically by sci-data-viz (seed=42).
+Runnable from ANY working directory (resolves paths relative to script location and embedded absolute paths).
 Usage:
-    python3 {script_path.name} --data <PATH_TO_DATA> --out-dir <OUTPUT_DIR>
+    python3 {script_path.name} [--data <PATH_TO_DATA>] [--out-dir <OUTPUT_DIR>]
 """
 
 from __future__ import annotations
@@ -1258,10 +1518,12 @@ EMBEDDED_SPEC_JSON = {embedded_json_literal}
 
 
 def _locate_renderer() -> Path:
+    here = Path(__file__).resolve().parent
     candidates = [
-        Path({repr(str(skill_scripts_dir))}),
+        Path({repr(str(skill_scripts_dir.resolve()))}),
         Path("/skills/weekly-skill/scripts"),
-        Path(__file__).resolve().parent,
+        here,
+        here.parent / "scripts",
     ]
     for cand in candidates:
         if (cand / "render_figure.py").exists():
@@ -1271,10 +1533,25 @@ def _locate_renderer() -> Path:
     )
 
 
+def _resolve_data_path(raw_path: str) -> str:
+    here = Path(__file__).resolve().parent
+    candidates = [
+        Path(raw_path),
+        here / {repr(data_basename)},
+        here.parent / "input" / {repr(data_basename)},
+        Path("/input") / {repr(data_basename)},
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return str(cand.resolve())
+    return raw_path
+
+
 def main() -> None:
+    here = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Reproduce figure '{spec.get("figure_id", "figure")}' from source data.")
     parser.add_argument("--data", default=None, help="Optional override path to source CSV/TSV/JSON/SQLite file")
-    parser.add_argument("--out-dir", default=".", help="Output directory for reproduced PNG/PDF/SVG/manifest")
+    parser.add_argument("--out-dir", default=str(here), help="Output directory for reproduced PNG/PDF/SVG/manifest (default: script directory)")
     args = parser.parse_args()
 
     scripts_dir = _locate_renderer()
@@ -1284,8 +1561,10 @@ def main() -> None:
 
     spec = json.loads(EMBEDDED_SPEC_JSON)
     if args.data:
-        spec["data_source"]["path"] = args.data
-    result = render_from_spec(spec, Path(args.out_dir))
+        spec["data_source"]["path"] = str(Path(args.data).resolve())
+    else:
+        spec["data_source"]["path"] = _resolve_data_path(spec["data_source"]["path"])
+    result = render_from_spec(spec, Path(args.out_dir).resolve())
     print(json.dumps(result["exported_files"], ensure_ascii=False, indent=2))
 
 
@@ -1338,7 +1617,8 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
     style_meta: Dict[str, Any] = {}
 
     if HAS_MPL:
-        style_meta = configure_matplotlib(preset=preset, language=lang)
+        has_cjk_labels = _detect_rendered_cjk(spec, prepared)
+        style_meta = configure_matplotlib(preset=preset, language=lang, contains_cjk=has_cjk_labels)
         primary_charmap = style_meta.get("_primary_charmap") or None
         fig = plt.figure(
             figsize=(mm_to_inches(width_mm), mm_to_inches(height_mm)),
@@ -1365,7 +1645,14 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
             flat_axes[extra_idx].set_visible(False)
 
         if spec.get("title"):
-            fig.suptitle(normalize_mpl_text(spec["title"], primary_charmap), fontsize=jspec["title_pt"] + 0.5, fontweight="bold")
+            norm_title = normalize_mpl_text(spec["title"], primary_charmap)
+            wrapped_title, title_fs = _wrap_title_for_width(
+                norm_title,
+                width_mm=width_mm,
+                fontsize_pt=jspec["title_pt"] + 0.5,
+                min_font_pt=jspec["min_font_pt"],
+            )
+            fig.suptitle(wrapped_title, fontsize=title_fs, fontweight="bold")
 
         png_path = out_dir / f"{fig_id}.png"
         pdf_path = out_dir / f"{fig_id}.pdf"
@@ -1475,7 +1762,7 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
     caption_text = build_caption(manifest, language=lang)
     Path(exported_files["caption"]).write_text(caption_text, encoding="utf-8")
 
-    _emit_repro_script(Path(exported_files["repro_script"]), spec, SCRIPT_DIR)
+    _emit_repro_script(Path(exported_files["repro_script"]), spec, SCRIPT_DIR, resolved_data_path=raw["path"])
 
     return manifest
 
@@ -1483,10 +1770,15 @@ def render_from_spec(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render publication-grade scientific figures from figure_spec.json.")
     parser.add_argument("--spec", required=True, help="Path to figure_spec.json")
+    parser.add_argument("--spec-patch", default=None, help="Optional compact JSON path or string deep-merged into figure_spec.json")
     parser.add_argument("--out-dir", default="/app/output", help="Output directory for figures, manifest, caption, and script")
     args = parser.parse_args()
 
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    if args.spec_patch:
+        pp = Path(args.spec_patch)
+        patch_obj = json.loads(pp.read_text(encoding="utf-8")) if pp.exists() else json.loads(args.spec_patch)
+        spec = apply_spec_patch(spec, patch_obj)
     manifest = render_from_spec(spec, Path(args.out_dir))
     print(
         json.dumps(

@@ -40,7 +40,8 @@ Never collapse distinct scientific states into a single undifferentiated missing
 ## 3. Storage, Encoding & Mojibake Repair Rules
 
 `scripts/encoding_io.py` inspects raw bytes before parsing:
-- **BOM & encodings**: Auto-detects UTF-8-SIG, UTF-16 LE/BE (with or without BOM), UTF-32, strict UTF-8, GB18030/GBK, CP1252, Latin-1; strips NUL bytes (`\x00`) and logs every fault.
+- **BOM & encodings**: Auto-detects UTF-8-SIG, UTF-16 LE/BE (with or without BOM), UTF-32, strict UTF-8, and scores BOM-less non-UTF-8 candidates (`gb18030`, `cp932`/`shift_jis`, `big5`, `euc_kr`, `cp1252`, `latin-1`) by textual naturalness (GB2312 common-char density, Japanese kana + JIS X 0208 Level-1 Kanji vs half-width katakana penalty, Big5/Hangul/CP1252 runs) so wide `gb18030` never swallows Shift-JIS Japanese while keeping Simplified Chinese GB18030 top-ranked; strips NUL bytes (`\x00`) and logs every fault.
+- **Multi-sheet `.xlsx` non-data sheet filtering**: When a workbook has multiple sheets including at least one multi-column data sheet, single-column or non-tabular documentation/index sheets (e.g., `README_Index`, `Notes`, `Cover`, `Metadata`, `说明`) are automatically excluded from tabular merge and explicitly disclosed in `cleaning_rules.json` (`skipped_sheets`), `run_manifest.json`, and `quality_report.md` (single-sheet workbooks are never skipped).
 - **Reversible mojibake repair**: Fixes confirmed double-encoded UTF-8-in-Latin1/CP1252 scientific symbols (`Âµ` -> `μ`, `Î¼` -> `μ`, `Â±` -> `±`, `Â°` -> `°`, `âˆ’` -> `−`, `â‰¤` -> `≤`, `â‰¥` -> `≥`, `Ã—` -> `×`, `â€°` -> `‰`, `ï»¿` -> `""`) and records exact `{before, after, mechanism}` in `change_log.jsonl`.
 - **Table framing**: Separates preamble titles/comments (`#`, `Table 1...`, `Source:`) and trailing footnote/legend rows (`Note:`, `Abbreviations:`, `* p < 0.05`) without corrupting header or row counts.
 - **Ragged rows**: Trims harmless trailing empty delimiters (`trailing_empty_delimiter_trimmed`), pads short rows (`ragged_short`), and preserves extra overflow cells (`ragged_overflow`) in `manual_review_queue` (or quarantines when `quarantine_ragged_overflow: true`).
@@ -91,4 +92,46 @@ Never collapse distinct scientific states into a single undifferentiated missing
 | Unknown unit / dimension mismatch / missing MW | Flagged in `unit_mapping.json` & `manual_review_items`; never fabricated | `completed` (with explicit uncertainty) |
 | Ambiguous date (`03/04/2024` without rule) | Flagged `ambiguous_date_format` & queued; never guessed | `completed` (with explicit uncertainty) |
 | PK conflict (conflicting measurements) | Exported to `conflicts.csv` & `duplicate_groups.json`; isolated or flagged per workorder | `completed` (with explicit uncertainty) |
-| Unreadable/corrupt file or permission error | Caught honestly, documented in `limitations`, no fabricated outputs | `failed` or `partial` |
+| Unreadable/corrupt file or permission error | Caught honestly, documented in `limitations` and `execution_failures`, no fabricated outputs | `failed` or `partial` |
+
+### Tripartite Limitation Disclosure Contract (`missing_materials`, `cannot_determine`, `execution_failures`)
+Every run outputs three strictly separated lists in both `result.json` and `quality_report.md` (Section 6.1–6.3):
+1. **`missing_materials`**: Missing inputs, empty/headerless files, 100%-null columns, missing `molecular_weight_g_mol`, blank source units on unit-tracked columns, missing PKs, or missing required `output_contract` files.
+2. **`cannot_determine`**: Ambiguous dates (`03/04/2024`), ambiguous `ppm` medium, substantive `pk_conflict` groups, unconfirmed distribution-detected suspected sentinels, keyless exact duplicate ambiguity, Layer-2 advisory statistical extremes, or unknown units requiring source adjudication.
+3. **`execution_failures`**: Actual script/IO/reconciliation verification failures (`[]` on clean runs). Items in `missing_materials` or `cannot_determine` never silently downgrade a clean delivery's `status` unless blocking contract/empty-input rules trigger.
+
+---
+
+## 8. 16-Point Gold-Standard Self-Audit Rubric & Typical Dirty-Data Failure Anti-Patterns
+
+Use this reusable 16-point checklist (aligned 1-to-1 with the official 5-dimension evaluation rubric) before finalizing any scientific cleaning delivery:
+
+| # | Dimension | Official Criterion | Concrete Verification Gate in `scientific-data-cleaning` |
+|---|---|---|---|
+| 1 | Actual Effect | **Task Completion** | `auto-clean` + workorder cross-check (`--rules-override`) completes missing/outlier/dedup/format/report + all `output_contract` keys & files |
+| 2 | Actual Effect | **Result Correctness** | Semantic missingness preserves true `0`, exact `Decimal` unit conversion (`round_trip_ok=true`), real negative temps/potentials never clipped by `>=0`, zero silent imputation |
+| 3 | Actual Effect | **Result Completeness** | Covers all 5 cleaning pillars, field-level inventory, per-metric summary, before/after sensitivity, and downstream statistical/chart/SQL schema readiness |
+| 4 | Actual Effect | **Verifiability** | `verify_reconciliation.py` passes `8/8` independent disk checks; `reproduce_cleaning.py` passes off-directory (`cd /tmp`) with `sha256_exact_match=True` |
+| 5 | Usage Gain | **Quality Gain** | Eliminates naive header-misalignment, `-999` mean contamination, silent replicate deletion, and report-table numeric drift |
+| 6 | Usage Gain | **Efficiency Gain** | 1-command `auto-clean` baseline + compact `< 1 KB` `--rules-override` (never rewriting 12 KB `cleaning_rules.json`, avoiding 16K token truncation) |
+| 7 | Usage Gain | **Gain Verifiability** | Reproducible local benchmark scripts (`tests/run_test_suite.py`, `tests/test_auto_clean_r4.py`) with zero fabricated platform scores |
+| 8 | Innovation | **New Capability** | SQLite `typeof()` mixed-class audit + embedded metadata-table ingestion, multi-sheet `.xlsx` README filtering, BOM-less Shift-JIS/GB18030 naturalness scoring, keyless duplicate sensitivity |
+| 9 | Innovation | **Methodological Improvement** | Layer-1 physical QC -> batch-safe dedup -> Layer-2 post-dedup advisory IQR/MAD + robust `p01..p99` suspected sentinel screening |
+| 10 | Innovation | **Innovation Evidence** | Explicit boundaries documented (e.g., MW requirement, ambiguous date/comma refusal, aggregate-table no-population-inference guardrail) |
+| 11 | Reliability | **Usability & Triggering** | Clear `SKILL.md` frontmatter, 1-command Quick Start, and `--rules-override` / `--extra-fields` examples |
+| 12 | Reliability | **Runtime Stability** | Pure Python 3.9+ stdlib core (`D:\python\python.exe -B` & venv dual-env tested), deterministic byte-identical outputs across reruns, 10k-row scale in ~2–5 s |
+| 13 | Reliability | **Exception Handling** | Clean handling of empty/header-only/all-null files, mojibake, ragged rows, PK conflicts, unknown units, strict `additionalProperties: false`, and tripartite disclosure |
+| 14 | Ecosystem | **Documentation Completeness** | `SKILL.md`, `SUBMISSION.md`, `references/*.md`, and `examples/minimal_case/` cover dependencies, rules, limits, and failure recovery |
+| 15 | Ecosystem | **Resource Reusability** | Externalized `cleaning_rules.json`, compact `rules_override.json` pattern, modular pure-stdlib scripts, and standalone `reproduce_cleaning.py` |
+| 16 | Ecosystem | **Sharing & Promotion Value** | Reusable taxonomy, 16-point rubric, anti-pattern catalog, and runnable synthetic example clearly marked as illustrative |
+
+### Typical Dirty-Data Failure Anti-Patterns & Defensive Recovery
+
+| Dirty-Data Anti-Pattern | Naive Failure Mode | How `scientific-data-cleaning` Prevents / Recovers |
+|---|---|---|
+| **Unclassified `-999` / `ND` / `<LOD` + mean imputation** | `-999` drags column mean to garbage; `ND` & `<0.05` silently turned into `0` or fabricated averages | Declared sentinels nulled with `sentinel_to_null`; undeclared `-999` distribution-flagged (`suspected_sentinel_unconfirmed`) without blindly deleting real negative values (`-15 °C`, `Proline=999`); `<LOD` keeps converted bound in `censor_notes`; Check 5 blocks unauthorized imputation (`exit 2`) |
+| **Blind `drop_duplicates()` on keyless datasets (Iris 150 / Concrete 1030)** | Silently destroys 3–25 legitimate biological or replicate cylinder measurements | Auto-selects `flag_and_preserve_with_sensitivity` when no PK/ID exists, preserving all rows while quantifying full before/after deduplication sensitivity in `before_after_summary.json` & `quality_report.md` |
+| **Multi-sheet `.xlsx` with `README_Index` or SQLite metadata tables** | Merges 1-column prose into cleaned table or drops Sheet 2+ completely | `classify_xlsx_sheet_role` / `classify_sqlite_table_role` ingests metadata tables, skips non-data sheets/tables (protecting 1-sheet workbooks), and discloses every skipped object |
+| **BOM-less Shift-JIS swallowed by `gb18030`** | Japanese text (`幾何学証明`) silently corrupted into mojibake (`婔壗妛徹柧`) | Textual naturalness scorer separates `cp932`, `gb18030`, `big5`, `euc_kr`, and `cp1252` with zero regression on Simplified Chinese |
+| **Rewriting 12 KB `cleaning_rules.json` in LLM context** | Hits 16,384 token cap, truncates JSON, or accidentally wipes inferred column rules | Compact 10–25 line `rules_override.json` deep-merges by column/alias and key (`auto-clean --rules-override`), leaving all untouched rules intact |
+| **Report-table numeric drift or silent post-hoc cell edit** | Prose report counts diverge from `cleaned_data.csv` on disk | `quality_report.py` recomputes every count directly from disk files; `verify_reconciliation.py` reloads raw inputs and traps any 1-cell unlogged edit (`exit 2`) |

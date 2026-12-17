@@ -1,6 +1,8 @@
-# Minimal Runnable Example (Illustrative Only — Not a Formal Test Case)
+# Minimal Runnable Example (合成示意示例，非正式测试案例结果)
 
-This synthetic example demonstrates the complete 5-stage pipeline of `scientific-data-cleaning` on a tiny published aggregate table transcription containing injected faults:
+> **示例声明 / Illustrative Example Notice**：本目录仅为说明 `scientific-data-cleaning` 接口、规则结构与完整调用流程的**合成示意示例**，不代表也不冒充任何正式测试案例或平台评测结果。（This directory is a synthetic illustrative example only and is **NOT** a formal test case or official benchmark answer.）
+
+This synthetic example demonstrates the complete pipeline of `scientific-data-cleaning` on a tiny published aggregate table transcription containing injected faults:
 
 - **Storage/encoding faults**: Preamble title line, trailing `Note:` footer line, mojibake (`Âµg/mL`, `Â°C`).
 - **Missingness & censoring taxonomy**: True zero (`0`), Not Detected (`ND`), Left-censored (`<50 ug/L` -> censoring metadata converted to `<0.05 mg/L`), declared sentinel (`-999`), and physical QC violation (`-5.2 mg/L` CRP -> nulled per `on_qc_fail: "null_and_flag"`). Zero imputation performed.
@@ -12,6 +14,18 @@ This synthetic example demonstrates the complete 5-stage pipeline of `scientific
   - `009/B1/Treatment/CRP` (`18.2 mg/L` vs `24.9 mg/L`) have **substantively conflicting values** on the same PK -> isolated into `conflicts.csv` (`on_conflict: "flag_and_isolate"`) without guessing!
 
 ## Invocation (Replace `$S` with Skill Directory)
+
+One-command `auto-clean` (recommended):
+
+```bash
+python3 -B "$S/scripts/run_cleaning.py" auto-clean \
+  --input-dir "$S/examples/minimal_case" \
+  --out /tmp/ex_output \
+  --work /tmp/ex_work
+python3 -B /tmp/ex_output/reproduce_cleaning.py
+```
+
+Or granular Stage 0–4 subcommands:
 
 ```bash
 python3 -B "$S/scripts/run_cleaning.py" discover \

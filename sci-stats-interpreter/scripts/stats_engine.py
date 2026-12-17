@@ -1695,6 +1695,139 @@ def correlation_analysis(
 # ---------------------------------------------------------------------------
 
 
+def describe_categorical(
+    raw_values: Sequence[Any],
+    name: str = "category",
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """Frequency table with proportions and Wilson 95% CIs for a categorical variable."""
+    n_total = len(raw_values)
+    valid = [str(v).strip() for v in raw_values if v is not None and str(v).strip() != ""]
+    n_valid = len(valid)
+    n_missing = n_total - n_valid
+    counts = Counter(valid)
+    levels = []
+    for lvl, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        lo, hi = wilson_ci(cnt, n_valid, alpha=alpha) if n_valid > 0 else (float("nan"), float("nan"))
+        levels.append(
+            {
+                "level": lvl,
+                "count": cnt,
+                "proportion": _round_opt(cnt / n_valid) if n_valid > 0 else None,
+                "pct": _round_opt(100.0 * cnt / n_valid, 4) if n_valid > 0 else None,
+                "ci95_wilson": [_round_opt(lo), _round_opt(hi)],
+            }
+        )
+    return {
+        "variable": name,
+        "n_total": n_total,
+        "n_valid": n_valid,
+        "n_missing": n_missing,
+        "missing_pct": round(100.0 * n_missing / n_total, 4) if n_total > 0 else 0.0,
+        "n_unique": len(counts),
+        "levels": levels,
+    }
+
+
+def correlation_matrix(
+    rows: Sequence[Dict[str, Any]],
+    numeric_cols: Sequence[str],
+    alpha: float = 0.05,
+    max_cols: int = 15,
+) -> Dict[str, Any]:
+    """Compute pairwise Pearson & Spearman correlation matrices with Holm & BH-FDR adjustments."""
+    cols = list(numeric_cols)[:max_cols]
+    k = len(cols)
+    if k < 2:
+        return {"status": "insufficient_numeric_columns", "columns": cols, "pairs": []}
+
+    pearson_mat: List[List[Optional[float]]] = [[1.0 if i == j else None for j in range(k)] for i in range(k)]
+    spearman_mat: List[List[Optional[float]]] = [[1.0 if i == j else None for j in range(k)] for i in range(k)]
+    pairs: List[Dict[str, Any]] = []
+    p_pearson_raw: List[float] = []
+    p_spearman_raw: List[float] = []
+
+    for i in range(k):
+        for j in range(i + 1, k):
+            c1, c2 = cols[i], cols[j]
+            xc: List[float] = []
+            yc: List[float] = []
+            for r in rows:
+                a, b = _clean_float(r.get(c1)), _clean_float(r.get(c2))
+                if a is not None and b is not None:
+                    xc.append(a)
+                    yc.append(b)
+            n_pair = len(xc)
+            pr = _pearson_core(xc, yc, alpha=alpha) if n_pair >= 3 else {"status": "insufficient_n"}
+            if n_pair >= 3:
+                rx, _ = rankdata(xc)
+                ry, _ = rankdata(yc)
+                sr_pr = _pearson_core(rx, ry, alpha=alpha)
+                sp_rho = sr_pr.get("r")
+                sp_p = sr_pr.get("p_value")
+                if sp_stats is not None and sr_pr.get("status") == "ok":
+                    try:
+                        sres = sp_stats.spearmanr(xc, yc)
+                        if math.isfinite(float(sres.statistic)) and math.isfinite(float(sres.pvalue)):
+                            sp_rho = _round_opt(float(sres.statistic))
+                            sp_p = _round_p(float(sres.pvalue))
+                    except Exception:
+                        pass
+            else:
+                sp_rho, sp_p = None, None
+
+            r_val = pr.get("r")
+            p_val = pr.get("p_value")
+            pearson_mat[i][j] = pearson_mat[j][i] = r_val
+            spearman_mat[i][j] = spearman_mat[j][i] = sp_rho
+            p_pearson_raw.append(float(p_val) if p_val is not None and is_finite(p_val) else float("nan"))
+            p_spearman_raw.append(float(sp_p) if sp_p is not None and is_finite(sp_p) else float("nan"))
+            pairs.append(
+                {
+                    "var1": c1,
+                    "var2": c2,
+                    "n_complete": n_pair,
+                    "pearson_r": r_val,
+                    "pearson_ci95": pr.get("ci95_fisher_z"),
+                    "pearson_p_raw": p_val,
+                    "spearman_rho": sp_rho,
+                    "spearman_p_raw": sp_p,
+                }
+            )
+
+    p_p_holm = adjust_pvalues(p_pearson_raw, "holm")
+    p_p_bh = adjust_pvalues(p_pearson_raw, "bh")
+    p_s_holm = adjust_pvalues(p_spearman_raw, "holm")
+    p_s_bh = adjust_pvalues(p_spearman_raw, "bh")
+
+    for entry, pph, ppbh, psh, psbh in zip(pairs, p_p_holm, p_p_bh, p_s_holm, p_s_bh):
+        entry["pearson_p_holm"] = _round_p(pph)
+        entry["pearson_p_bh_fdr"] = _round_p(ppbh)
+        entry["spearman_p_holm"] = _round_p(psh)
+        entry["spearman_p_bh_fdr"] = _round_p(psbh)
+        entry["pearson_significant_holm"] = bool(is_finite(pph) and pph < alpha)
+        entry["spearman_significant_holm"] = bool(is_finite(psh) and psh < alpha)
+
+    top_pairs = sorted(
+        [p for p in pairs if p.get("spearman_rho") is not None],
+        key=lambda item: abs(float(item["spearman_rho"])),
+        reverse=True,
+    )[:10]
+
+    return {
+        "status": "ok",
+        "columns": cols,
+        "n_columns": k,
+        "n_pairs": len(pairs),
+        "alpha": alpha,
+        "multiplicity_methods": ["holm", "bh_fdr"],
+        "pearson_matrix": pearson_mat,
+        "spearman_matrix": spearman_mat,
+        "top_pairs_by_abs_spearman": top_pairs,
+        "pairs": pairs,
+    }
+
+
 def ols_regression(
     rows: Sequence[Dict[str, Any]],
     outcome: str,
@@ -2107,6 +2240,9 @@ def contingency_analysis(
                 "ci95_wilson": [_round_opt(lo), _round_opt(hi)],
             }
 
+    has_observed_zero_cell = r_cnt == 2 and c_cnt == 2 and any(
+        counts[i][j] == 0 for i in range(2) for j in range(2)
+    )
     decision_trace: List[str] = []
     if r_cnt == 2 and c_cnt == 2 and (not chi2_valid or n < 40):
         primary_key = "fisher_exact"
@@ -2123,6 +2259,11 @@ def contingency_analysis(
             )
         else:
             decision_trace.append("Expected cell counts satisfy chi-square assumptions -> routing to Pearson chi-square test.")
+        if has_observed_zero_cell and fisher_res is not None:
+            decision_trace.append(
+                f"2x2 table contains an observed zero cell despite min_expected >= 5; Fisher's exact test "
+                f"(two-sided p={_format_p(fisher_res.get('p_value'))}) is attached alongside Pearson chi-square for exact verification."
+            )
 
     chi2_res = {
         "test": "Pearson chi-square test of independence (Yates-corrected)" if use_yates else "Pearson chi-square test of independence",
@@ -2137,6 +2278,9 @@ def contingency_analysis(
         chi2_res["p_value_uncorrected"] = _round_p(p_chi2_pearson)
         chi2_res["chi2_yates"] = _round_opt(chi2_yates)
         chi2_res["p_value_yates"] = _round_p(p_chi2_yates)
+        if has_observed_zero_cell and fisher_res is not None:
+            chi2_res["observed_zero_cell_present"] = True
+            chi2_res["fisher_exact_supplement"] = dict(fisher_res)
     tests_map: Dict[str, Any] = {"pearson_chi2": chi2_res}
     if fisher_res is not None:
         tests_map["fisher_exact"] = fisher_res
@@ -2155,6 +2299,7 @@ def contingency_analysis(
         "assumptions": {
             "cells_expected_lt_5": low_exp_lt5,
             "cells_expected_lt_1": low_exp_lt1,
+            "observed_zero_cell_in_2x2": has_observed_zero_cell,
             "total_cells": n_cells,
             "chi2_assumption_met": chi2_valid,
         },
@@ -2336,6 +2481,147 @@ def build_sensitivity_matrix(
     }
 
 
+def build_rejected_methods(result: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Explicitly document common mistaken tests rejected for this design and why."""
+    design = result.get("design", "unknown")
+    status = str(result.get("status", ""))
+    pk = str(result.get("primary_test_key") or "")
+    rejected: List[Dict[str, str]] = []
+
+    if status.startswith("blocked"):
+        rejected.append(
+            {
+                "rejected_method": "Forced parametric or non-parametric p-value computation",
+                "reason": f"Preconditions failed ({status}); computing or fabricating p-values on invalid/insufficient data is scientifically invalid.",
+            }
+        )
+        return rejected
+
+    if design == "k_independent_groups":
+        n_grp = len(result.get("groups") or [])
+        rejected.append(
+            {
+                "rejected_method": f"Multiple uncorrected pairwise two-sample t-tests across {n_grp} groups",
+                "reason": "Applying unadjusted two-sample t-tests to k>=3 groups severely inflates familywise Type I error and ignores multi-group variance structure.",
+            }
+        )
+        if pk == "kruskal_wallis":
+            rejected.append(
+                {
+                    "rejected_method": "Classic one-way ANOVA / Welch's ANOVA (as primary)",
+                    "reason": "Group distributions failed practical normality or contained zero-variance groups; rank-based Kruskal-Wallis with Dunn Holm/BH-FDR post-hoc is required.",
+                }
+            )
+        elif pk == "welch_anova":
+            rejected.append(
+                {
+                    "rejected_method": "Classic equal-variance one-way ANOVA + Tukey HSD",
+                    "reason": "Brown-Forsythe Levene test detected heteroscedasticity (p < alpha); equal-variance ANOVA yields distorted Type I error under unequal variances/sizes, so Welch ANOVA + Games-Howell is used.",
+                }
+            )
+        else:
+            rejected.append(
+                {
+                    "rejected_method": "Uncorrected Fisher's LSD pairwise comparisons",
+                    "reason": "Multiplicity must be controlled via Tukey-Kramer HSD rather than uncorrected pairwise t-tests.",
+                }
+            )
+    elif design == "two_independent_groups":
+        rejected.append(
+            {
+                "rejected_method": "Paired t-test / Wilcoxon signed-rank test",
+                "reason": "Observations come from independent groups without subject-level pairing.",
+            }
+        )
+        if pk == "mann_whitney_u":
+            rejected.append(
+                {
+                    "rejected_method": "Student's pooled t-test / Welch's t-test (as primary)",
+                    "reason": "Group normality assumption was violated or zero-variance group detected; Mann-Whitney U with Cliff's delta and Hodges-Lehmann shift is more appropriate.",
+                }
+            )
+        else:
+            rejected.append(
+                {
+                    "rejected_method": "Student's equal-variance pooled t-test (as unconditional default)",
+                    "reason": "Welch's t-test preserves Type I error without relying on fragile equal-variance assumptions (Student's t is still reported alongside for transparency).",
+                }
+            )
+    elif design == "paired_two_conditions":
+        rejected.append(
+            {
+                "rejected_method": "Independent two-sample t-test / Mann-Whitney U",
+                "reason": "Treating paired repeated measurements as independent discards within-subject covariance and produces biased standard errors.",
+            }
+        )
+        if pk == "wilcoxon_signed_rank":
+            rejected.append(
+                {
+                    "rejected_method": "Paired t-test (as primary)",
+                    "reason": "Paired differences d_i = x1 - x2 violated practical normality or exhibited zero variance; exact/tie-corrected Wilcoxon signed-rank is required.",
+                }
+            )
+        else:
+            rejected.append(
+                {
+                    "rejected_method": "Marginal-only normality check ignoring paired differences",
+                    "reason": "Paired parametric validity depends on normality of within-pair differences d_i, not merely marginal distributions.",
+                }
+            )
+    elif design == "bivariate_correlation":
+        if pk == "spearman":
+            rejected.append(
+                {
+                    "rejected_method": "Pearson linear r (as primary)",
+                    "reason": "Skewness, non-normality, or outliers make Pearson r sensitive to extreme leverage; rank-based Spearman rho (with Kendall tau-b) is preferred.",
+                }
+            )
+        rejected.append(
+            {
+                "rejected_method": "Arbitrary median-split dichotomization into bar/t-test groups",
+                "reason": "Dichotomizing continuous predictors discards information, distorts effect size, and inflates false positives; observational correlation also cannot support causal claims.",
+            }
+        )
+    elif design == "ols_regression":
+        bp = (result.get("diagnostics") or {}).get("heteroscedasticity_breusch_pagan") or {}
+        if bp.get("heteroscedasticity_detected"):
+            rejected.append(
+                {
+                    "rejected_method": "Classical homoscedastic OLS standard errors alone",
+                    "reason": "Breusch-Pagan test detected heteroscedasticity (p < alpha), rendering classical OLS SE/CIs unreliable; HC3 heteroscedasticity-consistent SEs are enforced.",
+                }
+            )
+        else:
+            rejected.append(
+                {
+                    "rejected_method": "Unchecked OLS without heteroscedasticity (Breusch-Pagan), collinearity (VIF), or Cook's D diagnostics",
+                    "reason": "Reporting raw regression coefficients without residual, VIF, and influence diagnostics risks misleading inference.",
+                }
+            )
+        rejected.append(
+            {
+                "rejected_method": "Separate bivariate screenings ignoring confounding and multicollinearity",
+                "reason": "Joint multivariable OLS with VIF auditing is required to isolate adjusted partial effects.",
+            }
+        )
+    elif design == "categorical_contingency":
+        pt = result.get("primary_test") or {}
+        if pk == "fisher_exact" or pt.get("observed_zero_cell_present"):
+            rejected.append(
+                {
+                    "rejected_method": "Uncorrected asymptotic Pearson chi-square test alone",
+                    "reason": "Sparse expected cell counts (E_min < 5 or n < 40) or an observed zero cell degrades the asymptotic chi-square approximation; exact Fisher p-value is required.",
+                }
+            )
+        rejected.append(
+            {
+                "rejected_method": "Parametric continuous t-test / ANOVA on nominal contingency counts",
+                "reason": "Nominal categorical frequencies require contingency/exact tests with Cramér's V and Wilson proportion CIs.",
+            }
+        )
+    return rejected
+
+
 def interpret_analysis(
     result: Dict[str, Any],
     sensitivity: Optional[Dict[str, Any]] = None,
@@ -2345,12 +2631,14 @@ def interpret_analysis(
     design = result.get("design", "unknown")
     alpha = result.get("alpha", 0.05)
     status = result.get("status", "unknown")
+    rejected_methods = build_rejected_methods(result)
     if status.startswith("blocked"):
         return {
             "headline": f"Analysis blocked ({status}): {result.get('error', 'insufficient/invalid data')}.",
             "statistical_vs_practical": "No inferential conclusion can be claimed from the current data.",
             "ci_interpretation_guard": "No valid CI computed.",
             "robustness_statement": "Not applicable (primary analysis blocked).",
+            "rejected_methods": rejected_methods,
             "limitations_and_scope": [
                 "Inferential analysis halted honestly because required statistical preconditions were not met."
             ],
@@ -2473,6 +2761,7 @@ def interpret_analysis(
         ),
         "robustness_statement": (sensitivity or {}).get("note", "Sensitivity analysis not run."),
         "robustness_verdict": (sensitivity or {}).get("robustness_verdict", "not_evaluated"),
+        "rejected_methods": rejected_methods,
         "limitations_and_scope": limitations,
         "human_confirmation_required": list(human_confirmations or []),
     }

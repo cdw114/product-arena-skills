@@ -260,7 +260,16 @@ def run_cleaning_pipeline(
             "missing_source_columns": missing_src,
         })
 
-    unit_convs: List[Dict[str, Any]] = rules.get("unit_conversions") or []
+    unit_convs_raw = rules.get("unit_conversions") or []
+    unit_convs: List[Dict[str, Any]] = []
+    if isinstance(unit_convs_raw, dict):
+        for col_k, spec_v in unit_convs_raw.items():
+            if isinstance(spec_v, dict):
+                item = dict(spec_v)
+                item.setdefault("column", str(col_k))
+                unit_convs.append(item)
+    elif isinstance(unit_convs_raw, list):
+        unit_convs = [u for u in unit_convs_raw if isinstance(u, dict)]
     if unit_convs:
         conv_details = []
         for uc in unit_convs:
@@ -561,7 +570,7 @@ def run_cleaning_pipeline(
     # Step 2.5 — Domain range & statistical outlier diagnostics/handling
     # ------------------------------------------------------------------
     rows_before = len(work_rows)
-    valid_ranges: Dict[str, Any] = rules.get("valid_ranges") or {}
+    valid_ranges: Dict[str, Any] = rules.get("valid_ranges") or rules.get("range_rules") or {}
     range_action = str(rules.get("range_action", "flag")).lower()
     range_violations: List[Dict[str, Any]] = []
     drop_range_set = set()
@@ -728,7 +737,16 @@ def run_cleaning_pipeline(
     # ------------------------------------------------------------------
     # Step 2.6 — Safe derived columns (with divide-by-zero protection)
     # ------------------------------------------------------------------
-    derived_specs: List[Dict[str, Any]] = rules.get("derived_columns") or []
+    derived_raw = rules.get("derived_columns") or []
+    derived_specs: List[Dict[str, Any]] = []
+    if isinstance(derived_raw, dict):
+        for col_k, spec_v in derived_raw.items():
+            if isinstance(spec_v, dict):
+                item = dict(spec_v)
+                item.setdefault("name", str(col_k))
+                derived_specs.append(item)
+    elif isinstance(derived_raw, list):
+        derived_specs = [d for d in derived_raw if isinstance(d, dict)]
     if derived_specs:
         derived_log = []
         for ds in derived_specs:

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from __init__ import SKILL_NAME, SKILL_VERSION
-from encoding_io import list_xlsx_sheets, load_table, read_yaml_or_json, sha256_file, write_json_utf8
+from encoding_io import list_sqlite_tables, list_xlsx_sheets, load_table, read_yaml_or_json, sha256_file, write_json_utf8
 
 _SUSPECT_SENTINEL_RE = re.compile(
     r"^(?:-9999|-999|-99|99999|9999|-888|8888|n/?a|nan|null|none|nr|nd|n\.d\.|bdl|blq|<lod|<loq|#[a-z/!?]+|-|--|—|\?|未检出|未检测|缺失|未报告)$",
@@ -30,6 +30,106 @@ _EMBEDDED_UNIT_RE = re.compile(
     r"^[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?\s*(?:%|‰|mg/L|μg/mL|ug/mL|μg/L|ug/L|ng/mL|pg/mL|mg/dL|g/dL|g/L|mmol/L|μmol/L|umol/L|mol/L|mM|μM|uM|nM|°C|℃|K|°F|kPa|MPa|Pa|mmHg|mg/kg|μg/kg|mg|g|kg|μg|ug|ng|mL|μL|uL|L|cm|mm|μm|um|nm|s|min|h|d)$",
     re.IGNORECASE,
 )
+
+
+_DOC_SHEET_NAME_RE = re.compile(
+    r"(?:^|[_\-\s])(readme|notes?|info|information|metadata|meta|index|cover|overview|contents?|toc|legend|dictionary|glossary|instructions?|guide|changelog|about|summary_notes?|说明|备注|目录|索引|封面|简介|数据字典|填写说明)(?:$|[_\-\s\d])",
+    re.IGNORECASE,
+)
+
+
+def classify_xlsx_sheet_role(
+    sheet_name: str,
+    headers: List[str],
+    raw_data_row_count: int,
+    empty_status: str,
+    *,
+    total_sheets: int,
+    has_other_multi_col_data_sheet: bool,
+    dict_alias_lower: Optional[set] = None,
+    sample_avg_cell_len: float = 0.0,
+) -> Tuple[str, Optional[str]]:
+    """Classify an XLSX worksheet as data_sheet, documentation_sheet, or empty_sheet.
+
+    Boundary protection:
+    - Never marks a sheet non-data if the workbook has only 1 sheet or has no other multi-column data sheet.
+    - Only skips a sheet as documentation_sheet when other multi-column data sheet(s) exist AND the sheet
+      matches non-data documentation/index criteria (1-column prose, or doc/readme name with non-tabular /
+      zero-dictionary-overlap structure).
+    """
+    if total_sheets <= 1 or not has_other_multi_col_data_sheet:
+        return "data_sheet", None
+    if empty_status != "non_empty":
+        return "empty_sheet", f"Empty or header-only worksheet ({empty_status})."
+
+    name_hit = _DOC_SHEET_NAME_RE.search(str(sheet_name or "")) is not None
+    n_cols = len(headers)
+    is_single_col = n_cols <= 1
+    zero_dict_overlap = bool(dict_alias_lower) and not any(h.strip().lower() in dict_alias_lower for h in headers)
+    long_header_or_prose = any(len(h.strip()) > 45 for h in headers) or (raw_data_row_count <= 40 and sample_avg_cell_len > 35.0)
+    is_kv_or_prose = n_cols <= 2 and long_header_or_prose
+
+    if name_hit and (is_single_col or zero_dict_overlap or is_kv_or_prose):
+        reasons = ["sheet name matches documentation/index keyword"]
+        if is_single_col:
+            reasons.append("single-column layout")
+        if zero_dict_overlap:
+            reasons.append("no column overlap with data dictionary")
+        if is_kv_or_prose:
+            reasons.append("prose/key-value non-tabular content")
+        return "documentation_sheet", "Non-data documentation/index sheet (" + "; ".join(reasons) + ")."
+
+    if is_single_col and (zero_dict_overlap or long_header_or_prose):
+        return (
+            "documentation_sheet",
+            "Single-column non-tabular sheet excluded while multi-column data sheets are present.",
+        )
+
+    return "data_sheet", None
+
+
+_SQLITE_DICT_NAME_RE = re.compile(
+    r"(?:^|[_\-\s])(dict(?:ionary)?|data_dict|field_dict|col(?:umn)?_dict|var_dict|schema|metadata|meta_fields|field_def|column_def|variables?)(?:$|[_\-\s\d])",
+    re.IGNORECASE,
+)
+_SQLITE_QC_NAME_RE = re.compile(
+    r"(?:^|[_\-\s])(qc_rules?|unit_rules?|metric_rules?|validation_rules?|bounds|qc_spec)(?:$|[_\-\s\d])",
+    re.IGNORECASE,
+)
+
+
+def classify_sqlite_table_role(
+    table_name: str,
+    headers: List[str],
+    raw_data_row_count: int,
+    empty_status: str,
+    *,
+    total_tables: int,
+    has_other_data_table: bool,
+) -> Tuple[str, Optional[str]]:
+    """Classify a SQLite table as data_table, dictionary_table, qc_rules_table, documentation_table, or empty_table."""
+    hdrs_low = {h.strip().lower() for h in headers}
+    has_col_key = bool(hdrs_low & {"column", "column_name", "canonical_name", "field", "field_name", "col_name", "variable"})
+    has_dict_meta = bool(hdrs_low & {"dtype", "data_type", "type", "aliases", "synonyms", "is_pk", "primary_key", "role", "unit", "target_unit", "min_value", "max_value", "sentinels", "description"})
+    has_metric_key = bool(hdrs_low & {"metric", "metric_name", "canonical_metric", "analyte", "parameter"})
+    has_rule_meta = bool(hdrs_low & {"target_unit", "min_value", "max_value", "on_qc_fail", "molecular_weight_g_mol"})
+    has_value_col = bool(hdrs_low & {"value", "reported_value", "raw_value"})
+
+    if total_tables > 1 and has_other_data_table:
+        if has_col_key and has_dict_meta and raw_data_row_count <= 500:
+            return "dictionary_table", "SQLite metadata/dictionary table detected from schema."
+        if _SQLITE_DICT_NAME_RE.search(table_name) and has_col_key and raw_data_row_count <= 500:
+            return "dictionary_table", "SQLite dictionary table detected by name and column key."
+        if (has_metric_key and has_rule_meta and not has_value_col) or (
+            _SQLITE_QC_NAME_RE.search(table_name) and has_metric_key and not has_value_col
+        ):
+            return "qc_rules_table", "SQLite QC/unit rules metadata table detected."
+        if empty_status != "non_empty":
+            return "empty_table", f"Empty SQLite table ({empty_status})."
+        if _DOC_SHEET_NAME_RE.search(table_name) and len(headers) <= 2:
+            return "documentation_table", "SQLite non-data notes/readme table excluded while data tables are present."
+
+    return "data_table", None
 
 
 def _utc_now() -> str:
@@ -64,8 +164,22 @@ def _classify_file(rel_path: str, path: Path) -> str:
     if suffix in (".sqlite", ".sqlite3", ".db"):
         return "database"
 
-    # Keyword-based role classification for rules/dictionary/workorder.
-    if any(k in rel_low for k in ("workorder", "work_order", "cleaning_order", "cleaning_plan", "instructions")):
+    # Keyword-based role classification for rules/dictionary/workorder (including /input/artifacts/*).
+    if any(
+        k in rel_low
+        for k in (
+            "workorder",
+            "work_order",
+            "work-order",
+            "cleaning_order",
+            "cleaning-order",
+            "cleaning_plan",
+            "cleaning-plan",
+            "cleaning_spec",
+            "cleaning-spec",
+            "instructions",
+        )
+    ):
         return "workorder"
     if (
         any(
@@ -122,7 +236,27 @@ def _classify_file(rel_path: str, path: Path) -> str:
                 return "data_table"
             if isinstance(obj, dict):
                 keys = {str(k).lower() for k in obj.keys()}
-                if keys & {"workorder", "work_order", "cleaning_steps", "required_actions", "tasks"}:
+                if name_low == "material.json":
+                    if any(isinstance(obj.get(k), list) and obj[k] and isinstance(obj[k][0], dict) for k in ("rows", "data", "records")) and not (
+                        keys & {"workorder", "work_order", "cleaning_workorder", "cleaning_rules", "dictionary", "qc_rules", "metrics", "columns", "primary_key", "target_units"}
+                    ):
+                        return "data_table"
+                    return "material"
+                if keys & {
+                    "workorder",
+                    "work_order",
+                    "cleaning_workorder",
+                    "cleaning_steps",
+                    "cleaning_rules",
+                    "required_actions",
+                    "tasks",
+                    "composite_splits",
+                    "cross_checks",
+                    "target_units",
+                    "unique_pk_required",
+                    "output_filename",
+                    "deduplication",
+                }:
                     return "workorder"
                 if keys & {"metrics", "metric_rules", "qc_rules", "unit_rules", "per_metric_rules"}:
                     return "qc_rules"
@@ -254,11 +388,16 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
     )
     oc = case_data.get("output_contract")
     required_fields: List[str] = []
+    optional_fields: List[str] = []
     required_files: List[str] = []
     preferred_output_filename: Optional[str] = None
+    additional_properties_allowed = True
+    allowed_status_values: List[str] = []
 
     if isinstance(oc, dict):
         has_explicit_field_container = False
+        if oc.get("additionalProperties") is False or oc.get("additional_properties") is False or oc.get("strict") is True:
+            additional_properties_allowed = False
         # Collect field names from common schema encodings.
         for key in ("required_fields", "fields", "required", "result_fields", "required_keys"):
             val = oc.get(key)
@@ -273,9 +412,25 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
             elif isinstance(val, dict):
                 required_fields.extend(str(k) for k in val.keys())
 
+        for opt_key in ("optional_fields", "optional_keys"):
+            oval = oc.get(opt_key)
+            if isinstance(oval, list):
+                for item in oval:
+                    if isinstance(item, str):
+                        optional_fields.append(item)
+                    elif isinstance(item, dict) and item.get("name"):
+                        optional_fields.append(str(item["name"]))
+
         if isinstance(oc.get("properties"), dict):
             has_explicit_field_container = True
-            required_fields.extend(str(k) for k in oc["properties"].keys())
+            optional_fields.extend(str(k) for k in oc["properties"].keys())
+            st_prop = oc["properties"].get("status")
+            if isinstance(st_prop, dict) and isinstance(st_prop.get("enum"), list):
+                allowed_status_values.extend(str(x) for x in st_prop["enum"])
+
+        for st_key in ("status_enum", "allowed_status"):
+            if isinstance(oc.get(st_key), list):
+                allowed_status_values.extend(str(x) for x in oc[st_key])
 
         for key in ("required_files", "expected_files", "expected_artifacts", "files", "artifacts", "deliverables", "output_files"):
             val = oc.get(key)
@@ -304,15 +459,22 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(oc.get("schema"), dict):
             has_explicit_field_container = True
             sch = oc["schema"]
+            if sch.get("additionalProperties") is False or sch.get("additional_properties") is False:
+                additional_properties_allowed = False
             if isinstance(sch.get("required"), list):
                 required_fields.extend(str(x) for x in sch["required"])
             if isinstance(sch.get("properties"), dict):
-                required_fields.extend(str(k) for k in sch["properties"].keys())
+                optional_fields.extend(str(k) for k in sch["properties"].keys())
+                st_prop = sch["properties"].get("status")
+                if isinstance(st_prop, dict) and isinstance(st_prop.get("enum"), list):
+                    allowed_status_values.extend(str(x) for x in st_prop["enum"])
 
         # Only treat remaining top-level keys as a flat field-name map if NO explicit field container exists
         # AND the key is not a contract configuration/meta key.
         meta_keys = {
             "required_fields",
+            "optional_fields",
+            "optional_keys",
             "fields",
             "required",
             "result_fields",
@@ -363,12 +525,17 @@ def extract_contract_summary(case_data: Dict[str, Any]) -> Dict[str, Any]:
 
     # Deduplicate preserving order.
     dedup_fields = list(dict.fromkeys(required_fields))
+    dedup_allowed = list(dict.fromkeys(required_fields + optional_fields))
     dedup_files = list(dict.fromkeys(required_files))
+    dedup_status = list(dict.fromkeys(allowed_status_values))
 
     return {
         "case_id": case_id,
         "raw_output_contract": oc,
         "required_result_fields": dedup_fields,
+        "allowed_result_fields": dedup_allowed,
+        "additional_properties_allowed": additional_properties_allowed,
+        "allowed_status_values": dedup_status,
         "required_output_files": dedup_files,
         "preferred_output_filename": preferred_output_filename,
     }
@@ -380,7 +547,7 @@ def discover_case(
     task_md_path: Optional[Path] = None,
     resources_yaml_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    input_dir = Path(input_dir)
+    input_dir = Path(input_dir).resolve()
     if case_json_path is None:
         cand = input_dir / "case.json"
         if cand.exists():
@@ -456,15 +623,48 @@ def discover_case(
                         if not sheet_names:
                             sheet_names = [None]  # type: ignore[list-item]
                         sheets_summary: List[Dict[str, Any]] = []
+                        raw_sheet_objs: List[Tuple[str, Dict[str, Any], Dict[str, Any], float]] = []
                         for sname in sheet_names:
                             tbl = load_table(p, sheet=sname)
                             prof = _profile_loaded_table(tbl)
                             used_sheet = tbl["encoding_info"].get("sheet_used") or sname
                             prof["sheet_name"] = used_sheet
+                            cell_lens = [
+                                len(str(v).strip())
+                                for r in tbl["rows"][:40]
+                                for v in r["cells"].values()
+                                if str(v).strip()
+                            ]
+                            avg_len = (sum(cell_lens) / len(cell_lens)) if cell_lens else 0.0
+                            raw_sheet_objs.append((str(used_sheet), tbl, prof, avg_len))
+
+                        multi_col_non_empty_cnt = sum(
+                            1
+                            for _, tbl, _, _ in raw_sheet_objs
+                            if tbl["empty_status"] == "non_empty" and len(tbl["headers"]) >= 2
+                        )
+                        for used_sheet, tbl, prof, avg_len in raw_sheet_objs:
+                            is_self_multi = tbl["empty_status"] == "non_empty" and len(tbl["headers"]) >= 2
+                            has_other_multi = (multi_col_non_empty_cnt - (1 if is_self_multi else 0)) >= 1
+                            s_role, s_reason = classify_xlsx_sheet_role(
+                                used_sheet,
+                                tbl["headers"],
+                                tbl["raw_data_row_count"],
+                                tbl["empty_status"],
+                                total_sheets=len(raw_sheet_objs),
+                                has_other_multi_col_data_sheet=has_other_multi,
+                                sample_avg_cell_len=avg_len,
+                            )
+                            prof["sheet_role"] = s_role
+                            prof["skip_reason"] = s_reason
+                            prof["sample_avg_cell_len"] = round(avg_len, 2)
                             table_profiles.append(prof)
                             sheets_summary.append(
                                 {
                                     "sheet": used_sheet,
+                                    "sheet_role": s_role,
+                                    "skip_reason": s_reason,
+                                    "column_count": len(tbl["headers"]),
                                     "raw_data_row_count": tbl["raw_data_row_count"],
                                     "headers": tbl["headers"],
                                     "empty_status": tbl["empty_status"],
@@ -473,6 +673,65 @@ def discover_case(
                         entry["sheets_summary"] = sheets_summary
                     except Exception as exc:
                         warnings.append(f"Failed to profile workbook {p}: {exc}")
+                        table_profiles.append(
+                            {
+                                "source_path": str(p),
+                                "file_sha256": sha,
+                                "file_size_bytes": size,
+                                "load_error": str(exc),
+                            }
+                        )
+                elif p.suffix.lower() in (".sqlite", ".sqlite3", ".db"):
+                    try:
+                        db_tables = list_sqlite_tables(p)
+                        if not db_tables:
+                            tbl = load_table(p)
+                            table_profiles.append(_profile_loaded_table(tbl))
+                        else:
+                            raw_tbl_objs: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+                            for tname in db_tables:
+                                tbl = load_table(p, sqlite_table=tname)
+                                prof = _profile_loaded_table(tbl)
+                                prof["sqlite_table"] = tname
+                                raw_tbl_objs.append((tname, tbl, prof))
+
+                            non_empty_multi = sum(
+                                1
+                                for _, tbl, _ in raw_tbl_objs
+                                if tbl["empty_status"] == "non_empty" and len(tbl["headers"]) >= 2
+                            )
+                            sqlite_tables_summary: List[Dict[str, Any]] = []
+                            for tname, tbl, prof in raw_tbl_objs:
+                                is_self_multi = tbl["empty_status"] == "non_empty" and len(tbl["headers"]) >= 2
+                                has_other_data = (non_empty_multi - (1 if is_self_multi else 0)) >= 1
+                                t_role, t_reason = classify_sqlite_table_role(
+                                    tname,
+                                    tbl["headers"],
+                                    tbl["raw_data_row_count"],
+                                    tbl["empty_status"],
+                                    total_tables=len(raw_tbl_objs),
+                                    has_other_data_table=has_other_data,
+                                )
+                                prof["table_role"] = t_role
+                                prof["skip_reason"] = t_reason
+                                table_profiles.append(prof)
+                                typeof_info = tbl["encoding_info"].get("sqlite_typeof_audit", {})
+                                sqlite_tables_summary.append(
+                                    {
+                                        "table": tname,
+                                        "table_role": t_role,
+                                        "skip_reason": t_reason,
+                                        "column_count": len(tbl["headers"]),
+                                        "raw_data_row_count": tbl["raw_data_row_count"],
+                                        "headers": tbl["headers"],
+                                        "empty_status": tbl["empty_status"],
+                                        "mixed_storage_columns": typeof_info.get("mixed_columns", []),
+                                        "total_text_in_numeric_cells": typeof_info.get("total_text_in_numeric_cells", 0),
+                                    }
+                                )
+                            entry["sqlite_tables_summary"] = sqlite_tables_summary
+                    except Exception as exc:
+                        warnings.append(f"Failed to profile SQLite database {p}: {exc}")
                         table_profiles.append(
                             {
                                 "source_path": str(p),
@@ -498,12 +757,18 @@ def discover_case(
     else:
         warnings.append(f"Input directory does not exist: {input_dir}")
 
+    material_json_path: Optional[Path] = None
+    cand_mat = input_dir / "material.json"
+    if cand_mat.exists():
+        material_json_path = cand_mat
+
     return {
         "schema_version": "sdc-case-manifest/v1",
         "skill": {"name": SKILL_NAME, "version": SKILL_VERSION},
         "discovered_at_utc": _utc_now(),
         "input_dir": str(input_dir),
         "case_json_path": str(case_json_path) if case_json_path else None,
+        "material_json_path": str(material_json_path) if material_json_path else None,
         "task_md_path": str(task_md_path) if task_md_path else None,
         "resources_yaml_path": str(resources_yaml_path) if resources_yaml_path else None,
         "contract": contract,

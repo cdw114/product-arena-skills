@@ -14,7 +14,7 @@ description: >-
 
 Deliver actually generated, style-unified series figures (editable SVG + PNG preview where required), machine-readable reusable style and asset-mapping configs, and a contract-compliant `/app/output/result.json`.
 
-Let `SKILL_DIR` be the directory containing this `SKILL.md` (default `/skills/weekly-skill` in Harbor). Always run scripts with `python3 -B`.
+Let `SKILL_DIR` be the directory containing this `SKILL.md` (default `/skills/weekly-skill` in Harbor). Always run scripts with `python3 -B` (or `PY=$(command -v python3 || command -v python)`). See a self-contained runnable walkthrough in [examples/minimal_example/README.md](examples/minimal_example/README.md).
 
 ## 1. Inspect Case & Environment
 
@@ -23,9 +23,9 @@ python3 -B "$SKILL_DIR/scripts/inspect_case.py" \
   --case /input/case.json --work /app/work
 ```
 
-Read `/app/work/case_brief.json` (`detected_inputs`, `output_contract`, `image_gen_environment`, `svg_renderers`) and `/input/task.md` to confirm:
-- `case_id`, required `output_contract` fields, and exact output filenames/paths.
-- Detected `style_spec` (`style.json`), `asset_map` (`assets_map.json`), `terminology` (`terms.csv`), `figure_inputs` (`series_*.svg`), `assets` (`*.svg`/`*.png`), and any `reference_styles`.
+Read `/app/work/case_brief.json` (`detected_inputs`, `output_contract`, `image_gen_environment`, `svg_renderers`) and `/input/task.md` (plus `/input/material.json` and `/input/artifacts/*` when present) to confirm:
+- `case_id`, required `output_contract` fields (including strict `additionalProperties: false` if declared), and exact output filenames/paths.
+- Detected `style_spec` (`style.json`), `asset_map` (`assets_map.json`), `terminology` (`terms.csv`), `figure_inputs` (`series_*.svg`), `assets` (`*.svg`/`*.png`), `workorders`, and any `reference_styles`.
 - Whether an image-generation backend is declared in `environment/resources.yaml`.
 
 ## 2. Lock Style Rules & Asset Mapping
@@ -72,18 +72,21 @@ python3 -B "$SKILL_DIR/scripts/render_series.py" unify-series \
 
 Add `--flat-out` if `task.md`/`output_contract` expects `<figure_id>.svg` directly at `/app/output/` root instead of `/app/output/figures/`. For single-file restyling, use `render_series.py restyle-svg --src IN.svg --dst OUT.svg --style ... [--mapping ...] [--terms ...] [--base-dir ...] [--png OUT.png]`.
 
-### Path B — Plan-Based New or Custom Figure Composition
+### Path B — Plan-Based New, Incremental, or Custom Figure Composition
 
 When creating brand-new figures from structured specs (no input SVG geometry to preserve), write `/app/work/series_plan.json` (template: [series_plan.template.json](templates/series_plan.template.json)) and run:
 
 ```bash
 python3 -B "$SKILL_DIR/scripts/render_series.py" compose \
   --plan /app/work/series_plan.json \
+  [--plan-patch /app/work/plan_patch.json] \
   --style /app/work/style_config.json \
   [--mapping /app/work/asset_mapping.json] \
   [--terms /input/<terms.csv>] \
   --out /app/output --work /app/work --base-dir /input --png
 ```
+
+**Anti-16K-Truncation Rule (Single-Figure / Node Edits & Incremental Add/Replace)**: Single responses share a **16,384-token** output + reasoning limit. When modifying one node label, replacing one figure, or incrementally adding a figure to an existing multi-figure `series_plan.json`, **NEVER rewrite the whole plan JSON** — write a compact `< 1.5 KB` `/app/work/plan_patch.json` (e.g. `{"figure_id": "fig1", "node_updates": {"n2": {"label": "..."}}}` or `{"add_figures": [{...}]}` / `{"replace_figure": {...}}`) and pass `--plan-patch /app/work/plan_patch.json`. `compose` saves the merged plan to `/app/work/series_plan_patched.json` for `audit_series.py` (which also accepts `--plan-patch`).
 
 ### Path C — Image-Generation Model / Hybrid (When Required & Backend Available)
 
@@ -103,11 +106,11 @@ python3 -B "$SKILL_DIR/scripts/audit_series.py" \
   --out /app/output --report /app/work/audit_report.json --require-png
 ```
 
-Fix every error before finalizing (`passed` must be `true`, `errors == 0`):
-- Exact asset counts (`required_counts` / `expected == actual`) and zero broken `<use>` symbol refs.
-- Exact node counts, preserved layout orientation, and verbatim scientific labels/values.
-- Zero remaining standalone non-canonical aliases from `terms.csv` (verified idempotently).
-- Single locked `font_family`, zero off-palette hex leaks (including zero legacy `<style>` CSS), zero node overlap/clipping, valid non-blank PNG previews, and passing incremental-reuse dry-run.
+Fix every error before finalizing (`passed` must be `true`, `errors == 0`) against all G01 scoring checks:
+- **Objects & exact asset counts**: exact `required_counts` (`expected == actual`) and zero broken `<use>` symbol refs.
+- **Cross-series visual unification**: single locked `font_family`, zero `off_tier_sizes`, zero off-palette hex or gradient `<stop>` leaks (zero legacy `<style>` CSS), unified stroke width & corner radius, zero node overlap/clipping/container text overflow, and valid PNG previews.
+- **Scientific content & preservation**: exact node counts, preserved layout orientation (under cumulative CTM transforms), verbatim scientific labels/values, and zero remaining non-canonical aliases from `terms.csv` (idempotent & deduplicated).
+- **Incremental reuse**: passing `incremental_reuse_dry_run` from locked configs.
 
 ## 5. Finalize & Validate `/app/output/result.json`
 
@@ -122,4 +125,4 @@ python3 -B "$SKILL_DIR/scripts/finalize_result.py" \
   --out /app/output
 ```
 
-If `case.json` defines extra custom `output_contract` fields, pass `--patch-result /app/work/result_patch.json` and confirm with `--validate-only`. Contract rules: [harbor-contract.md](references/harbor-contract.md).
+`finalize_result.py` maps standard `output_contract` aliases (including `editable_source`, `export_artifact`, `content_map`, `compliance_checks`, `exceptions`, `primary_result`, `change_records`), enforces `additionalProperties: false` trimming when declared, and explicitly separates limitations into `missing_materials`, `cannot_determine`, and `execution_failures` (never fabricating missing inputs or checks). If `case.json` defines extra custom fields, pass `--patch-result /app/work/result_patch.json` and confirm with `--validate-only`. Contract rules: [harbor-contract.md](references/harbor-contract.md).

@@ -6,17 +6,21 @@ from __future__ import annotations
 import datetime
 import difflib
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
+import zlib
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ooxml_core import (
     contrast_ratio,
+    ensure_writable_mplconfigdir,
     estimate_paragraphs_height_pt,
     import_pymupdf,
     inspect_pptx,
@@ -197,6 +201,7 @@ def probe_environment(input_dir: Optional[str | Path] = None, extra_fonts: Seque
         py_mods["fitz"] = True
     except Exception:
         py_mods["fitz"] = False
+    ensure_writable_mplconfigdir()
     for mod in ("matplotlib", "PIL", "pptx", "openpyxl", "pdfplumber", "pypdf", "numpy", "pandas"):
         try:
             __import__(mod)
@@ -212,6 +217,8 @@ def probe_environment(input_dir: Optional[str | Path] = None, extra_fonts: Seque
         "pdf_renderer": tools_found.get("pdftoppm") or ("pymupdf" if py_mods.get("fitz") else None),
         "input_files": [],
         "case_summary": None,
+        "material_summary": None,
+        "workorder_summaries": [],
         "decks_inspected": [],
         "font_checks": {},
     }
@@ -226,13 +233,15 @@ def probe_environment(input_dir: Optional[str | Path] = None, extra_fonts: Seque
                 report["input_files"].append(
                     {"path": str(child), "name": child.name, "size_bytes": child.stat().st_size}
                 )
-                if child.name == "case.json":
+                cname_l = child.name.lower()
+                if cname_l == "case.json":
                     try:
                         cdata = json.loads(child.read_text(encoding="utf-8"))
                         report["case_summary"] = {
                             "path": str(child),
                             "case_id": cdata.get("case_id") or cdata.get("id"),
                             "keys": sorted(cdata.keys()),
+                            "output_contract_type": type(cdata.get("output_contract")).__name__ if "output_contract" in cdata else None,
                             "output_contract_keys": (
                                 sorted(cdata["output_contract"].keys())
                                 if isinstance(cdata.get("output_contract"), dict)
@@ -241,6 +250,29 @@ def probe_environment(input_dir: Optional[str | Path] = None, extra_fonts: Seque
                         }
                     except Exception as exc:
                         report["case_summary"] = {"path": str(child), "error": str(exc)}
+                elif cname_l == "material.json":
+                    try:
+                        mdata = json.loads(child.read_text(encoding="utf-8"))
+                        report["material_summary"] = {
+                            "path": str(child),
+                            "keys": sorted(mdata.keys()) if isinstance(mdata, dict) else [],
+                            "title": mdata.get("title") if isinstance(mdata, dict) else None,
+                        }
+                    except Exception as exc:
+                        report["material_summary"] = {"path": str(child), "error": str(exc)}
+                elif "workorder" in cname_l and child.suffix.lower() == ".json":
+                    try:
+                        wdata = json.loads(child.read_text(encoding="utf-8"))
+                        report["workorder_summaries"].append(
+                            {
+                                "path": str(child),
+                                "name": child.name,
+                                "keys": sorted(wdata.keys()) if isinstance(wdata, dict) else [],
+                                "mode": (wdata.get("mode") or wdata.get("requested_mode") or wdata.get("task_mode")) if isinstance(wdata, dict) else None,
+                            }
+                        )
+                    except Exception as exc:
+                        report["workorder_summaries"].append({"path": str(child), "name": child.name, "error": str(exc)})
                 elif child.suffix.lower() in (".pptx", ".potx"):
                     try:
                         dinfo = inspect_pptx(child)
@@ -292,6 +324,276 @@ def probe_environment(input_dir: Optional[str | Path] = None, extra_fonts: Seque
     return report
 
 
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _sample_png_rgb_grid(
+    png_path: Path, max_w: int = 240, max_h: int = 135
+) -> Tuple[int, int, int, int, List[List[Tuple[int, int, int]]], str]:
+    """Decode a PNG into a compact RGB grid (preserving exact outer border pixels).
+
+    Uses Pillow if available, falls back to PyMuPDF, then pure-stdlib PNG decoding.
+    Returns (orig_w, orig_h, grid_w, grid_h, grid_rows_rgb, backend).
+    """
+    # 1) Fast path: Pillow
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(png_path) as im:
+            rgb = im.convert("RGB")
+            ow, oh = rgb.size
+            gw = min(ow, max_w)
+            gh = min(oh, max_h)
+            xs = [min(ow - 1, int(round(i * (ow - 1) / max(1, gw - 1)))) for i in range(gw)]
+            ys = [min(oh - 1, int(round(j * (oh - 1) / max(1, gh - 1)))) for j in range(gh)]
+            px = rgb.load()
+            grid = [[px[x, y] for x in xs] for y in ys]
+            return (ow, oh, gw, gh, grid, "PIL")
+    except Exception:
+        pass
+
+    # 2) Fallback: PyMuPDF Pixmap
+    try:
+        fitz = import_pymupdf()
+        pix = fitz.Pixmap(str(png_path))
+        if pix.n not in (3, 4) or pix.colorspace != fitz.csRGB:
+            pix = fitz.Pixmap(fitz.csRGB, pix)
+        ow, oh, n = pix.width, pix.height, pix.n
+        samples = pix.samples
+        gw = min(ow, max_w)
+        gh = min(oh, max_h)
+        xs = [min(ow - 1, int(round(i * (ow - 1) / max(1, gw - 1)))) for i in range(gw)]
+        ys = [min(oh - 1, int(round(j * (oh - 1) / max(1, gh - 1)))) for j in range(gh)]
+        stride = ow * n
+        grid = []
+        for y in ys:
+            row_off = y * stride
+            row = []
+            for x in xs:
+                off = row_off + x * n
+                row.append((samples[off], samples[off + 1], samples[off + 2]))
+            grid.append(row)
+        return (ow, oh, gw, gh, grid, "pymupdf")
+    except Exception:
+        pass
+
+    # 3) Pure Python stdlib PNG decoder (8-bit non-interlaced color types 0/2/3/4/6)
+    raw = png_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"Not a valid PNG: {png_path}")
+    pos = 8
+    ow = oh = bit_depth = color_type = interlace = 0
+    palette: List[Tuple[int, int, int]] = []
+    idat_parts: List[bytes] = []
+    while pos + 8 <= len(raw):
+        clen, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        cdata = raw[pos + 8 : pos + 8 + clen]
+        pos += 12 + clen
+        if ctype == b"IHDR":
+            ow, oh, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", cdata[:13])
+        elif ctype == b"PLTE":
+            palette = [(cdata[i], cdata[i + 1], cdata[i + 2]) for i in range(0, len(cdata) - 2, 3)]
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 3, 4, 6):
+        raise ValueError(f"Unsupported stdlib PNG format (bit_depth={bit_depth}, color_type={color_type}, interlace={interlace})")
+
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map[color_type]
+    row_bytes = ow * bpp
+    decomp = zlib.decompress(b"".join(idat_parts))
+    gw = min(ow, max_w)
+    gh = min(oh, max_h)
+    xs = [min(ow - 1, int(round(i * (ow - 1) / max(1, gw - 1)))) for i in range(gw)]
+    ys_list = [min(oh - 1, int(round(j * (oh - 1) / max(1, gh - 1)))) for j in range(gh)]
+    ys_needed = set(ys_list)
+    decoded_rows: Dict[int, List[Tuple[int, int, int]]] = {}
+
+    prev_row = bytearray(row_bytes)
+    idx = 0
+    for y in range(oh):
+        flt = decomp[idx]
+        idx += 1
+        cur = bytearray(decomp[idx : idx + row_bytes])
+        idx += row_bytes
+        if flt == 1:
+            for i in range(bpp, row_bytes):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif flt == 2:
+            for i in range(row_bytes):
+                cur[i] = (cur[i] + prev_row[i]) & 0xFF
+        elif flt == 3:
+            for i in range(row_bytes):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((a + prev_row[i]) >> 1)) & 0xFF
+        elif flt == 4:
+            for i in range(row_bytes):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev_row[i]
+                c = prev_row[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + _paeth_predictor(a, b, c)) & 0xFF
+        if y in ys_needed:
+            sampled: List[Tuple[int, int, int]] = []
+            for x in xs:
+                off = x * bpp
+                if color_type in (2, 6):
+                    sampled.append((cur[off], cur[off + 1], cur[off + 2]))
+                elif color_type in (0, 4):
+                    g = cur[off]
+                    sampled.append((g, g, g))
+                else:
+                    pi = cur[off]
+                    sampled.append(palette[pi] if pi < len(palette) else (0, 0, 0))
+            decoded_rows[y] = sampled
+        prev_row = cur
+
+    grid = [decoded_rows[y] for y in ys_list]
+    return (ow, oh, gw, gh, grid, "stdlib-png")
+
+
+def inspect_preview_pngs(
+    png_paths: Sequence[Path],
+    slide_has_content: Optional[Sequence[bool]] = None,
+) -> Dict[str, Any]:
+    """Lightweight pixel-level QA on rendered preview-*.png pages.
+
+    Detects blank/near-monochrome crashed pages and severe edge-clipping risks
+    (using per-edge local median baseline so full-bleed colored banners do not false-alarm).
+    """
+    if not png_paths:
+        return {
+            "status": "renderer_unavailable",
+            "reason": "no rendered preview-*.png files available",
+            "pages_checked": 0,
+            "blank_pages": [],
+            "edge_clipping_pages": [],
+            "pages": [],
+        }
+
+    pages_out: List[Dict[str, Any]] = []
+    blank_pages: List[int] = []
+    edge_clipping_pages: List[int] = []
+    backends_used: Set[str] = set()
+
+    def _luma(rgb: Tuple[int, int, int]) -> float:
+        return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+
+    def _median_rgb(pts: Sequence[Tuple[int, int, int]]) -> Tuple[int, int, int]:
+        n = len(pts)
+        if n == 0:
+            return (255, 255, 255)
+        rs = sorted(p[0] for p in pts)
+        gs = sorted(p[1] for p in pts)
+        bs = sorted(p[2] for p in pts)
+        return (rs[n // 2], gs[n // 2], bs[n // 2])
+
+    for page_idx, p in enumerate(png_paths, start=1):
+        try:
+            ow, oh, gw, gh, grid, backend = _sample_png_rgb_grid(Path(p))
+            backends_used.add(backend)
+        except Exception as exc:
+            pages_out.append({"page": page_idx, "path": str(p), "error": str(exc)})
+            continue
+
+        # Estimate slide background from perimeter border
+        border_pts = list(grid[0]) + list(grid[-1]) + [grid[y][0] for y in range(gh)] + [grid[y][-1] for y in range(gh)]
+        bg_r, bg_g, bg_b = _median_rgb(border_pts)
+
+        total_px = gw * gh
+        non_bg = 0
+        high_contrast_px = 0
+        luma_sum = 0.0
+        luma_sq_sum = 0.0
+        for row in grid:
+            for r, g, b in row:
+                diff = max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b))
+                if diff > 18:
+                    non_bg += 1
+                if diff > 40:
+                    high_contrast_px += 1
+                lv = 0.299 * r + 0.587 * g + 0.114 * b
+                luma_sum += lv
+                luma_sq_sum += lv * lv
+        non_bg_ratio = non_bg / max(1, total_px)
+        high_contrast_ratio = high_contrast_px / max(1, total_px)
+        mean_l = luma_sum / max(1, total_px)
+        luma_var = max(0.0, (luma_sq_sum / max(1, total_px)) - mean_l * mean_l)
+        luma_std = math.sqrt(luma_var)
+
+        has_content = True
+        if slide_has_content is not None and (page_idx - 1) < len(slide_has_content):
+            has_content = bool(slide_has_content[page_idx - 1])
+        # Protect minimalist cover slides (e.g. 99.5% solid bg + 1 short crisp title) while catching truly blank/flat pages
+        is_blank = has_content and (
+            (non_bg_ratio < 0.0004 and high_contrast_ratio < 0.0002)
+            or (luma_std < 1.2 and high_contrast_px < 8)
+        )
+        if is_blank:
+            blank_pages.append(page_idx)
+
+        # Edge-clipping check across outermost 1-pixel border lines (normalized to each edge's own median color)
+        edge_lines = {
+            "top": grid[0],
+            "bottom": grid[-1],
+            "left": [grid[y][0] for y in range(gh)],
+            "right": [grid[y][-1] for y in range(gh)],
+        }
+        clipped_edges: List[str] = []
+        edge_metrics: Dict[str, Dict[str, Any]] = {}
+        for ename, line in edge_lines.items():
+            mr, mg, mb = _median_rgb(line)
+            ink_px = sum(1 for (r, g, b) in line if max(abs(r - mr), abs(g - mg), abs(b - mb)) > 45)
+            ink_ratio = ink_px / max(1, len(line))
+            transitions = 0
+            for i in range(1, len(line)):
+                if abs(_luma(line[i]) - _luma(line[i - 1])) > 35.0:
+                    transitions += 1
+            edge_metrics[ename] = {"ink_ratio": round(ink_ratio, 4), "transitions": transitions}
+            if transitions >= 6 and ink_ratio >= 0.025:
+                clipped_edges.append(ename)
+        if clipped_edges:
+            edge_clipping_pages.append(page_idx)
+
+        pages_out.append(
+            {
+                "page": page_idx,
+                "path": str(p),
+                "dimensions_px": [ow, oh],
+                "bg_rgb": [bg_r, bg_g, bg_b],
+                "non_bg_ratio": round(non_bg_ratio, 4),
+                "luma_std": round(luma_std, 2),
+                "blank_or_monochrome": is_blank,
+                "clipped_edges": clipped_edges,
+                "edge_metrics": edge_metrics,
+            }
+        )
+
+    v_status = "ok"
+    if blank_pages:
+        v_status = "blank_page_detected"
+    elif edge_clipping_pages:
+        v_status = "edge_clipping_warning"
+    return {
+        "status": v_status,
+        "backend": sorted(backends_used)[0] if backends_used else None,
+        "pages_checked": len(pages_out),
+        "blank_pages": blank_pages,
+        "edge_clipping_pages": edge_clipping_pages,
+        "pages": pages_out,
+    }
+
+
 def render_revision(rev_dir: str | Path, deck_name: str = "deck.pptx", dpi: int = 180) -> Dict[str, Any]:
     """Export deck.pptx -> deck.pdf via headless LibreOffice and render preview-NNN.png pages."""
     rev_dir = Path(rev_dir).resolve()
@@ -315,12 +617,22 @@ def render_revision(rev_dir: str | Path, deck_name: str = "deck.pptx", dpi: int 
         "pdf_fonts": [],
         "font_preflight": check_font_availability(deck_info.get("fonts_referenced", [])),
         "page_checks": [],
+        "visual_render_audit": {
+            "status": "renderer_unavailable",
+            "reason": "office renderer not invoked yet",
+            "pages_checked": 0,
+            "blank_pages": [],
+            "edge_clipping_pages": [],
+            "pages": [],
+        },
         "issues": [],
     }
 
     soffice = shutil.which("libreoffice") or shutil.which("soffice")
     if not soffice:
-        report["issues"].append("office renderer unavailable (libreoffice/soffice not found on PATH)")
+        msg = "office renderer unavailable (libreoffice/soffice not found on PATH)"
+        report["issues"].append(msg)
+        report["visual_render_audit"]["reason"] = msg
         (rev_dir / "render_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         return report
 
@@ -465,6 +777,16 @@ def render_revision(rev_dir: str | Path, deck_name: str = "deck.pptx", dpi: int 
                 report["issues"].append(
                     f"pptx contains {expected_images} embedded image(s), but pdfimages -list found 0 in PDF"
                 )
+
+    # Lightweight pixel-level visual audit on rendered preview PNGs
+    slide_has_content = [
+        bool(s.get("title") or s.get("body_paragraphs") or s.get("tables") or s.get("images") or s.get("charts"))
+        for s in deck_info["slides"]
+    ]
+    visual_audit = inspect_preview_pngs(rendered_pngs, slide_has_content=slide_has_content)
+    report["visual_render_audit"] = visual_audit
+    for bp in visual_audit.get("blank_pages", []):
+        report["issues"].append(f"Slide {bp} rendered preview appears blank or monochrome")
 
     report["status"] = "ok" if (not report["issues"] and len(rendered_pngs) == expected_pages) else "partial"
     (rev_dir / "render_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -826,7 +1148,36 @@ def audit_revision(
                 }
             )
 
-    # 4) Render report audit
+    # 4) Render report & lightweight pixel visual audit
+    visual_render_audit: Dict[str, Any]
+    if render_data and isinstance(render_data.get("visual_render_audit"), dict) and render_data["visual_render_audit"].get("pages_checked", 0) > 0:
+        visual_render_audit = render_data["visual_render_audit"]
+    else:
+        existing_pngs = sorted(
+            rev_dir.glob("preview-*.png"),
+            key=lambda p: int(re.findall(r"\d+", p.stem)[-1]) if re.findall(r"\d+", p.stem) else 0,
+        )
+        if existing_pngs:
+            slide_has_content = [
+                bool(s.get("title") or s.get("body_paragraphs") or s.get("tables") or s.get("images") or s.get("charts"))
+                for s in deck_info["slides"]
+            ]
+            visual_render_audit = inspect_preview_pngs(existing_pngs, slide_has_content=slide_has_content)
+        else:
+            reason_msg = (
+                render_data.get("visual_render_audit", {}).get("reason")
+                if isinstance(render_data, dict) and isinstance(render_data.get("visual_render_audit"), dict)
+                else None
+            ) or "office renderer unavailable (libreoffice/soffice not found or render not run)"
+            visual_render_audit = {
+                "status": "renderer_unavailable",
+                "reason": reason_msg,
+                "pages_checked": 0,
+                "blank_pages": [],
+                "edge_clipping_pages": [],
+                "pages": [],
+            }
+
     if render_data:
         if render_data.get("status") == "failed":
             errors.append({"scope": "render", "code": "render_failed", "detail": str(render_data.get("issues"))})
@@ -843,6 +1194,26 @@ def audit_revision(
                 )
     else:
         warnings.append({"scope": "render", "code": "render_not_run", "detail": "render_report.json not found in revision directory."})
+
+    # Apply pixel-level visual audit findings (never fails when renderer_unavailable)
+    if visual_render_audit.get("pages_checked", 0) > 0:
+        for bp in visual_render_audit.get("blank_pages", []):
+            errors.append(
+                {
+                    "scope": f"slide_{bp}",
+                    "code": "blank_rendered_page",
+                    "detail": f"Rendered preview for Slide {bp} appears blank or near-monochrome despite non-empty slide content.",
+                }
+            )
+        for pinfo in visual_render_audit.get("pages", []):
+            if pinfo.get("clipped_edges"):
+                warnings.append(
+                    {
+                        "scope": f"slide_{pinfo['page']}",
+                        "code": "edge_clipping_risk",
+                        "detail": f"Rendered preview for Slide {pinfo['page']} shows high-contrast ink strokes touching edge(s): {pinfo['clipped_edges']}.",
+                    }
+                )
 
     # 5) Output contract audit against /input/case.json and result.json
     contract_audit: Optional[Dict[str, Any]] = None
@@ -880,8 +1251,39 @@ def audit_revision(
             if expected_cid and rdata.get("case_id") != expected_cid:
                 c_errors.append(f"case_id mismatch: expected '{expected_cid}', got '{rdata.get('case_id')}'")
 
+            empty_list_ok_keys = {
+                "exceptions",
+                "warnings",
+                "uncertainty",
+                "uncertainties",
+                "omissions",
+                "errors",
+                "issues",
+                "violations",
+                "caveats",
+                "missing_materials",
+                "cannot_determine",
+                "execution_failures",
+            }
             oc = cdata.get("output_contract")
-            if isinstance(oc, dict):
+            if isinstance(oc, list):
+                # Official list-style output_contract (e.g. ["case_id","status","editable_source",...])
+                req_fields = [str(k) for k in oc if isinstance(k, str)]
+                for k in req_fields:
+                    if k in meta_contract_keys:
+                        continue
+                    val = rdata.get(k)
+                    is_empty = (
+                        (k not in rdata)
+                        or (val is None)
+                        or (val == "")
+                        or (isinstance(val, list) and len(val) == 0 and k.lower() not in empty_list_ok_keys)
+                        or (isinstance(val, dict) and len(val) == 0)
+                    )
+                    if is_empty:
+                        missing_fields.append(k)
+                        c_errors.append(f"Missing or empty output_contract field: '{k}'")
+            elif isinstance(oc, dict):
                 # 5a) Required fields extraction (supports required_fields / required / required_keys / flat map)
                 if isinstance(oc.get("required_fields"), list):
                     req_fields = [str(k) for k in oc["required_fields"]]
@@ -896,7 +1298,13 @@ def audit_revision(
                     if k in meta_contract_keys:
                         continue
                     val = rdata.get(k)
-                    is_empty = (k not in rdata) or (val is None) or (val == "") or (isinstance(val, list) and len(val) == 0 and k not in ("warnings", "omissions"))
+                    is_empty = (
+                        (k not in rdata)
+                        or (val is None)
+                        or (val == "")
+                        or (isinstance(val, list) and len(val) == 0 and k.lower() not in empty_list_ok_keys)
+                        or (isinstance(val, dict) and len(val) == 0)
+                    )
                     if is_empty:
                         missing_fields.append(k)
                         c_errors.append(f"Missing or empty output_contract field: '{k}'")
@@ -983,8 +1391,9 @@ def audit_revision(
             return out_p
 
         candidate_paths: List[str] = []
-        if "deliverables" in rdata and rdata["deliverables"]:
-            candidate_paths.extend(_collect_paths(rdata["deliverables"], force=False))
+        for deliv_key in ("deliverables", "editable_source", "export_artifact"):
+            if deliv_key in rdata and rdata[deliv_key]:
+                candidate_paths.extend(_collect_paths(rdata[deliv_key], force=False))
         for k, v in rdata.items():
             if k.endswith("_path") or k.endswith("_file"):
                 candidate_paths.extend(_collect_paths(v, force=True))
@@ -1006,6 +1415,15 @@ def audit_revision(
             "missing_deliverable_files": missing_deliverables,
         }
 
+    exception_breakdown = classify_exception_taxonomy(
+        errors=errors,
+        warnings=warnings,
+        ev_data=ev_data,
+        render_data=render_data,
+        visual_render_audit=visual_render_audit,
+        sources_dir=Path(sources_dir).resolve() if sources_dir else None,
+    )
+
     status = "fail" if errors else ("pass_with_warnings" if warnings else "pass")
     audit = {
         "status": status,
@@ -1017,11 +1435,113 @@ def audit_revision(
         "warning_count": len(warnings),
         "errors": errors,
         "warnings": warnings,
+        "exception_breakdown": exception_breakdown,
+        "visual_render_audit": visual_render_audit,
         "slides": slide_audits,
         "contract_audit": contract_audit,
     }
     (rev_dir / "audit_report.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
     return audit
+
+
+def classify_exception_taxonomy(
+    errors: Sequence[Dict[str, Any]],
+    warnings: Sequence[Dict[str, Any]],
+    ev_data: Optional[Dict[str, Any]] = None,
+    render_data: Optional[Dict[str, Any]] = None,
+    visual_render_audit: Optional[Dict[str, Any]] = None,
+    sources_dir: Optional[Path] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Classify anomalies into the 3 official categories: missing_materials, cannot_determine, execution_failures."""
+    missing_materials: List[Dict[str, Any]] = []
+    cannot_determine: List[Dict[str, Any]] = []
+    execution_failures: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+
+    def _add(bucket: List[Dict[str, Any]], scope: str, code: str, detail: str) -> None:
+        key = (scope, code, detail[:120])
+        if key not in seen:
+            seen.add(key)
+            bucket.append({"scope": scope, "code": code, "detail": detail})
+
+    missing_codes = {
+        "missing_visual",
+        "missing_visual_file",
+        "missing_source",
+        "placeholder_missing",
+        "title_placeholder_missing",
+        "body_placeholder_missing",
+    }
+    uncertain_codes = {
+        "font_substituted",
+        "unverified_numeric_tokens",
+        "unbacked_figure_or_table_ref",
+        "edge_clipping_risk",
+        "raster_only_figure",
+        "ocr_low_confidence",
+        "low_text_contrast",
+    }
+    exec_fail_codes = {
+        "render_unavailable",
+        "renderer_unavailable",
+        "render_failed",
+        "render_partial",
+        "render_not_run",
+        "blank_rendered_page",
+        "unsupported_visual_format",
+        "chart_fallback_to_table",
+    }
+
+    for item in list(errors) + list(warnings):
+        scope = str(item.get("scope", "global"))
+        code = str(item.get("code", "unknown"))
+        detail = str(item.get("detail", ""))
+        if code in missing_codes or "missing" in code.lower():
+            _add(missing_materials, scope, code, detail)
+        elif code in exec_fail_codes:
+            _add(execution_failures, scope, code, detail)
+        elif code in uncertain_codes:
+            _add(cannot_determine, scope, code, detail)
+        elif item in errors:
+            _add(execution_failures, scope, code, detail)
+
+    # Check slide-level explicit uncertainty notes (e.g. raster-only figures without numeric arrays)
+    if isinstance(ev_data, dict):
+        for s in ev_data.get("slides", []):
+            unc = str(s.get("uncertainty") or "").strip()
+            if unc:
+                _add(cannot_determine, f"slide_{s.get('index', '?')}", "slide_uncertainty", unc)
+
+    # Check OCR low-text pages in extracted source_index.json
+    if sources_dir and (sources_dir / "source_index.json").exists():
+        try:
+            sidx = json.loads((sources_dir / "source_index.json").read_text(encoding="utf-8"))
+            for fe in sidx.get("files", []):
+                ex = fe.get("extracted") or {}
+                low_p = ex.get("low_text_pages_needing_ocr") or []
+                if low_p:
+                    _add(
+                        cannot_determine,
+                        f"source:{fe.get('name', 'pdf')}",
+                        "low_text_pages_needing_ocr",
+                        f"Pages {low_p} had low embedded text and required/needed OCR verification.",
+                    )
+        except Exception:
+            pass
+
+    if isinstance(visual_render_audit, dict) and visual_render_audit.get("status") == "renderer_unavailable":
+        _add(
+            execution_failures,
+            "render",
+            "renderer_unavailable",
+            str(visual_render_audit.get("reason") or "Office renderer (libreoffice/soffice) unavailable in runtime."),
+        )
+
+    return {
+        "missing_materials": missing_materials,
+        "cannot_determine": cannot_determine,
+        "execution_failures": execution_failures,
+    }
 
 
 def compare_decks(pptx_a: str | Path, pptx_b: str | Path) -> Dict[str, Any]:

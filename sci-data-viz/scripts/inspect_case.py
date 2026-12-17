@@ -124,10 +124,14 @@ def extract_output_contract(case_obj: Dict[str, Any]) -> Dict[str, Any]:
     """Extract normalized output_contract metadata from arbitrary case.json structure."""
     raw = case_obj.get("output_contract")
     required_fields: List[str] = []
+    allowed_fields: List[str] = []
     expected_files: List[str] = []
+    additional_properties: bool = True
 
     if isinstance(raw, dict):
-        for key in ("required_fields", "required", "fields", "json_fields"):
+        if raw.get("additionalProperties") is False or raw.get("additional_properties") is False or raw.get("strict") is True:
+            additional_properties = False
+        for key in ("required_fields", "required_keys", "required", "fields", "json_fields"):
             val = raw.get(key)
             if isinstance(val, list):
                 for item in val:
@@ -140,7 +144,13 @@ def extract_output_contract(case_obj: Dict[str, Any]) -> Dict[str, Any]:
         # JSON Schema style properties/required
         if isinstance(raw.get("properties"), dict):
             for k in raw["properties"].keys():
-                if k not in required_fields:
+                ks = str(k)
+                if ks not in allowed_fields:
+                    allowed_fields.append(ks)
+                if not required_fields and ks not in required_fields:
+                    pass
+            if not required_fields:
+                for k in raw["properties"].keys():
                     required_fields.append(str(k))
         for key in ("expected_files", "files", "artifacts", "deliverables"):
             val = raw.get(key)
@@ -148,8 +158,28 @@ def extract_output_contract(case_obj: Dict[str, Any]) -> Dict[str, Any]:
                 for item in val:
                     expected_files.append(item if isinstance(item, str) else json.dumps(item, ensure_ascii=False))
         # If raw itself maps field names directly to descriptions/types
-        if not required_fields and not any(k in raw for k in ("required_fields", "fields", "properties", "schema")):
-            required_fields = [str(k) for k in raw.keys()]
+        meta_keys = {
+            "required_fields",
+            "required_keys",
+            "required",
+            "fields",
+            "json_fields",
+            "properties",
+            "schema",
+            "additionalProperties",
+            "additional_properties",
+            "strict",
+            "status_enum",
+            "expected_files",
+            "files",
+            "artifacts",
+            "deliverables",
+            "type",
+            "title",
+            "description",
+        }
+        if not required_fields and not any(k in raw for k in ("required_fields", "required_keys", "fields", "properties", "schema")):
+            required_fields = [str(k) for k in raw.keys() if k not in meta_keys]
     elif isinstance(raw, list):
         for item in raw:
             if isinstance(item, str):
@@ -161,9 +191,16 @@ def extract_output_contract(case_obj: Dict[str, Any]) -> Dict[str, Any]:
     if "case_id" not in required_fields:
         required_fields.insert(0, "case_id")
 
+    req_dedup = list(dict.fromkeys(required_fields))
+    for k in req_dedup:
+        if k not in allowed_fields:
+            allowed_fields.append(k)
+
     return {
         "raw_contract": raw,
-        "required_result_json_fields": list(dict.fromkeys(required_fields)),
+        "required_result_json_fields": req_dedup,
+        "allowed_result_json_fields": allowed_fields,
+        "additional_properties": additional_properties,
         "expected_files": expected_files,
     }
 
@@ -173,12 +210,26 @@ def detect_language(text: str) -> str:
     return "zh" if cjk_count >= 12 else "en"
 
 
+def _is_metadata_context_json(fpath: Path, input_dir: Path) -> bool:
+    """Identify case/material/workorder/contract JSON metadata files so they are captured as context, not data rows."""
+    name_low = fpath.name.lower()
+    rel_parts = [p.lower() for p in fpath.relative_to(input_dir).parts] if str(fpath).startswith(str(input_dir)) else [name_low]
+    if name_low in ("case.json", "material.json", "metadata.json", "contract.json", "output_contract.json", "output-contract.json"):
+        return True
+    if any(tok in name_low for tok in ("workorder", "work_order", "work-order", "contract", "manifest", "schema", "dictionary", "data_dict", "rules")):
+        return True
+    if "artifacts" in rel_parts and fpath.suffix.lower() == ".json":
+        return True
+    return False
+
+
 def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None) -> Dict[str, Any]:
     if not input_dir.exists():
         raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
 
     case_json_path = input_dir / "case.json"
     task_md_path = input_dir / "task.md"
+    material_json_path = input_dir / "material.json"
 
     case_obj: Dict[str, Any] = {}
     if case_json_path.exists():
@@ -190,6 +241,16 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
         enc = detect_encoding(task_md_path)
         task_text = task_md_path.read_text(encoding=enc)
 
+    material_obj: Optional[Dict[str, Any]] = None
+    if material_json_path.exists():
+        try:
+            enc = detect_encoding(material_json_path)
+            parsed_mat = json.loads(material_json_path.read_text(encoding=enc))
+            if isinstance(parsed_mat, dict):
+                material_obj = parsed_mat
+        except Exception:
+            material_obj = None
+
     # Check environment/resources.yaml if present
     resources_yaml_text: Optional[str] = None
     for cand in (input_dir / "environment" / "resources.yaml", Path("/environment/resources.yaml"), input_dir.parent / "environment" / "resources.yaml"):
@@ -197,11 +258,7 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
             resources_yaml_text = cand.read_text(encoding="utf-8", errors="replace")[:4000]
             break
 
-    case_id = str(case_obj.get("case_id") or case_obj.get("id") or input_dir.name)
-    contract_info = extract_output_contract(case_obj)
-    lang = detect_language(task_text + "\n" + json.dumps(case_obj, ensure_ascii=False))
-
-    # Discover all files under input_dir (plus any extra paths)
+    # Discover all files recursively under input_dir (including /input/material.json and /input/artifacts/*)
     all_files: List[Path] = sorted(p for p in input_dir.rglob("*") if p.is_file())
     if extra_paths:
         for ep in extra_paths:
@@ -212,6 +269,7 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
     tabular_profiles: List[Dict[str, Any]] = []
     sqlite_databases: List[Dict[str, Any]] = []
     excel_workbooks: List[Dict[str, Any]] = []
+    workorder_artifacts: List[Dict[str, Any]] = []
     inspection_warnings: List[str] = []
 
     for fpath in all_files:
@@ -230,6 +288,50 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
             continue
 
         ext = fpath.suffix.lower()
+        # Capture material.json and recursive artifacts/* or *workorder*/*contract* JSON & Markdown metadata
+        if ext == ".json" and _is_metadata_context_json(fpath, input_dir):
+            try:
+                enc = detect_encoding(fpath)
+                parsed_meta = json.loads(fpath.read_text(encoding=enc))
+                # If a JSON file inside artifacts/ is actually a tabular array of >=2 row dicts (and not a workorder/contract), fall through to tabular profiling!
+                is_explicit_meta_name = any(
+                    tok in fpath.name.lower()
+                    for tok in ("case.json", "material.json", "workorder", "work_order", "work-order", "contract", "manifest", "schema", "dictionary", "data_dict", "rules", "metadata")
+                )
+                if isinstance(parsed_meta, list) and len(parsed_meta) >= 2 and isinstance(parsed_meta[0], dict) and not is_explicit_meta_name:
+                    pass  # fall through to tabular profiling below
+                else:
+                    if fpath.name.lower() == "material.json" and isinstance(parsed_meta, dict) and material_obj is None:
+                        material_obj = parsed_meta
+                    workorder_artifacts.append(
+                        {
+                            "relative_path": rel,
+                            "path": str(fpath),
+                            "kind": "material_json" if fpath.name.lower() == "material.json" else "json_artifact",
+                            "content": parsed_meta,
+                        }
+                    )
+                    continue
+            except Exception as exc:
+                inspection_warnings.append(f"Failed to parse metadata JSON {rel}: {exc}")
+                continue
+        if ext in (".md", ".txt") and fpath.resolve() != task_md_path.resolve():
+            rel_low = rel.lower()
+            if "artifacts" in rel_low or any(tok in fpath.name.lower() for tok in ("contract", "workorder", "readme", "dict", "spec", "note", "task")):
+                try:
+                    enc = detect_encoding(fpath)
+                    workorder_artifacts.append(
+                        {
+                            "relative_path": rel,
+                            "path": str(fpath),
+                            "kind": "markdown_artifact",
+                            "excerpt": fpath.read_text(encoding=enc)[:4000],
+                        }
+                    )
+                except Exception:
+                    pass
+            continue
+
         if ext in (".db", ".sqlite", ".sqlite3"):
             try:
                 schema = inspect_sqlite_schema(fpath)
@@ -303,9 +405,22 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
         elif ext in DATA_EXTENSIONS:
             try:
                 loaded = load_tabular(fpath)
-                # Guard against config JSONs accidentally profiled as data tables
-                if ext == ".json" and loaded["n_rows"] <= 1 and len(loaded["columns"]) <= 2:
-                    continue
+                # Guard against config/metadata JSON dicts accidentally profiled as 1-row data tables
+                if ext == ".json" and loaded["n_rows"] <= 1:
+                    try:
+                        raw_j = json.loads(fpath.read_text(encoding=loaded["encoding"] or "utf-8"))
+                        if isinstance(raw_j, dict):
+                            workorder_artifacts.append(
+                                {
+                                    "relative_path": rel,
+                                    "path": str(fpath),
+                                    "kind": "json_metadata",
+                                    "content": raw_j,
+                                }
+                            )
+                            continue
+                    except Exception:
+                        pass
                 prof = profile_table(loaded["columns"], loaded["rows"])
                 tabular_profiles.append(
                     {
@@ -323,6 +438,36 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
             except Exception as exc:
                 inspection_warnings.append(f"Failed to profile data file {fpath}: {exc}")
 
+    # Merge fallback case_id / output_contract from material.json or workorder artifacts if absent from case.json
+    merged_case = dict(case_obj)
+    if not merged_case.get("output_contract"):
+        if isinstance(material_obj, dict) and material_obj.get("output_contract"):
+            merged_case["output_contract"] = material_obj["output_contract"]
+        else:
+            for art in workorder_artifacts:
+                c = art.get("content")
+                if isinstance(c, dict) and c.get("output_contract"):
+                    merged_case["output_contract"] = c["output_contract"]
+                    break
+
+    case_id = str(
+        merged_case.get("case_id")
+        or merged_case.get("id")
+        or (material_obj.get("case_id") if isinstance(material_obj, dict) else None)
+        or input_dir.name
+    )
+    contract_info = extract_output_contract(merged_case)
+    context_blob = (
+        task_text
+        + "\n"
+        + json.dumps(case_obj, ensure_ascii=False)
+        + "\n"
+        + json.dumps(material_obj or {}, ensure_ascii=False)
+        + "\n"
+        + json.dumps(workorder_artifacts, ensure_ascii=False)[:4000]
+    )
+    lang = detect_language(context_blob)
+
     env_info = probe_environment()
     if lang == "zh" and not env_info["available_cjk_fonts"]:
         inspection_warnings.append(
@@ -331,11 +476,13 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
         )
 
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "case_id": case_id,
         "detected_language": lang,
         "input_dir": str(input_dir),
         "case_json": case_obj,
+        "material_json": material_obj,
+        "workorder_artifacts": workorder_artifacts,
         "task_md_excerpt": task_text[:6000],
         "output_contract": contract_info,
         "resources_yaml_excerpt": resources_yaml_text,
@@ -365,6 +512,9 @@ def main() -> None:
         "case_id": profile["case_id"],
         "language": profile["detected_language"],
         "output_contract_fields": profile["output_contract"]["required_result_json_fields"],
+        "additional_properties": profile["output_contract"].get("additional_properties", True),
+        "material_json_found": profile.get("material_json") is not None,
+        "workorder_artifacts": [a["relative_path"] for a in profile.get("workorder_artifacts", [])],
         "n_tabular_files": len(profile["tabular_datasets"]),
         "n_sqlite_dbs": len(profile["sqlite_databases"]),
         "n_excel_workbooks": len(profile.get("excel_workbooks", [])),

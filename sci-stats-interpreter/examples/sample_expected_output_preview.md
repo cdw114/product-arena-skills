@@ -1,13 +1,13 @@
-# 最小调用示例与示意输出（EXAMPLE ONLY — 非正式评测案例结果）
+# 最小调用示例与示意输出（仅示意接口与示例输出，非正式测试案例结果 / EXAMPLE ONLY）
 
-> **声明**：本文件与同目录 `sample_clinical_trial.csv` 均为**人工构造的最小演示示例**，仅用于展示接口调用方式、数据结构与产物组织形态，**绝不代表正式测试案例或预制答案**。
+> **重要声明**：本文件与同目录 `sample_clinical_trial.csv` 均为**人工构造的最小演示示例**，**仅用于说明接口调用方式、数据结构与示例输出形态，绝不代表正式测试案例、白板或预制答案**。
 
 ## 1. 最小调用命令
 
-设 `SKILL_DIR` 为本 Skill 所在目录（评测环境中为 `/skills/weekly-skill`）：
+设 `SKILL_DIR` 为本 Skill 所在目录（评测环境中为 `/skills/weekly-skill`；Linux 容器统一用 `python3 -B`，或 `PY=$(command -v python3 || command -v python)`）：
 
 ```bash
-python -B "$SKILL_DIR/scripts/run_stat_audit.py" run \
+python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" run \
   --data "$SKILL_DIR/examples/sample_clinical_trial.csv" \
   --dict "$SKILL_DIR/examples/sample_data_dictionary.json" \
   --plan "$SKILL_DIR/examples/sample_plan.json" \
@@ -21,7 +21,7 @@ python -B "$SKILL_DIR/scripts/run_stat_audit.py" run \
 独立复核产物完整性与零漂移：
 
 ```bash
-python -B "$SKILL_DIR/scripts/run_stat_audit.py" verify --out /tmp/demo_out
+python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" verify --out /tmp/demo_out
 ```
 
 ## 2. 示意输出摘要（EXAMPLE ONLY）

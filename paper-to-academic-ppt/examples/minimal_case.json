@@ -1,6 +1,6 @@
 {
   "is_example": true,
-  "note": "Illustrative minimal input case only — NOT an official benchmark case.",
+  "note": "ILLUSTRATIVE EXAMPLE ONLY (仅示意接口与调用流程，不冒充正式测试案例结果) — NOT an official benchmark case.",
   "case_id": "example-illustrative-001",
   "paper_path": "sample_paper.pdf",
   "template_path": "seminar_template.pptx",

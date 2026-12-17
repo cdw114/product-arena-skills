@@ -1812,6 +1812,7 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
     #  and isolated PK conflicts do not artificially shrink IQR/MAD.)
     duplicate_groups: Dict[str, List[Dict[str, Any]]] = {
         "exact_duplicates": [],
+        "keyless_exact_duplicates_preserved": [],
         "consistent_near_duplicates": [],
         "pk_conflicts": [],
     }
@@ -1827,14 +1828,15 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
         )
 
     # Step 7a: Exact duplicates across all canonical columns.
-    if dedup_cfg.get("drop_exact_duplicates", True):
-        exact_buckets: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
-        for row in all_rows:
-            if row["disposition"] != "kept":
-                continue
-            sig = tuple(row["cells"].get(c, "") for c in canonical_headers_ordered)
-            exact_buckets.setdefault(sig, []).append(row)
+    exact_buckets: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+    for row in all_rows:
+        if row["disposition"] != "kept":
+            continue
+        sig = tuple(row["cells"].get(c, "") for c in canonical_headers_ordered)
+        exact_buckets.setdefault(sig, []).append(row)
 
+    keyless_policy = str(dedup_cfg.get("keyless_duplicate_policy", "drop"))
+    if dedup_cfg.get("drop_exact_duplicates", True):
         for grp_idx, (_, grp_rows) in enumerate(exact_buckets.items(), start=1):
             if len(grp_rows) <= 1:
                 continue
@@ -1865,6 +1867,43 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
                     "dropped_raw_row_ids": dropped_ids,
                     "member_count": len(grp_rows),
                     "rationale": "All canonical column values identical after hygiene and unit normalization.",
+                }
+            )
+    elif keyless_policy == "flag_and_preserve_with_sensitivity":
+        k_idx = 0
+        for _, grp_rows in exact_buckets.items():
+            if len(grp_rows) <= 1:
+                continue
+            k_idx += 1
+            gid = f"KEXACT_{k_idx:03d}"
+            member_ids = [r["raw_row_id"] for r in grp_rows]
+            for r in grp_rows:
+                r["flags"].append(f"keyless_exact_duplicate:{gid}")
+            duplicate_groups["keyless_exact_duplicates_preserved"].append(
+                {
+                    "group_id": gid,
+                    "member_raw_row_ids": member_ids,
+                    "member_count": len(grp_rows),
+                    "extra_rows": len(grp_rows) - 1,
+                    "rationale": (
+                        "Keyless dataset without identifier column: exact duplicate feature rows preserved to avoid "
+                        "silently dropping distinct replicate/biological observations; see before_after_summary.json "
+                        "for full deduplicated sensitivity comparison."
+                    ),
+                }
+            )
+            manual_review_queue.append(
+                {
+                    "raw_row_id": member_ids[0],
+                    "member_raw_row_ids": member_ids,
+                    "source_table": grp_rows[0]["source_table"],
+                    "source_line_number": grp_rows[0]["source_line_number"],
+                    "column": "*",
+                    "issue": "keyless_exact_duplicate_preserved",
+                    "detail": (
+                        f"Group {gid} ({len(grp_rows)} identical rows, raw_row_ids={member_ids}) preserved because "
+                        "no primary_key/identifier column exists; review deduplicated sensitivity comparison."
+                    ),
                 }
             )
 
@@ -2041,6 +2080,52 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
                     for c in canonical_headers_ordered:
                         export_rec[c] = r["cells"].get(c, "")
                     conflict_rows_export.append(export_rec)
+
+    # Phase 7.4: Flag distribution-confirmed undeclared suspected sentinels for review (NEVER mutates/deletes values!).
+    suspected_sentinel_events: List[Dict[str, Any]] = []
+    for col in canonical_headers_ordered:
+        susp_vals = columns_cfg.get(col, {}).get("suspected_sentinels") or []
+        if not susp_vals:
+            continue
+        susp_decimals: List[Decimal] = []
+        for sv in susp_vals:
+            try:
+                susp_decimals.append(Decimal(str(sv)))
+            except InvalidOperation:
+                pass
+        if not susp_decimals:
+            continue
+        for row in all_rows:
+            if row["disposition"] != "kept" or col not in row["parsed_decimals"]:
+                continue
+            dv = row["parsed_decimals"][col]
+            if any(dv == sd for sd in susp_decimals):
+                row["flags"].append(f"{col}:suspected_sentinel_review")
+                ev = {
+                    "raw_row_id": row["raw_row_id"],
+                    "source_table": row["source_table"],
+                    "source_line_number": row["source_line_number"],
+                    "column": col,
+                    "value": format_decimal_clean(dv),
+                    "raw_value": row["raw_cells"].get(col, ""),
+                    "detail": (
+                        f"Distribution-confirmed suspected sentinel '{format_decimal_clean(dv)}' not declared in dictionary; "
+                        "value preserved pending explicit confirmation (never blindly deleted)."
+                    ),
+                }
+                suspected_sentinel_events.append(ev)
+                manual_review_queue.append(
+                    {
+                        "raw_row_id": row["raw_row_id"],
+                        "source_table": row["source_table"],
+                        "source_line_number": row["source_line_number"],
+                        "column": col,
+                        "issue": "suspected_sentinel_unconfirmed",
+                        "raw_value": row["raw_cells"].get(col, ""),
+                        "cleaned_value": format_decimal_clean(dv),
+                        "detail": ev["detail"],
+                    }
+                )
 
     # Phase 7.5: Layer-2 Strictly Advisory Descriptive Outlier Screening on surviving kept rows (NEVER mutates values!).
     advisory_outliers: List[Dict[str, Any]] = []
@@ -2347,9 +2432,14 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
         "schema_version": "sdc-duplicate-groups/v1",
         "primary_key": pk_cols,
         "on_conflict_policy": on_conflict,
+        "keyless_duplicate_policy": keyless_policy,
         "counts": {
             "exact_duplicate_groups": len(duplicate_groups["exact_duplicates"]),
             "exact_duplicate_rows_removed": partition_counts["exact_duplicate_removed"],
+            "keyless_exact_duplicate_groups": len(duplicate_groups["keyless_exact_duplicates_preserved"]),
+            "keyless_exact_duplicate_extra_rows": sum(
+                int(g.get("extra_rows", 0)) for g in duplicate_groups["keyless_exact_duplicates_preserved"]
+            ),
             "consistent_near_duplicate_groups": len(duplicate_groups["consistent_near_duplicates"]),
             "near_duplicate_rows_removed": partition_counts["near_duplicate_removed"],
             "pk_conflict_groups": len(duplicate_groups["pk_conflicts"]),
@@ -2364,6 +2454,7 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
         "canonical_columns": canonical_headers_ordered,
         "column_semantic_summary": col_semantic_summary,
         "per_metric_summary": per_metric_summary,
+        "suspected_sentinels": suspected_sentinel_events,
         "advisory_outliers": advisory_outliers,
         "manual_review_queue": manual_review_queue,
     }
@@ -2381,6 +2472,10 @@ def execute_cleaning(rules: Dict[str, Any], out_dir: Path, work_dir: Optional[Pa
         "random_seed": None,
         "guardrails": guard,
         "inputs": input_manifests,
+        "skipped_sheets": rules.get("skipped_sheets", []),
+        "skipped_tables": rules.get("skipped_tables", []),
+        "inferred_rules_audit": rules.get("inferred_rules_audit", []),
+        "compiler_warnings": rules.get("compiler_warnings", []),
         "storage_diagnostics": storage_diagnostics,
         "header_mappings": header_mappings_all,
         "canonical_columns": canonical_headers_ordered,

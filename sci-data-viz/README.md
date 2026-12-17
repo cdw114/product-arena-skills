@@ -17,17 +17,21 @@ Typical ad-hoc plotting scripts fail silently on real scientific datasets:
 
 ```text
 sci-data-viz/
-├── SKILL.md                             # Agent operational protocol & workflow
+├── SKILL.md                             # Lean Agent protocol (~118 lines): 1-cmd baseline + <1.2 KB --spec-patch
 ├── SUBMISSION.md                        # Challenge submission summary (好任务/好作品/好效果)
 ├── README.md                            # Architecture, installation, usage & maintenance guide
+├── GITHUB_URL.txt                       # Public GitHub repository link
 ├── references/
+│   ├── cli_and_spec_reference.md        # Detailed 6-step CLI flags, --spec-patch, cleaning_rules & 9 chart types
+│   ├── rubric_16_and_antipatterns.md    # Reusable 16-item publication rubric & anti-pattern failure catalog
 │   ├── chart_decision_matrix.json       # Rule-based chart selector & anti-pattern rejections
 │   ├── journal_specs.json               # Nature/Science/Cell/IEEE/ACS/Report physical specs
 │   ├── palettes.json                    # Okabe-Ito, Tol, Viridis/Cividis/RdBu_r + markers/linestyles
-│   └── output_contract_guide.md         # Dynamic Harbor output_contract & anomaly taxonomy
+│   └── output_contract_guide.md         # Dynamic Harbor/Wenyon output_contract & 3-way exception taxonomy
 ├── scripts/
 │   ├── __init__.py
-│   ├── data_io.py                       # Encoding-safe tabular + read-only SQLite loader & cleaner
+│   ├── run_viz_pipeline.py              # One-command end-to-end 6-stage orchestrator (Quick Start)
+│   ├── data_io.py                       # Encoding-safe tabular + multi-sheet Excel + read-only SQLite loader & cleaner
 │   ├── color_audit.py                   # Pure-Python CIEDE2000 + Machado (2009) CVD + WCAG grayscale audit
 │   ├── stats_engine.py                  # Assumption-checked tests, Holm-Bonferroni, OLS, VIF/corr, PCA, MK trend
 │   ├── inspect_case.py                  # Step 1: Actual file/SQLite/contract/font/env profiler
@@ -56,6 +60,14 @@ sci-data-viz/
 
 ## Quick Verification with the Bundled Synthetic Example
 
+One-command full pipeline:
+
+```bash
+python3 scripts/run_viz_pipeline.py --input-dir examples --out /tmp/demo_out --work /tmp/demo_work --figure-id demo_fig1
+```
+
+Or run each of the 6 modular stages individually:
+
 ```bash
 python3 scripts/inspect_case.py --input-dir examples --out /tmp/demo_work/case_profile.json
 python3 scripts/recommend_viz.py --profile /tmp/demo_work/case_profile.json --figure-id demo_fig1 --out /tmp/demo_work/viz_plan.json --spec-out /tmp/demo_work/figure_spec.json
@@ -75,7 +87,7 @@ python3 scripts/build_result.py --profile /tmp/demo_work/case_profile.json --viz
 
 - **Chinese font rendering in minimal Linux containers**: If the host OS lacks installed CJK TrueType/OpenType fonts (e.g., `Noto Sans CJK SC`, `WenQuanYi Micro Hei`), Matplotlib cannot invent Chinese glyphs. `inspect_case.py` and `pub_style.audit_figure_glyphs` explicitly detect and report missing glyphs rather than silently producing tofu boxes (`□□□`).
 - **Complex non-standard layouts**: Domain-specific plots such as geographical choropleths, phylogenetic trees, 3D surfaces, or molecular structures are outside the 9 built-in declarative panel types; use the custom Matplotlib escape hatch documented in `SKILL.md` while keeping `pub_style.py` and `verify_figure.py`.
-- **Excel multi-sheet workbooks**: Requires `pandas` + `openpyxl`; defaults to sheet 0 unless specified via `data_io.load_tabular(..., sheet=...)`.
+- **Excel multi-sheet workbooks**: Supported via `openpyxl` (when installed) AND a zero-dependency pure-Python `zipfile`+XML fallback (`data_io.py`); select any sheet via `--table <sheet_name>`.
 
 ## Maintenance & License
 

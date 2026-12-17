@@ -19,14 +19,14 @@
 | `阅读15` | [`literature-kg`](./literature-kg) | 文献知识图谱构建 | Build an evidence-backed literature knowledge graph from one or more paper corpora (JATS paragraph t |
 | `科研绘图G04` | [`figure-text-bilingual-layout`](./figure-text-bilingual-layout) | 文字修正与中英双语排版 | 指导 AI 调用生图模型修正科研图片错字、数字、科学符号与单位并完成中/英/中英双语防遮挡排版，附 3x 放大核验与非目标图形保真检测。 |
 | `科研绘图S06` | [`sci-artwork-export-preflight`](./sci-artwork-export-preflight) | 规范导出与文件检查 | 按给定的 JSON 技术规范调用 matplotlib 作图脚本导出 TIFF/PDF/EPS 科研图稿，并对磁盘真实文件执行尺寸、DPI、色彩（含纯 Python CMYK/Grayscale）、字体嵌入、透明度、线宽与完整性预检。 |
-| `论文转PPT` | [`paper-to-academic-ppt`](./paper-to-academic-ppt) | 论文转学术 PPT | 将论文与模板/听众/时长/页数约束重构为主张-证据式可编辑学术 PPT，提供图表类型防混淆裁切、母版保真构建与改版、七维事实/数值/备注防复读审计及真实 PDF/PNG 渲染核验。 |
-| `科研绘图G01` | [`series-figure-unifier`](./series-figure-unifier) | 系列图的素材与风格统一 | 指导 AI 复用科研系列图素材并统一对象画法、图标、配色、线宽与字体，保留原科学内容、方向与节点数，支持不可变配置继承以新增或替换图稿，附 6 种布局合成、原地 SVG 统一、生图提示词锁与 7 维一致性审计。 |
-| `学术PPT生成与编辑` | [`academic-ppt-studio`](./academic-ppt-studio) | 学术 PPT 生成与编辑 | 面向科研汇报的学术 PPT 模板新建、外科式局部编辑与可核验迭代 Skill，支持母版与版式继承、图表原图/重绘三分类闸门、未改动页与母版 SHA-256 零误伤证明、多轮版本 diff/无损回退、数值与图号溯源审计及 PDF/PNG 导出核验。 |
-| `科研数据清洗` | [`scientific-data-cleaning`](./scientific-data-cleaning) | 科研数据清洗与处理 | 面向已发表论文汇总表转录与科研表格的确定性清洗 Skill：提供编码/乱码可逆修复、真值 0/ND/<LOD/哨兵零填补分级、精确十进制单位换算与可逆校验、批次安全主键去重与冲突隔离、零漂移质量报告及 8 项独立磁盘对账验证。 |
-| `统计分析与解读` | [`sci-stats-interpreter`](./sci-stats-interpreter) | 统计分析与结果解读 | 面向科研表格与 SQLite 数据库的端到端统计分析与结果解读 Skill：先审计数据字典、缺失值、哨兵、重复与异常并留痕清洗，再基于正态性与方差齐性假设自动路由参数/非参数检验、效应量与多重校正、敏感性分析及可复跑报告。 |
-| `科研数据可视化` | [`sci-data-viz`](./sci-data-viz) | 科研数据可视化 | 面向科研表格与 SQLite 数据库的可验证科研数据可视化 Skill：强制先读数据字典与非静默清洗、假设检验与多重校正、防反模式选图与色盲/灰度编码审计、多格式出版级导出（PNG/PDF/SVG）及图-数数值保真独立核验。 |
-| `多步骤数据分析` | [`scientific-multistep-analysis`](./scientific-multistep-analysis) | 科研多步骤数据分析 | 面向科研表格与只读 SQLite 数据库的 6 阶段可审计多步骤数据分析 Skill：涵盖跨源口径对齐、带行级血缘的规则清洗、假设闸门统计检验与敏感性对照、同源科研绘图、单一 metrics_ledger 确定性回填及输出契约核验。 |
-| `学术PPT模板适配` | [`academic-template-fit`](./academic-template-fit) | 学术 PPT 模板与格式适配 | 将论文、科研材料和已有幻灯片无损迁入指定 PPTX/POTX 模板，完整保留母版/版式/主题与暗亮底 WCAG 高对比度、支持宽表表头防破词、真实页脚/页码占位符绑定、逐页证据溯源、契约自动装配及 PDF/PNG 渲染核验。 |
+| `论文转PPT` | [`paper-to-academic-ppt`](./paper-to-academic-ppt) | 论文转学术 PPT | 将论文与模板/听众/时长/页数约束重构为主张-证据式可编辑学术 PPT：支持一键初稿骨架与 <2KB 增量补丁精修、图表原图高保真裁切与防丢图门禁、母版保真构建、三分法异常披露及真实 PDF/PNG 渲染核验。 |
+| `科研绘图G01` | [`series-figure-unifier`](./series-figure-unifier) | 系列图的素材与风格统一 | 复用科研系列图素材并统一对象画法、图标、配色、线宽与字体，保留原科学内容与拓扑方向：支持长文本自动折行与越界审计、幂等术语表归一化、<1.5KB 增量计划补丁、6 种布局合成与 7 维一致性审计。 |
+| `学术PPT生成与编辑` | [`academic-ppt-studio`](./academic-ppt-studio) | 学术 PPT 生成与编辑 | 面向科研汇报的学术 PPT 一键生成（auto-build）、外科式局部改稿（quick-edit）与 <1.5KB 增量补丁精修 Skill：兼容多形态契约与工单、母版与未改动页 SHA-256 零误伤证明、图表三分类闸门、三分法异常分桶及像素级导出自检。 |
+| `科研数据清洗` | [`scientific-data-cleaning`](./scientific-data-cleaning) | 科研数据清洗与处理 | 面向已发表论文汇总表与多源科研数据的确定性一键清洗（auto-clean）Skill：支持编码自评分修复、0/ND/<LOD/哨兵零填补分级、列级 <1KB 增量规则覆盖、无主键重复敏感性保留、精确十进制单位换算、诊断图及异地零参复现。 |
+| `统计分析与解读` | [`sci-stats-interpreter`](./sci-stats-interpreter) | 统计分析与结果解读 | 面向科研表格与只读 SQLite 数据库的一键端到端统计分析（auto-suite）Skill：留痕清洗与整型分组识别、正态/方差齐性假设自动路由检验与多重校正、显式否决误用方法留痕、<1KB 增量补丁精修、相关性/回归诊断图及异地零参复跑。 |
+| `科研数据可视化` | [`sci-data-viz`](./sci-data-viz) | 科研数据可视化 | 面向科研表格与只读 SQLite 数据库的一键多面板出版级可视化（run_viz_pipeline）Skill：先读字典与非静默清洗、假设检验与防反模式选图、<1.2KB 增量规格补丁、CJK/MathTeX 零缺字与色盲审计、300DPI PNG/PDF/SVG 导出及异地复跑核验。 |
+| `多步骤数据分析` | [`scientific-multistep-analysis`](./scientific-multistep-analysis) | 科研多步骤数据分析 | 面向多表科研数据与只读 SQLite 数据库的 6 阶段一键多步骤分析（run_pipeline）Skill：自动安全外键 LEFT JOIN、字典对齐血缘清洗、假设闸门检验与纯标准库 HC3 稳健回归、三路敏感性矩阵、同源四图、<1KB 增量补丁及异地零参复跑。 |
+| `学术PPT模板适配` | [`academic-template-fit`](./academic-template-fit) | 学术 PPT 模板与格式适配 | 将论文、科研材料与起始幻灯片无损迁入指定 PPTX/POTX 模板：支持一键 intake 初稿骨架与 <2KB 增量补丁构建、母版/版式/主题 SHA-256 严格守恒、双图等高锁比例、暗亮底 WCAG 高对比原生宽表、三分法异常披露及独立验收。 |
 
 ## 怎么用这些 Skill
 

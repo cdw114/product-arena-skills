@@ -14,6 +14,7 @@ import os
 import posixpath
 import re
 import shutil
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -37,6 +38,7 @@ from ooxml_core import (
     ensure_content_type_default,
     ensure_notes_master_in_parts,
     ensure_sld_id_lst,
+    ensure_writable_mplconfigdir,
     estimate_paragraphs_height_pt,
     fit_aspect_box,
     fit_font_size_for_paragraphs,
@@ -573,6 +575,7 @@ def _render_data_chart_png(
     dpi: int = 300,
 ) -> Tuple[bool, str]:
     """Render a verified data-bound chart via matplotlib when available. Never invents data."""
+    ensure_writable_mplconfigdir()
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -716,6 +719,13 @@ def build_deck(spec_path: str | Path, out_dir: str | Path) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     spec_dir = spec_path.parent
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    if isinstance(spec, dict) and spec.get("_auto_draft_unrefined"):
+        print(
+            "SYNTHESIS_REMINDER: Building an unrefined auto-draft ('_auto_draft_unrefined': true). "
+            "Read /input/material.json, /input/artifacts/slide-workorder.json, task.md, and sources/ "
+            "to rewrite titles/claims/bullets into concise academic assertions and remove '_auto_draft_unrefined'.",
+            file=sys.stderr,
+        )
 
     slides_spec: List[Dict[str, Any]] = spec.get("slides") or []
     if not slides_spec:

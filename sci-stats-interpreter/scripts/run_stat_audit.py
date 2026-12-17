@@ -2,10 +2,11 @@
 """Unified CLI entrypoint for the sci-stats-interpreter Skill.
 
 Subcommands:
-  inspect  Inspect /input directory, case.json output_contract, CSV/JSON/SQLite schemas.
-  query    Run an audited read-only SQLite query and export CSV + audit log.
-  run      Execute end-to-end data cleaning, assumption-first stats, charts, report & result.json.
-  verify   Independently audit output directory for contract compliance & zero-drift integrity.
+  auto-suite  Zero-manual-plan end-to-end discovery, cleaning, multi-analysis suite, charts & verified result.json.
+  inspect     Inspect /input directory, case.json output_contract, CSV/JSON/SQLite schemas.
+  query       Run an audited read-only SQLite query and export CSV + audit log.
+  run         Execute explicit/planned data cleaning, assumption-first stats, charts, report & result.json.
+  verify      Independently audit output directory for contract compliance & zero-drift integrity.
 """
 
 from __future__ import annotations
@@ -27,10 +28,18 @@ if str(_SKILL_ROOT) not in sys.path:
     sys.path.insert(0, str(_SKILL_ROOT))
 
 from scripts import SKILL_NAME, __version__
+from scripts.auto_suite import (
+    load_merged_dictionaries,
+    parse_task_guidance,
+    plan_comprehensive_suite,
+    render_correlation_heatmap_if_available,
+    select_primary_source,
+)
 from scripts.chart_engine import render_analysis_chart
 from scripts.contract_io import (
     _sanitize_json,
     assemble_result_json,
+    determine_run_status,
     extract_contract_fields,
     generate_reproduce_script,
     inspect_case_directory,
@@ -52,6 +61,7 @@ from scripts.stats_engine import (
     compare_two_groups,
     contingency_analysis,
     correlation_analysis,
+    describe_categorical,
     describe_vector,
     interpret_analysis,
     ols_regression,
@@ -75,6 +85,47 @@ def _parse_float_list(raw: Optional[str]) -> List[float]:
         if tok and is_finite(tok):
             out.append(float(tok))
     return out
+
+
+def _load_plan_patch(path_str: Optional[str]) -> Dict[str, Any]:
+    """Load an optional small (< 1 KB) incremental plan patch JSON."""
+    if not path_str:
+        return {}
+    p = Path(path_str)
+    if not p.exists():
+        return {}
+    obj = json.loads(p.read_text(encoding="utf-8-sig"))
+    return obj if isinstance(obj, dict) else {}
+
+
+def _apply_plan_patch_to_specs(
+    base_specs: Sequence[Dict[str, Any]],
+    patch: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Incrementally merge a small plan patch onto auto/base analysis specs without rewriting everything."""
+    if not patch:
+        return list(base_specs)
+    if patch.get("replace_analyses") is True and isinstance(patch.get("analyses"), list):
+        return [dict(s) for s in patch["analyses"] if isinstance(s, dict)]
+
+    drop_set = {str(n) for n in (patch.get("drop_analyses") or [])}
+    merged: List[Dict[str, Any]] = [dict(s) for s in base_specs if str(s.get("name", "")) not in drop_set]
+    name_to_idx = {str(s.get("name", "")): i for i, s in enumerate(merged) if s.get("name")}
+
+    add_list: List[Dict[str, Any]] = []
+    for key in ("add_analyses", "analyses"):
+        if isinstance(patch.get(key), list):
+            add_list.extend(s for s in patch[key] if isinstance(s, dict))
+
+    for sp in add_list:
+        nm = str(sp.get("name", ""))
+        if nm and nm in name_to_idx:
+            merged[name_to_idx[nm]] = dict(sp)
+        else:
+            if nm:
+                name_to_idx[nm] = len(merged)
+            merged.append(dict(sp))
+    return merged
 
 
 def _auto_plan_analyses(
@@ -381,12 +432,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     plan_obj: Dict[str, Any] = {}
     if args.plan and Path(args.plan).exists():
         plan_obj = json.loads(Path(args.plan).read_text(encoding="utf-8-sig"))
+    plan_patch = _load_plan_patch(getattr(args, "plan_patch", None))
 
     # Load data source
     cols, raw_rows, src_meta = load_tabular_source(
         args.data,
-        sql_table=args.sql_table or plan_obj.get("sql_table"),
-        sql_query=args.sql_query or plan_obj.get("sql_query"),
+        sql_table=args.sql_table or plan_patch.get("sql_table") or plan_obj.get("sql_table"),
+        sql_query=args.sql_query or plan_patch.get("sql_query") or plan_patch.get("filter_sql") or plan_obj.get("sql_query"),
     )
 
     sqlite_audits: List[Dict[str, Any]] = []
@@ -402,20 +454,25 @@ def cmd_run(args: argparse.Namespace) -> int:
             sqlite_audits.append(qa)
 
     data_dict = load_data_dictionary(args.dict or plan_obj.get("data_dictionary"))
-    sentinels = _parse_float_list(args.missing_sentinels) or list(plan_obj.get("missing_sentinels", []))
+    if isinstance(plan_patch.get("data_dictionary_overrides"), dict):
+        for col_k, spec_v in plan_patch["data_dictionary_overrides"].items():
+            if isinstance(spec_v, dict):
+                data_dict[str(col_k)] = {**data_dict.get(str(col_k), {}), **spec_v}
+    patch_sentinels = [float(x) for x in (plan_patch.get("missing_sentinels") or []) if is_finite(x)]
+    sentinels = list(dict.fromkeys(_parse_float_list(args.missing_sentinels) + list(plan_obj.get("missing_sentinels", [])) + patch_sentinels))
 
     cleaning = clean_and_audit_dataset(
         columns=cols,
         raw_rows=raw_rows,
         source_meta=src_meta,
         data_dict=data_dict,
-        id_column=args.id_col or plan_obj.get("id_column"),
-        group_column=args.group or plan_obj.get("group_column"),
+        id_column=args.id_col or plan_patch.get("id_column") or plan_obj.get("id_column"),
+        group_column=args.group or plan_patch.get("group_column") or plan_obj.get("group_column"),
         missing_sentinels=sentinels,
-        dedup_policy=args.dedup_policy or plan_obj.get("dedup_policy", "auto"),
+        dedup_policy=(plan_patch.get("dedup_policy") if args.dedup_policy == "auto" and plan_patch.get("dedup_policy") else args.dedup_policy) or plan_obj.get("dedup_policy", "auto"),
         normalize_mixed_units=not args.no_unit_norm,
-        normalize_category_case=args.normalize_category_case or bool(plan_obj.get("normalize_category_case", False)),
-        drop_domain_impossible=args.drop_domain_impossible or bool(plan_obj.get("drop_domain_impossible", False)),
+        normalize_category_case=args.normalize_category_case or bool(plan_patch.get("normalize_category_case", False)) or bool(plan_obj.get("normalize_category_case", False)),
+        drop_domain_impossible=args.drop_domain_impossible or bool(plan_patch.get("drop_domain_impossible", False)) or bool(plan_obj.get("drop_domain_impossible", False)),
     )
 
     # Global numeric descriptives
@@ -433,7 +490,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     }
 
     # Determine analyses to execute
-    specs = list(plan_obj.get("analyses", [])) if plan_obj.get("analyses") else _auto_plan_analyses(cleaning, args)
+    base_specs = list(plan_obj.get("analyses", [])) if plan_obj.get("analyses") else _auto_plan_analyses(cleaning, args)
+    specs = _apply_plan_patch_to_specs(base_specs, plan_patch)
     analyses: List[Dict[str, Any]] = []
     charts: List[Dict[str, Any]] = []
     for idx, spec in enumerate(specs, start=1):
@@ -532,11 +590,39 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     artifacts.append({"kind": "reproduce_script", **rep_script})
 
-    extra_fields = None
+    extra_fields: Optional[Dict[str, Any]] = None
+    if isinstance(plan_patch.get("extra_fields"), dict):
+        extra_fields = dict(plan_patch["extra_fields"])
     if args.extra_fields_json and Path(args.extra_fields_json).exists():
-        extra_fields = json.loads(Path(args.extra_fields_json).read_text(encoding="utf-8-sig"))
+        loaded_extra = json.loads(Path(args.extra_fields_json).read_text(encoding="utf-8-sig"))
+        extra_fields = {**(extra_fields or {}), **loaded_extra}
 
-    # Preliminary status & report
+    # Render report.md before final result assembly so export_artifact / content_map /
+    # artifacts all include report.md with its true SHA-256 and strict pruning stays intact.
+    prelim_status = determine_run_status(
+        cleaning=cleaning,
+        analyses=analyses,
+        sqlite_audits=sqlite_audits,
+        auto_suite_mode=False,
+        status_enum=output_contract.get("status_enum"),
+    )
+    report_md = render_markdown_report(
+        case_id=case_id,
+        cleaning=cleaning,
+        analyses=analyses,
+        charts=charts,
+        sqlite_audits=sqlite_audits,
+        env_snapshot=env_snapshot,
+        status=prelim_status,
+    )
+    rep_path = out_dir / "report.md"
+    rep_path.write_text(report_md, encoding="utf-8")
+    rep_art_idx = len(artifacts)
+    artifacts.append(
+        {"kind": "report_markdown", "path": str(rep_path), "sha256": sha256_file(rep_path), "size_bytes": rep_path.stat().st_size}
+    )
+
+    contract_audit: Dict[str, Any] = {}
     result_obj = assemble_result_json(
         case_id=case_id,
         output_contract=output_contract,
@@ -547,6 +633,342 @@ def cmd_run(args: argparse.Namespace) -> int:
         artifacts=artifacts,
         env_snapshot=env_snapshot,
         extra_fields=extra_fields,
+        global_descriptives=global_descriptives,
+        audit_out=contract_audit,
+    )
+    if result_obj.get("status") != prelim_status:
+        report_md = render_markdown_report(
+            case_id=case_id,
+            cleaning=cleaning,
+            analyses=analyses,
+            charts=charts,
+            sqlite_audits=sqlite_audits,
+            env_snapshot=env_snapshot,
+            status=result_obj.get("status", prelim_status),
+        )
+        rep_path.write_text(report_md, encoding="utf-8")
+        artifacts[rep_art_idx] = {
+            "kind": "report_markdown",
+            "path": str(rep_path),
+            "sha256": sha256_file(rep_path),
+            "size_bytes": rep_path.stat().st_size,
+        }
+        result_obj = assemble_result_json(
+            case_id=case_id,
+            output_contract=output_contract,
+            cleaning=cleaning,
+            analyses=analyses,
+            charts=charts,
+            sqlite_audits=sqlite_audits,
+            artifacts=artifacts,
+            env_snapshot=env_snapshot,
+            extra_fields=extra_fields,
+            global_descriptives=global_descriptives,
+            audit_out=contract_audit,
+        )
+
+    _write_json(out_dir / "result.json", result_obj)
+    verify_res = verify_output_bundle(out_dir, case_json_path=args.case_json)
+    _write_json(work_dir / "verification_report.json", verify_res)
+
+    summary_out = {
+        "status": result_obj.get("status", prelim_status),
+        "case_id": result_obj.get("case_id", case_id),
+        "output_dir": str(out_dir),
+        "n_analyses": len(analyses),
+        "n_charts": len(charts),
+        "verification_all_pass": verify_res["all_pass"],
+        "verification_errors": verify_res["errors"],
+        "verification_warnings": verify_res["warnings"],
+        "auto_synthesized_keys": contract_audit.get("auto_synthesized_keys", []),
+        "output_contract_audit": contract_audit,
+    }
+    print(json.dumps(summary_out, ensure_ascii=False, indent=2))
+    return 0 if verify_res["all_pass"] else 1
+
+
+def cmd_auto_suite(args: argparse.Namespace) -> int:
+    """Zero-manual-plan end-to-end discovery, cleaning, multi-analysis suite, charts & verification."""
+    input_dir = Path(args.input_dir)
+    out_dir = Path(args.out)
+    work_dir = Path(args.work) if args.work else (out_dir / "_work")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    case_json_path = args.case_json or (str(input_dir / "case.json") if (input_dir / "case.json").exists() else None)
+    manifest = inspect_case_directory(input_dir, case_json_path=case_json_path)
+    if case_json_path is None and manifest.get("case_json_path"):
+        case_json_path = manifest["case_json_path"]
+    _write_json(work_dir / "intake_manifest.json", manifest)
+
+    case_id = args.case_id or manifest.get("case_id")
+    output_contract = manifest.get("output_contract") or {
+        "required_keys": [],
+        "optional_keys": [],
+        "field_specs": {},
+        "expected_files": [],
+        "additional_properties": True,
+        "allowed_top_level_keys": [],
+        "status_enum": [],
+    }
+
+    # Collect lightweight task guidance from task.md + case.json + material.json + artifacts/* workorders
+    task_chunks: List[str] = []
+    tmd_path = Path(args.task_md) if args.task_md else (Path(manifest["task_md_path"]) if manifest.get("task_md_path") else None)
+    if tmd_path and tmd_path.exists():
+        try:
+            task_chunks.append(tmd_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            pass
+    if manifest.get("case_metadata"):
+        task_chunks.append(json.dumps(manifest["case_metadata"], ensure_ascii=False))
+    if manifest.get("material_metadata"):
+        task_chunks.append(json.dumps(manifest["material_metadata"], ensure_ascii=False))
+    for wo in manifest.get("artifact_workorders", []):
+        if wo.get("kind") == "material_json":
+            continue
+        if wo.get("content") is not None:
+            task_chunks.append(json.dumps(wo["content"], ensure_ascii=False))
+        elif wo.get("text_preview"):
+            task_chunks.append(str(wo["text_preview"]))
+    task_text = "\n".join(task_chunks)
+
+    plan_patch = _load_plan_patch(getattr(args, "plan_patch", None))
+    data_path, sql_table, sql_query, multi_source_audit = select_primary_source(
+        manifest,
+        explicit_data=args.data or plan_patch.get("data"),
+        explicit_sql_table=args.sql_table or plan_patch.get("sql_table"),
+        explicit_sql_query=args.sql_query or plan_patch.get("sql_query") or plan_patch.get("filter_sql"),
+    )
+    if not data_path:
+        fail_res = {
+            "case_id": case_id or "unspecified_case_id",
+            "skill": {"name": SKILL_NAME, "version": __version__},
+            "status": "failed",
+            "summary": f"No supported tabular or SQLite data source found under {input_dir}.",
+            "sources": [],
+            "analysis_results": [],
+            "uncertainty": {"warnings": [f"No CSV/TSV/JSON/SQLite data source found in {input_dir}."]},
+            "change_records": [],
+            "seven_scenario_coverage": {
+                k: {"checked": True, "note": "No data source available."}
+                for k in (
+                    "missing_values",
+                    "outliers",
+                    "duplicate_records",
+                    "statistical_assumptions",
+                    "chart_selection",
+                    "code_execution",
+                    "database_fields",
+                )
+            },
+            "artifacts": [],
+        }
+        _write_json(out_dir / "result.json", fail_res)
+        print(json.dumps({"status": "failed", "error": fail_res["summary"]}, ensure_ascii=False, indent=2))
+        return 1
+
+    cols, raw_rows, src_meta = load_tabular_source(
+        data_path,
+        sql_table=sql_table,
+        sql_query=sql_query,
+    )
+    sqlite_audits: List[Dict[str, Any]] = []
+    if src_meta.get("sqlite_audit"):
+        sqlite_audits.append(src_meta["sqlite_audit"])
+    if src_meta.get("query_audit"):
+        sqlite_audits.append(src_meta["query_audit"])
+    # Also retain schema audits of any additional SQLite databases in /input
+    for sq_entry in manifest.get("sqlite_databases", []):
+        if str(sq_entry.get("path")) != str(data_path) and sq_entry.get("sqlite_audit"):
+            sqlite_audits.append(sq_entry["sqlite_audit"])
+
+    data_dict = load_merged_dictionaries(manifest, explicit_dict=args.dict)
+    if isinstance(plan_patch.get("data_dictionary_overrides"), dict):
+        for col_k, spec_v in plan_patch["data_dictionary_overrides"].items():
+            if isinstance(spec_v, dict):
+                data_dict[str(col_k)] = {**data_dict.get(str(col_k), {}), **spec_v}
+    patch_sentinels = [float(x) for x in (plan_patch.get("missing_sentinels") or []) if is_finite(x)]
+    sentinels = list(dict.fromkeys(_parse_float_list(args.missing_sentinels) + patch_sentinels))
+    task_guidance = parse_task_guidance(task_text, cols)
+
+    cleaning = clean_and_audit_dataset(
+        columns=cols,
+        raw_rows=raw_rows,
+        source_meta=src_meta,
+        data_dict=data_dict,
+        id_column=args.id_col or plan_patch.get("id_column"),
+        missing_sentinels=sentinels,
+        dedup_policy=(plan_patch.get("dedup_policy") if args.dedup_policy == "auto" and plan_patch.get("dedup_policy") else args.dedup_policy),
+        normalize_mixed_units=not args.no_unit_norm,
+        normalize_category_case=args.normalize_category_case or bool(plan_patch.get("normalize_category_case", False)),
+        drop_domain_impossible=args.drop_domain_impossible or bool(plan_patch.get("drop_domain_impossible", False)),
+    )
+
+    suite_plan = plan_comprehensive_suite(
+        cleaning=cleaning,
+        guidance=task_guidance,
+        max_group_outcomes=args.max_group_outcomes,
+    )
+    if plan_patch:
+        suite_plan["analyses"] = _apply_plan_patch_to_specs(suite_plan.get("analyses") or [], plan_patch)
+        suite_plan["plan_patch_applied"] = True
+    _write_json(work_dir / "auto_suite_plan.json", {k: v for k, v in suite_plan.items() if k != "correlation_matrix"})
+
+    # Global descriptives for ALL numeric & categorical columns (after any integer-class promotion)
+    global_descriptives = {
+        c: describe_vector(
+            [r.get(c) for r in cleaning["cleaned_rows"]],
+            name=c,
+            unit=cleaning["profiles"][c].get("unit"),
+            alpha=args.alpha,
+            seed=args.seed + i,
+            n_boot=min(args.n_boot, 600),
+        )
+        for i, c in enumerate(cols)
+        if cleaning["profiles"][c]["inferred_type"] == "numeric"
+    }
+    categorical_summaries = {
+        c: describe_categorical([r.get(c) for r in cleaning["cleaned_rows"]], name=c, alpha=args.alpha)
+        for c in cols
+        if cleaning["profiles"][c]["inferred_type"] == "categorical" and cleaning["profiles"][c]["n_unique_non_missing"] <= 30
+    }
+
+    corr_mat_res = suite_plan.get("correlation_matrix")
+    specs = list(suite_plan.get("analyses") or [])
+    charts: List[Dict[str, Any]] = []
+    max_plots = 0 if args.no_plots else max(1, int(args.max_plots))
+
+    # Prioritize correlation heatmap first when >= 2 numeric features exist
+    if max_plots > 0 and corr_mat_res and corr_mat_res.get("status") == "ok":
+        hm_chart = render_correlation_heatmap_if_available(corr_mat_res, out_dir, seed=args.seed)
+        if hm_chart:
+            charts.append(hm_chart)
+
+    # Smart plot allocation across analyses: prioritize OLS, contingency, paired, and top group/corr charts
+    plot_budget_left = max(0, max_plots - len(charts))
+    priority_designs = {"ols", "contingency", "paired", "corr"}
+    plot_indices = set()
+    for idx_i, sp in enumerate(specs):
+        if len(plot_indices) >= plot_budget_left:
+            break
+        if sp.get("design") in priority_designs:
+            plot_indices.add(idx_i)
+    for idx_i, sp in enumerate(specs):
+        if len(plot_indices) >= plot_budget_left:
+            break
+        if idx_i not in plot_indices:
+            plot_indices.add(idx_i)
+
+    analyses: List[Dict[str, Any]] = []
+    for idx, spec in enumerate(specs, start=1):
+        a_out, c_out = _execute_one_analysis(
+            spec=spec,
+            cleaning=cleaning,
+            alpha=args.alpha,
+            seed=args.seed + idx * 100,
+            n_boot=args.n_boot,
+            out_dir=out_dir,
+            make_plots=(idx - 1) in plot_indices,
+            idx=idx,
+        )
+        analyses.append(a_out)
+        if c_out:
+            charts.append(c_out)
+
+    # Familywise multiplicity across all executed primary tests
+    multi_p_summary = None
+    if len(analyses) >= 2:
+        raw_ps, names_p = [], []
+        for a in analyses:
+            pt = a["result"].get("primary_test") or a["result"].get("model_fit") or {}
+            pv = pt.get("p_value")
+            if pv is not None and is_finite(pv):
+                raw_ps.append(float(pv))
+                names_p.append(a["name"])
+        if len(raw_ps) >= 2:
+            p_holm = adjust_pvalues(raw_ps, "holm")
+            p_bh = adjust_pvalues(raw_ps, "bh")
+            multi_p_summary = {
+                "n_tests_in_family": len(raw_ps),
+                "adjustments": [
+                    {"analysis": nm, "p_raw": round(pr, 8), "p_holm": round(ph, 8), "p_bh_fdr": round(pb, 8)}
+                    for nm, pr, ph, pb in zip(names_p, raw_ps, p_holm, p_bh)
+                ],
+            }
+
+    env_snapshot = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "skill": {"name": SKILL_NAME, "version": __version__},
+        "mode": "auto-suite",
+        "python_version": sys.version.split()[0],
+        "platform": platform.platform(),
+        "math_backends": backend_info(),
+        "alpha": args.alpha,
+        "seed": args.seed,
+        "n_boot": args.n_boot,
+        "cli_argv": sys.argv[1:],
+    }
+
+    artifacts: List[Dict[str, Any]] = []
+    if cols and cleaning["cleaned_rows"]:
+        c_meta = write_cleaned_csv(cols, cleaning["cleaned_rows"], out_dir / "cleaned_data.csv")
+        artifacts.append({"kind": "cleaned_table", **c_meta})
+    if cols and len(cleaning["deduplicated_rows"]) < len(cleaning["cleaned_rows"]):
+        d_meta = write_cleaned_csv(cols, cleaning["deduplicated_rows"], out_dir / "cleaned_data_deduplicated.csv")
+        artifacts.append({"kind": "deduplicated_table", **d_meta})
+
+    clean_audit_export = {k: v for k, v in cleaning.items() if k not in ("cleaned_rows", "deduplicated_rows", "raw_parsed_rows", "dropped_rows")}
+    artifacts.append({"kind": "cleaning_audit", **_write_json(out_dir / "cleaning_audit.json", clean_audit_export)})
+    artifacts.append({"kind": "cleaning_rules", **_write_json(out_dir / "cleaning_rules.json", cleaning["cleaning_rules"])})
+    artifacts.append(
+        {
+            "kind": "stats_summary",
+            **_write_json(
+                out_dir / "stats_summary.json",
+                {
+                    "global_descriptives": global_descriptives,
+                    "categorical_summaries": categorical_summaries,
+                    "correlation_matrix": corr_mat_res,
+                    "analyses": analyses,
+                    "familywise_multiplicity_across_analyses": multi_p_summary,
+                },
+            ),
+        }
+    )
+    if corr_mat_res and corr_mat_res.get("status") == "ok":
+        artifacts.append({"kind": "correlation_matrix", **_write_json(out_dir / "correlation_matrix.json", corr_mat_res)})
+    artifacts.append({"kind": "environment_snapshot", **_write_json(out_dir / "environment_snapshot.json", env_snapshot)})
+    if sqlite_audits:
+        artifacts.append({"kind": "sqlite_audit", **_write_json(out_dir / "sqlite_audit.json", sqlite_audits)})
+
+    for c in charts:
+        for rf in c.get("rendered_files", []):
+            artifacts.append({"kind": f"figure_{rf['format']}", **rf})
+
+    rep_script = generate_reproduce_script(
+        {
+            "skill_script": str(Path(__file__).resolve()),
+            "cwd": str(Path.cwd().resolve()),
+            "cli_argv": sys.argv[1:],
+        },
+        out_dir / "reproduce_analysis.py",
+    )
+    artifacts.append({"kind": "reproduce_script", **rep_script})
+
+    extra_fields: Optional[Dict[str, Any]] = None
+    if isinstance(plan_patch.get("extra_fields"), dict):
+        extra_fields = dict(plan_patch["extra_fields"])
+    if args.extra_fields_json and Path(args.extra_fields_json).exists():
+        loaded_extra = json.loads(Path(args.extra_fields_json).read_text(encoding="utf-8-sig"))
+        extra_fields = {**(extra_fields or {}), **loaded_extra}
+
+    prelim_status = determine_run_status(
+        cleaning=cleaning,
+        analyses=analyses,
+        sqlite_audits=sqlite_audits,
+        auto_suite_mode=True,
+        status_enum=output_contract.get("status_enum"),
     )
     report_md = render_markdown_report(
         case_id=case_id,
@@ -555,27 +977,99 @@ def cmd_run(args: argparse.Namespace) -> int:
         charts=charts,
         sqlite_audits=sqlite_audits,
         env_snapshot=env_snapshot,
-        status=result_obj["status"],
+        status=prelim_status,
+        global_descriptives=global_descriptives,
+        categorical_summaries=categorical_summaries,
+        correlation_matrix_res=corr_mat_res,
+        multi_source_audit=multi_source_audit,
+        task_guidance=task_guidance,
     )
     rep_path = out_dir / "report.md"
     rep_path.write_text(report_md, encoding="utf-8")
-    artifacts.append({"kind": "report_markdown", "path": str(rep_path), "sha256": sha256_file(rep_path), "size_bytes": rep_path.stat().st_size})
-    result_obj["artifacts"] = artifacts
+    rep_art_idx = len(artifacts)
+    artifacts.append(
+        {"kind": "report_markdown", "path": str(rep_path), "sha256": sha256_file(rep_path), "size_bytes": rep_path.stat().st_size}
+    )
+
+    contract_audit: Dict[str, Any] = {}
+    result_obj = assemble_result_json(
+        case_id=case_id,
+        output_contract=output_contract,
+        cleaning=cleaning,
+        analyses=analyses,
+        charts=charts,
+        sqlite_audits=sqlite_audits,
+        artifacts=artifacts,
+        env_snapshot=env_snapshot,
+        extra_fields=extra_fields,
+        global_descriptives=global_descriptives,
+        categorical_summaries=categorical_summaries,
+        correlation_matrix_res=corr_mat_res,
+        multi_source_audit=multi_source_audit,
+        task_guidance=task_guidance,
+        auto_suite_mode=True,
+        audit_out=contract_audit,
+    )
+    if result_obj.get("status") != prelim_status:
+        report_md = render_markdown_report(
+            case_id=case_id,
+            cleaning=cleaning,
+            analyses=analyses,
+            charts=charts,
+            sqlite_audits=sqlite_audits,
+            env_snapshot=env_snapshot,
+            status=result_obj.get("status", prelim_status),
+            global_descriptives=global_descriptives,
+            categorical_summaries=categorical_summaries,
+            correlation_matrix_res=corr_mat_res,
+            multi_source_audit=multi_source_audit,
+            task_guidance=task_guidance,
+        )
+        rep_path.write_text(report_md, encoding="utf-8")
+        artifacts[rep_art_idx] = {
+            "kind": "report_markdown",
+            "path": str(rep_path),
+            "sha256": sha256_file(rep_path),
+            "size_bytes": rep_path.stat().st_size,
+        }
+        result_obj = assemble_result_json(
+            case_id=case_id,
+            output_contract=output_contract,
+            cleaning=cleaning,
+            analyses=analyses,
+            charts=charts,
+            sqlite_audits=sqlite_audits,
+            artifacts=artifacts,
+            env_snapshot=env_snapshot,
+            extra_fields=extra_fields,
+            global_descriptives=global_descriptives,
+            categorical_summaries=categorical_summaries,
+            correlation_matrix_res=corr_mat_res,
+            multi_source_audit=multi_source_audit,
+            task_guidance=task_guidance,
+            auto_suite_mode=True,
+            audit_out=contract_audit,
+        )
 
     _write_json(out_dir / "result.json", result_obj)
-    verify_res = verify_output_bundle(out_dir, case_json_path=args.case_json)
+    verify_res = verify_output_bundle(out_dir, case_json_path=case_json_path)
     _write_json(work_dir / "verification_report.json", verify_res)
 
     summary_out = {
-        "status": result_obj["status"],
-        "case_id": result_obj["case_id"],
+        "status": result_obj.get("status", prelim_status),
+        "case_id": result_obj.get("case_id", case_id),
+        "primary_source": data_path,
+        "sql_object": sql_table,
         "output_dir": str(out_dir),
+        "promoted_integer_group_columns": suite_plan.get("promoted_integer_group_columns", []),
         "n_analyses": len(analyses),
+        "n_correlation_pairs": (corr_mat_res or {}).get("n_pairs", 0),
         "n_charts": len(charts),
         "verification_all_pass": verify_res["all_pass"],
         "verification_errors": verify_res["errors"],
         "verification_warnings": verify_res["warnings"],
-        "output_contract_audit": result_obj["output_contract_audit"],
+        "auto_synthesized_keys": contract_audit.get("auto_synthesized_keys", []),
+        "output_contract_audit": contract_audit,
     }
     print(json.dumps(summary_out, ensure_ascii=False, indent=2))
     return 0 if verify_res["all_pass"] else 1
@@ -584,6 +1078,33 @@ def cmd_run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="run_stat_audit.py", description="Scientific Statistical Analysis & Result Interpretation CLI")
     sub = p.add_subparsers(dest="command", required=True)
+
+    p_auto = sub.add_parser("auto-suite", help="Zero-manual-plan end-to-end discovery, cleaning, multi-analysis suite, charts & verification")
+    p_auto.add_argument("--input-dir", required=True, help="Case input directory (e.g. /input)")
+    p_auto.add_argument("--out", required=True, help="Final output directory (e.g. /app/output)")
+    p_auto.add_argument("--work", default=None, help="Working directory (e.g. /app/work)")
+    p_auto.add_argument("--case-json", default=None, help="Optional explicit case.json path")
+    p_auto.add_argument("--case-id", default=None, help="Optional case_id override")
+    p_auto.add_argument("--task-md", default=None, help="Optional explicit task.md path for keyword guidance")
+    p_auto.add_argument("--data", default=None, help="Optional explicit data file override")
+    p_auto.add_argument("--sql-table", default=None, help="Optional SQLite table/view override")
+    p_auto.add_argument("--sql-query", default=None, help="Optional read-only SQL query override")
+    p_auto.add_argument("--dict", default=None, help="Optional explicit data dictionary override")
+    p_auto.add_argument("--id-col", default=None)
+    p_auto.add_argument("--missing-sentinels", default=None)
+    p_auto.add_argument("--dedup-policy", default="auto", choices=["auto", "drop_exact", "keep_all"])
+    p_auto.add_argument("--no-unit-norm", action="store_true")
+    p_auto.add_argument("--normalize-category-case", action="store_true")
+    p_auto.add_argument("--drop-domain-impossible", action="store_true")
+    p_auto.add_argument("--plan-patch", default=None, help="Small (<1KB) incremental JSON patch to add/drop analyses, override SQL/sentinels/units/extra_fields")
+    p_auto.add_argument("--extra-fields-json", default=None, help="JSON file of extra case-specific output_contract fields")
+    p_auto.add_argument("--max-group-outcomes", type=int, default=6)
+    p_auto.add_argument("--max-plots", type=int, default=5)
+    p_auto.add_argument("--alpha", type=float, default=0.05)
+    p_auto.add_argument("--seed", type=int, default=42)
+    p_auto.add_argument("--n-boot", type=int, default=600)
+    p_auto.add_argument("--no-plots", action="store_true")
+    p_auto.set_defaults(func=cmd_auto_suite)
 
     p_ins = sub.add_parser("inspect", help="Inspect case input directory, output_contract, and SQLite/CSV schemas")
     p_ins.add_argument("--input-dir", required=True)
@@ -613,6 +1134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_r.add_argument("--sql-table", default=None, help="SQLite table name to read")
     p_r.add_argument("--sql-query", default=None, help="Read-only SQL query to extract analysis table")
     p_r.add_argument("--plan", default=None, help="Declarative JSON analysis plan")
+    p_r.add_argument("--plan-patch", default=None, help="Small (<1KB) incremental JSON patch merged onto plan/auto specs")
     p_r.add_argument("--design", default="auto", choices=["auto", "group", "paired", "corr", "ols", "contingency"])
     p_r.add_argument("--outcome", default=None)
     p_r.add_argument("--group", default=None)
