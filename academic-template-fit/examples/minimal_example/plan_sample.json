@@ -8,70 +8,100 @@
   "audience": "Research group seminar (illustrative minimal example)",
   "count": 2,
   "seconds": 60,
-  "style": {
-    "footer": "{page} / {total}",
-    "title_pt": 30,
-    "body_pt": 19,
-    "min_body": 16
-  },
+  "language": "en",
   "slides": [
     {
-      "role": "cover",
+      "layout_type": "cover",
       "title": "Synthetic Catalyst Selectivity Benchmark",
-      "claim": "Sample A improves selectivity to 92.4% vs. 78.1% for Control B at 25 deg C",
-      "body": [
-        "Minimal runnable interface example (synthetic data)",
-        "Conditions: 25 deg C, n = 3 independent replicates"
+      "subtitle": "Minimal Runnable Interface Example (25 °C, n = 3 Replicates)",
+      "claim": "Sample A improves selectivity to 92.4% vs. 78.1% for Control B at 25 °C",
+      "kpis": [
+        {
+          "value": "92.4 ± 0.8%",
+          "label": "Sample A Selectivity",
+          "note": "n = 3 replicates"
+        },
+        {
+          "value": "+14.3 pp",
+          "label": "Gain vs. Control B",
+          "note": "78.1 ± 1.2% baseline"
+        },
+        {
+          "value": "25 °C",
+          "label": "Constant Condition",
+          "note": "Synthetic fixture"
+        }
       ],
+      "meta_line": "Illustrative Synthetic Fixture · material_sample.txt L1-L4",
       "seconds": 20,
       "sources": [
         "material_sample.txt L1-L3"
       ],
       "notes": "Open by framing the synthetic benchmark scope and constant 25 deg C testing condition before moving to the comparison table.",
-      "changes": "Created cover slide bound to target template title layout",
+      "changes": "Created component-driven cover slide bound to target template title layout",
       "uncertainty": "Illustrative synthetic example only; high-temperature stability untested"
     },
     {
-      "role": "content",
+      "layout_type": "table_split",
+      "section_tag": "01 · BENCHMARK TABLE",
       "title": "Selectivity Comparison & Scope Limitations",
-      "claim": "Sample A outperforms Control B by +14.3 percentage points under identical 25 deg C conditions",
-      "body": [
-        "Sample A: 92.4 +/- 0.8% selectivity (n = 3)",
-        "Control B: 78.1 +/- 1.2% selectivity (n = 3)",
-        "Caveat: single-temperature synthetic fixture only"
-      ],
-      "visuals": [
-        {
-          "table": [
-            [
-              "System",
-              "Selectivity (%)",
-              "Temp (deg C)",
-              "Replicates (n)"
-            ],
-            [
-              "Sample A",
-              "92.4 +/- 0.8",
-              "25",
-              "3"
-            ],
-            [
-              "Control B",
-              "78.1 +/- 1.2",
-              "25",
-              "3"
-            ]
+      "claim": "Sample A outperforms Control B by +14.3 percentage points under identical 25 °C conditions",
+      "table": {
+        "headers": [
+          "System",
+          "Selectivity (%)",
+          "Temp (°C)",
+          "Replicates (n)"
+        ],
+        "rows": [
+          [
+            "Control B",
+            "78.1 ± 1.2",
+            "25",
+            "3"
           ],
-          "caption": "Table 1 · Synthetic selectivity comparison at 25 deg C (material_sample.txt L2-L3).",
-          "source": "material_sample.txt L2-L3"
+          [
+            "Sample A",
+            "92.4 ± 0.8",
+            "25",
+            "3"
+          ]
+        ],
+        "baseline_rows": [
+          0
+        ],
+        "highlight_rows": [
+          1
+        ],
+        "caption": "Table 1 · Synthetic selectivity comparison at 25 °C (material_sample.txt L2-L3)."
+      },
+      "cards": [
+        {
+          "tag": "PRIMARY RESULT",
+          "title": "Sample A Selectivity Gain",
+          "bullets": [
+            "Selectivity: 92.4 ± 0.8% vs. 78.1 ± 1.2% for Control B (+14.3 pp)",
+            "Conditions: identical 25 °C test bench across n = 3 independent runs"
+          ],
+          "accent": 1
+        },
+        {
+          "tag": "SCOPE BOUNDARY",
+          "title": "Single-Temperature Caveat",
+          "bullets": [
+            "Boundary: high-temperature thermal stability remains untested",
+            "Status: illustrative synthetic fixture only (not formal benchmark output)"
+          ],
+          "accent": 2
         }
       ],
+      "takeaway": "Takeaway: Sample A raises selectivity by +14.3 pp at 25 °C, pending high-temperature durability testing.",
       "seconds": 40,
       "sources": [
         "material_sample.txt L2-L4"
       ],
       "notes": "Compare Sample A against Control B in Table 1, then emphasize that the dataset only covers 25 deg C.",
-      "changes": "Placed native editable table with WCAG contrast-safe fills alongside bullet summary",
+      "changes": "Placed native editable table with WCAG contrast-safe baseline/highlight fills alongside structured insight cards",
       "uncertainty": "High-temperature stability untested (material_sample.txt L4)"
     }
   ]

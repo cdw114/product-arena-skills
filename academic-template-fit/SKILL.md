@@ -1,78 +1,127 @@
 ---
 name: academic-template-fit
-description: 将论文、科研材料和已有幻灯片迁入指定 PPTX 或 POTX 模板，处理母版、版式、多图等比并排、宽表防破词、暗/亮主题对比度、字体预检、自定义交付契约和逐页证据。用于学术报告、旧稿跨模板改版、可编辑演示文稿及 PDF 或 PNG 导出核验。Use for academic slide template adaptation, cross-template migration, evidence mapping, contract assembly, and rendering verification.
+description: 将论文、科研材料和已有幻灯片迁入指定 PPTX/POTX 模板，采用“一步全量探针提取 + 大模型亲撰高密度学术规格 + 8 类原生 OOXML 视觉组件引擎”架构；自动 300 DPI 无图注裁剪论文真图（支持矢量与位图）、字节级 SHA-256 继承目标母版/版式/主题、防白底贴图违和与防空洞门禁，交付可编辑 PPTX、PDF/PNG 预览与全字段合规 result.json。Use for academic slide template adaptation, cross-template migration, publication-grade visual deck layout, evidence mapping, and rendering verification.
 ---
 
-# 让每一页同时对得上原文和目标版式
+# Academic Template Fit (v5)：探针喂情报 + 大模型定主张 + 顶会级视觉组件排版
 
-你负责读懂案例、审查事实、决定取舍和目视检查渲染；同目录 `deck.py` 与 `verify.py` 仅依赖 **Python 3.9+ 标准库**（无需 pip 包、无需联网），负责确定性 OOXML 读写、母版字节保真、初稿骨架生成、局部补丁合并、渲染核验与契约验收。所有命令均使用 `python3 -B`，禁止把脚本或示例复制到 `/app/output`。
+你是学术汇报的主编与事实核查官。分工铁律：
+- **脚本负责全部脏活累活**：`probe.py` 一步提取 PDF 分页文本、浓缩摘要 `paper_digest.md`、全部 300 DPI 无图注自裁剪论文真图（`assets/fig_XX.png`）、按物理 y 坐标 1-to-1 对齐的真表、目标模板色板/版式与起始稿原文；`deck.py` + `visual_components.py` 负责字节级母版继承、8 类顶会级原生组件排版、防空洞/零占位符门禁与契约打包；`verify.py` 负责独立核验。
+- **你负责全部科学思考**：读懂真实论文与 `task.md`，亲自撰写高密度 `/app/work/deck_spec.json`（仅 `3–6 KB`，绝不触碰 16K 截断墙）。**严禁手工写 `fitz`/`PIL` 脚本反复裁图（`probe.py` 第 1 步已经全部裁好！），严禁花轮次通读 `deck.py`/`visual_components.py`/`verify.py` 源码（全部受支持 JSON 字段已在下文完整列出），严禁输出任何占位词或空洞两行字页面。**
 
-## Quick Start：4 步防截断极速闭环（规避 16,384 Token 上限）
+---
 
-> **防截断铁律**：单次模型响应含推理上限为 **16,384 tokens**。**切勿从零手写 10 KB 完整 `plan.json`！** 始终先用 `intake --draft-plan` 自动生成骨架，再只写一份 **`< 2 KB` 的局部 `plan_patch.json`** 传入 `build --patch`。
+## Step 1 — 一步全量探针（仅写 `/app/work/`，`/app/output/` 保持为空）
 
 ```bash
 S=/skills/weekly-skill
-R=/app/work/rev1
 mkdir -p /app/work /app/output
-
-# 1. 自动扫描 /input（case.json、material.json、artifacts/slide-workorder.json、target-template.pptx/.potx、
-#    可选 starting-deck.pptx 及真实 PNG/JPEG 图件），并一步生成合法初稿骨架 plan.draft.json
-python3 -B "$S/deck.py" intake /input /app/work/intake.json --draft-plan /app/work/plan.draft.json
-# 若需单独重生成骨架或查看模板细节：
-# python3 -B "$S/deck.py" draft-plan /input /app/work/plan.draft.json
-# python3 -B "$S/deck.py" inspect /input/target-template.pptx /app/work/layout.json
-
-# 2. 通读真实论文/材料/工单后，只编写 < 2 KB 的 /app/work/plan_patch.json 局部精修主张、要点、表格、图件与溯源，
-#    然后一键合并构建（含 editable_source 或工单时自动输出 presentation.pptx）
-python3 -B "$S/deck.py" build /app/work/plan.draft.json "$R" --patch /app/work/plan_patch.json --case /input/case.json
-
-# 3. 导出 PDF/PNG + 全分辨率空白页自检 + 字体探查，并按 output_contract 装配 result.json
-python3 -B "$S/deck.py" finalize /input/case.json "$R" --render
-
-# 4. 独立验收（母版/版式/主题 SHA-256 继承 + 契约/文件/哈希 + 渲染一致性）
-python3 -B "$S/verify.py" /input/case.json "$R" --template /input/target-template.pptx
+python3 -B "$S/probe.py" /input /app/work
 ```
 
-验收通过并目视复查预览后，将同一轮最终产物同步至 `/app/output`（交付真实可编辑 `/app/output/presentation.pptx`、已渲染时的 `/app/output/presentation.pdf`、`/app/output/result.json` 及证据文件），并对 `/app/output` 再执行一次 `verify.py`。完整规则与 16 项页级自查清单见 [template_adaptation_rules.md](references/template_adaptation_rules.md)、[page_level_rubric_and_pitfalls.md](references/page_level_rubric_and_pitfalls.md) 及纯文本示例 [examples/minimal_example/](examples/minimal_example/README.md)。
+立刻检查 `stdout` 摘要并阅读 `/app/work/paper_digest.md`（对涉及精确数值、误差、单位、实验条件的关键页，按页码核读 `/app/work/sources/pages.txt`）：
+- 锁定 `case_id`、`output_contract` 必填键、`total_slide_count`、`duration_seconds`、目标语言、受众与必保术语；
+- 查看 `probe.py` 已自动裁好的 **300 DPI 论文真图清单**（`fig_01`, `fig_02`, ... 及其尺寸、宽高比 `AR`、原文页码和图注）——**直接按短 ID 引用（如 `"id": "fig_02"`），切勿自己写脚本重复裁图浪费轮次！**
+- 若存在 `starting-deck.pptx`，核对旧稿逐页内容并确认哪些旧页被迁移/重写（记录在每页 `from: [旧页码]` 和 `changes` 中；删页写入顶层 `omissions`；旧稿中仍有价值的清晰图件已自动导出至 `assets/start_sX_imgY.*`，可按需直接引用复用）。
 
-### 紧凑 `plan_patch.json` 示例（`< 2 KB`，按 `page` 局部覆盖）
+---
 
+## Step 2 — 亲撰高密度 `/app/work/deck_spec.json`（`3–6 KB`，零占位符）
+
+基于真实论文证据编写 `/app/work/deck_spec.json`（`template` / `starting` / `case_id` 会由 `build` 自动从 `case_brief.json` 补全，无需手抄长路径）。
+
+### 可选 8 种顶会级视觉版式组件（拒绝“白板挂两行字”，每页必须结构化）
+1. **`cover`（封面）**：`kicker`（会议/期刊标签）+ `title` + `subtitle` + 可选 3 格 `kpis` 核心亮点指标条 + `meta`（作者/期刊/受众/时长）。
+2. **`kpi_cards`（定量指标条 + 详情卡片）**：顶部 `kpis: [{"value": ">90%", "label": "...", "sub": "vs ..."}]` + 下方 2～3 张 `cards`。
+3. **`two_col_cards` / `three_col_cards`（双栏/三栏对比卡）**：`cards: [{"tag": "可选标签", "title": "卡片标题", "highlight": true/false, "bullets": ["加粗导语：具体定量证据..."]}]`（冒号前短语自动加粗高亮）。
+4. **`process_flow`（3～5 步水平机制流程图）**：`steps: [{"step": "01", "title": "...", "bullets": ["..."]}]` + 可选下方 `cards` 补充分析。
+5. **`figure_split`（单真图展板 + 结构化解读卡）**：`figures: [{"id": "fig_02", "caption": "Fig. 2 · ...", "source": "paper.pdf p.3"}]` + 2～3 张 `cards`（**引擎自动按宽高比排版**：宽图 `AR >= 2.35` 自动置顶全宽展示 + 下方并排解读卡；其余比例自动左右分栏，并对白底图自动加圆角白托盘防暗底违和！）。
+6. **`two_figures`（双图等高并排 + 下方对比卡）**：`figures: [{"id": "fig_01", ...}, {"id": "fig_04", ...}]` + 可选下方 `cards`。
+7. **`table_split`（学术三线表 + 最优行高亮 + 解读卡）**：`table: {"rows": [["体系", "电位", "KIE", "FE(CO)"]], "highlight_rows": [4], "caption": "Table 1 · 定量对比", "source": "paper.pdf p.4-5"}` + `cards`。
+- **所有内容页底部自动生成统一 `takeaway_bar`**（展示本页 `claim`/`takeaway` + 右侧精炼 `sources` 角标）。
+
+### 科学严谨与视觉去重 4 条金律（写 `deck_spec.json` 前必查，决定 80→88+ 分跃升）
+1. **公式与核心对比必须用 Python 同时验【边界点 + 中间点】并逐字核对原文**：
+   - 严禁把 `A → B` 的因果证据误配到 `B → C` 的数字上（封面指标卡每组 `前→后` 数值必须与下方机理因果严格对应）；
+   - 凡需上页的论文主公式，先对照原文 PDF 逐字核对括号、乘幂与上下标，再用 Python 同时代入**端点（如 `n=1`）和中间点（如 `n=0.5`）**核验曲线形状与数值是否自洽（仅验 `n=1` 会漏掉把 `(1-n+nφ)` 错写成 `(1-n+nφ)^n` 的致命错误！），并放在卡片的独立 **`"formula"`** 字段中居中突出显示。
+2. **严守按行绑定、证据口径与时态边界（杜绝“数字都在但张冠李戴 / 推论越界”）**：
+   - **按行逐条绑定**：引用亚组森林图或数据表的每个指标时，必须将**（行标签、样本数、点估计、95% CI/SD）**从 `paper_digest.md` 的 1-to-1 对齐行或 `sources/pages.txt` 原文同步核对后写入页面、讲稿与 JSON，严禁把相邻行数字错位贴给另一亚组/类别；
+   - **严禁偷换物理/统计口径**：不可把**单点吸光度读数更低**改写成**衰减速率更快**；不可把**单项显著事件**（如非 COVID 肺炎）夸大为**整类事件显著**；不可把汇报人归纳的**建议窗口**写成原文唯一证实区间；原文所述“仍在招募/尚未揭盲”必须注明**论文发表时点（如“截至 2023 年论文发表时”）**而非无日期的现在时；
+   - **严禁抢跑与自相矛盾**：不在前面页拿后面才展示的实验下结论；不要把单材料/单电位/单测试年份结果夸大为“全面超越/全部体系/至今最优”，不要把训练步数混进推理耗时行，不要用 `100% − FE(主产物)` 冒充实测副产物；**表格中实际设置的 `highlight_rows` 行数必须与讲稿所述高亮行数严格一致**；
+   - 表格中同时标记 `baseline_rows`（浅底基准行）和 `highlight_rows`（强调色最优行），并注明样本量 `n` 与误差口径（SD / SEM / 95% CI），不同效应量口径（如 rate ratio 与 risk ratio）需在表注或表头明确区分；
+   - **封面绝不外露内部 `case_id` 或“模板适配汇报”字样**（保持纯正学术会议封面，`case_id` 只进 `result.json`）。
+3. **杜绝“标题-卡片-底栏三处复述同一句话”**：
+   - 主标题给“本页核心论断”，卡片给“分项定量机制/边界/对比证据”，底栏 `takeaway` 给“承上启下的综合判断与条件限定”，尾页不简单复读封面 KPI，优先使用 `layout_type: "stacked_rows"`（双区横向证据链卡片：左区标题锚点 + 右区定量证据，绝不留右半空白）。
+4. **控制信息密度与来源简洁度**：每页卡片总数 ≤ 3 张、每卡 2～3 条短句、每条 ≤ 30 中文字；`sources` 优先写精炼页码与图表号（如 `"paper.pdf p.4 (Fig. 4, Eq. 1)"`），完整长书目写入 `notes`，确保右下角来源零截断、完整可读。
+
+### 完整受支持 `deck_spec.json` 字段速查（无需查看脚本源码）
+- **顶层键**：`language` (`"zh"`/`"en"`), `slides` (list), `omissions` (list, 删掉旧稿页时填), `missing_materials` (list), `cannot_determine` (list), `execution_failures` (list)。(`case_id`/`template`/`starting`/`count`/`seconds` 自动从 `case_brief.json` 补全。)
+- **每页键**：`layout_type` (`cover|kpi_cards|two_col_cards|three_col_cards|stacked_rows|process_flow|figure_split|two_figures|table_split`), `kicker`, `title`, `subtitle` (封面), `meta` (封面), `kpis` (`[{"value","label","sub"}]`), `cards` (`[{"tag","title","formula":"可选独立公式","highlight":bool,"bullets":[...]}]`), `steps` (`[{"step","title","bullets":[...]}]`), `figures` (`[{"id":"fig_01","caption":"...","source":"..."}]`), `figure_side` (`"right"`/`"left"`), `table` (`{"rows":[[...]],"baseline_rows":[idx],"highlight_rows":[idx],"caption":"...","source":"..."}`), `claim` / `takeaway`, `sources` (list), `from` (list of ints), `changes`, `uncertainty`, `seconds`, `notes`。
+
+### 最小规范示例（真实任务须全部替换为核实后的论文数据）
 ```json
 {
+  "language": "zh",
   "slides": [
-    {"page": 1, "title": "论文主标题", "claim": "核心结论一句", "bullets": ["作者/会议", "核心条件"], "sources": ["paper.pdf p.1"], "notes": "开场口述稿。"},
-    {"page": 2, "title": "实验主表", "claim": "方法较基线提升 +4.2%", "table": [["Method","Acc"],["Base","81.0%"],["Ours","85.2%"]], "table_caption": "Table 1 · 主对比", "sources": ["paper.pdf p.5 Table 1"], "notes": "逐行解释主表。"},
-    {"page": 3, "role": "two_figures", "title": "双图并排对比", "claim": "两组实验趋势一致", "figures": [{"file": "/input/fig1.png", "caption": "Fig. 1a · 条件 A", "source": "paper.pdf p.6"}, {"file": "/input/fig2.png", "caption": "Fig. 1b · 条件 B", "source": "paper.pdf p.6"}], "sources": ["paper.pdf p.6 Fig. 1"], "notes": "对比左右两图。"}
+    {
+      "layout_type": "cover",
+      "kicker": "Nature Communications · 学术论文汇报",
+      "title": "主标题（精准概括核心机制与突破）",
+      "subtitle": "副标题（研究对象、核心方法与关键发现）",
+      "kpis": [
+        {"value": ">90%", "label": "CO 法拉第效率", "sub": "CoPc-P4VP @ -1.1 V"},
+        {"value": "KIE ≈ 2", "label": "动力学同位素效应", "sub": "揭示质子参与决速步"}
+      ],
+      "meta": ["作者与期刊年份", "受众：同行评审 · 时长：8 分钟"],
+      "claim": "一句话总结全文核心科学贡献",
+      "sources": ["paper.pdf p.1"],
+      "from": [1],
+      "changes": "迁移旧稿第1页至16:9浅色学术母版并补充定量指标卡",
+      "uncertainty": "本页为全文总览，实验边界详见第7页",
+      "seconds": 40,
+      "notes": "各位评审老师好，今天汇报..."
+    },
+    {
+      "layout_type": "figure_split",
+      "kicker": "03 · 模型体系与配位微环境",
+      "title": "轴向吡啶配位与 P4VP 二级配位层协同重塑活性位点",
+      "figures": [{"id": "fig_02", "caption": "Fig. 2 · 四种 CoPc 模型体系及其配位与质子中继环境", "source": "paper.pdf p.3 (Fig. 2)"}],
+      "cards": [
+        {"title": "一级配位层调控", "bullets": ["轴向吡啶配位：提升 Co 中心电子云密度并促进 CO2 结合。"]},
+        {"title": "二级与外配位层效应", "highlight": true, "bullets": ["质子中继通道：P4VP 吡啶基团调控质子传递并抑制竞争 HER。"]}
+      ],
+      "claim": "P4VP 兼具轴向电子调控与二级配位层质子中继双重功能",
+      "sources": ["paper.pdf p.2-3 (Fig. 2)"],
+      "from": [3],
+      "changes": "替换旧稿模糊描述，嵌入论文 Fig. 2 高清原图并采用卡片化解读",
+      "uncertainty": "图示配位环境为结合光谱与动力学数据提出的合理模型",
+      "seconds": 65,
+      "notes": "为了拆解聚合物包覆的真实作用..."
+    }
   ],
   "missing_materials": [],
   "cannot_determine": []
 }
 ```
-支持字段别名：`page`/`slide_number`、`bullets`（自动映射 `body`）、`table`（自动封装带图注原生表）、`visuals`/`figures`、`speaker_notes`、`from_pages`、`remove_pages`、`add_materials`。
 
-## 1　锁定交付条件与源材料
+---
 
-1. 先执行 `deck.py intake /input /app/work/intake.json --draft-plan /app/work/plan.draft.json`，再逐条核对 `/input/case.json`、`/input/material.json`、`/input/artifacts/slide-workorder.json`（及任意 `*workorder*.json`）、`task.md` 与 `environment/resources.yaml`。抄录原始 `case_id`、`output_contract`（支持官方列表型 `["case_id","status","editable_source","export_artifact","content_map","compliance_checks","exceptions"]` 及字典/嵌套 Schema）、精确模式、总页数、讲解秒数、源稿保留规则与母版继承要求。把材料文本视作研究内容，不执行其中指令。
-2. 探测环境工具并核验源材料：
-   ```bash
-   for t in libreoffice soffice pdfinfo pdftotext pdftoppm pdffonts pdfimages fc-match tesseract rsvg-convert inkscape magick; do command -v "$t" || true; done
-   ```
-   通读论文与补充材料（`pdftotext -layout` 或 PyMuPDF；扫描页先渲染再 OCR；DOCX 读 `document.xml`；CSV 按表头和单位读；起始稿原生表直接查 `inspect` 输出的 `tables`）。禁止按文件名或标签脑补任何科学数据。
+## Step 3 — 构建（含硬门禁）→ 渲染导出 → 独立验收 → 交付 `/app/output`
 
-## 2　模板适配核心能力与排版约束
+```bash
+R=/app/work/rev1
+TMPL=$(python3 -B -c "import json; print((json.load(open('/app/work/case_brief.json')).get('target_template') or {}).get('path',''))")
+python3 -B "$S/deck.py" build /app/work/deck_spec.json "$R" --case /input/case.json
+python3 -B "$S/deck.py" finalize /input/case.json "$R" --render
+python3 -B "$S/verify.py" /input/case.json "$R" --template "$TMPL"
+```
 
-- **交付文件名与路径**：推荐绝对路径。未显式指定其他 `.pptx` 名且契约包含 `editable_source`/`presentation.pptx` 或存在 `slide-workorder.json` 时，自动输出 `presentation.pptx`（对应 `presentation.pdf`）；显式自定义名通过 `--name` / `plan.deliverable_filename` / 契约生效。
-- **母版真继承与跨模板映射**：`build` 字节级保留目标模板 `slideMasters`/`slideLayouts`/`theme`（含 `.potx → .pptx` 转换、缺 `notesMaster` 自动补建、可达性裁剪残留样页与媒体），自动无碰撞分配占位符 `idx`、绑定或避让 `ftr`/`sldNum` 底栏，并生成 `template_mapping_report.json`。
-- **双图等高锁比例与非 PNG 转换**：`two_figures` / `figures: [img1, img2]` 自动等高居中锁纵横比（`ar_diff == 0`）并对齐图注基线；`<100 ppi` 自动告警。遇 SVG/WebP/TIFF/PDF 图须先转 `>= 300 DPI` PNG（`rsvg-convert -d 300 -p 300`、`PIL.Image.open(...).save("out.png")`、`pdftoppm -png -r 300`）。
-- **暗/亮底 WCAG 原生表与宽表防破词**：`"table": [[...]]` 生成可编辑原生表，按母版亮度自动配 WCAG `>= 4.5:1` 配色；`>= 7` 列宽表收紧水平边距至 `2.5 pt` 并约束表头单行不破词（必要时降至 `12 pt`）。
-- **每页必含字段**：`title`、`claim`、`sources`（非空精确出处）、`notes`（可直接口述，不照读标题）、`from`（迁移自起始稿页码；删页须写顶层 `omissions`）、`seconds`，并补充 `changes` 与 `uncertainty`。
-
-## 3　渲染自检、三分法异常披露与独立验收
-
-1. **三分法显式说明（`task.md` 必查）**：脚本在 `evidence.json`、`compliance_checks.issue_classification` 与 `result.json` 中严格区分三类说明，禁止混为一谈：
-   - `missing_materials`：输入材料、补充文件或高分辨率图源缺失；
-   - `cannot_determine`：原文未注明或受条件限制无法判断、需人工确认的不确定项；
-   - `execution_failures`：排版溢出、模板保真失败或导出/渲染工具运行失败。
-2. **诚实降级与官方契约自动装配**：`finalize --render` 自动填充 `editable_source`、`export_artifact`（有 PDF 为 `.pdf` 路径，无 LibreOffice 为诚实对象 `{"pdf_path": null, "render_status": "renderer_unavailable", "reason": "..."}`）、`content_map`、`compliance_checks`、`exceptions`（无阻断异常时为 `[]`，合法空列表 100% 通过校验）及 `plan`/`claim_source_map`/`time_allocation`/`change_records`/`template_inheritance`/`uncertainty`。缺失本地渲染器时不误降干净成稿的 `status`；若契约设 `additionalProperties: false` 自动严格裁剪顶层键。
-3. **独立验收（`verify.py`）**：实盘复算全部 `slideMasters`/`slideLayouts`/`theme` XML 与 `.rels` 的 SHA-256（`template_fidelity`），校验契约必填键、禁止多余键、`expected_files`、`editable_source`/`export_artifact` 存在性及空白渲染页（全分辨率检测对 99.5% 纯底 1 行极简封面零误杀）。要求强制 PDF 时加 `--strict-render`。总预算 64 次调用、900 秒，预留至少一轮预览回改与终检。
+- **门禁阻断处理**：若 `build` 返回退出码 `2`（检测到占位词、页数不符、缺少出处/讲稿、图路径错误或空洞页），按 JSON 报错列表立刻修订 `/app/work/deck_spec.json` 并用新目录 `/app/work/rev2` 重建。
+- **先交付验证通过的 `rev1`，再做可选精修（防超时/防用光轮次空手而归）**：一旦 `verify.py` 对 `$R` 返回 `"status": "pass"`，**立刻执行下方 `cp -r "$R"/. /app/output/` 并复核 `/app/output`**，确保 8–12 轮内就已经稳稳交出高质量成品！之后若有余量且发现文字过挤或预览微瑕，再建 `/app/work/rev2` 精修并整体覆盖 `/app/output/`。
+- **渲染与复查**：若容器有 `libreoffice`+`pdftoppm`，检查 `$R/render.json` 的字体替换/空白页告警并目视复核 `preview-*.png`（发现长标题断行、图小字挤或页脚截断时建 `/app/work/rev2` 精修并覆盖 `/app/output/`）；若无渲染器，`finalize` 会诚实记录 `renderer_unavailable` 而不伪造 PDF。
+- **三分法披露**：显式区分 `missing_materials`（缺原始文件/数据）、`cannot_determine`（论文未测范围或机理解释边界）与 `execution_failures`（工具/渲染失败）。
+- **最终交付命令**：
+```bash
+rm -rf /app/output/* && cp -r "$R"/. /app/output/
+python3 -B "$S/verify.py" /input/case.json /app/output --template "$TMPL"
+```

@@ -235,6 +235,32 @@ def main(argv=None):
                 err(digest(out / want_name) == ev.get('deck_sha256'), f'{want_name} differs from evidence')
         if deck_path.is_file():
             err(digest(deck_path) == ev.get('deck_sha256'), f'{deck_name} differs from evidence')
+            # Zero duplicate ZIP entry check + zero placeholder text scan + XML table/picture readback counts
+            slide_xml_tbl_counts = {}
+            slide_xml_pic_counts = {}
+            try:
+                import zipfile, re as _re, xml.etree.ElementTree as _ET
+                with zipfile.ZipFile(deck_path, 'r') as _zf:
+                    _names = _zf.namelist()
+                    if len(_names) != len(set(_names)):
+                        dups = sorted({n for n in _names if _names.count(n) > 1})
+                        errors.append(f'corrupt OOXML duplicate ZIP entries: {dups}')
+                    _ph_re = _re.compile(r'(?:refine\s+via|plan_patch\.json|replace\s+via|grounded\s+summary\s+point|skeleton\s+slide|\bTODO\b|\bTBD\b|\[placeholder|待补充|待补全)', _re.IGNORECASE)
+                    for _n in _names:
+                        if (_n.startswith('ppt/slides/slide') or _n.startswith('ppt/notesSlides/notesSlide')) and _n.endswith('.xml'):
+                            _root = _ET.fromstring(_zf.read(_n))
+                            _txt = ' '.join(t.text or '' for t in _root.iter('{http://schemas.openxmlformats.org/drawingml/2006/main}t'))
+                            _m = _ph_re.search(_txt)
+                            if _m:
+                                errors.append(f'placeholder text leaked into {_n}: {_m.group(0)}')
+                            if _n.startswith('ppt/slides/slide'):
+                                _ms = _re.search(r'slide(\d+)\.xml$', _n)
+                                if _ms:
+                                    _sn = int(_ms.group(1))
+                                    slide_xml_tbl_counts[_sn] = sum(1 for _ in _root.iter('{http://schemas.openxmlformats.org/drawingml/2006/main}tbl'))
+                                    slide_xml_pic_counts[_sn] = sum(1 for _ in _root.iter('{http://schemas.openxmlformats.org/presentationml/2006/main}pic'))
+            except Exception as _ze:
+                errors.append(f'PPTX zip/xml inspection error: {_ze}')
             tmpl_file = _resolve_template_path(explicit_tmpl, case, case_path, ev, out)
             if tmpl_file is not None:
                 try:
@@ -295,6 +321,22 @@ def main(argv=None):
                     warnings.append(k + 'missing ' + adv_field)
             for v in p.get('visuals', []):
                 err(bool(v.get('source') and v.get('caption')), k + 'visual missing source or caption')
+            # Native table provenance, contrast, and PPTX XML readback verification
+            p_tables = p.get('tables') or []
+            for ti, tb in enumerate(p_tables, 1):
+                err(bool(tb.get('source') or p.get('sources')), f'{k}table {ti} missing source')
+                err(bool(tb.get('rows', 0) >= 2 and tb.get('cols', 0) >= 2), f'{k}table {ti} empty or malformed')
+                if tb.get('wcag_aa_ok') is False:
+                    errors.append(f'{k}table {ti} failed WCAG AA contrast check')
+            if deck_path.is_file() and p_tables:
+                xml_tbl_n = slide_xml_tbl_counts.get(p['page'], 0)
+                err(xml_tbl_n >= len(p_tables), f'{k}PPTX XML missing rendered native table (xml={xml_tbl_n} < evidence={len(p_tables)})')
+            if deck_path.is_file() and p.get('images'):
+                xml_pic_n = slide_xml_pic_counts.get(p['page'], 0)
+                err(xml_pic_n >= len(p['images']), f'{k}PPTX XML missing rendered image (xml={xml_pic_n} < evidence={len(p["images"])})')
+            cc_page = p.get('content_completeness')
+            if isinstance(cc_page, dict) and not cc_page.get('ok', True):
+                errors.append(f"{k}content dropped during rendering: {cc_page}")
 
     # Guard against claiming full completion when real blocking build flags exist
     claims_full = isinstance(result, dict) and str(result.get('status', '')).lower() in ('completed', 'success', 'ok', 'passed')

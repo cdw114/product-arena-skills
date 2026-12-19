@@ -2019,12 +2019,250 @@ def compose(z, meta, path, s, i, cfg, base, old):
 # Build, Render, Finalize
 # ---------------------------------------------------------------------------
 
+def _v5_scan_placeholders(obj, path_prefix=''):
+    """Recursively detect banned placeholder or auto-draft stub phrases anywhere in deck_spec.json."""
+    bad_re = re.compile(
+        r'(?:refine\s+via|plan_patch\.json|replace\s+via|grounded\s+summary\s+point|skeleton\s+slide|'
+        r'\bTODO\b|\bTBD\b|\[placeholder|speaker\s+notes\s+placeholder|待补充|待补全|待核实)',
+        re.IGNORECASE,
+    )
+    hits = []
+    if isinstance(obj, str):
+        m = bad_re.search(obj)
+        if m:
+            hits.append(f"{path_prefix}: contains forbidden placeholder '{m.group(0)}'")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_v5_scan_placeholders(item, f"{path_prefix}[{idx}]"))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            hits.extend(_v5_scan_placeholders(v, f"{path_prefix}.{k}" if path_prefix else str(k)))
+    return hits
+
+
+def _v5_prepare_and_gate_plan(plan, base, casefile=None):
+    """Auto-hydrate paths/asset IDs from case_brief.json & case.json, and enforce hard anti-placeholder & visual density gates."""
+    brief = {}
+    for cand in (base / 'case_brief.json', base.parent / 'case_brief.json'):
+        if cand.is_file():
+            try:
+                brief = read(cand)
+                break
+            except Exception:
+                pass
+
+    disc = {}
+    if casefile and Path(casefile).is_file():
+        try:
+            disc = discover_inputs(casefile, inspect_decks=False)
+        except Exception:
+            disc = {}
+
+    if not plan.get('case_id'):
+        plan['case_id'] = brief.get('case_id') or disc.get('case_id') or 'CASE'
+    if not plan.get('template'):
+        tmpl_p = (brief.get('target_template') or {}).get('path') or disc.get('target_template')
+        if tmpl_p:
+            plan['template'] = tmpl_p
+    if not plan.get('starting'):
+        start_p = (brief.get('starting_deck') or {}).get('path') or disc.get('starting_deck')
+        if start_p:
+            plan['starting'] = start_p
+    if not plan.get('materials'):
+        mats = []
+        for pb in brief.get('pdfs', []):
+            if pb.get('pdf_path'):
+                mats.append(pb['pdf_path'])
+        for ns in brief.get('non_pdf_sources', []):
+            if ns.get('file'):
+                mats.append(ns['file'])
+        if plan.get('starting'):
+            mats.append(plan['starting'])
+        if casefile:
+            mats.append(str(Path(casefile).resolve()))
+        if mats:
+            plan['materials'] = list(dict.fromkeys(mats))
+
+    constraints = brief.get('constraints') or disc.get('constraints') or {}
+    req_count = constraints.get('total_slide_count')
+    if 'count' not in plan and req_count:
+        plan['count'] = int(req_count)
+    req_secs = constraints.get('duration_seconds')
+    if 'seconds' not in plan and req_secs:
+        plan['seconds'] = int(req_secs)
+    if 'language' not in plan and constraints.get('language'):
+        plan['language'] = constraints['language']
+
+    # Build figure ID -> metadata lookup from case_brief.json + work/assets/
+    # Namespace-safe for multi-PDF inputs: canonical doc_001:fig_01 always works; bare fig_01 only works if globally unique!
+    asset_map = {}
+    alias_owners = {}
+    ambiguous_aliases = {}
+
+    def _reg_alias(alias_k, fig_rec):
+        ak = str(alias_k or '').strip().lower()
+        if not ak:
+            return
+        canon_id = str(fig_rec.get('id') or fig_rec.get('file') or ak)
+        prev = alias_owners.get(ak)
+        if prev is None:
+            alias_owners[ak] = canon_id
+            asset_map[ak] = fig_rec
+        elif prev != canon_id:
+            ambiguous_aliases.setdefault(ak, [prev])
+            if canon_id not in ambiguous_aliases[ak]:
+                ambiguous_aliases[ak].append(canon_id)
+            asset_map.pop(ak, None)
+
+    for pb in brief.get('pdfs', []):
+        for f in pb.get('figures', []):
+            # Canonical unique ID and relative path always resolve unambiguously
+            asset_map[str(f['id']).lower()] = f
+            if f.get('rel_file'):
+                asset_map[str(f['rel_file']).replace('\\', '/').lower()] = f
+            # Short aliases only resolve if globally unique across all PDFs
+            _reg_alias(f.get('local_id'), f)
+            _reg_alias(Path(f['file']).name, f)
+            _reg_alias(f.get('label'), f)
+    for im in brief.get('loose_images', []):
+        asset_map[str(im['id']).lower()] = im
+        _reg_alias(Path(im['file']).name, im)
+    assets_dir = base / 'assets'
+    if assets_dir.is_dir():
+        for ap in sorted(assets_dir.rglob('*.*')):
+            if ap.is_file() and ap.suffix.lower() in ('.png', '.jpg', '.jpeg'):
+                rel_a = str(ap.relative_to(base)).replace('\\', '/').lower()
+                rec_a = {'id': rel_a, 'file': str(ap.resolve()), 'is_light_bg': True}
+                asset_map.setdefault(rel_a, rec_a)
+                if ap.parent == assets_dir:
+                    if ap.stem.lower() not in ambiguous_aliases:
+                        asset_map.setdefault(ap.stem.lower(), rec_a)
+                    if ap.name.lower() not in ambiguous_aliases:
+                        asset_map.setdefault(ap.name.lower(), rec_a)
+
+    gate_errors = []
+    slides_list = plan.get('slides')
+    if not isinstance(slides_list, list) or not slides_list:
+        gate_errors.append('plan.slides must be a non-empty list')
+        slides_list = []
+
+    if req_count and not plan.get('allow_partial') and len(slides_list) != int(req_count):
+        gate_errors.append(f"slide count mismatch: got {len(slides_list)}, case requires exactly {req_count}")
+
+    # Normalize aliases & resolve figure IDs
+    for idx, s in enumerate(slides_list, 1):
+        if not isinstance(s, dict):
+            gate_errors.append(f'slide {idx} must be an object')
+            continue
+        if 'speaker_notes' in s and not s.get('notes'):
+            s['notes'] = s.pop('speaker_notes')
+        if 'from_pages' in s and 'from' not in s:
+            s['from'] = s.pop('from_pages')
+        if 'duration_seconds' in s and 'seconds' not in s:
+            s['seconds'] = s.pop('duration_seconds')
+        if 'duration_sec' in s and 'seconds' not in s:
+            s['seconds'] = s.pop('duration_sec')
+        if isinstance(s.get('sources'), str):
+            s['sources'] = [s['sources']]
+        if 'from' in s and isinstance(s['from'], int):
+            s['from'] = [s['from']]
+        if 'seconds' not in s:
+            s['seconds'] = max(30, int((req_secs or 420) // max(1, len(slides_list))))
+
+        # Normalize figure references (accept id="fig_01" or file="assets/fig_01.png" or full path)
+        for key_f in ('figures', 'visuals'):
+            if isinstance(s.get(key_f), list):
+                norm_v = []
+                for v in s[key_f]:
+                    if isinstance(v, str):
+                        v = {'id': v} if v.lower() in asset_map else {'file': v}
+                    if not isinstance(v, dict):
+                        continue
+                    v = dict(v)
+                    if 'table' not in v and 'part' not in v:
+                        lookup = str(v.get('id') or v.get('asset_id') or v.get('file') or '').strip()
+                        lk_low = lookup.lower()
+                        lk_norm = lk_low.replace('\\', '/')
+                        if lk_low in ambiguous_aliases:
+                            gate_errors.append(
+                                f"slide {idx}: ambiguous figure reference '{lookup}' across multiple PDFs — use an explicit doc-scoped id from {ambiguous_aliases[lk_low]}"
+                            )
+                            norm_v.append(v)
+                            continue
+                        hit = asset_map.get(lk_norm) or asset_map.get(lk_low) or asset_map.get(Path(lookup).name.lower())
+                        if hit:
+                            v['file'] = hit['file']
+                            v.setdefault('is_light_bg', hit.get('is_light_bg', True))
+                            if not v.get('source') and hit.get('source'):
+                                v['source'] = hit['source']
+                            if not v.get('caption') and hit.get('caption'):
+                                v['caption'] = hit['caption'][:180]
+                        elif v.get('file'):
+                            fp = Path(v['file'])
+                            if not fp.is_absolute():
+                                for root_try in (base, base / 'assets', Path(casefile).resolve().parent if casefile else base):
+                                    cand_f = root_try / fp
+                                    if cand_f.is_file():
+                                        v['file'] = str(cand_f.resolve())
+                                        break
+                        if not v.get('file') or not Path(v['file']).is_file():
+                            gate_errors.append(f"slide {idx}: figure file not found ({lookup})")
+                    norm_v.append(v)
+                s[key_f] = norm_v
+
+        # Mandatory fields check
+        if not str(s.get('title') or '').strip():
+            gate_errors.append(f'slide {idx}: missing title')
+        if not str(s.get('claim') or s.get('takeaway') or '').strip():
+            gate_errors.append(f'slide {idx}: missing claim/takeaway')
+        elif not s.get('claim') and s.get('takeaway'):
+            s['claim'] = s['takeaway']
+        srcs = [x for x in (s.get('sources') or []) if isinstance(x, str) and x.strip()]
+        if not srcs:
+            gate_errors.append(f'slide {idx}: missing non-empty sources (must cite paper.pdf p.X / Fig. Y / Table Z)')
+        if not str(s.get('notes') or '').strip():
+            gate_errors.append(f'slide {idx}: missing spoken speaker notes')
+
+        # Anti-empty-slide structure check on non-cover slides
+        is_cov = (idx == 1) or (str(s.get('layout_type') or s.get('role') or '').lower() == 'cover')
+        if not is_cov:
+            has_struct = bool(
+                s.get('cards') or s.get('kpis') or s.get('steps') or s.get('flow_steps')
+                or s.get('figures') or s.get('visuals') or s.get('table')
+                or len(s.get('bullets') or s.get('body') or []) >= 3
+            )
+            if not has_struct:
+                gate_errors.append(f'slide {idx}: underfilled slide — supply cards/kpis/steps/figures/table (or >=3 substantive bullets)')
+
+    # Scan entire slides payload for banned placeholder phrases
+    gate_errors.extend(_v5_scan_placeholders(slides_list, 'slides'))
+
+    # Auto-align total slide seconds if within small rounding delta of target duration
+    if req_secs and slides_list and not gate_errors:
+        cur_sum = sum(int(s.get('seconds', 0)) for s in slides_list)
+        if cur_sum != int(req_secs):
+            diff = int(req_secs) - cur_sum
+            if abs(diff) <= 60:
+                slides_list[-1]['seconds'] = max(20, int(slides_list[-1].get('seconds', 45)) + diff)
+
+    if gate_errors:
+        print(json.dumps({
+            'status': 'rejected_by_quality_gate',
+            'error_count': len(gate_errors),
+            'errors': gate_errors,
+            'fix_hint': 'Fix every listed item in deck_spec.json with grounded content from paper_digest.md / pages.txt, then re-run build.',
+        }, ensure_ascii=False, indent=2))
+        sys.exit(2)
+    return plan
+
+
 def build(planfile, out, name=None, casefile=None, patchfile=None):
     plan = read(planfile)
     base = Path(planfile).resolve().parent
     if patchfile:
         patch_p = Path(patchfile).resolve()
         plan = apply_plan_patch(plan, read(patch_p), plan_base=base, patch_base=patch_p.parent)
+    plan = _v5_prepare_and_gate_plan(plan, base, casefile=casefile)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -2131,11 +2369,26 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
         nm = [nm_path]
     cfg['notes_idx'] = next((v['idx'] for v in phs(z, nm[0]) if v['type'] == 'body'), 1)
 
+    from visual_components import compose_component_slide
     results = []
+    if plan.get('language') and 'language' not in cfg:
+        cfg['language'] = plan['language']
     for i, s in enumerate(pages, 1):
         path = 'ppt/slides/slide%d.xml' % i
         note = 'ppt/notesSlides/notesSlide%d.xml' % i
-        root, rr, nr, rec = compose(z, meta, path, s, i, cfg, base, old)
+        if plan.get('render_engine') == 'legacy':
+            root, rr, nr, rec = compose(z, meta, path, s, i, cfg, base, old)
+        else:
+            root, rr, nr, rec = compose_component_slide(
+                z, meta, path, s, i, len(pages), cfg, base, old,
+                add_picture_fn=add_picture,
+                image_size_fn=image_size,
+                choose_layout_fn=choose,
+                link_fn=link,
+                tree_fn=tree,
+                nvshape_fn=nvshape,
+                textbox_fn=textbox,
+            )
         results.append(rec)
         sub(ids, 'p:sldId', id=255 + i).set(tag('r:id'), link(rels, P, path, 'slide'))
         register(path, 'slide')
@@ -2438,32 +2691,60 @@ def render(out, raise_on_missing=True):
                     per_page=per_page_vis,
                 )
 
-            # Text and image parity check: prefer pdftotext, fall back to PyMuPDF (fitz)
+            # Text and image parity check: prefer PyMuPDF (reading-order blocks, immune to multi-column -layout interleaving)
             text = None
-            if shutil.which('pdftotext'):
-                text = run(['pdftotext', '-layout', pdf, '-']).split('\f')
-                if text and not text[-1].strip():
-                    text.pop()
-            else:
+            try:
                 try:
-                    try:
-                        import pymupdf as fitz  # type: ignore
-                    except ImportError:
-                        import fitz  # type: ignore
-                    doc = fitz.open(str(pdf))
-                    text = [pg.get_text('text') for pg in doc]
-                    doc.close()
-                except Exception:
+                    import pymupdf as fitz  # type: ignore
+                except ImportError:
+                    import fitz  # type: ignore
+                doc = fitz.open(str(pdf))
+                text = [pg.get_text('text') for pg in doc]
+                doc.close()
+            except Exception:
+                if shutil.which('pdftotext'):
+                    # Do NOT use -layout here: multi-column cards interleave across lines under -layout!
+                    text = run(['pdftotext', pdf, '-']).split('\f')
+                    if text and not text[-1].strip():
+                        text.pop()
+                else:
                     report['issues'].append('no pdftotext: compare visible text manually')
 
             if text is not None:
                 if len(text) != len(evidence['pages']):
                     report['issues'].append('extracted page count mismatch')
                 z = pkg(deck)
+                report.setdefault('advisories', [])
                 for i, (p, txt) in enumerate(zip(slides(z), text), 1):
-                    missing = [s for s in paragraphs(X.fromstring(z[p])) if norm(s) not in norm(txt)]
-                    if missing:
-                        report['issues'].append(dict(page=i, check_text_or_order=missing))
+                    pdf_norm = norm(txt)
+                    slide_paras = [s for s in paragraphs(X.fromstring(z[p])) if len(norm(s)) >= 3]
+                    # Check token-level recall so native sub/superscript runs (baseline=-25000) or multi-column boxes never false-fail!
+                    missing_paras = []
+                    total_chars = 0
+                    matched_chars = 0
+                    for s in slide_paras:
+                        ns = norm(s)
+                        total_chars += len(ns)
+                        if ns in pdf_norm:
+                            matched_chars += len(ns)
+                            continue
+                        # Split into short chunks/tokens (4+ chars or CJK tokens) and check presence
+                        toks = re.findall(r'[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}', ns)
+                        if not toks:
+                            matched_chars += len(ns)
+                        else:
+                            hit_t = sum(len(tk) for tk in toks if tk in pdf_norm)
+                            tot_t = sum(len(tk) for tk in toks)
+                            if tot_t == 0 or (hit_t / tot_t) >= 0.72:
+                                matched_chars += len(ns)
+                            else:
+                                missing_paras.append(s)
+                    recall = (matched_chars / max(1, total_chars)) if total_chars else 1.0
+                    if missing_paras:
+                        if recall < 0.70:
+                            report['issues'].append(dict(page=i, missing_text_ratio=round(1.0 - recall, 3), check_text_or_order=missing_paras[:4]))
+                        else:
+                            report['advisories'].append(dict(page=i, minor_pdf_order_diff=missing_paras[:3]))
                     if shutil.which('pdfimages'):
                         imgs = run(['pdfimages', '-f', i, '-l', i, '-list', pdf])
                         if len(re.findall(r'\simage\s', imgs)) < len(evidence['pages'][i - 1]['images']):
@@ -3221,26 +3502,23 @@ def _parse_flags(args):
 
 if __name__ == '__main__':
     usage = (
-        'intake INPUT_DIR OUT_JSON [--draft-plan OUT_PLAN] | '
-        'draft-plan INPUT_DIR OUT_PLAN [--template TMPL] [--starting START] [--case CASE] | '
+        'probe INPUT_DIR WORK_DIR | '
+        'intake INPUT_DIR OUT_JSON | '
         'inspect TEMPLATE REPORT | '
-        'build PLAN OUT [--patch PATCH] [--name FILE] [--case CASE] | render OUT | '
-        'finalize CASE OUT [--patch PATCH] [--render] | '
-        'migrate-draft STARTING TEMPLATE OUT_PLAN [--case CASE] | migrate-draft --input-dir INPUT_DIR OUT_PLAN'
+        'build DECK_SPEC OUT [--patch PATCH] [--name FILE] [--case CASE] | render OUT | '
+        'finalize CASE OUT [--patch PATCH] [--render]'
     )
     if len(sys.argv) < 2:
         sys.exit(usage)
     mode, rest = sys.argv[1], sys.argv[2:]
     pos, opts = _parse_flags(rest)
-    if mode == 'intake' and len(pos) >= 2:
-        intake(pos[0], pos[1], draft_plan_path=opts.get('draft-plan'))
-    elif mode == 'draft-plan' and len(pos) >= 2:
-        draft_plan(
-            pos[0], pos[1],
-            template_path=opts.get('template'),
-            starting_path=opts.get('starting'),
-            casefile=opts.get('case'),
-        )
+    if mode == 'probe' and len(pos) >= 2:
+        import probe as _probe_mod
+        sys.exit(_probe_mod.main([pos[0], pos[1]]))
+    elif mode == 'intake' and len(pos) >= 2:
+        intake(pos[0], pos[1], draft_plan_path=None)
+    elif mode == 'draft-plan':
+        sys.exit('v5 policy: dummy draft-plan is disabled. Run `python3 -B probe.py INPUT_DIR WORK_DIR`, read paper_digest.md, and author a real deck_spec.json.')
     elif mode == 'inspect' and len(pos) >= 2:
         dump(pos[1], inspect(pkg(pos[0])))
     elif mode == 'build' and len(pos) >= 2:
@@ -3249,10 +3527,5 @@ if __name__ == '__main__':
         render(pos[0])
     elif mode == 'finalize' and len(pos) >= 2:
         finalize(pos[0], pos[1], patchfile=opts.get('patch'), do_render=bool(opts.get('render')))
-    elif mode == 'migrate-draft' and (len(pos) >= 3 or (opts.get('input-dir') and len(pos) >= 1)):
-        if opts.get('input-dir') and len(pos) == 1:
-            migrate_draft(None, None, pos[0], casefile=opts.get('case'), input_dir=opts.get('input-dir'))
-        else:
-            migrate_draft(pos[0], pos[1], pos[2], casefile=opts.get('case'), input_dir=opts.get('input-dir'))
     else:
         sys.exit(usage)

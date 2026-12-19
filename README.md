@@ -26,7 +26,7 @@
 | `统计分析与解读` | [`sci-stats-interpreter`](./sci-stats-interpreter) | 统计分析与结果解读 | 面向科研表格与只读 SQLite 数据库的一键端到端统计分析（auto-suite）Skill：留痕清洗与整型分组识别、正态/方差齐性假设自动路由检验与多重校正、显式否决误用方法留痕、<1KB 增量补丁精修、相关性/回归诊断图及异地零参复跑。 |
 | `科研数据可视化` | [`sci-data-viz`](./sci-data-viz) | 科研数据可视化 | 面向科研表格与只读 SQLite 数据库的一键多面板出版级可视化（run_viz_pipeline）Skill：先读字典与非静默清洗、假设检验与防反模式选图、<1.2KB 增量规格补丁、CJK/MathTeX 零缺字与色盲审计、300DPI PNG/PDF/SVG 导出及异地复跑核验。 |
 | `多步骤数据分析` | [`scientific-multistep-analysis`](./scientific-multistep-analysis) | 科研多步骤数据分析 | 面向多表科研数据与只读 SQLite 数据库的 6 阶段一键多步骤分析（run_pipeline）Skill：自动安全外键 LEFT JOIN、字典对齐血缘清洗、假设闸门检验与纯标准库 HC3 稳健回归、三路敏感性矩阵、同源四图、<1KB 增量补丁及异地零参复跑。 |
-| `学术PPT模板适配` | [`academic-template-fit`](./academic-template-fit) | 学术 PPT 模板与格式适配 | 将论文、科研材料与起始幻灯片无损迁入指定 PPTX/POTX 模板：支持一键 intake 初稿骨架与 <2KB 增量补丁构建、母版/版式/主题 SHA-256 严格守恒、双图等高锁比例、暗亮底 WCAG 高对比原生宽表、三分法异常披露及独立验收。 |
+| `学术PPT模板适配` | [`academic-template-fit`](./academic-template-fit) | 学术 PPT 模板与格式适配 | 将论文、科研材料与起始幻灯片迁入指定 PPTX/POTX 模板（v5.5 Brain-First 视觉组件引擎）：一步全量探针 300 DPI 无图注切图（含 Nature 竖线图注）、物理 y 坐标 1-to-1 拆行表与多 PDF 隔离、8 类原生 OOXML 组件零静默丢弃排版、母版 SHA-256 严格守恒、表格 0/headers 保真、WCAG 对比度核验与独立验收。 |
 
 ## 怎么用这些 Skill
 
