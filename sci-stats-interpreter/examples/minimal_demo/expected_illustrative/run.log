@@ -1,0 +1,9 @@
+sci-stats-interpreter 3.1.2 | mode=confirmatory (case.json:analysis_plan)
+Case ID: synthetic-interface-demo-001
+Primary Source: /tmp/illustrative_path | format=csv | sha256=7ad7af4498fce95a23f9ff7b69fc2e329141cdd006b5579d7a6f3fc69eb2ff20
+Settings: alpha=0.05 seed=42 bootstrap=1000 dedup_policy=auto
+Rows: raw=18 primary_cleaned=18 exact_dedup=17
+Executed: inferential_analyses=1 charts=0
+Output Contract: required=7 satisfied=6 pending=1 fill_status=pending_finalize
+Completed: status=completed
+[2026-12-20T12:23:26.850729+00:00] finalize: status=completed fill=complete satisfied=7/7 pending=0 pending_keys=[] all_pass=True

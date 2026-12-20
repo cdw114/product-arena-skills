@@ -1,0 +1,66 @@
+{
+  "_notice": "SYNTHETIC INTERFACE EXAMPLE ONLY \u2014 NOT AN OFFICIAL CASE AND NOT REAL EXPERIMENTAL DATA.",
+  "case_id": "synthetic-interface-demo-001",
+  "question": "In this synthetic example only, does reaction_yield_mg differ between catalyst_A and control?",
+  "group_order": [
+    "catalyst_A",
+    "control"
+  ],
+  "derive": [
+    {
+      "name": "yield_ratio",
+      "op": "ratio",
+      "left": "reaction_yield_mg",
+      "right": "feed_mass_mg",
+      "unit": "mg/mg"
+    }
+  ],
+  "analysis_plan": [
+    {
+      "id": "primary_yield_comparison",
+      "type": "group_comparison",
+      "outcome": "reaction_yield_mg",
+      "group": "batch_group",
+      "method": "auto",
+      "group_order": [
+        "catalyst_A",
+        "control"
+      ],
+      "question": "Compare reaction_yield_mg between catalyst_A and control"
+    }
+  ],
+  "output_contract": {
+    "required": [
+      "case_id",
+      "status",
+      "primary_p_value",
+      "hedges_g",
+      "mean_difference_ci",
+      "cleaned_rows",
+      "primary_conclusion"
+    ],
+    "properties": {
+      "case_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string"
+      },
+      "primary_p_value": {
+        "type": "number"
+      },
+      "hedges_g": {
+        "type": "number"
+      },
+      "mean_difference_ci": {
+        "type": "object"
+      },
+      "cleaned_rows": {
+        "type": "integer"
+      },
+      "primary_conclusion": {
+        "type": "string"
+      }
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "missing_tokens": [
+    "",
+    "#n/a",
+    "#na",
+    "#value!",
+    "-",
+    "--",
+    "-inf",
+    "-infinity",
+    ".",
+    "?",
+    "inf",
+    "infinity",
+    "missing",
+    "n/a",
+    "na",
+    "nan",
+    "nil",
+    "none",
+    "null",
+    "unk",
+    "unknown"
+  ],
+  "declared_missing_sentinels": [],
+  "dedup_policy": "auto",
+  "normalize_mixed_units": true,
+  "normalize_category_case": false,
+  "drop_domain_impossible": false,
+  "outlier_policy": "flag_dual_iqr_mad_retain_primary_and_run_sensitivity",
+  "zero_imputation_forbidden": true
+}

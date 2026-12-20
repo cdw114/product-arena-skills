@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -32,6 +33,7 @@ from .math_core import (
     excess_kurtosis_g2,
     f_sf,
     fisher_exact_2x2,
+    hodges_lehmann_order_stat_ci,
     is_finite,
     mad_raw,
     mann_whitney_exact_two_sided_p,
@@ -40,6 +42,7 @@ from .math_core import (
     mat_transpose,
     mean,
     median,
+    noncentral_t_ci_for_smd,
     norm_ppf,
     norm_sf,
     quantile,
@@ -72,6 +75,108 @@ def _round_opt(x: Optional[float], digits: int = 6) -> Optional[float]:
     if x is None or not is_finite(x):
         return None
     return round(float(x), digits)
+
+
+def _round_scale(x: Optional[float], digits: int = 6) -> Optional[float]:
+    """Round scale-dependent quantities while preserving significant digits on rescaled small magnitudes."""
+    if x is None or not is_finite(x):
+        return None
+    fx = float(x)
+    if fx == 0.0:
+        return 0.0
+    if abs(fx) >= 10.0 ** (-max(2, digits - 2)):
+        return round(fx, digits)
+    return float(f"{fx:.{digits}g}")
+
+
+def _is_degenerate_var(var_val: float, scale_sq: float) -> bool:
+    """Scale-invariant check for zero or machine-epsilon-noise variance."""
+    return (not is_finite(var_val)) or var_val <= 0.0 or (scale_sq > 0.0 and var_val <= 1e-26 * scale_sq)
+
+
+_REQUESTED_METHOD_ALIASES: Dict[str, str] = {
+    "student": "student_t",
+    "student_t": "student_t",
+    "students_t": "student_t",
+    "student_t_test": "student_t",
+    "pooled_t": "student_t",
+    "equal_var_t": "student_t",
+    "welch": "welch_t",
+    "welch_t": "welch_t",
+    "welchs_t": "welch_t",
+    "welch_t_test": "welch_t",
+    "ttest": "welch_t",
+    "t_test": "welch_t",
+    "mann_whitney": "mann_whitney_u",
+    "mann_whitney_u": "mann_whitney_u",
+    "mannwhitney": "mann_whitney_u",
+    "mannwhitneyu": "mann_whitney_u",
+    "mwu": "mann_whitney_u",
+    "wilcoxon_rank_sum": "mann_whitney_u",
+    "ranksum": "mann_whitney_u",
+    "anova": "one_way_anova",
+    "one_way_anova": "one_way_anova",
+    "oneway_anova": "one_way_anova",
+    "classic_anova": "one_way_anova",
+    "f_test": "one_way_anova",
+    "welch_anova": "welch_anova",
+    "welchs_anova": "welch_anova",
+    "kruskal": "kruskal_wallis",
+    "kruskal_wallis": "kruskal_wallis",
+    "kruskalwallis": "kruskal_wallis",
+    "kw": "kruskal_wallis",
+    "paired_t": "paired_t",
+    "paired_t_test": "paired_t",
+    "paired_ttest": "paired_t",
+    "wilcoxon": "wilcoxon_signed_rank",
+    "wilcoxon_signed_rank": "wilcoxon_signed_rank",
+    "signed_rank": "wilcoxon_signed_rank",
+    "pearson": "pearson",
+    "pearson_r": "pearson",
+    "spearman": "spearman",
+    "spearman_rho": "spearman",
+    "kendall": "kendall",
+    "kendall_tau": "kendall",
+    "kendall_tau_b": "kendall",
+    "chi2": "pearson_chi2",
+    "chi_square": "pearson_chi2",
+    "chisquare": "pearson_chi2",
+    "chi_squared": "pearson_chi2",
+    "pearson_chi2": "pearson_chi2",
+    "fisher": "fisher_exact",
+    "fisher_exact": "fisher_exact",
+}
+
+
+def normalize_requested_method(method: Optional[str]) -> Optional[str]:
+    """Normalize a user- or manifest-requested statistical test alias."""
+    if not method:
+        return None
+    norm = "".join(ch if ch.isalnum() else "_" for ch in str(method).strip().lower()).strip("_")
+    while "__" in norm:
+        norm = norm.replace("__", "_")
+    if norm in ("", "auto", "automatic", "default"):
+        return None
+    return _REQUESTED_METHOD_ALIASES.get(norm, norm)
+
+
+def format_group_key(v: Any) -> str:
+    """Canonical group label avoiding float '.0' suffixes on integer-coded groups (0/1, 1/2/3)."""
+    if isinstance(v, bool) or isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if math.isfinite(v) and abs(v - round(v)) <= 1e-9:
+            return str(int(round(v)))
+        return str(v)
+    s = str(v).strip()
+    if re.match(r"^[+-]?(?:[1-9]\d*|0)(?:\.0+)?$", s):
+        try:
+            fv = float(s)
+            if math.isfinite(fv) and abs(fv - round(fv)) <= 1e-9:
+                return str(int(round(fv)))
+        except Exception:
+            pass
+    return s
 
 
 def _round_p(p: Optional[float]) -> Optional[float]:
@@ -223,6 +328,13 @@ def describe_vector(
     sw_w, sw_p = shapiro_wilk(vals) if 3 <= n_valid <= 5000 else (float("nan"), float("nan"))
     norm_ok, norm_note = _practical_normality(n_valid, sw_p, skew, kurt, alpha=alpha)
     zero_var = bool(n_valid >= 2 and is_finite(sd) and sd == 0.0)
+    dag_k2, dag_p = (float("nan"), float("nan"))
+    if sp_stats is not None and n_valid >= 20 and not zero_var:
+        try:
+            d_res = sp_stats.normaltest(vals)
+            dag_k2, dag_p = float(d_res.statistic), float(d_res.pvalue)
+        except Exception:
+            pass
     cv = (sd / abs(m)) if (is_finite(sd) and abs(m) > 1e-12) else None
 
     rec_fmt = "mean_sd" if (norm_ok and not zero_var) else "median_iqr"
@@ -239,6 +351,11 @@ def describe_vector(
                 f"The {int(round((1-alpha)*100))}% CI estimates uncertainty around the population mean, "
                 "NOT the range covering individual observations (use SD or IQR/quantiles for individual spread)."
             ),
+            "estimator_definitions": {
+                "sd_denominator": "n - 1 (unbiased sample SD)",
+                "quantile_method": "Hyndman-Fan Type 7 linear interpolation",
+                "mean_ci_method": "Student-t interval (df = n - 1)",
+            },
             "median": _round_opt(med),
             "median_ci_bootstrap": med_ci,
             "q1": _round_opt(q1),
@@ -264,6 +381,8 @@ def describe_vector(
                 "test": "Shapiro-Wilk" if 3 <= n_valid <= 5000 else "not_applicable",
                 "W": _round_opt(sw_w),
                 "p_value": _round_p(sw_p),
+                "dagostino_k2": _round_opt(dag_k2),
+                "dagostino_p_value": _round_p(dag_p),
                 "practically_normal": norm_ok,
                 "note": norm_note,
             },
@@ -311,14 +430,16 @@ def levene_brown_forsythe(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
     ss_w = math.fsum(math.fsum((z - mean(zg)) ** 2 for z in zg) for zg in z_groups)
     df1 = k - 1
     df2 = n_tot - k
-    if ss_w <= 1e-18:
+    z_scale_sq = max((z * z for z in z_all), default=0.0)
+    if _is_degenerate_var(ss_w, max(1, len(z_all)) * z_scale_sq):
+        same_disp = _is_degenerate_var(ss_b, max(1, len(z_all)) * z_scale_sq)
         return {
             "test": "Levene (Brown-Forsythe, center=median)",
             "status": "degenerate_zero_within_dispersion",
-            "F": 0.0 if ss_b <= 1e-18 else None,
+            "F": 0.0 if same_disp else None,
             "df1": df1,
             "df2": df2,
-            "p_value": 1.0 if ss_b <= 1e-18 else 0.0,
+            "p_value": 1.0 if same_disp else 0.0,
         }
     f_val = (ss_b / df1) / (ss_w / df2)
     p_val = f_sf(f_val, df1, df2)
@@ -340,7 +461,11 @@ def check_group_assumptions(
     names = list(grouped.keys())
     ns = {g: len(v) for g, v in grouped.items()}
     vars_map = {g: (variance(v, ddof=1) if len(v) >= 2 else float("nan")) for g, v in grouped.items()}
-    zero_var_groups = [g for g, var in vars_map.items() if is_finite(var) and var <= 1e-18]
+    zero_var_groups = [
+        g
+        for g, var in vars_map.items()
+        if len(grouped[g]) >= 2 and _is_degenerate_var(var, max((x * x for x in grouped[g]), default=0.0))
+    ]
     insufficient_groups = [g for g, n in ns.items() if n < 3]
 
     normality_by_group: Dict[str, Dict[str, Any]] = {}
@@ -365,6 +490,21 @@ def check_group_assumptions(
         }
 
     lev = levene_brown_forsythe([grouped[g] for g in names])
+    flig: Dict[str, Any] = {"test": "Fligner-Killeen (non-parametric dispersion)", "status": "unavailable", "chi2": None, "df": None, "p_value": None}
+    valid_flig = [grouped[g] for g in names if len(grouped[g]) >= 2]
+    if sp_stats is not None and len(valid_flig) >= 2 and not zero_var_groups:
+        try:
+            fk_stat, fk_p = sp_stats.fligner(*valid_flig)
+            if math.isfinite(float(fk_stat)) and math.isfinite(float(fk_p)):
+                flig = {
+                    "test": "Fligner-Killeen (non-parametric dispersion)",
+                    "status": "ok",
+                    "chi2": _round_opt(float(fk_stat)),
+                    "df": len(valid_flig) - 1,
+                    "p_value": _round_p(float(fk_p)),
+                }
+        except Exception:
+            pass
     pos_vars = [v for v in vars_map.values() if is_finite(v) and v > 0.0]
     var_ratio = (max(pos_vars) / min(pos_vars)) if len(pos_vars) >= 2 else None
     levene_p = lev.get("p_value")
@@ -388,6 +528,7 @@ def check_group_assumptions(
         "normality_by_group": normality_by_group,
         "all_groups_practically_normal": all_normal,
         "homogeneity_of_variance": lev,
+        "fligner_killeen_variance": flig,
         "variance_ratio_max_to_min": _round_opt(var_ratio, 4),
         "homoscedastic": homoscedastic,
     }
@@ -413,8 +554,9 @@ def _hedges_g_independent(x1: Sequence[float], x2: Sequence[float], welch: bool 
         sp2 = ((n1 - 1) * v1 + (n2 - 1) * v2) / (n1 + n2 - 2)
         denom = math.sqrt(sp2)
         df = n1 + n2 - 2
-    if denom <= 1e-18:
-        return (0.0 if abs(diff) <= 1e-18 else float("nan")), float("nan"), float("nan")
+    pair_scale = math.sqrt(max((x * x for x in (*x1, *x2)), default=0.0))
+    if denom <= 0.0 or (pair_scale > 0.0 and denom <= 1e-13 * pair_scale):
+        return (0.0 if abs(diff) <= max(0.0, 1e-13 * pair_scale) else float("nan")), float("nan"), float("nan")
     d = diff / denom
     # Exact/accurate Hedges correction factor J(df)
     j = 1.0 - 3.0 / (4.0 * df - 1.0)
@@ -459,48 +601,20 @@ def _mann_whitney_u_core(x1: Sequence[float], x2: Sequence[float]) -> Dict[str, 
     """Two-sided Mann-Whitney U with tie correction and rank-biserial r."""
     n1, n2 = len(x1), len(x2)
     if n1 == 0 or n2 == 0:
-        return {"status": "insufficient_data"}
+        return {"test": "Mann-Whitney U test", "status": "insufficient_data"}
     combined = list(x1) + list(x2)
     ranks, ties = rankdata(combined)
     r1 = math.fsum(ranks[:n1])
     u1 = r1 - n1 * (n1 + 1) / 2.0
     u2 = n1 * n2 - u1
-    # Rank-biserial correlation: positive when x1 > x2
     r_rb = (2.0 * u1) / (n1 * n2) - 1.0
-
-    if sp_stats is not None:
-        try:
-            res = sp_stats.mannwhitneyu(x1, x2, alternative="two-sided")
-            return {
-                "status": "ok",
-                "U1": _round_opt(float(res.statistic)),
-                "U_min": _round_opt(min(u1, u2)),
-                "p_value": _round_p(float(res.pvalue)),
-                "rank_biserial_r": _round_opt(r_rb),
-                "ties_present": bool(ties),
-                "method": "scipy.stats.mannwhitneyu",
-            }
-        except Exception:
-            pass
-
-    # Exact DP for small untied samples (matches scipy.stats.mannwhitneyu method='auto')
-    if not ties and n1 <= 8 and n2 <= 8:
-        p_ex = mann_whitney_exact_two_sided_p(n1, n2, int(round(min(u1, u2))))
-        return {
-            "status": "ok",
-            "U1": _round_opt(u1),
-            "U_min": _round_opt(min(u1, u2)),
-            "p_value": _round_p(p_ex),
-            "rank_biserial_r": _round_opt(r_rb),
-            "ties_present": False,
-            "method": "exact_dp",
-        }
 
     n = n1 + n2
     tie_corr = math.fsum(t ** 3 - t for t in ties)
     denom_var = n1 * n2 * ((n + 1.0) - tie_corr / (n * (n - 1.0))) / 12.0 if n > 1 else 0.0
     if denom_var <= 1e-18:
         return {
+            "test": "Mann-Whitney U test",
             "status": "degenerate_all_tied",
             "U1": _round_opt(u1),
             "U_min": _round_opt(min(u1, u2)),
@@ -510,13 +624,44 @@ def _mann_whitney_u_core(x1: Sequence[float], x2: Sequence[float]) -> Dict[str, 
             "ties_present": True,
             "method": "asymptotic_tie_corrected",
         }
+
+    if sp_stats is not None:
+        try:
+            res = sp_stats.mannwhitneyu(x1, x2, alternative="two-sided")
+            if math.isfinite(float(res.statistic)) and math.isfinite(float(res.pvalue)):
+                return {
+                    "test": "Mann-Whitney U test",
+                    "status": "ok",
+                    "U1": _round_opt(float(res.statistic)),
+                    "U_min": _round_opt(min(u1, u2)),
+                    "p_value": _round_p(float(res.pvalue)),
+                    "rank_biserial_r": _round_opt(r_rb),
+                    "ties_present": bool(ties),
+                    "method": "scipy.stats.mannwhitneyu",
+                }
+        except Exception:
+            pass
+
+    if not ties and n1 <= 8 and n2 <= 8:
+        p_ex = mann_whitney_exact_two_sided_p(n1, n2, int(round(min(u1, u2))))
+        return {
+            "test": "Mann-Whitney U test",
+            "status": "ok",
+            "U1": _round_opt(u1),
+            "U_min": _round_opt(min(u1, u2)),
+            "p_value": _round_p(p_ex),
+            "rank_biserial_r": _round_opt(r_rb),
+            "ties_present": False,
+            "method": "exact_dp",
+        }
+
     mu_u = 0.5 * n1 * n2
     sd_u = math.sqrt(denom_var)
-    # Continuity correction
     diff_u = abs(u1 - mu_u)
     z = max(0.0, diff_u - 0.5) / sd_u
     p = 2.0 * norm_sf(z)
     return {
+        "test": "Mann-Whitney U test",
         "status": "ok",
         "U1": _round_opt(u1),
         "U_min": _round_opt(min(u1, u2)),
@@ -564,6 +709,7 @@ def compare_two_groups(
     alpha: float = 0.05,
     seed: int = 42,
     n_boot: int = 1500,
+    requested_method: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Full two-group independent comparison with assumption routing, effect sizes & CIs."""
     x1 = [v for v in (_clean_float(x) for x in x1_raw) if v is not None]
@@ -656,12 +802,41 @@ def compare_two_groups(
     )
     mwu["hodges_lehmann_shift"] = _round_opt(hl_shift)
     mwu["hodges_lehmann_ci_bootstrap"] = [_round_opt(hl_lo), _round_opt(hl_hi)]
+    hl_ord_lo, hl_ord_hi = hodges_lehmann_order_stat_ci(x1, x2, alpha=alpha)
+    mwu["hodges_lehmann_ci_order_stat"] = [_round_opt(hl_ord_lo), _round_opt(hl_ord_hi)]
     mwu["bootstrap_replicates"] = hl_n
-    mwu["ci_p_consistency"] = _ci_p_consistency(hl_lo, hl_hi, mwu.get("p_value"), 0.0, alpha)
+    mwu["ci_p_consistency"] = _ci_p_consistency(
+        hl_ord_lo if hl_ord_lo is not None else hl_lo,
+        hl_ord_hi if hl_ord_hi is not None else hl_hi,
+        mwu.get("p_value"),
+        0.0,
+        alpha,
+    )
 
-    # Effect sizes
+    # Effect sizes (including exact noncentral-t CI inversion for Hedges' g)
     g_w, d_w, se_gw = _hedges_g_independent(x1, x2, welch=True)
     g_p, d_p, se_gp = _hedges_g_independent(x1, x2, welch=False)
+    df_pool = float(n1 + n2 - 2)
+    j_pool = 1.0 - 3.0 / (4.0 * df_pool - 1.0) if df_pool > 1.0 else 1.0
+    gp_nct_lo, gp_nct_hi = (None, None)
+    gw_nct_lo, gw_nct_hi = (None, None)
+    if student_res.get("status") == "ok":
+        gp_nct_lo, gp_nct_hi = noncentral_t_ci_for_smd(
+            t_s,
+            df_pool,
+            math.sqrt(1.0 / n1 + 1.0 / n2),
+            j_factor=j_pool,
+            alpha=alpha,
+        )
+    if welch_res.get("status") == "ok":
+        scale_w = math.sqrt(2.0 * (v1 / n1 + v2 / n2) / max(1e-18, v1 + v2))
+        gw_nct_lo, gw_nct_hi = noncentral_t_ci_for_smd(
+            t_w,
+            df_w,
+            scale_w,
+            j_factor=j_pool,
+            alpha=alpha,
+        )
     zcrit = norm_ppf(1.0 - alpha / 2.0)
     g_ci_analytic = (
         [_round_opt(g_w - zcrit * se_gw), _round_opt(g_w + zcrit * se_gw)]
@@ -685,38 +860,55 @@ def compare_two_groups(
     )
     glass_delta = (diff / math.sqrt(v2)) if v2 > 1e-18 else None
 
-    # Decision tree routing
+    # Decision tree routing (with transparent override if plan explicitly specifies a test)
     decision_trace: List[str] = []
     if assumptions["zero_variance_groups"]:
         decision_trace.append(
             f"Zero variance detected in group(s) {assumptions['zero_variance_groups']}; "
             "parametric variance-based inference unreliable -> routing to Mann-Whitney U."
         )
-        primary_key = "mann_whitney_u"
+        auto_key = "mann_whitney_u"
     elif not assumptions["all_groups_practically_normal"]:
         decision_trace.append(
             "Normality assumption not met in at least one group -> routing to non-parametric Mann-Whitney U "
             "(with Welch's t-test retained for sensitivity comparison)."
         )
-        primary_key = "mann_whitney_u"
+        auto_key = "mann_whitney_u"
     elif not assumptions["homoscedastic"] or not assumptions["balanced_design"]:
         decision_trace.append(
             "Groups are practically normal, with heteroscedasticity or unequal group sizes -> "
             "routing to Welch's t-test (robust to unequal variances; Mann-Whitney U retained for sensitivity)."
         )
-        primary_key = "welch_t"
+        auto_key = "welch_t"
     else:
         decision_trace.append(
             "Groups are practically normal, homoscedastic, and balanced -> routing to Welch's t-test "
             "(modern robust default; Student's t-test and Mann-Whitney U reported alongside for verification)."
         )
-        primary_key = "welch_t"
+        auto_key = "welch_t"
 
     tests_map = {
         "welch_t": welch_res,
         "student_t": student_res,
         "mann_whitney_u": mwu,
     }
+    req_norm = normalize_requested_method(requested_method)
+    if req_norm in tests_map and tests_map[req_norm].get("status") == "ok":
+        primary_key = req_norm
+        selection_mode = "explicit_requested"
+        if req_norm != auto_key:
+            decision_trace.append(
+                f"Explicitly requested method '{req_norm}' applied as primary per pre-specified plan "
+                f"(assumption-routed reference '{auto_key}' retained alongside for sensitivity)."
+            )
+    else:
+        primary_key = auto_key
+        selection_mode = "assumption_routed"
+        if req_norm:
+            decision_trace.append(
+                f"Requested method '{req_norm}' is not applicable/valid for 2-group comparison -> fell back to assumption-routed '{auto_key}'."
+            )
+
     primary = tests_map[primary_key]
     alternative_key = "mann_whitney_u" if primary_key != "mann_whitney_u" else "welch_t"
 
@@ -725,23 +917,30 @@ def compare_two_groups(
         "unit": unit_str,
         "mean_difference": {
             "estimate": _round_opt(diff),
-            "ci95": welch_res.get("mean_diff_ci"),
+            "ci95": (student_res if primary_key == "student_t" else welch_res).get("mean_diff_ci"),
+            "ci95_welch": welch_res.get("mean_diff_ci"),
+            "ci95_student_pooled": student_res.get("mean_diff_ci"),
             "unit": unit_str,
         },
         "hedges_g_welch": {
             "estimate": _round_opt(g_w),
             "cohens_d_uncorrected": _round_opt(d_w),
+            "ci95_noncentral_t": [_round_opt(gw_nct_lo), _round_opt(gw_nct_hi)],
             "ci95_analytic_hedges_olkin": g_ci_analytic,
             "ci95_bootstrap": [_round_opt(g_lo_b), _round_opt(g_hi_b)],
             "magnitude": _effect_label_d(abs(g_w)) if is_finite(g_w) else "uncomputable",
+            "ci_method": "Satterthwaite-approximate noncentral-t inversion (SciPy CDF root or stdlib Johnson-Welch approximation) + stratified bootstrap",
         },
         "hedges_g_pooled": {
             "estimate": _round_opt(g_p),
+            "ci95_noncentral_t": [_round_opt(gp_nct_lo), _round_opt(gp_nct_hi)],
             "ci95_analytic_hedges_olkin": (
                 [_round_opt(g_p - zcrit * se_gp), _round_opt(g_p + zcrit * se_gp)]
                 if is_finite(g_p) and is_finite(se_gp)
                 else [None, None]
             ),
+            "magnitude": _effect_label_d(abs(g_p)) if is_finite(g_p) else "uncomputable",
+            "ci_method": "Pooled noncentral-t numerical inversion with J(df) small-sample factor (stdlib fallback uses Johnson-Welch approximation)",
         },
         "glass_delta_ref_group2": _round_opt(glass_delta),
         "cliffs_delta": {
@@ -752,14 +951,21 @@ def compare_two_groups(
         "rank_biserial_r": mwu.get("rank_biserial_r"),
         "hodges_lehmann_shift": {
             "estimate": mwu.get("hodges_lehmann_shift"),
+            "ci95_order_statistic": [_round_opt(hl_ord_lo), _round_opt(hl_ord_hi)],
             "ci95_bootstrap": mwu.get("hodges_lehmann_ci_bootstrap"),
             "unit": unit_str,
+            "order_stat_method": (
+                "exact_untied_mann_whitney_u"
+                if (n1 + n2 <= 28 and len({float(v) for v in (*x1, *x2)}) == (n1 + n2))
+                else "asymptotic_normal_rank_approximation"
+            ),
         },
     }
 
     return {
         "design": "two_independent_groups",
         "status": "ok" if primary.get("status") == "ok" else "partial_degenerate",
+        "selection_mode": selection_mode,
         "groups": [group1_name, group2_name],
         "outcome": outcome_name,
         "unit": unit_str,
@@ -889,6 +1095,7 @@ def compare_paired(
     alpha: float = 0.05,
     seed: int = 42,
     n_boot: int = 1500,
+    requested_method: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Paired two-condition comparison checking normality of paired differences."""
     n_rows = min(len(x1_raw), len(x2_raw))
@@ -991,24 +1198,52 @@ def compare_paired(
         paired=True,
     )
 
+    dz_nct_lo, dz_nct_hi = (None, None)
+    if paired_t.get("status") == "ok" and paired_t.get("t") is not None:
+        dz_nct_lo, dz_nct_hi = noncentral_t_ci_for_smd(
+            float(paired_t["t"]),
+            float(n_pairs - 1),
+            1.0 / math.sqrt(n_pairs),
+            j_factor=1.0,
+            alpha=alpha,
+        )
+
     decision_trace: List[str] = []
     if sd_d <= 1e-18 or not diff_norm:
-        primary_key = "wilcoxon_signed_rank"
+        auto_key = "wilcoxon_signed_rank"
         decision_trace.append(
             f"Paired differences failed practical normality ({diff_norm_note}) -> routing to Wilcoxon signed-rank test "
             "(paired t-test retained for sensitivity)."
         )
     else:
-        primary_key = "paired_t"
+        auto_key = "paired_t"
         decision_trace.append(
             f"Paired differences satisfy practical normality ({diff_norm_note}) -> routing to Paired t-test "
             "(Wilcoxon signed-rank retained for sensitivity)."
         )
 
     tests_map = {"paired_t": paired_t, "wilcoxon_signed_rank": wilcox}
+    req_norm = normalize_requested_method(requested_method)
+    if req_norm in tests_map and tests_map[req_norm].get("status") == "ok":
+        primary_key = req_norm
+        selection_mode = "explicit_requested"
+        if req_norm != auto_key:
+            decision_trace.append(
+                f"Explicitly requested method '{req_norm}' applied as primary per pre-specified plan "
+                f"(assumption-routed reference '{auto_key}' retained alongside)."
+            )
+    else:
+        primary_key = auto_key
+        selection_mode = "assumption_routed"
+        if req_norm:
+            decision_trace.append(
+                f"Requested method '{req_norm}' is not applicable/valid for 2-group comparison -> fell back to assumption-routed '{auto_key}'."
+            )
+
     return {
         "design": "paired_two_conditions",
         "status": "ok" if tests_map[primary_key].get("status") == "ok" else "partial_degenerate",
+        "selection_mode": selection_mode,
         "conditions": [cond1_name, cond2_name],
         "n_total_rows": n_rows,
         "n_complete_pairs": n_pairs,
@@ -1040,6 +1275,7 @@ def compare_paired(
             "mean_paired_difference": {"estimate": _round_opt(md), "ci95": paired_t.get("mean_diff_ci"), "unit": unit_str},
             "cohens_dz": {
                 "estimate": _round_opt(dz),
+                "ci95_noncentral_t": [_round_opt(dz_nct_lo), _round_opt(dz_nct_hi)],
                 "ci95_bootstrap": [_round_opt(dz_lo), _round_opt(dz_hi)],
                 "magnitude": _effect_label_d(abs(dz)) if is_finite(dz) else "uncomputable",
             },
@@ -1059,13 +1295,15 @@ def compare_paired(
 # ---------------------------------------------------------------------------
 
 
-def _one_way_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
+def _one_way_anova_raw(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
+    """Unrounded classic one-way ANOVA quantities for downstream inference and bootstrap."""
     k = len(groups)
     ns = [len(g) for g in groups]
     n_tot = sum(ns)
     if k < 2 or n_tot <= k:
         return {"test": "One-way ANOVA (classic)", "status": "insufficient_data"}
     all_v = [x for g in groups for x in g]
+    scale_sq = max((x * x for x in all_v), default=0.0)
     grand = mean(all_v)
     ss_b = math.fsum(len(g) * (mean(g) - grand) ** 2 for g in groups)
     ss_w = math.fsum(math.fsum((x - mean(g)) ** 2 for x in g) for g in groups)
@@ -1074,17 +1312,20 @@ def _one_way_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
     df2 = n_tot - k
     ms_b = ss_b / df1
     ms_w = ss_w / df2
-    if ms_w <= 1e-18:
+    if _is_degenerate_var(ms_w, scale_sq):
+        same_mean = _is_degenerate_var(ms_b, scale_sq)
         return {
             "test": "One-way ANOVA (classic)",
             "status": "degenerate_zero_within_variance",
-            "F": 0.0 if ss_b <= 1e-18 else None,
+            "F": 0.0 if same_mean else None,
             "df1": df1,
             "df2": df2,
-            "p_value": 1.0 if ss_b <= 1e-18 else None,
-            "ss_between": _round_opt(ss_b),
-            "ss_within": _round_opt(ss_w),
-            "ss_total": _round_opt(ss_t),
+            "p_value": 1.0 if same_mean else None,
+            "ss_between": ss_b,
+            "ss_within": ss_w,
+            "ss_total": ss_t,
+            "ms_between": ms_b,
+            "ms_within": ms_w,
         }
     f_val = ms_b / ms_w
     p_val = f_sf(f_val, df1, df2)
@@ -1093,17 +1334,51 @@ def _one_way_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
     return {
         "test": "One-way ANOVA (classic)",
         "status": "ok",
-        "F": _round_opt(f_val),
+        "F": f_val,
         "df1": df1,
         "df2": df2,
-        "p_value": _round_p(p_val),
-        "ss_between": _round_opt(ss_b),
-        "ss_within": _round_opt(ss_w),
-        "ss_total": _round_opt(ss_t),
-        "ms_between": _round_opt(ms_b),
-        "ms_within": _round_opt(ms_w),
-        "eta_squared": _round_opt(eta2),
-        "omega_squared": _round_opt(omega2),
+        "p_value": p_val,
+        "ss_between": ss_b,
+        "ss_within": ss_w,
+        "ss_total": ss_t,
+        "ms_between": ms_b,
+        "ms_within": ms_w,
+        "eta_squared": eta2,
+        "omega_squared": omega2,
+    }
+
+
+def _one_way_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
+    raw = _one_way_anova_raw(groups)
+    st = raw.get("status")
+    if st == "insufficient_data":
+        return raw
+    if st == "degenerate_zero_within_variance":
+        return {
+            "test": raw["test"],
+            "status": st,
+            "F": raw["F"],
+            "df1": raw["df1"],
+            "df2": raw["df2"],
+            "p_value": raw["p_value"],
+            "ss_between": _round_scale(raw["ss_between"]),
+            "ss_within": _round_scale(raw["ss_within"]),
+            "ss_total": _round_scale(raw["ss_total"]),
+        }
+    return {
+        "test": raw["test"],
+        "status": "ok",
+        "F": _round_opt(raw["F"]),
+        "df1": raw["df1"],
+        "df2": raw["df2"],
+        "p_value": _round_p(raw["p_value"]),
+        "ss_between": _round_scale(raw["ss_between"]),
+        "ss_within": _round_scale(raw["ss_within"]),
+        "ss_total": _round_scale(raw["ss_total"]),
+        "ms_between": _round_scale(raw["ms_between"]),
+        "ms_within": _round_scale(raw["ms_within"]),
+        "eta_squared": _round_opt(raw["eta_squared"]),
+        "omega_squared": _round_opt(raw["omega_squared"]),
     }
 
 
@@ -1115,7 +1390,7 @@ def _welch_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
         return {"test": "Welch's one-way ANOVA", "status": "insufficient_data"}
     means = [mean(g) for g in groups]
     vars_ = [variance(g, ddof=1) for g in groups]
-    if any(v <= 1e-18 for v in vars_):
+    if any(_is_degenerate_var(v, max((x * x for x in g), default=0.0)) for v, g in zip(vars_, groups)):
         return {
             "test": "Welch's one-way ANOVA",
             "status": "degenerate_zero_variance_group",
@@ -1191,30 +1466,57 @@ def _kruskal_wallis_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
 def _posthoc_tukey(names: Sequence[str], groups: Sequence[Sequence[float]], ms_w: float, df_w: int, alpha: float = 0.05) -> List[Dict[str, Any]]:
     k = len(names)
     q_crit = studentized_range_ppf(1.0 - alpha, k, df_w)
+    all_scale_sq = max((x * x for g in groups for x in g), default=0.0)
+    ms_degenerate = _is_degenerate_var(ms_w, all_scale_sq)
     pairs: List[Dict[str, Any]] = []
     for i in range(k):
         for j in range(i + 1, k):
             g1, g2 = groups[i], groups[j]
             diff = mean(g1) - mean(g2)
-            se_tukey = math.sqrt(0.5 * ms_w * (1.0 / len(g1) + 1.0 / len(g2)))
-            q_stat = abs(diff) / se_tukey if se_tukey > 1e-18 else 0.0
+            pair_scale = math.sqrt(max((x * x for x in (*g1, *g2)), default=0.0))
+            se_tukey = math.sqrt(max(0.0, 0.5 * ms_w * (1.0 / len(g1) + 1.0 / len(g2))))
+            if ms_degenerate or se_tukey <= 0.0 or (pair_scale > 0.0 and se_tukey <= 1e-13 * pair_scale):
+                same_mean = abs(diff) <= max(0.0, 1e-13 * pair_scale)
+                pairs.append(
+                    {
+                        "pair": f"{names[i]} - {names[j]}",
+                        "mean_diff": _round_scale(diff),
+                        "se": 0.0,
+                        "q_statistic": 0.0 if same_mean else None,
+                        "df": df_w,
+                        "p_adjusted": 1.0 if same_mean else None,
+                        "significant": False,
+                        "method": "Tukey-Kramer HSD",
+                        "status": "degenerate_zero_within_variance",
+                        "note": "Pooled within-group standard error is zero; parametric Tukey HSD is undefined for non-zero mean differences.",
+                    }
+                )
+                continue
+            q_stat = abs(diff) / se_tukey
             p_adj = studentized_range_sf(q_stat, k, df_w)
+            p_bonf_t = min(1.0, 0.5 * k * (k - 1) * t_sf_two_sided(q_stat / math.sqrt(2.0), df_w)) if q_stat > 0 else 1.0
+            if is_finite(p_adj) and p_adj > p_bonf_t:
+                p_adj = p_bonf_t
+            is_underflow = bool(q_stat > 8.0 and p_adj == 0.0)
             half = q_crit * se_tukey
             hg, _, _ = _hedges_g_independent(g1, g2, welch=False)
-            pairs.append(
-                {
-                    "pair": f"{names[i]} - {names[j]}",
-                    "mean_diff": _round_opt(diff),
-                    "se": _round_opt(se_tukey),
-                    "q_statistic": _round_opt(q_stat),
-                    "df": df_w,
-                    "p_adjusted": _round_p(p_adj),
-                    "ci95_simultaneous": [_round_opt(diff - half), _round_opt(diff + half)],
-                    "hedges_g": _round_opt(hg),
-                    "significant": bool(is_finite(p_adj) and p_adj < alpha),
-                    "method": "Tukey-Kramer HSD",
-                }
-            )
+            entry_t: Dict[str, Any] = {
+                "pair": f"{names[i]} - {names[j]}",
+                "mean_diff": _round_scale(diff),
+                "se": _round_scale(se_tukey),
+                "q_statistic": _round_opt(q_stat),
+                "df": df_w,
+                "p_adjusted": _round_p(p_adj),
+                "ci95_simultaneous": [_round_scale(diff - half), _round_scale(diff + half)],
+                "hedges_g": _round_opt(hg),
+                "significant": bool(is_finite(p_adj) and p_adj < alpha),
+                "method": "Tukey-Kramer HSD",
+            }
+            if is_underflow:
+                entry_t["p_float64_underflow"] = True
+                entry_t["p_display"] = "< 1e-300 (IEEE-754 float64 underflow)"
+                entry_t["p_bonferroni_t_upper_bound"] = _round_p(p_bonf_t)
+            pairs.append(entry_t)
     return pairs
 
 
@@ -1227,13 +1529,14 @@ def _posthoc_games_howell(names: Sequence[str], groups: Sequence[Sequence[float]
             n1, n2 = len(g1), len(g2)
             v1, v2 = variance(g1, ddof=1), variance(g2, ddof=1)
             diff = mean(g1) - mean(g2)
-            se_pair = math.sqrt(v1 / n1 + v2 / n2)
-            if se_pair <= 1e-18:
+            pair_scale = math.sqrt(max((x * x for x in (*g1, *g2)), default=0.0))
+            se_pair = math.sqrt(max(0.0, v1 / n1 + v2 / n2))
+            if se_pair <= 0.0 or (pair_scale > 0.0 and se_pair <= 1e-13 * pair_scale):
                 pairs.append(
                     {
                         "pair": f"{names[i]} - {names[j]}",
-                        "mean_diff": _round_opt(diff),
-                        "p_adjusted": 1.0 if abs(diff) <= 1e-18 else None,
+                        "mean_diff": _round_scale(diff),
+                        "p_adjusted": 1.0 if abs(diff) <= max(0.0, 1e-13 * pair_scale) else None,
                         "significant": False,
                         "method": "Games-Howell",
                         "note": "Zero variance in both groups.",
@@ -1243,23 +1546,30 @@ def _posthoc_games_howell(names: Sequence[str], groups: Sequence[Sequence[float]
             df_ij = ((v1 / n1 + v2 / n2) ** 2) / (((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1))
             q_stat = abs(diff) / (se_pair / math.sqrt(2.0))
             p_adj = studentized_range_sf(q_stat, k, df_ij)
+            p_bonf_t = min(1.0, 0.5 * k * (k - 1) * t_sf_two_sided(q_stat / math.sqrt(2.0), df_ij)) if q_stat > 0 else 1.0
+            if is_finite(p_adj) and p_adj > p_bonf_t:
+                p_adj = p_bonf_t
+            is_underflow = bool(q_stat > 8.0 and p_adj == 0.0)
             q_crit = studentized_range_ppf(1.0 - alpha, k, df_ij)
             half = (q_crit / math.sqrt(2.0)) * se_pair
             hg, _, _ = _hedges_g_independent(g1, g2, welch=True)
-            pairs.append(
-                {
-                    "pair": f"{names[i]} - {names[j]}",
-                    "mean_diff": _round_opt(diff),
-                    "se": _round_opt(se_pair),
-                    "q_statistic": _round_opt(q_stat),
-                    "df": _round_opt(df_ij, 4),
-                    "p_adjusted": _round_p(p_adj),
-                    "ci95_simultaneous": [_round_opt(diff - half), _round_opt(diff + half)],
-                    "hedges_g_welch": _round_opt(hg),
-                    "significant": bool(is_finite(p_adj) and p_adj < alpha),
-                    "method": "Games-Howell",
-                }
-            )
+            entry_gh: Dict[str, Any] = {
+                "pair": f"{names[i]} - {names[j]}",
+                "mean_diff": _round_opt(diff),
+                "se": _round_opt(se_pair),
+                "q_statistic": _round_opt(q_stat),
+                "df": _round_opt(df_ij, 4),
+                "p_adjusted": _round_p(p_adj),
+                "ci95_simultaneous": [_round_opt(diff - half), _round_opt(diff + half)],
+                "hedges_g_welch": _round_opt(hg),
+                "significant": bool(is_finite(p_adj) and p_adj < alpha),
+                "method": "Games-Howell",
+            }
+            if is_underflow:
+                entry_gh["p_float64_underflow"] = True
+                entry_gh["p_display"] = "< 1e-300 (IEEE-754 float64 underflow)"
+                entry_gh["p_bonferroni_t_upper_bound"] = _round_p(p_bonf_t)
+            pairs.append(entry_gh)
     return pairs
 
 
@@ -1320,6 +1630,7 @@ def compare_k_groups(
     alpha: float = 0.05,
     seed: int = 42,
     n_boot: int = 1200,
+    requested_method: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compare k >= 3 independent groups with full assumption routing, effect sizes & post-hoc."""
     unit_str = unit or "unspecified (requires human confirmation)"
@@ -1344,7 +1655,18 @@ def compare_k_groups(
             "error": f"At least 2 groups required; found {len(names)}.",
         }
     if len(names) == 2:
-        return compare_two_groups(names[0], grouped_raw[names[0]], names[1], grouped_raw[names[1]], outcome_name=outcome_name, unit=unit_str, alpha=alpha, seed=seed, n_boot=n_boot)
+        return compare_two_groups(
+            names[0],
+            grouped_raw[names[0]],
+            names[1],
+            grouped_raw[names[1]],
+            outcome_name=outcome_name,
+            unit=unit_str,
+            alpha=alpha,
+            seed=seed,
+            n_boot=n_boot,
+            requested_method=requested_method,
+        )
 
     small_groups = [g for g in names if len(grouped[g]) < 2]
     if small_groups:
@@ -1360,20 +1682,24 @@ def compare_k_groups(
 
     assumptions = check_group_assumptions(grouped, alpha=alpha)
     group_lists = [grouped[g] for g in names]
+    anova_raw = _one_way_anova_raw(group_lists)
     anova_res = _one_way_anova_core(group_lists)
     welch_res = _welch_anova_core(group_lists)
     kw_res = _kruskal_wallis_core(group_lists)
 
-    # Bootstrap CIs for omega^2 and epsilon^2
+    def _finite_or_nan(val: Any) -> float:
+        return float(val) if (val is not None and is_finite(val)) else float("nan")
+
+    # Bootstrap CIs for omega^2 and epsilon^2 (preserving legitimate 0.0 draws)
     om_lo, om_hi, _ = bootstrap_ci(
-        lambda *gs: float(_one_way_anova_core(gs).get("omega_squared") or float("nan")),
+        lambda *gs: _finite_or_nan(_one_way_anova_raw(gs).get("omega_squared")),
         group_lists,
         n_boot=min(n_boot, 800),
         alpha=alpha,
         seed=seed + 40,
     )
     ep_lo, ep_hi, _ = bootstrap_ci(
-        lambda *gs: float(_kruskal_wallis_core(gs).get("epsilon_squared") or float("nan")),
+        lambda *gs: _finite_or_nan(_kruskal_wallis_core(gs).get("epsilon_squared")),
         group_lists,
         n_boot=min(n_boot, 800),
         alpha=alpha,
@@ -1411,6 +1737,22 @@ def compare_k_groups(
         "welch_anova": welch_res,
         "kruskal_wallis": kw_res,
     }
+    auto_key = primary_key
+    req_norm = normalize_requested_method(requested_method)
+    if req_norm in tests_map and tests_map[req_norm].get("status") == "ok":
+        primary_key = req_norm
+        selection_mode = "explicit_requested"
+        if req_norm != auto_key:
+            decision_trace.append(
+                f"Explicitly requested method '{req_norm}' applied as primary per pre-specified plan "
+                f"(assumption-routed reference '{auto_key}' retained alongside)."
+            )
+    else:
+        selection_mode = "assumption_routed"
+        if req_norm:
+            decision_trace.append(
+                f"Requested method '{req_norm}' is not applicable/valid for k={len(names)} group comparison -> fell back to assumption-routed '{primary_key}'."
+            )
     primary = tests_map[primary_key]
     p_omni = primary.get("p_value")
 
@@ -1419,7 +1761,7 @@ def compare_k_groups(
     posthoc_note = ""
     if primary_key == "one_way_anova" and anova_res.get("status") == "ok":
         posthoc_method = "Tukey-Kramer HSD"
-        posthoc_pairs = _posthoc_tukey(names, group_lists, float(anova_res["ms_within"]), int(anova_res["df2"]), alpha=alpha)
+        posthoc_pairs = _posthoc_tukey(names, group_lists, float(anova_raw["ms_within"]), int(anova_raw["df2"]), alpha=alpha)
     elif primary_key == "welch_anova" and welch_res.get("status") == "ok":
         posthoc_method = "Games-Howell"
         posthoc_pairs = _posthoc_games_howell(names, group_lists, alpha=alpha)
@@ -1443,6 +1785,7 @@ def compare_k_groups(
     return {
         "design": "k_independent_groups",
         "status": "ok" if primary.get("status") == "ok" else "partial_degenerate",
+        "selection_mode": selection_mode,
         "groups": names,
         "outcome": outcome_name,
         "unit": unit_str,
@@ -1547,8 +1890,12 @@ def _spearman_core(x: Sequence[float], y: Sequence[float], alpha: float = 0.05, 
                 p_val = float(res.pvalue)
         except Exception:
             pass
+    def _spearman_draw(a: Sequence[float], b: Sequence[float]) -> float:
+        r_val = _pearson_core(rankdata(a)[0], rankdata(b)[0]).get("r")
+        return float(r_val) if (r_val is not None and is_finite(r_val)) else float("nan")
+
     lo, hi, _ = bootstrap_ci(
-        lambda a, b: float(_pearson_core(rankdata(a)[0], rankdata(b)[0]).get("r") or float("nan")),
+        _spearman_draw,
         [x, y],
         n_boot=min(n_boot, 800),
         alpha=alpha,
@@ -1576,14 +1923,15 @@ def _kendall_tau_b(x: Sequence[float], y: Sequence[float]) -> Dict[str, Any]:
     if sp_stats is not None:
         try:
             res = sp_stats.kendalltau(x, y, variant="b")
-            return {
-                "test": "Kendall tau-b",
-                "status": "ok",
-                "n": n,
-                "tau_b": _round_opt(float(res.statistic)),
-                "statistic": _round_opt(float(res.statistic)),
-                "p_value": _round_p(float(res.pvalue)),
-            }
+            if math.isfinite(float(res.statistic)) and math.isfinite(float(res.pvalue)):
+                return {
+                    "test": "Kendall tau-b",
+                    "status": "ok",
+                    "n": n,
+                    "tau_b": _round_opt(float(res.statistic)),
+                    "statistic": _round_opt(float(res.statistic)),
+                    "p_value": _round_p(float(res.pvalue)),
+                }
         except Exception:
             pass
     if n > 1500:
@@ -1624,6 +1972,7 @@ def correlation_analysis(
     alpha: float = 0.05,
     seed: int = 42,
     n_boot: int = 1000,
+    requested_method: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Bivariate correlation with normality/outlier routing, Pearson + Spearman + Kendall."""
     n_rows = min(len(x_raw), len(y_raw))
@@ -1671,9 +2020,22 @@ def correlation_analysis(
         )
 
     tests_map = {"pearson": pearson, "spearman": spearman, "kendall": kendall}
+    auto_key = primary_key
+    req_norm = normalize_requested_method(requested_method)
+    if req_norm in tests_map and tests_map[req_norm].get("status") == "ok":
+        primary_key = req_norm
+        selection_mode = "explicit_requested"
+        if req_norm != auto_key:
+            decision_trace.append(
+                f"Explicitly requested method '{req_norm}' applied as primary per pre-specified plan "
+                f"(assumption-routed reference '{auto_key}' retained alongside)."
+            )
+    else:
+        selection_mode = "assumption_routed"
     return {
         "design": "bivariate_correlation",
         "status": "ok" if tests_map[primary_key].get("status") == "ok" else "partial_degenerate",
+        "selection_mode": selection_mode,
         "variables": [x_name, y_name],
         "units": {x_name: x_unit or "unspecified", y_name: y_unit or "unspecified"},
         "n_total_rows": n_rows,
@@ -2094,6 +2456,7 @@ def contingency_analysis(
     seed: int = 42,
     n_boot: int = 1000,
     yates_correction: bool = False,
+    requested_method: Optional[str] = None,
 ) -> Dict[str, Any]:
     """R x C contingency table analysis with expected-count guard, Fisher 2x2, Cramer's V, OR."""
     pairs = []
@@ -2284,10 +2647,22 @@ def contingency_analysis(
     tests_map: Dict[str, Any] = {"pearson_chi2": chi2_res}
     if fisher_res is not None:
         tests_map["fisher_exact"] = fisher_res
+    auto_key = primary_key
+    req_norm = normalize_requested_method(requested_method)
+    if req_norm in tests_map:
+        primary_key = req_norm
+        selection_mode = "explicit_requested"
+        if req_norm != auto_key:
+            decision_trace.append(
+                f"Explicitly requested method '{req_norm}' applied as primary per pre-specified plan."
+            )
+    else:
+        selection_mode = "assumption_routed"
 
     return {
         "design": "categorical_contingency",
         "status": "ok" if (primary_key == "fisher_exact" or chi2_valid) else "partial_assumption_warning",
+        "selection_mode": selection_mode,
         "variables": [row_var, col_var],
         "n_complete": n,
         "n_missing": n_missing,
@@ -2376,22 +2751,35 @@ def build_sensitivity_matrix(
     def _rerun(subset_rows: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         outcome = analysis_spec.get("outcome")
         group_col = analysis_spec.get("group")
+        req_m = analysis_spec.get("method") or analysis_spec.get("requested_method")
         if design in ("two_independent_groups", "k_independent_groups") and outcome and group_col:
             grp_map: Dict[str, List[Any]] = defaultdict(list)
             for r in subset_rows:
                 gv = r.get(group_col)
                 if gv is not None and str(gv).strip() != "":
-                    grp_map[str(gv)].append(r.get(outcome))
-            ordered = {k: grp_map[k] for k in sorted(grp_map.keys())}
-            return compare_k_groups(ordered, outcome_name=outcome, unit=analysis_spec.get("unit"), alpha=alpha, seed=seed, n_boot=300)
+                    grp_map[format_group_key(gv)].append(r.get(outcome))
+            g_order = [format_group_key(g) for g in (analysis_spec.get("group_order") or []) if format_group_key(g) in grp_map]
+            for k in sorted(grp_map.keys()):
+                if k not in g_order:
+                    g_order.append(k)
+            ordered = {k: grp_map[k] for k in g_order}
+            return compare_k_groups(
+                ordered,
+                outcome_name=outcome,
+                unit=analysis_spec.get("unit"),
+                alpha=alpha,
+                seed=seed,
+                n_boot=300,
+                requested_method=req_m,
+            )
         if design == "bivariate_correlation":
             xv, yv = analysis_spec.get("x"), analysis_spec.get("y")
             if xv and yv:
-                return correlation_analysis(xv, [r.get(xv) for r in subset_rows], yv, [r.get(yv) for r in subset_rows], alpha=alpha, seed=seed, n_boot=300)
+                return correlation_analysis(xv, [r.get(xv) for r in subset_rows], yv, [r.get(yv) for r in subset_rows], alpha=alpha, seed=seed, n_boot=300, requested_method=req_m)
         if design == "paired_two_conditions":
             c1, c2 = analysis_spec.get("col1"), analysis_spec.get("col2")
             if c1 and c2:
-                return compare_paired(c1, [r.get(c1) for r in subset_rows], c2, [r.get(c2) for r in subset_rows], alpha=alpha, seed=seed, n_boot=300)
+                return compare_paired(c1, [r.get(c1) for r in subset_rows], c2, [r.get(c2) for r in subset_rows], alpha=alpha, seed=seed, n_boot=300, requested_method=req_m)
         if design == "ols_regression":
             out_col = analysis_spec.get("outcome")
             preds = analysis_spec.get("predictors") or []
@@ -2467,17 +2855,37 @@ def build_sensitivity_matrix(
     else:
         verdict = "mixed_sensitivity"
 
+    evaluated_scenarios = [s["scenario"] for s in scenarios[1:] if s.get("agrees_with_primary") is not None]
+    untriggered_scenarios = [
+        nm
+        for nm, absent in (
+            ("outliers_excluded", not out_set),
+            ("exact_duplicates_removed", len(deduplicated_rows) >= len(cleaned_rows)),
+        )
+        if absent
+    ]
+    if verdict == "robust":
+        if evaluated_scenarios:
+            rob_note = (
+                f"Evaluated sensitivity checks ({', '.join(evaluated_scenarios)}) agree in significance decision at alpha={alpha}"
+                + (f" (not triggered on this dataset: {', '.join(untriggered_scenarios)})." if untriggered_scenarios else ".")
+            )
+        else:
+            rob_note = f"No alternative/outlier/duplicate perturbations were triggered at alpha={alpha}."
+    else:
+        rob_note = (
+            f"Sensitivity divergence detected ({verdict}: {disagreements} among evaluated {evaluated_scenarios}); "
+            "treat primary conclusion with caution and inspect subgroup/outlier mechanisms."
+        )
+
     return {
         "alpha": alpha,
         "scenarios": scenarios,
+        "evaluated_scenarios": evaluated_scenarios,
+        "untriggered_scenarios": untriggered_scenarios,
         "disagreeing_scenarios": disagreements,
         "robustness_verdict": verdict,
-        "note": (
-            "All sensitivity specifications agree in statistical decision at alpha="
-            f"{alpha}; finding is robust to method/outlier/duplicate perturbations."
-            if verdict == "robust"
-            else f"Sensitivity divergence detected ({verdict}: {disagreements}); treat primary conclusion with caution and inspect subgroup/outlier mechanisms."
-        ),
+        "note": rob_note,
     }
 
 
@@ -2626,6 +3034,7 @@ def interpret_analysis(
     result: Dict[str, Any],
     sensitivity: Optional[Dict[str, Any]] = None,
     human_confirmations: Optional[Sequence[Dict[str, Any]]] = None,
+    analysis_mode: str = "exploratory",
 ) -> Dict[str, Any]:
     """Translate statistical outputs into calibrated, non-overstated scientific interpretation."""
     design = result.get("design", "unknown")
@@ -2645,9 +3054,9 @@ def interpret_analysis(
             "human_confirmation_required": list(human_confirmations or []),
         }
 
-    primary = result.get("primary_test", {})
+    primary = result.get("primary_test") or result.get("model_fit") or {}
     p_val = primary.get("p_value")
-    test_name = primary.get("test") or result.get("primary_test_key")
+    test_name = primary.get("test") or result.get("primary_test_key") or ("OLS omnibus F-test" if design == "ols_regression" else None)
     sig = bool(p_val is not None and is_finite(p_val) and float(p_val) < alpha)
     unit = result.get("unit") or ""
 
@@ -2656,7 +3065,11 @@ def interpret_analysis(
         es = result["effect_sizes"]
         md = es["mean_difference"]["estimate"]
         md_ci = es["mean_difference"]["ci95"]
-        hg = es["hedges_g_welch"]["estimate"]
+        g_key = "hedges_g_pooled" if result.get("primary_test_key") == "student_t" else "hedges_g_welch"
+        g_obj = es.get(g_key) or es["hedges_g_welch"]
+        hg = g_obj["estimate"]
+        hg_mag = g_obj.get("magnitude") or es["hedges_g_welch"]["magnitude"]
+        hg_ci = g_obj.get("ci95_noncentral_t") or g_obj.get("ci95_bootstrap")
         cd = es["cliffs_delta"]["estimate"]
         hl = es["hodges_lehmann_shift"]["estimate"]
         hl_ci = es["hodges_lehmann_shift"]["ci95_bootstrap"]
@@ -2668,7 +3081,7 @@ def interpret_analysis(
         else:
             est_phrase = (
                 f"mean difference ({g1} - {g2}) = {md} {unit} (95% CI {md_ci}), "
-                f"Hedges' g = {hg} ({es['hedges_g_welch']['magnitude']})"
+                f"Hedges' g = {hg} ({hg_mag}, 95% CI {hg_ci})"
             )
         headline = (
             f"Using {test_name}, there is {'statistically discernible evidence of a difference' if sig else 'insufficient statistical evidence to reject equal distributions'} "
@@ -2710,19 +3123,29 @@ def interpret_analysis(
         )
     elif design == "bivariate_correlation":
         v1, v2 = result["variables"]
-        est = primary.get("r") if "r" in primary else primary.get("rho")
+        if "r" in primary:
+            est = primary.get("r")
+        elif "rho" in primary:
+            est = primary.get("rho")
+        elif "tau_b" in primary:
+            est = primary.get("tau_b")
+        else:
+            est = primary.get("statistic")
         ci = primary.get("ci95_fisher_z") or primary.get("ci95_bootstrap")
+        ci_phrase = f"95% CI {ci}" if ci else "95% CI not computed for Kendall tau-b"
+        mag_phrase = primary.get("magnitude") or (_effect_label_r(abs(float(est))) if (est is not None and is_finite(est)) else "uncomputable")
         headline = (
             f"Using {test_name} on n={result['n_complete_pairs']} complete pairs, association between {v1} and {v2} is "
-            f"{est} (95% CI {ci}, {primary.get('magnitude')}, p = {_format_p(p_val)}). "
+            f"{est} ({ci_phrase}, {mag_phrase}, p = {_format_p(p_val)}). "
             "Correlation indicates association, not causation."
         )
     elif design == "ols_regression":
         mf = result["model_fit"]
+        bp_info = result["diagnostics"]["heteroscedasticity_breusch_pagan"]
         headline = (
             f"Multiple/Simple OLS predicting {result['outcome']} from {len(result['predictors'])} predictor(s) (n={result['n_complete']}) "
-            f"explained R^2 = {mf['r_squared']} (adjusted R^2 = {mf['adjusted_r_squared']}, F({mf['df_model']}, {mf['df_resid']}) = {mf['f_statistic']}, "
-            f"p = {_format_p(mf['p_value'])}). Heteroscedasticity check: {result['diagnostics']['heteroscedasticity_breusch_pagan']['action']}"
+            f"explained R^2 = {mf['r_squared']} (adjusted R^2 = {mf['adjusted_r_squared']}, classical omnibus F({mf['df_model']}, {mf['df_resid']}) = {mf['f_statistic']}, "
+            f"p = {_format_p(mf['p_value'])}). Coefficient SE/p inference check: {bp_info['action']}"
         )
     elif design == "categorical_contingency":
         v1, v2 = result["variables"]
@@ -2747,12 +3170,26 @@ def interpret_analysis(
     limitations = [
         "Observational/secondary tabular data establish statistical association or group differences, not causal mechanisms, unless randomized experimental design is documented.",
         "Confidence intervals quantify estimation uncertainty of population parameters, not the dispersion of individual measurements.",
-        "Complete-case analysis assumes missingness is ignorable (MCAR/MAR); if missingness is outcome-dependent (MNAR), estimates may be biased.",
+        "Missing-data mechanism (MCAR/MAR/MNAR) cannot be identified from observed data alone; available-case n is reported transparently without zero-imputation.",
+        (
+            "Analysis mode is confirmatory (pre-specified plan/question): primary method was fixed by design or pre-test diagnostic rules, never chosen post-hoc for a smaller p-value."
+            if analysis_mode == "confirmatory"
+            else "Analysis mode is exploratory screening: interpret p-values alongside familywise Holm / BH-FDR adjustments and avoid post-hoc method shopping."
+        ),
     ]
+    if result.get("primary_test_key") in ("mann_whitney_u", "kruskal_wallis"):
+        limitations.append(
+            "Two-sided Mann-Whitney U and Kruskal-Wallis H detect distribution or rank-sum differences; significance does not automatically prove first-order stochastic dominance, and reflects a pure location/median shift only when group distributions share similar shape and spread."
+        )
+    elif result.get("primary_test_key") == "wilcoxon_signed_rank":
+        limitations.append(
+            "Wilcoxon signed-rank targets the symmetry center (Hodges-Lehmann pseudomedian) of paired differences rather than the raw population median when paired differences are asymmetric."
+        )
     if "unspecified" in str(unit).lower():
         limitations.append("Measurement unit is unspecified in provided files and must be confirmed against laboratory/source documentation.")
 
     return {
+        "analysis_mode": analysis_mode,
         "headline": headline,
         "statistical_vs_practical": stat_vs_prac,
         "ci_interpretation_guard": (

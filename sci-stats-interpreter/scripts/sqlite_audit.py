@@ -37,6 +37,7 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection:
         raise sqlite3.DatabaseError(f"SQLite file is empty (0 bytes): {db_path}")
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
+    conn.execute("PRAGMA query_only = ON")
     conn.row_factory = sqlite3.Row
     return conn
 

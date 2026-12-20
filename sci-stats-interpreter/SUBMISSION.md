@@ -1,77 +1,72 @@
-# 参赛作品说明：`sci-stats-interpreter` v2.0.0（统计分析与结果解读）
+# 参赛作品说明：`sci-stats-interpreter` v3.1.2（统计分析与结果解读）
 
 ## 一、好任务：这道题解决什么真实科研痛点？
 
-在实验测量记录、临床随访表、化工/材料性能数据库与生态形态观测中，科研人员面对的最核心、最高频问题十分直接：**各组之间有没有差异？差异有多大？估计有多精确？结论能否放心写进报告？**
+在实验测量记录、临床随访表、化工/材料性能数据库与生态形态观测中，科研人员面对的核心问题直接而具体：**各组之间有没有差异？差异有多大？估计有多精确？结论能否放心写进报告？**
 
-现有通用大模型（基础 Agent）或零散统计脚本虽然能在几十秒内吐出一串均值和 $p$ 值，但真正阻碍其进入科研流程的致命问题往往发生在“数字之外”：
+现有通用大模型（基础 Agent）或零散统计脚本虽然能在几十秒内算出一串均值和 $p$ 值，但真正阻碍其进入科研流程的问题往往出在“数字之外”：
 
-1. **清洗静默失真**：缺失值被填 0 或静默整行删除且不交代删了多少；未声明的数值哨兵（如 `-999`、`9999`）被当成真实观测拉偏均值；异常值未经识别直接进均值或被未经依据地静默剔除；重复记录未分清“主键重复录入”与“无 ID 下的真实实验重复”。
-2. **方法与假设错配**：不做正态性与方差齐性检验就机械套参数检验；三组以上数据被塞进两样本 $t$ 检验；整数编码分类变量（如 `cultivar_class` = `1/2/3`）被误当连续数值变量；配对数据漏检配对差值正态性；异方差回归未启用稳健标准误。
-3. **多问覆盖不全与工具步数浪费**：真实科研任务往往同时要求描述统计、分组检验、多变量相关性矩阵、多元回归诊断与列联表分析，基础 Agent 需反复手写脚本与 JSON 计划，易漏项且耗时耗步。
-4. **证据链残缺、过度解读与可复现断点**：报告只有孤立 $p$ 值而缺自由度、匹配效应量、方向、单位与 95% 置信区间；多重比较未做校正；将 $p < 0.05$ 写成“证明有效”或将 95% CI 误读为个体范围；SQLite 数值列混入字符串无人察觉；无 `matplotlib` 或缺中文字体时崩溃或输出豆腐块；换环境即无法复算同一组数字。
+1. **清洗静默失真与无台账**：缺失值被当成 `0` 参与计算，或静默删行却不交代删减数量；脏文本或未声明数值哨兵（如 `-999`）拉偏均值；异常值未经识别或被静默剔除；无唯一主键 ID 的重复记录（如真实实验平行样或公开数据集重复特征向量）被盲目全删或完全忽略，缺乏原始快照与逐行质量台账。
+2. **方法错配、凑显著性与口径混淆**：不做正态性与方差齐性前置检验就硬套参数检验；三组以上数据被塞进两样本 $t$ 检验；低基数整数分类列（如 `1/2/3`）被当连续变量；把非参数秩检验（随机占优检验）直接等同于总体中位数相等检验；混淆探索性筛查与验证性计划，缺乏跨结局多重比较校正。
+3. **证据链残缺、过度解读与契约失配**：报告只有孤立 $p$ 值而缺自由度、匹配效应量、精确置信区间、方向与物理单位；将 $p < 0.05$ 写成“证明有效”，将 $p \ge 0.05$ 写成“证明无差异”，将参数 95% CI 误读为个体取值范围；SQLite 数值列混入字符串无人察觉；面对定制 `output_contract` 字段要么漏填、要么塞入类型不符的泛化占位字典。
 
-本课题聚焦**描述统计、假设驱动推断统计、匹配效应量、置信区间与克制的结果解读**，明确界定能力边界（不越界承担实验方案设计、前瞻性样本量估算或完整论文写作），将上述痛点固化为一套可被 Agent 一键调用、可第三方逐字节复核的独立 Skill。
+本课题聚焦**数据质量与单位审计、描述统计、假设驱动推断统计、匹配效应量、置信区间与克制的结果解读**，明确界定能力边界（不越界承担实验方案设计、前瞻性样本量估算、观察性数据因果推断或完整论文代写），将上述痛点固化为一套可被 Agent 极简调用、同输入同环境下统计结果与契约终验稳定可复核的独立 Skill。
 
 ---
 
-## 二、好作品：v2.0.0 架构设计、五大核心创新与极速调用
+## 二、好作品：v3.1.2 架构设计与五大实质工程创新
 
-本作品交付的可复用 Skill 为 **`sci-stats-interpreter` v2.0.0**（共 **21 个**纯 UTF-8 无 BOM LF 文本文件，总计约 **456 KB**，零二进制、零软链、零 `__pycache__`、零凭据），由 7 个模块化引擎与统一 CLI 构成：
+本作品交付的可复用 Skill 为 **`sci-stats-interpreter` v3.1.2**（全部为纯 UTF-8 无 BOM LF 文本文件，零二进制、零软链、零 `__pycache__`、零凭据与本机路径），核心创新如下：
 
 ### 1. 五大核心方法与工程创新
 
-1. **一键全自动多问统计总管 `auto-suite` + `< 1 KB` 防 16K 截断增量补丁（`scripts/auto_suite.py` + `scripts/run_stat_audit.py`）**
-   - 仅需 **1 条 `python3 -B` 命令**指定 `--input-dir /input --out /app/output --work /app/work`，即可零手写 `plan.json` 自动完成：`/input/case.json`（含列表型/字典型 `output_contract` 与 `additionalProperties: false`）、`/input/task.md`、`/input/material.json` 及 `/input/artifacts/*` 工单递归发现、SQLite 与 CSV 多源探测与跨源行数一致核查、多字典自动合并、整数分类列（如 `1/2/3`）自动识别提升，并一次性跑全适用统计电池（全变量描述统计与分类频数、多指标分组检验与事后多重校正、全变量 Pearson/Spearman 相关性矩阵与 Holm/BH-FDR 校正热图、多元 OLS+HC3+VIF+Cook's $D$ 双面板诊断、配对检验与列联表分析）。
-   - 第 2 步支持 `< 1 KB` 增量 `--plan-patch`（局部追加/删减分析、覆盖 SQL 过滤、缺失哨兵、单位字典或 `extra_fields`），规避 16,384 Token 截断风险，同时 100% 保留 `inspect` / `query` / `run` / `verify` 子命令兼容。
-2. **口径守卫与留痕清洗引擎（`scripts/sqlite_audit.py` + `scripts/data_audit.py`）**
-   - **SQLite `typeof()` 动态类型审计**：严格只读模式连接 `.db`/`.sqlite`，逐列执行 `SELECT typeof(col), COUNT(*)` 拦截数值列混入文本/科学计数法/混合存储类；拒绝非只读 SQL 并诚实记录报错。
-   - **单位溯源与歧义拦截**：按“数据字典/SQLite 元数据表 > 列名显式单位（含 `_℃`、全角括号 `（%）` 等）> 单元格内嵌单位”解析；无歧义 SI 混合单位（如 `mg/L` 与 `ug/L`）留痕换算，无单位或跨量纲列标 `unspecified (requires human confirmation)`。
-   - **双口径去重与绝不静默删改**：主键重复自动去全等、拦截冲突 ID；无 ID 完全重复保留主表并同步导出 `cleaned_data_deduplicated.csv` 进敏感性矩阵；禁止缺失值填 0，探测 `>10 IQR` 疑似哨兵，双法（Tukey IQR + MAD）标注异常值并默认保留于主分析。
-3. **假设-设计-检验-效应量-CI-图表六联自动路由 + 敏感性稳健矩阵（`scripts/stats_engine.py` + `scripts/chart_engine.py`）**
-   - 前置每组 Shapiro-Wilk（含大样本 $n>200$ 实用正态保护）与 Brown-Forsythe Levene 方差齐性，自动路由并记录 `decision_trace`：Welch/Student $t$、Mann-Whitney $U$、Paired $t$/Wilcoxon、Classic/Welch ANOVA/Kruskal-Wallis + Tukey/Games-Howell/Dunn（Holm & BH-FDR）、全变量 Pearson/Spearman 相关矩阵、多元 OLS+Breusch-Pagan→HC3 稳健 SE+VIF+Cook's $D$、卡方（未校正+Yates）与 Fisher 精确检验（含 **2×2 实测零频次格即使 $E_{\min} \ge 5$ 也附带 `fisher_exact_supplement`**）。
-   - 全部主检验强制绑定匹配效应量（Hedges' $g$、Cliff's $\delta$、$\omega^2$/$\epsilon^2$、Cramér's $V$、标准化 $\beta$ 等）、95% CI、CI-$p$ 一致性核查、**明确否决的常见误用检验与图型说明**（如为何拒绝三组两两未校正 $t$ 检验、为何拒绝 Dynamite 柱状图）与自动敏感性矩阵（主方法 vs 备选方法、含/去异常值、去重前后）。
-   - 出版级多图渲染：箱线+抖动+均值 CI（含 `-999` 等极端哨兵主区间缩放与横幅说明）、发散相关性热图、OLS 观测-预测与残差双面板诊断图；自动兜底 `MPLCONFIGDIR`、探测跨平台 CJK 字体并执行 `FT2Font` 逐字字形审计，彻底消除豆腐块与 `[WinError 5]`。
-4. **双后端零依赖精确一致（`scripts/math_core.py`）**
-   - 优先使用容器内 `numpy`/`scipy`/`statsmodels`/`matplotlib`，缺失时无缝降级至纯 Python 标准库高精度实现（含小样本精确整数 DP `wilcoxon_exact_two_sided_p` 与 `mann_whitney_exact_two_sided_p`、24 点 Gauss-Legendre 学生化极差 $Q$、Royston AS R94 Shapiro-Wilk、Lentz 连分数 Beta/Gamma、精确 2×2 Fisher、小 $p$ 值 6 位有效数字保留 `_round_p` 以及纯 Python 矢量 SVG/PNG 热图与箱线/散点渲染）。
-5. **“外松内严”状态治理、三分法异常说明与零漂移契约自检门（`scripts/contract_io.py`）**
-   - 完整解包列表型/字典型 `output_contract`（支持 `required`/`required_keys`/`fields`/`properties`/`expected_files`/`additionalProperties: false`/`status_enum`），自动映射官方根字段（`primary_result`/`editable_source`/`export_artifact`/`content_map`/`compliance_checks`/`exceptions`（无异常为合法 `[]`）等）并对未知领域定制键提供真实计算语义自动合成；
-   - 在 `result.json` 与 `report.md` 显式区分 **`missing_materials`（材料缺失）、`cannot_determine`（无法判断）、`execution_failures`（运行失败）**；生成的 `reproduce_analysis.py` 不硬编码裸 `python`，支持在任意异地目录（如 `cd /tmp`）逐字节独立复跑；
-   - **绝不因非致命告警自伤 `status`**：成功完成主分析与全部契约交付时保持 `status="completed"`，非致命提示透明写入 `uncertainty`；仅在数据源失败、全部阻断、SQL 失败、缺必填契约/文件、违反 `additionalProperties: false` 或 `report.md` 数字漂移时硬阻断（Zero-Drift Gate exit 2）。
+1. **原生 `case.json` 验证性计划/派生编译器 + 全特征无截断探索总管（`scripts/auto_suite.py`）**
+   - **验证性（`confirmatory`）与探索性（`exploratory`）显式分流**：当 `case.json`、`material.json` 或 `--plan` 声明了显式分析操作（`analysis_plan`）时，自动编译为 `confirmatory` 模式并保留假设检验与敏感性参照（必做项缺列或阻断时显式标记 `partial`/`failed`，绝不静默删列或拿探索结果冒充主结论）；单独提供 `group_order` 而未指定 `analysis_plan` 时保留指定对比方向并维持 `exploratory` 全特征筛查模式，覆盖最多 **25 个结局指标**（完整覆盖如 UCI Wine 全部 13 项理化特征）并施加**跨分析家族级 Holm 与 BH-FDR 双重校正（完整保留极小 $p$ 值双精度浮点数）**。
+   - **声明式派生与分箱引擎**：原生支持区间/分位数分箱（整数 `quantiles: 4` 或概率向量 `quantiles: [0, 0.25, ...]`，严格对齐 `right` 左右开闭标签）、比值、差值、对数、Z-score 与 AST 白名单安全算术公式派生列，以及多源表内容级比对、内联 JSON 表与只读 SQL 查询纳管。
+2. **双轨证据存储 + 类型严格无歧义映射 + 带回滚校验的 `finalize`（`scripts/contract_io.py` + `scripts/run_stat_audit.py`）**
+   - 引擎始终先落盘全量证据库 `analysis_evidence.json`（`finalize` 流程只读不改），再生成交付 `result.json`。
+   - **杜绝盲猜合成污染与状态/数值篡改**：仅对语义明确且通过 JSON Schema 类型/枚举校验的契约字段执行自动映射；类型冲突的非核心原生字段或定制领域键列入 `pending_contract_keys`，由 Agent 从证据库（或目标 `< 8 KB` 紧凑摘要 `/app/work/evidence_digest.json`，超宽表自动索引至 `stats_summary.json`）提取真实值写入 `contract_values.json` 后调用 `finalize` 校验并替换落盘（双文件替换异常时自动回滚至原文件字节；锁定已计算的统计标量、核心产物清单、三方 `case_id` 与运行状态，且 `verify` 独立校验 `analysis_evidence.json` 结构完整性及报告关键统计量）。
+3. **口径守卫、SQLite `typeof()` 审计与 0 基对齐逐行溯源三件套（`scripts/sqlite_audit.py` + `scripts/data_audit.py`）**
+   - SQLite 强制只读连接（`?mode=ro` + `PRAGMA query_only = ON`）并逐列执行 `SELECT typeof(col), COUNT(*)` 拦截混合存储类型；支持常见复合单位后缀（如 `ng_ml`、`mg_l`、`kg_m3`）、表头基准内嵌单位归一与配对列同量纲倍率换算/异量纲阻断；
+   - 稳定输出原始只读快照 `evidence/raw_snapshot.csv`、**逐行质量标记台账 `audit/row_quality_audit.csv`**（统一使用 **0 基 `_raw_row_index`** 与变更台账及 `Cook's D` 逐行对齐）及执行回执 `run.log`；无唯一 ID 的完全重复行主表保留并同步导出 `cleaned_data_deduplicated.csv` 进入敏感性矩阵。
+4. **效应量置信区间与实测敏感性矩阵（`scripts/stats_engine.py` + `scripts/math_core.py`）**
+   - 前置 Shapiro–Wilk + D'Agostino–Pearson $K^2$（含大样本实用正态保护）与 Brown–Forsythe Levene + Fligner–Killeen 方差齐性诊断；
+   - Hedges' $g$ 与配对 Cohen's $d_z$ 在 SciPy 环境下提供**非中心 $t$ 分布数值反演 95% CI**（Welch 采用近似自由度与比例因子，纯标准库降级采用 Johnson–Welch 解析近似）；Hodges–Lehmann 位置偏移对无并列小样本（$N \le 28$）提供**精确 Mann–Whitney $U$ 次序统计量 95% CI**（大样本或有并列采用正态秩近似，并配分层确定性 Bootstrap CI）；多元 OLS 集成 **Breusch–Pagan 异方差检验 $\to$ HC3 稳健标准误 + VIF 共线性 + Cook's $D$ 强影响点**；2×2 列联表遇实测零频次格自动附带精确 Fisher 补充；
+   - 报告置顶 **Section 0 Executive Evidence Summary**，显式区分双侧秩检验（分布/秩差异，非自动一阶随机占优；配对 Wilcoxon 针对差值对称中心）、实测与未触发敏感性场景及缺失机制不可识别边界，并由 Zero-Drift Gate 强制校验报告与 JSON 数值一致。
+5. **双后端稳健降级与跨目录可复跑（`scripts/chart_engine.py` + `reproduce_analysis.py`）**
+   - 300 DPI PNG/SVG/PDF 图表自动配置可写 `MPLCONFIGDIR` 与跨平台 CJK 字体栈（含 Linux `Noto Sans CJK SC/JP` 字形审计）；缺科学计算库时降级至纯 Python 标准库实现；生成的 `reproduce_analysis.py` 支持切换工作目录（如 `cd /tmp`）一键复跑主流程与 `finalize` 契约收口，保证同输入同环境下统计结果、契约字段与终验结果一致。
 
-### 2. 标准极速调用方式
+### 2. 标准极简 3 步调用流程
 
 ```bash
-# 首选极速路径：1 条 python3 命令零手写计划跑完发现、清洗、全套统计、热图/诊断图、异地可复跑脚本与契约校验
-PY=$(command -v python3 || command -v python)
-python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" auto-suite \
+PY="$(command -v python3 || command -v python)"
+SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
+
+# Step 1: 一键完成多源/SQLite 审计、内置计划与派生编译、全套统计、图表、逐行台账与证据库
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" auto-suite \
   --input-dir /input --out /app/output --work /app/work --alpha 0.05 --seed 42
 
-# 第 2 步逐问勾稽 task.md/material.json/工单后，按需用 <1 KB 增量 --plan-patch 或 --extra-fields-json 精修
-# 高级/多表 JOIN 仍完整支持 inspect / query / run / verify 子命令
+# Step 2 (按需): 用 --plan-patch 补充特定子组过滤、哨兵或专项模型
+# Step 3 (当存在定制 pending_contract_keys 时): 从 analysis_evidence.json 取真实值原子收口并终验
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" finalize \
+  --out /app/output --values /app/work/contract_values.json --case-json /input/case.json
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" verify \
+  --out /app/output --case-json /input/case.json
 ```
 
 ---
 
-## 三、好效果：本地可复核对照实验与双环境全量实测证据
+## 三、好效果：本地可复核验证范围与静态合规
 
-> **诚实声明**：官方 3 个正式固定案例的基准对照与最终打分由平台 Harbor 评测系统统一执行；本节所有数据均为提交前在本地构建的**合成/UCI 形态公开结构测试集与实时 `scipy`/`statsmodels` 真值实测结果**，绝不虚构或冒充平台评测分数。
+> **诚实边界声明**：官方 3 个固定案例与基础 Agent / 加载 Skill Agent 的正式白板对照及最终得分由平台 Harbor 评测系统统一执行；本仓库不虚构、不预置任何官方案例答案。仓库内置 `examples/minimal_demo/` 为脱敏合成接口演示，公开结构数据集验证通过独立验收脚本离线复核。
 
-### 1. 本地可复跑对照：无 Skill 朴素脚本 vs 加载 `sci-stats-interpreter` v2.0.0
+### 1. 公开结构与合成反例覆盖要点
 
-在本地构造的 3 类贴近题面真实科研形态的数据集（均包含 12 项客观可核验技术检查点：① SQLite `typeof()` 混杂类型拦截、② 缺失值禁填 0 与留痕、③ 异常值双法标注与保留、④ 无 ID 重复行敏感性对比、⑤ 字段单位溯源与口径守卫、⑥ 正态性/方差齐性/异方差前置检验、⑦ 方法与研究设计匹配路由、⑧ 效应量+方向+95% CI 绑定、⑨ 多重比较 Holm/BH-FDR 校正、⑩ 相关性矩阵+出版级图表与 CJK 零豆腐块、⑪ 零漂移契约自检、⑫ `reproduce_analysis.py` 跨目录逐字节复跑）上实测对比如下（可由 `local_tests/test_auto_suite_v2.py` 复现）：
+- **Concrete 1030 多元异方差回归形态**：自动核验 SQLite 与 CSV 双源内容一致性；8 预测变量 OLS 经 Koenker Breusch–Pagan 检验自动切换 HC3 稳健标准误，输出 VIF、Cook's $D$（`> 4/n`）强影响点、精确去重敏感性与 36 对相关矩阵热图。
+- **Iris (`bezdek`, 150) 与 Wine (178, 13 特征) 多组比较形态**：完整覆盖 4 + 13 = 17 个结局指标的假设路由（经典 ANOVA + Tukey–Kramer、Welch ANOVA + Games–Howell、Kruskal–Wallis + Dunn），跨结局家族级 Holm / BH-FDR 极小 $p$ 值零精度截断，Linux / Windows 中文分组图字形审计通过。
+- **显式计划、单位与契约反例防护**：覆盖必做协变量缺失/常量阻断、SQLite 显式 `--sql-table` 选择、同行数异内容 CSV 副表保留、`ng/mL` 复合单位与跨倍率配对换算、原生字段类型冲突重放、篡改产物/冲突 $p$ 值拦截及 `additionalProperties: false` 严格白名单终验。
 
-| 本地测试原型（非官方案例） | 典型无 Skill 朴素脚本通过数 | 加载 `sci-stats-interpreter` v2.0.0 (`auto-suite`) | 关键实测增益证据 |
-|---|---:|---:|---|
-| **Concrete 1030 形态**（SQLite + CSV 双源、20 行无 ID 重复、异方差抗压强度回归） | 3 / 12 | **12 / 12**（`status="completed"`，1 条命令完成） | 自动核验 SQLite/CSV 跨源行数一致；Breusch-Pagan 自动触发 HC3 稳健 SE（$R^2=0.744921$）；同步产出 9×9（36 对）Holm/BH-FDR 相关矩阵热图 + OLS 双面板残差图 + 去重敏感性 + 逐字节复跑 |
-| **Iris 150 形态**（bezdek 无 ID 重复 + SQLite `REAL` 列混入文本 + 元数据 `cm` 单位 + 中文物种名） | 3 / 12 | **12 / 12**（`status="completed"`，1 条命令完成） | 检出 SQLite `typeof()` 文本混入异常；自动读 `cm` 单位；一次性跑全 4 项形态特征组间检验 + 事后校正 + 4×4 相关矩阵；300 DPI 中文箱线图 `font_audit_status="pass"` 零豆腐块 |
-| **Wine 178 形态**（整数编码 `cultivar_class` `1/2/3` + 异方差 `alcohol` + 右偏 `malic_acid` + 分类层） | 3 / 12 | **12 / 12**（`status="completed"`，1 条命令完成） | 自动提升整数 `cultivar_class` 为分组因子；`alcohol` 路由 Welch ANOVA+Games-Howell、`malic_acid` 路由 Kruskal-Wallis+Dunn（Holm/BH-FDR）；并行完成 21 对相关热图与列联表分析 |
+### 2. Harbor 静态提交包合规
 
-### 2. 双环境全量自动化测试结果（`ppt_test_venv` 全栈科学环境 + 纯标准库 `D:\python\python.exe -B`）
-
-| 验证套件 | 覆盖范围与测试内容 | `ppt_test_venv` (`scipy 1.18.1` + `statsmodels 0.15.0` + `matplotlib 3.11.2`) | 纯标准库 (`stdlib_fallback`, Python 3.14.6) |
-|---|---|---|---|
-| **双后端真值交叉核验（`crossval_dual_backend.py`，56 项）** | 2×2 $\chi^2$（未校正+Yates）、稀疏 Fisher、Welch/Student $t$、Mann-Whitney（ties + 小样本精确 DP）、配对 $t$、Wilcoxon（0 差 + 内部 ties 精确 DP）、Classic/Welch ANOVA + Tukey、Kruskal-Wallis（ties）、Pearson/Spearman（ties + 极小 $p$）、多元 OLS+HC3+VIF | **56 / 56 PASS**（全部相对误差 `< 1e-3`） | **56 / 56 PASS**（全部相对误差 `< 1e-3`，双后端完全一致） |
-| **v2.0 `auto-suite` 端到端 + Round 3 P2（`test_auto_suite_v2.py`）** | Concrete 1030 SQLite+CSV、Iris 150 SQLite+CJK、Wine 178 整数分类自提升、3 案例 `reproduce_analysis.py` 跨目录逐字节复跑、2×2 实测零格 (`25/30 vs 0/30`) 附带 `fisher_exact_supplement` | **4 / 4 PASS**（300 DPI 热图/OLS 双面板/CJK 箱线图目检零豆腐块零告警） | **4 / 4 PASS**（核心统计量与路由完全一致，纯 Python SVG/PNG 降级通过） |
-| **全量 5 套历史回归（`run_verification_suite.py`）** | Suite A 数学金标准 8/8 + Suite B 端到端 4/4 + Suite C 10 类对抗边缘压测 10/10 + Suite E 首轮盲测回归 7/7 + Suite D 包合规审计 | **全部 PASS**（零回归） | **全部 PASS**（零回归） |
-| **Harbor 静态提交包合规** | `yaml.safe_load` 校验 `SKILL.md` frontmatter、纯 UTF-8 无 BOM LF、≤50 文件、≤500 KB/文件、≤2 MB 总大小、0 `__pycache__`/`.pyc`/二进制/软链/凭据 | **100% 合规**（**21 文件**，约 **456 KB**） | **100% 合规** |
+- **双后端一致性与近似说明**：主检验统计量与 $p$ 值在科学计算栈（`numpy` + `scipy` + `matplotlib`）与纯 Python 标准库（`python3 -B -S`）下保持一致；非中心 $t$ 效应量区间在 SciPy 下采用精确数值反演，纯标准库降级下显式采用解析近似。
+- **静态提交包指标**：`SKILL.md` YAML frontmatter 合法、全部文件纯 UTF-8 无 BOM LF、文件数 ≤ 50、单文件 ≤ 500 KB、总体积 < 800 KB（远低于平台 2 MB 上限）、零二进制、零软链、零本机路径或密钥标识；公开仓库地址记录于 `GITHUB_URL.txt`。

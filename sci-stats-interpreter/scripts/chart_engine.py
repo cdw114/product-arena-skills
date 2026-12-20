@@ -430,8 +430,8 @@ def _render_group_fallback(
     svg_path.write_text("\n".join(svg), encoding="utf-8")
     can.save_png(png_path)
     return [
-        {"path": str(svg_path), "format": "svg", "backend": "stdlib_svg", "sha256": sha256_file(svg_path)},
-        {"path": str(png_path), "format": "png", "backend": "stdlib_png", "sha256": sha256_file(png_path)},
+        {"path": str(svg_path), "format": "svg", "backend": "stdlib_svg", "sha256": sha256_file(svg_path), "size_bytes": svg_path.stat().st_size},
+        {"path": str(png_path), "format": "png", "backend": "stdlib_png", "sha256": sha256_file(png_path), "size_bytes": png_path.stat().st_size},
     ]
 
 
@@ -514,8 +514,8 @@ def _render_scatter_fallback(
     svg_path.write_text("\n".join(svg), encoding="utf-8")
     can.save_png(png_path)
     return [
-        {"path": str(svg_path), "format": "svg", "backend": "stdlib_svg", "sha256": sha256_file(svg_path)},
-        {"path": str(png_path), "format": "png", "backend": "stdlib_png", "sha256": sha256_file(png_path)},
+        {"path": str(svg_path), "format": "svg", "backend": "stdlib_svg", "sha256": sha256_file(svg_path), "size_bytes": svg_path.stat().st_size},
+        {"path": str(png_path), "format": "png", "backend": "stdlib_png", "sha256": sha256_file(png_path), "size_bytes": png_path.stat().st_size},
     ]
 
 
@@ -599,8 +599,8 @@ def _render_heatmap_fallback(
     svg_path.write_text("\n".join(svg), encoding="utf-8")
     can.save_png(png_path)
     return [
-        {"path": str(svg_path), "format": "svg", "backend": "stdlib_svg", "sha256": sha256_file(svg_path)},
-        {"path": str(png_path), "format": "png", "backend": "stdlib_png", "sha256": sha256_file(png_path)},
+        {"path": str(svg_path), "format": "svg", "backend": "stdlib_svg", "sha256": sha256_file(svg_path), "size_bytes": svg_path.stat().st_size},
+        {"path": str(png_path), "format": "png", "backend": "stdlib_png", "sha256": sha256_file(png_path), "size_bytes": png_path.stat().st_size},
     ]
 
 
@@ -611,6 +611,9 @@ def _render_heatmap_fallback(
 _CJK_FONT_CANDIDATES = [
     "Microsoft YaHei",
     "Noto Sans CJK SC",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK TC",
+    "Noto Sans CJK KR",
     "Noto Sans SC",
     "SimHei",
     "WenQuanYi Micro Hei",
@@ -1000,7 +1003,15 @@ def render_analysis_chart(
             for ext in ("png", "svg", "pdf"):
                 out_p = stem.with_suffix(f".{ext}")
                 fig.savefig(out_p, dpi=300)
-                files.append({"path": str(out_p), "format": ext, "backend": "matplotlib", "sha256": sha256_file(out_p)})
+                files.append(
+                    {
+                        "path": str(out_p),
+                        "format": ext,
+                        "backend": "matplotlib",
+                        "sha256": sha256_file(out_p),
+                        "size_bytes": out_p.stat().st_size,
+                    }
+                )
         plt.close(fig)
         glyph_warns = [str(w.message) for w in caught_warns if "glyph" in str(w.message).lower() or "missing from font" in str(w.message).lower()]
         if glyph_warns:

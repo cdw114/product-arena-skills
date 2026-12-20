@@ -1,0 +1,6 @@
+# Required scientific stack (preinstalled in standard Harbor Python environments;
+# pure-Python stdlib fallback in scripts/math_core.py and scripts/chart_engine.py
+# remains available when optional packages are absent).
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7

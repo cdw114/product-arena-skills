@@ -1,22 +1,48 @@
 ---
 name: sci-stats-interpreter
-description: 面向科研表格（CSV/TSV/JSON）与 SQLite 数据库的端到端统计分析与结果解读 Skill：提供一键全自动多问统计总管 `auto-suite`（自动读取 `/input/case.json` 与 `/input/task.md`、多源与 SQLite `typeof()` 审计、字典/单位/哨兵/异常/重复留痕清洗、自动路由全套描述统计、分组检验与事后多重校正、全变量 Pearson/Spearman 相关矩阵与热图、多元 OLS+HC3+VIF+Cook's D 双面板诊断、配对与列联表含零格 Fisher 补充、敏感性稳健矩阵、CJK 无豆腐块 300 DPI 图表、一键复跑脚本 `reproduce_analysis.py` 及零漂移契约校验 `result.json`），同时完整支持 `inspect`/`query`/`run`/`verify` 定制分析。
+description: "Evidence-first statistical analysis and calibrated result interpretation for scientific tables (CSV/TSV/JSON/inline JSON) and read-only SQLite databases: compile embedded case.json analysis_plan and derived/binned columns, audit missingness/sentinels/units/duplicates/outliers/SQLite typeof() with row-level quality ledgers, run assumption-gated group/paired/correlation/OLS(HC3+VIF+Cook's D)/contingency tests with exact effect sizes and CIs, render 300-DPI CJK-safe figures, and finalize strict Harbor output_contract bundles."
 ---
 
-# 统计分析与结果解读 (`sci-stats-interpreter` v2.0)
+# Statistical Analysis & Result Interpretation (`sci-stats-interpreter` v3.1.2)
 
-本 Skill 聚焦**描述统计、假设驱动推断统计、效应量、置信区间与克制的结果解读**，严格覆盖七类必查情形：**缺失值、异常值、重复记录、统计假设、图表选择、代码运行、数据库字段**。
-- **能力边界**：不负责实验方案设计、前瞻性样本量估算或论文写作；观察性数据不推断因果关系。
+Use this Skill whenever a scientific task asks you to audit tabular/database measurements, summarize distributions, compare groups or paired conditions, quantify correlation/regression/contingency associations, compute effect sizes and confidence intervals, or deliver a reproducible statistical evidence bundle.
+
+- **Scope boundary**: Covers data-quality & unit auditing, descriptive statistics, assumption-gated inferential statistics, matched effect sizes, confidence intervals, diagnostic figures, and guarded scientific interpretation. Does **not** perform prospective experimental design, power/sample-size planning, causal claims from observational data, or full manuscript drafting.
 
 ---
 
-## 1. Quick Start：1 条命令跑通完整科研统计分析（推荐首选）
+## Non-Negotiable Scientific & Operating Rules
 
-设 `SKILL_DIR` 为本 `SKILL.md` 所在目录（Harbor 容器内为 `/skills/weekly-skill`）。精简 Linux 容器默认仅提供 `python3`（建议统一使用 `python3 -B`，或先设 `PY=$(command -v python3 || command -v python)` 兼容双端）；中间文件落 `/app/work`，最终交付物落 `/app/output`：
+1. **Inspect actual runtime files first.** Read `/input/task.md`, `/input/case.json`, `/input/material.json`, and any `/input/artifacts/*` or `environment/resources.yaml`. Never substitute memorized values for UCI Concrete, Iris, Wine, or any named dataset; every reported number must come from executing code on the supplied files.
+2. **Zero silent cleaning.** Never impute missing values with `0`. Retain missing/unparseable tokens as `NA` with 0-based row-level provenance (`audit/row_quality_audit.csv` and `evidence/raw_snapshot.csv` share identical 0-based `_raw_row_index`). Flag Tukey-IQR and MAD outliers without silently deleting them. Without a unique primary-key ID, retain exact-duplicate feature rows in the primary table and report exact-deduplicated sensitivity alongside.
+3. **Distinguish confirmatory vs. exploratory mode.** When `case.json`, `material.json`, or `--plan` specifies an explicit `analysis_plan` operation (or `--plan-patch` sets `"replace_analyses": true`), execute in **`confirmatory`** mode (still auditing assumptions and reporting sensitivity counterparts). Standalone `group_order` without an `analysis_plan` orders group contrasts while keeping **`exploratory`** screening mode, where familywise Holm and BH-FDR adjusted $p$-values must be reported without shopping across tests.
+4. **Always pair $p$-values with magnitude, direction, units, and CIs.** Report test statistic, degrees of freedom, exact $p$-value, raw-unit estimate with 95% CI, and design-matched standardized effect size with 95% CI (Hedges' $g$ with noncentral-$t$ numerical inversion CI under SciPy or Johnson–Welch analytical approximation under pure-stdlib fallback; Hodges–Lehmann shift with exact untied Mann–Whitney $U$ order-statistic CI for $N \le 28$, asymptotic normal rank approximation otherwise, plus bootstrap CI; $\omega^2$ / $\epsilon^2$; Cramér's $V$; or OLS $B$ / $\beta$ with Breusch–Pagan $\to$ HC3 robust SE, VIF, and Cook's $D$).
+5. **Calibrated, non-overstated interpretation.** $p < \alpha$ is evidence against the null model, **not** proof of causal efficacy or practical importance. $p \ge \alpha$ is absence of decisive evidence, **not** proof of zero difference or equivalence. A 95% parameter CI is **not** a 95% range of individual observations. Two-sided Mann–Whitney $U$ and Kruskal–Wallis $H$ detect distribution or rank-sum differences (significance does **not** automatically prove first-order stochastic dominance, and reflects a pure location/median shift only under similar distribution shapes); paired Wilcoxon targets the symmetry center of paired differences. Missingness mechanisms (MCAR/MAR/MNAR) cannot be identified from observed values alone.
+6. **Complete the exact `output_contract` without fabrication.** Never leave `pending_contract_keys` unresolved. Map custom contract keys from `/app/output/analysis_evidence.json` via `finalize`, and confirm `verify` exits `0` (`all_pass: true`) before answering.
+
+---
+
+## 3-Step Golden Workflow (Budget-Safe: Typically 5–20 Tool Calls, Well Under 64 Cap)
+
+> **4 Operational & Budget Rules**:
+> 1. **Do NOT read, `grep`, or `sed` `$SKILL_DIR/scripts/*.py` source files**, and **never** write custom Python scripts or extra `.py`/`.json` files into `/app/output/`. Always invoke `"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" ...` directly after inspecting `/input` (`ls /input`, `/input/task.md`, `/input/case.json`).
+> 2. After Step 1, inspect `status`, `sql_object` (actual table/query loaded), primary question, and valid `n` **before** `pending_contract_keys`, and read **`/app/work/evidence_digest.json`** (a compact `< 8 KB` target digest of all test statistics, exact $p$-values, familywise Holm/BH $p$-values & `familywise_extremes`, primary-test-matched effect sizes, `unit_conversions`, SQLite `storage_classes` anomalies, and SQLite-vs-CSV parity, with full details indexed in `stats_summary.json`) in **1 call** instead of writing multi-turn scripts to explore `analysis_evidence.json` (Tukey/Games-Howell deep tails $< 10^{-11}$ already use cancellation-free saddle-point integration down to $\sim 10^{-305}$; do not write external quadrature scripts).
+> 3. Use `finalize` **immediately** once the statistical run is complete and only contract fields remain pending — lock a valid `verify`-passing `/app/output/result.json` **first**! If `status` is `failed`/`partial` due to missing columns, wrong SQL table, or blocked required operations, fix via `--plan-patch` / `--sql-table` / `--sql-query` first (`--plan` belongs to `run`; `auto-suite` uses `--plan-patch`; `< 1 KB` is a conciseness guideline, not a hard size cap; use `"replace_analyses": true` + `"analyses"` when a specific test must become `analyses[0]` for primary scalar auto-mapping).
+> 4. After `verify` exits `0`, run `cd /tmp && "$PY" -B /app/output/reproduce_analysis.py` (or check `status`, `case_id`, key numbers, and chart `font_audit_status` warnings) and respond immediately.
+
+Set `SKILL_DIR` (installed at `/skills/weekly-skill` in Harbor) and `PY` (`python3 -B` so zero `.pyc` files are written):
 
 ```bash
-PY=$(command -v python3 || command -v python)
-python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" auto-suite \
+PY="$(command -v python3 || command -v python)"
+SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
+[ -f "$SKILL_DIR/scripts/run_stat_audit.py" ] || SKILL_DIR="$(pwd)"
+mkdir -p /app/work /app/output
+```
+
+### Step 1 — Run `auto-suite` on the Actual Input
+
+```bash
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" auto-suite \
   --input-dir /input \
   --out /app/output \
   --work /app/work \
@@ -24,64 +50,70 @@ python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" auto-suite \
   --seed 42
 ```
 
-**这一条命令将自动完成**：
-1. **真实输入与契约递归发现**：递归扫描 `/input` 全部子目录，读取 `/input/case.json`（`case_id`、列表型或字典型 `output_contract` 含 `additionalProperties: false` 与 `expected_files`）、`/input/task.md`、`/input/material.json` 与 `/input/artifacts/*` 工单（关键词引导优先关注的目标列、分组列与检验类型）、全部 CSV/TSV/JSON（含包装键/列式 JSON）、数据字典及 SQLite 数据库（逐列 `SELECT typeof(col)` 动态类型审计 + 跨源行数核查 + 元数据表单位提取）。
-2. **留痕清洗与口径守卫**：记录原始 SHA-256；拦截缺失标记与脏字符串（**绝不置 0**）、预警疑似未声明哨兵（如 `-999`/`9999`）；SI 混合单位留痕换算，无单位列标注 `unspecified (requires human confirmation)`；自动区分主键重复与无 ID 重复（无 ID 时保留主表并同步导出 `cleaned_data_deduplicated.csv` 做敏感性对照）；Tukey IQR + MAD 双法标注异常值。
-3. **全套假设驱动统计电池（无需手写 `plan.json`）**：
-   - 全部数值列完整描述统计 + 全部分类列频数与 Wilson 95% CI（自动识别 Wine `class`/`cultivar` 1/2/3 等低基数整数分类列）；
-   - 若存在分组变量：按 Shapiro-Wilk（含大样本 $n>200$ 实用正态保护）与 Brown-Forsythe Levene 自动路由 Welch/Student $t$、Mann-Whitney $U$（含小样本精确 DP）、Classic ANOVA + Tukey HSD / Welch ANOVA + Games-Howell / Kruskal-Wallis + Dunn（Holm & BH-FDR），全附效应量与 95% CI + 家庭级校正；
-   - 若存在 $\ge 2$ 个数值变量：自动计算全变量 **Pearson $r$ & Spearman $\rho$ 相关矩阵**（Holm & BH-FDR 多重校正）并渲染相关性热图；
-   - 若为回归结构或任务提及回归/连续目标列（如 Concrete 抗压强度）：自动执行 **多元 OLS + Breusch-Pagan 异方差检验 → HC3 稳健 SE + 标准化 $\beta$ + VIF 共线性 + Cook's $D$** 及观测-预测/残差双面板诊断图；
-   - 若存在配对列（`baseline`/`followup`、`pre`/`post`）或 $\ge 2$ 个分类列：自动执行配对检验（配对差值正态性路由 Paired $t$ / 精确 Wilcoxon DP）或列联表分析（$\chi^2$ 附未校正+Yates、稀疏或 2×2 含零频次格自动附带 Fisher 精确检验 + Cramér's $V$）；
-   - 自动输出每项分析的**方法匹配理由 + 明确否决的常见误用检验/图型**（如为何拒绝三组两两未校正 $t$ 检验、为何拒绝 Dynamite 柱状图）、**敏感性稳健矩阵**（主方法 vs 备选方法、含/去异常值、去重前后）与 **CI-$p$ 一致性核查**。
-4. **交付与自动校验**：输出 CJK 零豆腐块 300 DPI 图表（PNG+SVG+PDF，自动兜底 `MPLCONFIGDIR` 并做 `FT2Font` 字形审计及极端哨兵主区间缩放）、`cleaned_data.csv`、`cleaning_audit.json`、`stats_summary.json`、`correlation_matrix.json`、`report.md`、`reproduce_analysis.py`（支持任意异地目录如 `cd /tmp && python3 -B /app/output/reproduce_analysis.py` 逐字节复跑）、`result.json`（显式区分 **`missing_materials` / `cannot_determine` / `execution_failures`** 三类说明，自动映射官方标准根字段 `primary_result`/`editable_source`/`export_artifact`/`content_map`/`compliance_checks`/`exceptions` 与领域定制键，严格遵守 `additionalProperties: false` 顶层键裁剪），并自动跑完零漂移与契约校验。
+What this single command automatically executes and writes to `/app/output`:
+- Recursively discovers `/input/case.json`, `/input/task.md`, `/input/material.json`, `/input/artifacts/*`, all CSV/TSV/JSON/inline tables, data dictionaries, and read-only SQLite databases (with per-column `SELECT typeof(col)` affinity auditing and SQLite-vs-CSV parity checks).
+- Compiles any embedded `case.json` `analysis_plan` (`confirmatory` mode), declarative `derive` columns (interval/quantile bins, ratios, logs, safe arithmetic formulas), `group_order`, and embedded read-only SQL queries; otherwise runs the full schema-adapted `exploratory` statistical battery across all numeric/categorical features (up to 25 outcomes, integer-coded class auto-promotion, pairwise Spearman/Pearson correlation matrix + heatmap, multiple OLS + HC3 + VIF + Cook's $D$, paired tests, and contingency tables with 2×2 zero-cell Fisher supplement).
+- Emits `analysis_evidence.json` (untouched full evidence store), `result.json`, `report.md` (with Section 0 Executive Evidence Summary), `cleaned_data.csv`, `evidence/raw_snapshot.csv`, `audit/row_quality_audit.csv`, `cleaning_audit.json`, `stats_summary.json`, `figures/fig*.png|svg`, `reproduce_analysis.py`, and `run.log`.
 
----
+### Step 2 — Align with `task.md` & Refine via `< 1 KB` Patch (Only If Needed)
 
-## 2. 必做第 2 步：逐问勾稽 `task.md` / `material.json` / 工单并用小补丁精修（严禁跳过）
+Read `/input/task.md`, `/input/case.json`, `/app/output/report.md`, and the JSON summary printed by Step 1:
+- If the task asks for a specific subgroup filter (`SELECT ... WHERE ...`), custom SQLite `JOIN`, explicit missing sentinel (e.g. `-999`), explicit deduplication policy, derived ratio/bin, or a specific model/comparison not yet in `stats_summary.json`, write a compact **`< 1 KB` `/app/work/plan_patch.json`** (never rewrite a giant plan from scratch!):
+  ```json
+  {
+    "missing_sentinels": [-999],
+    "derive": [{"name": "wc_ratio", "op": "ratio", "left": "water", "right": "cement", "unit": "mass_ratio"}],
+    "add_analyses": [
+      {"name": "primary_comparison", "design": "group", "outcome": "actual_outcome", "group": "actual_group", "requested_method": "auto", "group_order": ["control", "treatment"]}
+    ]
+  }
+  ```
+  Then re-run Step 1 adding `--plan-patch /app/work/plan_patch.json` (or `--sql-query "SELECT ..."`).
 
-> **重要提醒**：① 评测预算充足（64 步 / 900 s），**严禁跑完第 1 步 `auto-suite` 不核对题面直接交卷**；② 单次响应含推理上限 **16,384 tokens**，**严禁从零手写超长全量 `plan.json` 或 `result.json`**，所有定制改动一律用 CLI 参数或 **< 1 KB** 的增量 `--plan-patch` / `--extra-fields-json`！
+### Step 3 — Finalize Custom `output_contract` Keys & Verify (`all_pass: true`)
 
-1. **逐问对照题面定制需求**：通读 `/input/task.md`、`/input/case.json`、`/input/material.json` 与 `/input/artifacts/*` 工单，核查是否存在**特定过滤子组**（如 `age >= 28`、指定批次/物种）、**跨表 SQL JOIN**、**指定检验口径/缺失哨兵值/去重策略**或**指定变量组合的专项回归/配对/列联表**。
-2. **核查自动映射与 `auto_synthesized_keys`**：查看第 1 步终端 JSON 中的 `auto_synthesized_keys`、`output_contract_audit` 与 `/app/output/result.json`；若存在自动合成的领域定制键或需补充专项分析，仅编写 **10–25 行（< 1 KB）** `/app/work/plan_patch.json`（支持 `filter_sql`/`missing_sentinels`/`dedup_policy`/`data_dictionary_overrides`/`add_analyses`/`drop_analyses`/`extra_fields`）或 `/app/work/extra_fields.json`。
-3. **1 步精准补齐并终验**：追加 `--plan-patch /app/work/plan_patch.json`（或 `--sql-query` / `--missing-sentinels` / `--dedup-policy` / `--id-col` / `--extra-fields-json`）重跑 `auto-suite`（或用 `query`/`run` 精细化执行），并确认最终 `verify` 返回 `all_pass: true` 与 `status: "completed"`（无异常时 `exceptions: []`）。
-
-### 精细化子命令（高级/多表 JOIN 场景，100% 兼容保留）
+Check `contract_fill_status` and `pending_contract_keys` in Step 1's stdout (and inspect `/input/case.json`'s `output_contract`):
+- Unambiguous standard/statistical contract fields (`primary_result`, `p_value` / `primary_p_value`, `hedges_g`, `mean_difference_ci`, `cleaned_rows`, `descriptives`, `exceptions`, etc.) are auto-mapped with strict JSON Schema type checking.
+- **Whenever `pending_contract_keys` is non-empty** (or you want to refine any top-level contract field with exact domain answers), pull the real computed numbers from `/app/output/analysis_evidence.json` into `/app/work/contract_values.json` and run **`finalize`**:
 
 ```bash
-# 仅探测输入结构与 SQLite schema
-python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" inspect --input-dir /input --out /app/work/intake_manifest.json
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" finalize \
+  --out /app/output \
+  --values /app/work/contract_values.json \
+  --case-json /input/case.json
+```
 
-# 执行只读留痕 SQL 跨表 JOIN 抽取（仅允许 SELECT/WITH/PRAGMA）
-python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" query \
+Finally, confirm independent verification passes (`exit 0`, `"all_pass": true`):
+
+```bash
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" verify \
+  --out /app/output \
+  --case-json /input/case.json
+```
+
+### Granular Subcommands (Advanced / Standalone Inspection & SQL)
+
+```bash
+# Schema & contract discovery only (no hypothesis testing)
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" inspect --input-dir /input --out /app/work/intake_manifest.json
+
+# Audited read-only SQLite query (SELECT / WITH / PRAGMA only; ?mode=ro enforced)
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" query \
   --db /input/<db.sqlite> --sql "SELECT ..." \
   --out-csv /app/work/extracted.csv --audit-json /app/work/query_audit.json
 
-# 按显式 plan.json 或增量 --plan-patch / 单设计参数运行（模板见 templates/analysis_plan_template.json）
-python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" run \
-  --data /input/<data> --case-json /input/case.json --plan-patch /app/work/plan_patch.json \
+# Explicit single-dataset or declarative plan.json execution
+"$PY" -B "$SKILL_DIR/scripts/run_stat_audit.py" run \
+  --data /input/<table_or_db> --case-json /input/case.json --plan /app/work/plan.json \
   --out /app/output --work /app/work --alpha 0.05 --seed 42
-
-# 独立复核契约完整性、expected_files 磁盘存在性与 Zero-Drift Gate
-python3 -B "$SKILL_DIR/scripts/run_stat_audit.py" verify --out /app/output --case-json /input/case.json
 ```
 
 ---
 
-## 3. 严禁事项（红线规则）
+## Companion References, Templates & Illustrative Demo
 
-1. **禁止静默清洗**：严禁把缺失值填 0，严禁不交代删减行数或未经说明删除异常值/重复行。
-2. **禁止跳过假设与多重校正**：严禁将 3 组以上数据套两样本 $t$ 检验，严禁输出未校正的多重事后比较作为结论。
-3. **禁止只报 $p$ 值或夸大解读**：必须附自由度、效应量、方向、单位与 95% CI；严禁将 $p < 0.05$ 写成“证明有效”，严禁将 $p \ge 0.05$ 写成“证明无差异”，严禁将 95% CI 误读为个体取值范围。
-4. **禁止伪造数据、单位或查询结果**：单位缺失标记 `unspecified (requires human confirmation)`；样本不足、零方差、假设违背、数据库损坏或查询失败必须诚实记录状态与报错。
-5. **不因非致命提示自伤状态**：成功完成主分析与全部契约产出时，`result.json["status"]` 保持 `"completed"`，非致命提示/人工确认项透明记入 `uncertainty`。
-
----
-
-## 4. 配套参考文档、模板与最小示意示例
-
-- 统计决策树与效应量/图表口径：[references/statistical_decision_rules.md](references/statistical_decision_rules.md)
-- 结果解读规范、12 项 AI 误区防护与异常处置：[references/reporting_and_pitfalls.md](references/reporting_and_pitfalls.md)
-- Harbor 契约映射与产物自检指南：[references/output_contract_guide.md](references/output_contract_guide.md)
-- 报告与计划模板：[templates/analysis_report_template.md](templates/analysis_report_template.md)、[templates/analysis_plan_template.json](templates/analysis_plan_template.json)
-- 最小调用示例（标注为示意示例）：[examples/sample_expected_output_preview.md](examples/sample_expected_output_preview.md)
+- Statistical routing, assumption gates, exact effect-size CIs & chart rules: [references/statistical_decision_rules.md](references/statistical_decision_rules.md)
+- Calibrated interpretation rules, 12 pitfall guards & 16-item rubric: [references/reporting_and_pitfalls.md](references/reporting_and_pitfalls.md)
+- Harbor contract mapping, `finalize` workflow & zero-drift verification: [references/output_contract_guide.md](references/output_contract_guide.md)
+- Declarative plan & contract overlay templates: [templates/analysis_plan_template.json](templates/analysis_plan_template.json), [templates/contract_values_template.json](templates/contract_values_template.json), [templates/analysis_report_template.md](templates/analysis_report_template.md)
+- Runnable synthetic interface demo (marked illustrative only): [examples/minimal_demo/README.md](examples/minimal_demo/README.md)

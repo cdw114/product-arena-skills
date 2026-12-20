@@ -1,0 +1,5 @@
+{
+  "_comment": "INTERFACE EXAMPLE ONLY — replace placeholder keys and values with the actual pending_contract_keys from case.json and real computed values from /app/output/analysis_evidence.json.",
+  "custom_primary_question_answer": "Replace with grounded conclusion citing test statistic, df, p-value, raw-unit estimate with 95% CI, effect size, and limitations.",
+  "custom_scalar_metric": 0.0
+}

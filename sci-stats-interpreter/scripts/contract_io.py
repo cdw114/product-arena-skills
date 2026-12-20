@@ -72,14 +72,10 @@ def extract_contract_fields(case_obj: Dict[str, Any]) -> Dict[str, Any]:
                 required_keys.append(str(k))
                 field_specs[str(k)] = v
         if isinstance(contract.get("properties"), dict):
-            has_explicit_req = any(
-                isinstance(contract.get(k), list)
-                for k in ("required", "required_keys", "required_fields")
-            )
             for k, v in contract["properties"].items():
                 field_specs[str(k)] = v
-                if k not in required_keys and not has_explicit_req:
-                    required_keys.append(str(k))
+                if str(k) not in required_keys and str(k) not in optional_keys:
+                    optional_keys.append(str(k))
         for file_list_key in ("expected_files", "expected_artifacts", "output_files", "artifacts", "files"):
             _add_file_list(contract.get(file_list_key))
         if contract.get("additionalProperties") is False:
@@ -276,10 +272,26 @@ def inspect_case_directory(input_dir: str | Path, case_json_path: Optional[str |
         manifest["case_json_path"] = str(cpath_obj)
         try:
             case_obj = json.loads(cpath_obj.read_text(encoding="utf-8-sig"))
+            manifest["case_raw_object"] = case_obj
             manifest["case_id"] = case_obj.get("case_id") or case_obj.get("id")
             manifest["case_metadata"] = {
                 k: case_obj[k]
-                for k in ("case_id", "id", "title", "question", "task", "description", "constraints", "formal_inputs")
+                for k in (
+                    "case_id",
+                    "id",
+                    "title",
+                    "question",
+                    "task",
+                    "description",
+                    "constraints",
+                    "formal_inputs",
+                    "analysis_plan",
+                    "analysisPlan",
+                    "planned_analyses",
+                    "derive",
+                    "derived_columns",
+                    "group_order",
+                )
                 if k in case_obj
             }
             manifest["output_contract"] = extract_contract_fields(case_obj)
@@ -437,7 +449,25 @@ def main() -> int:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     cmd = [sys.executable, "-B", str(skill_script)] + list(PARAMS["cli_argv"])
     print("Executing:", " ".join(cmd))
-    return subprocess.call(cmd, cwd=run_cwd, env=env)
+    rc = subprocess.call(cmd, cwd=run_cwd, env=env)
+    cv_default = Path(PARAMS["output_dir"]) / "contract_values.json"
+    fin_values = PARAMS.get("finalize_values_path") or (str(cv_default) if cv_default.is_file() else None)
+    if rc == 0 and fin_values and Path(fin_values).is_file():
+        fin_cmd = [
+            sys.executable,
+            "-B",
+            str(skill_script),
+            "finalize",
+            "--out",
+            str(PARAMS["output_dir"]),
+            "--values",
+            str(fin_values),
+        ]
+        if PARAMS.get("case_json_path"):
+            fin_cmd.extend(["--case-json", str(PARAMS["case_json_path"])])
+        print("Executing finalize:", " ".join(fin_cmd))
+        rc = subprocess.call(fin_cmd, cwd=run_cwd, env=env)
+    return rc
 
 
 if __name__ == "__main__":
@@ -616,33 +646,87 @@ def render_markdown_report(
     correlation_matrix_res: Optional[Dict[str, Any]] = None,
     multi_source_audit: Optional[Dict[str, Any]] = None,
     task_guidance: Optional[Dict[str, Any]] = None,
+    analysis_mode: str = "exploratory",
+    familywise_multiplicity: Optional[Dict[str, Any]] = None,
+    derived_columns_audit: Optional[Sequence[Dict[str, Any]]] = None,
+    secondary_dataset_summaries: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
     """Synthesize researcher-ready Markdown report directly from computed JSON values."""
     lines: List[str] = []
-    lines.append(f"# 统计分析与结果解读报告 (`{case_id or 'ad-hoc-case'}`)")
+    lines.append(f"# Statistical Analysis & Evidence Report — `{case_id or 'ad-hoc-case'}`")
     lines.append("")
-    lines.append(f"- **运行状态 (Status)**: `{status}`")
-    lines.append(f"- **生成工具**: `{SKILL_NAME}` v`{__version__}` | 数学后端: `{env_snapshot['math_backends']['mode']}` | Python `{env_snapshot['python_version']}`")
-    lines.append(f"- **随机种子 (Seed)**: `{env_snapshot.get('seed', 42)}` | 显著性水平 α = `{env_snapshot.get('alpha', 0.05)}`")
+    lines.append(
+        f"- **Status**: `{status}` | **Analysis Mode**: `{analysis_mode}` "
+        f"({'pre-specified confirmatory plan' if analysis_mode == 'confirmatory' else 'assumption-driven exploratory screen with familywise multiplicity control'})"
+    )
+    lines.append(
+        f"- **Engine**: `{SKILL_NAME}` v`{__version__}` | Math backend: `{env_snapshot['math_backends']['mode']}` | Python `{env_snapshot['python_version']}`"
+    )
+    lines.append(
+        f"- **Settings**: `alpha={env_snapshot.get('alpha', 0.05)}` | `seed={env_snapshot.get('seed', 42)}` | `bootstrap={env_snapshot.get('n_boot', 1500)}`"
+    )
     src = cleaning.get("source_meta", {})
-    lines.append(f"- **数据来源**: `{src.get('source_path')}` (SHA-256: `{src.get('sha256')}`, 原始行数: `{src.get('raw_row_count')}`)")
+    lines.append(
+        f"- **Primary Source**: `{src.get('source_path')}` (SHA-256: `{src.get('sha256')}`, raw rows: `{src.get('raw_row_count')}`)"
+    )
+    lines.append("")
+
+    # 0. Executive Evidence Summary
+    lines.append("## 0. Executive Evidence Summary (核心统计证据总览)")
+    lines.append("")
+    fam_map: Dict[str, Dict[str, Any]] = {}
+    if familywise_multiplicity and isinstance(familywise_multiplicity.get("adjustments"), list):
+        for adj in familywise_multiplicity["adjustments"]:
+            if isinstance(adj, dict) and adj.get("analysis"):
+                fam_map[str(adj["analysis"])] = adj
+    if analyses:
+        for item in analyses:
+            aname = str(item.get("name") or item["result"].get("design"))
+            res_a = item["result"]
+            pt_a = res_a.get("primary_test") or res_a.get("model_fit") or {}
+            pv_a = pt_a.get("p_value")
+            sens_v = (item.get("sensitivity") or {}).get("robustness_verdict", "not_evaluated")
+            hl_a = (item.get("interpretation") or {}).get("headline", "")
+            f_adj = fam_map.get(aname)
+            alpha_ref = float(env_snapshot.get("alpha", 0.05))
+            adj_note = (
+                f" [familywise p_Holm={f_adj['p_holm']:.6g} ({'sig' if f_adj['p_holm'] < alpha_ref else 'ns'}), "
+                f"p_BH_FDR={f_adj['p_bh_fdr']:.6g} ({'sig' if f_adj['p_bh_fdr'] < alpha_ref else 'ns'})]"
+                if (f_adj and analysis_mode == "exploratory")
+                else ""
+            )
+            lines.append(f"- **`{aname}`** (`p_value={pv_a}`{adj_note}, robustness=`{sens_v}`): {hl_a}")
+    else:
+        lines.append("- Data quality and descriptive audit completed; no inferential test executed.")
+    lines.append("")
+    lines.append(
+        "> **Methodological Guardrails**: Sample SD uses denominator `n - 1`; quantiles use Hyndman-Fan Type 7 linear interpolation; "
+        "mean CIs use the Student-t distribution (`df = n - 1`). Two-sided Mann-Whitney U and Kruskal-Wallis H detect distribution or rank-sum differences (significance does not automatically prove first-order stochastic dominance, and reflects a pure location/median shift only under similar distribution shapes); paired Wilcoxon targets the symmetry center of paired differences. "
+        "Missingness mechanism (MCAR/MAR/MNAR) cannot be identified from observed values alone (zero-imputation is strictly prohibited). "
+        "`p < alpha` is not proof of causation or practical efficacy; `p >= alpha` is not proof of zero effect; a 95% parameter CI is not a 95% range of individuals."
+    )
     lines.append("")
 
     # 1. Data quality, schema & cleaning audit
-    lines.append("## 1. 数据字典、字段单位与清洗审计")
+    lines.append("## 1. Data Quality Audit & Cleaning Ledger (数据字典、字段单位与清洗审计)")
     lines.append("")
     dup = cleaning.get("duplicate_audit", {})
-    lines.append(f"- **样本量变化**: 原始 `{dup.get('raw_row_count')}` 行 → 主分析清洗表 `{dup.get('cleaned_row_count')}` 行（剔除重复 `{dup.get('rows_dropped_in_primary')}` 行；完全去重口径 `{dup.get('deduplicated_row_count')}` 行）。")
-    lines.append(f"- **重复记录策略**: {dup.get('policy_explanation')}")
-    lines.append(f"- **不可解析脏字符串**: `{cleaning.get('unparseable_total', 0)}` 个（均按 NA 处理，**绝不置 0**）。")
-    lines.append(f"- **值域超界记录**: `{cleaning.get('domain_impossible_total', 0)}` 个；变更日志总计 `{cleaning.get('total_change_records', 0)}` 条。")
+    lines.append(
+        f"- **Row Flow**: Raw `{dup.get('raw_row_count')}` rows → Primary cleaned view `{dup.get('cleaned_row_count')}` rows "
+        f"(dropped duplicates in primary: `{dup.get('rows_dropped_in_primary')}`; exact-deduplicated sensitivity view: `{dup.get('deduplicated_row_count')}` rows)."
+    )
+    lines.append(f"- **Duplicate Policy**: {dup.get('policy_explanation')}")
+    lines.append(f"- **Invalid Numeric Text Tokens**: `{cleaning.get('unparseable_total', 0)}` (recoded to `NA` with row-level audit trail in `audit/row_quality_audit.csv`; **never zero-imputed**).")
+    lines.append(f"- **Out-of-Range Flags**: `{cleaning.get('domain_impossible_total', 0)}` | **Recorded Cell Changes**: `{cleaning.get('total_change_records', 0)}` | **Raw Snapshot**: `evidence/raw_snapshot.csv`.")
+    if derived_columns_audit:
+        lines.append(f"- **Derived / Binned Columns**: `{json.dumps(list(derived_columns_audit), ensure_ascii=False)}`")
     lines.append("")
-    lines.append("| 字段 | 推断类型 | 单位 | 单位来源 | 原始有效 N | 原始缺失 N (%) | 异常值 (IQR / MAD) |")
+    lines.append("| Column | Role | Unit | Unit Source | Valid N | Missing N (%) | Tail Candidates (1.5×IQR / MAD) |")
     lines.append("|---|---|---|---|---:|---:|---:|")
     for col, prof in cleaning.get("profiles", {}).items():
         ms = cleaning.get("missing_summary", {}).get(col, {})
         oa = cleaning.get("outlier_audit", {}).get(col)
-        out_str = f"{oa.get('iqr_mild_count', 0)} / {oa.get('mad_outlier_count', 0)}" if oa else "N/A"
+        out_str = f"{oa.get('iqr_mild_count', 0)} / {oa.get('mad_outlier_count', 0)}" if oa else "—"
         lines.append(
             f"| `{col}` | {prof.get('inferred_type')} | {prof.get('unit')} | {prof.get('unit_source')} | "
             f"{ms.get('n_valid', 0)} | {ms.get('n_missing', 0)} ({ms.get('missing_pct', 0):.2f}%) | {out_str} |"
@@ -703,8 +787,18 @@ def render_markdown_report(
             lines.append(f"- **`{cname}`** (有效 N={csum.get('n_valid')}, 缺失={csum.get('n_missing')}, 类别数={csum.get('n_unique')}): {lvls}")
         lines.append("")
 
+    if secondary_dataset_summaries:
+        lines.append("### 2.3 Secondary / Companion Tables Discovered in `/input`")
+        lines.append("")
+        for sds in secondary_dataset_summaries:
+            lines.append(
+                f"- **`{sds.get('label')}`** (`{sds.get('kind')}`, rows=`{sds.get('row_count')}`, cols=`{len(sds.get('columns') or [])}`): "
+                f"columns `{sds.get('columns')}`"
+            )
+        lines.append("")
+
     # 3. Statistical analyses
-    lines.append("## 3. 统计分析、假设检验、效应量与置信区间")
+    lines.append("## 3. Inferential Results, Assumptions, Effect Sizes & CIs (统计分析、假设检验、效应量与置信区间)")
     lines.append("")
     for idx, item in enumerate(analyses, start=1):
         res = item["result"]
@@ -774,8 +868,11 @@ def render_markdown_report(
                 diff_v = pair.get("mean_diff", pair.get("hodges_lehmann_shift", pair.get("mean_rank_diff")))
                 stat_v = pair.get("q_statistic", pair.get("z_statistic"))
                 es_v = pair.get("hedges_g", pair.get("hedges_g_welch", pair.get("cliffs_delta")))
+                p_disp = pair.get("p_display") or (
+                    "< 1e-300 (float64 underflow)" if pair.get("p_adjusted") == 0.0 else pair.get("p_adjusted")
+                )
                 lines.append(
-                    f"| `{pair['pair']}` | {diff_v} | {stat_v} | {pair.get('p_adjusted')} | {pair.get('significant')} | {es_v} |"
+                    f"| `{pair['pair']}` | {diff_v} | {stat_v} | {p_disp} | {pair.get('significant')} | {es_v} |"
                 )
             lines.append("")
         if sens:
@@ -889,14 +986,19 @@ def _resolve_status_for_enum(raw_status: str, status_enum: Optional[Sequence[str
                 return cand
         return status_enum[0]
     if raw_status == "partial":
-        for cand in ("partial", "warning", "completed_with_warnings", "degraded"):
+        for cand in ("partial", "warning", "completed_with_warnings", "degraded", "incomplete"):
             if cand in status_enum:
                 return cand
-        return status_enum[-1]
-    for cand in ("failed", "error", "blocked", "fail"):
+        for cand in ("failed", "error", "blocked", "fail", "not_ok"):
+            if cand in status_enum:
+                return cand
+        non_ok = [s for s in status_enum if s.lower() not in ("completed", "ok", "success", "passed", "pass")]
+        return non_ok[0] if non_ok else status_enum[0]
+    for cand in ("failed", "error", "blocked", "fail", "incomplete", "not_ok"):
         if cand in status_enum:
             return cand
-    return status_enum[-1]
+    non_ok = [s for s in status_enum if s.lower() not in ("completed", "ok", "success", "passed", "pass")]
+    return non_ok[0] if non_ok else status_enum[-1]
 
 
 def determine_run_status(
@@ -907,13 +1009,17 @@ def determine_run_status(
     status_enum: Optional[Sequence[str]] = None,
 ) -> str:
     """Compute anti-self-harm run status before report generation and result assembly."""
-    has_blocked = any(a["result"].get("status", "").startswith("blocked") for a in analyses)
-    all_blocked = bool(analyses) and all(a["result"].get("status", "").startswith("blocked") for a in analyses)
+    has_blocked = any(str(a["result"].get("status", "")).startswith("blocked") for a in analyses)
+    all_blocked = bool(analyses) and all(str(a["result"].get("status", "")).startswith("blocked") for a in analyses)
+    req_analyses = [a for a in analyses if isinstance(a.get("spec"), dict) and a["spec"].get("required")]
+    all_req_blocked = bool(req_analyses) and all(str(a["result"].get("status", "")).startswith("blocked") for a in req_analyses)
+    any_req_blocked = any(str(a["result"].get("status", "")).startswith("blocked") for a in req_analyses)
     has_sq_fail = any(sq.get("status") == "failed" for sq in sqlite_audits)
     has_src_fail = cleaning.get("source_meta", {}).get("status") == "failed"
-    if has_src_fail or all_blocked:
+    is_empty_table = int((cleaning.get("duplicate_audit") or {}).get("raw_row_count", 0) or 0) == 0 and not analyses
+    if has_src_fail or all_blocked or all_req_blocked or is_empty_table:
         raw = "failed"
-    elif has_sq_fail or (has_blocked and not auto_suite_mode):
+    elif has_sq_fail or any_req_blocked or (has_blocked and not auto_suite_mode):
         raw = "partial"
     else:
         raw = "completed"
@@ -954,161 +1060,292 @@ _GENERIC_CONTRACT_STOPWORDS = {
 }
 
 
-def _synthesize_custom_contract_value(
+_KNOWN_SHORT_SCHEMA_TYPES = {
+    "string",
+    "str",
+    "text",
+    "number",
+    "float",
+    "integer",
+    "int",
+    "array",
+    "list",
+    "object",
+    "dict",
+    "map",
+    "boolean",
+    "bool",
+    "null",
+    "any",
+}
+
+
+def _expected_schema_types(field_spec: Any) -> Tuple[List[str], Optional[List[Any]], Optional[int]]:
+    """Extract (allowed_json_types, enum_values, min_items) from a field_spec definition."""
+    if isinstance(field_spec, str):
+        tok = field_spec.strip().lower()
+        if tok in _KNOWN_SHORT_SCHEMA_TYPES:
+            return [tok], None, None
+        return [], None, None
+    if not isinstance(field_spec, dict):
+        return [], None, None
+    raw_t = field_spec.get("type")
+    types: List[str] = []
+    if isinstance(raw_t, str) and raw_t.strip():
+        types = [raw_t.strip().lower()]
+    elif isinstance(raw_t, list):
+        types = [str(x).strip().lower() for x in raw_t if isinstance(x, str) and x.strip()]
+    enum_v = field_spec.get("enum") if isinstance(field_spec.get("enum"), list) else None
+    min_items = int(field_spec["minItems"]) if isinstance(field_spec.get("minItems"), int) else None
+    return types, enum_v, min_items
+
+
+def _field_allows_null(field_spec: Any) -> bool:
+    types, enum_v, _ = _expected_schema_types(field_spec)
+    return ("null" in types) or (enum_v is not None and None in enum_v)
+
+
+def _discover_case_json_fallback(root: Path, case_json_path: Optional[str | Path]) -> Optional[str]:
+    if case_json_path and Path(case_json_path).exists():
+        return str(Path(case_json_path))
+    for meta_rel, key in (("environment_snapshot.json", "case_json_path"), ("_work/intake_manifest.json", "case_json_path")):
+        mp = root / meta_rel
+        if mp.exists():
+            try:
+                mobj = json.loads(mp.read_text(encoding="utf-8-sig"))
+                cand = mobj.get(key)
+                if cand and Path(cand).exists():
+                    return str(Path(cand))
+            except Exception:
+                pass
+    if Path("/input/case.json").exists():
+        return "/input/case.json"
+    return None
+
+
+def check_value_against_field_spec(value: Any, field_spec: Any) -> Optional[str]:
+    """Return an error string if value violates field_spec type/enum/minItems, else None."""
+    types, enum_v, min_items = _expected_schema_types(field_spec)
+    if enum_v is not None and value not in enum_v:
+        return f"value {value!r} not in enum {enum_v}"
+    if not types:
+        return None
+    if value is None:
+        return None if "null" in types else f"null value not permitted (expected {types})"
+    ok = False
+    for t in types:
+        if t in ("number", "float") and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+            ok = True
+        elif t in ("integer", "int") and isinstance(value, int) and not isinstance(value, bool):
+            ok = True
+        elif t in ("string", "str", "text") and isinstance(value, str):
+            ok = True
+        elif t in ("array", "list") and isinstance(value, list):
+            if min_items is not None and len(value) < min_items:
+                return f"array has {len(value)} items, fewer than minItems={min_items}"
+            if isinstance(field_spec, dict) and isinstance(field_spec.get("items"), (dict, str)):
+                for idx_el, elem in enumerate(value):
+                    sub_err = check_value_against_field_spec(elem, field_spec["items"])
+                    if sub_err:
+                        return f"array item[{idx_el}]: {sub_err}"
+            ok = True
+        elif t in ("object", "dict", "map") and isinstance(value, dict):
+            if isinstance(field_spec, dict):
+                sub_req = field_spec.get("required") if isinstance(field_spec.get("required"), list) else []
+                sub_props = field_spec.get("properties") if isinstance(field_spec.get("properties"), dict) else {}
+                for srk in sub_req:
+                    if str(srk) not in value:
+                        return f"object missing required subkey {srk!r}"
+                for spk, sp_spec in sub_props.items():
+                    if spk in value:
+                        sub_err = check_value_against_field_spec(value[spk], sp_spec)
+                        if sub_err:
+                            return f"object.{spk}: {sub_err}"
+            ok = True
+        elif t in ("boolean", "bool") and isinstance(value, bool):
+            ok = True
+        elif t == "any":
+            ok = True
+    if not ok:
+        return f"type {type(value).__name__} violates expected JSON schema type {types}"
+    return None
+
+
+def _auto_map_unambiguous_contract_field(
     key_name: str,
-    primary_findings: Sequence[Dict[str, Any]],
-    key_findings: Sequence[Dict[str, Any]],
+    field_spec: Any,
+    alias_map: Dict[str, Any],
+    analyses: Sequence[Dict[str, Any]],
     cleaning: Dict[str, Any],
-    seven_coverage: Dict[str, Any],
-    global_descriptives: Optional[Dict[str, Any]],
-    categorical_summaries: Optional[Dict[str, Any]],
-    correlation_matrix_res: Optional[Dict[str, Any]],
-    sqlite_audits: Sequence[Dict[str, Any]],
-    multi_source_audit: Optional[Dict[str, Any]],
     executive_summary: str,
-) -> Tuple[Dict[str, Any], bool]:
-    """Synthesize a grounded, non-empty payload for an unknown domain contract key.
+) -> Tuple[Any, bool]:
+    """Map ONLY unambiguous statistical/canonical contract fields with strict type compatibility.
 
-    Returns ``(payload_dict, matched_specific_signal)`` where ``matched_specific_signal``
-    is True when at least one statistical-method or dataset-column/analysis token matched.
+    Never fabricates generic wrapper dicts for unknown custom domain keys.
+    Returns (mapped_value, is_mapped).
     """
-    tokens = [t for t in re.split(r"[^a-z0-9\u4e00-\u9fff]+", key_name.lower()) if t]
-    tok_set = set(tokens)
-    meaningful = [t for t in tokens if len(t) >= 2 and t not in _GENERIC_CONTRACT_STOPWORDS]
+    norm = re.sub(r"[^a-z0-9]+", "_", key_name.strip().lower()).strip("_")
+    want_types, enum_vals, _ = _expected_schema_types(field_spec)
+    desc_text = ""
+    if isinstance(field_spec, str):
+        desc_text = field_spec.lower()
+    elif isinstance(field_spec, dict):
+        desc_text = str(field_spec.get("description") or field_spec.get("title") or "").lower()
 
-    group_results = [f for f in primary_findings if f.get("design") in ("two_independent_groups", "k_independent_groups")]
-    ols_results = [f for f in primary_findings if f.get("design") == "ols_regression"]
-    corr_results = [f for f in primary_findings if f.get("design") == "bivariate_correlation"]
-    paired_results = [f for f in primary_findings if f.get("design") == "paired_two_conditions"]
-    cont_results = [f for f in primary_findings if f.get("design") == "categorical_contingency"]
+    def _accept(val: Any) -> Tuple[Any, bool]:
+        if val is None:
+            return None, False
+        if check_value_against_field_spec(val, field_spec) is not None:
+            return None, False
+        return val, True
 
-    # 1. Match dataset columns & analysis names
-    col_names = list((cleaning.get("profiles") or {}).keys())
-    matched_cols: List[str] = []
-    for col in col_names:
-        c_toks = set(re.split(r"[^a-z0-9\u4e00-\u9fff]+", col.lower()))
-        if any(len(t) >= 3 and (t in c_toks or t in col.lower()) for t in meaningful):
-            matched_cols.append(col)
+    # 1. Exact alias_map hit (type-checked!)
+    if key_name in alias_map and alias_map[key_name] is not None:
+        v, ok = _accept(alias_map[key_name])
+        if ok:
+            return v, True
+    if norm in alias_map and alias_map[norm] is not None:
+        v, ok = _accept(alias_map[norm])
+        if ok:
+            return v, True
 
-    matched_analyses: List[Dict[str, Any]] = []
-    for pf in primary_findings:
-        aname_low = str(pf.get("name") or "").lower()
-        if any(len(t) >= 3 and t in aname_low for t in meaningful):
-            matched_analyses.append(pf)
+    # Extract primary analysis scalars/intervals cleanly when >= 1 analysis ran
+    first_a = analyses[0] if analyses else None
+    res0 = first_a["result"] if first_a else {}
+    pt0 = (res0.get("primary_test") or res0.get("model_fit") or {}) if res0 else {}
+    es0 = (res0.get("effect_sizes") or {}) if res0 else {}
+    interp0 = (first_a.get("interpretation") or {}) if first_a else {}
+    dup = cleaning.get("duplicate_audit") or {}
 
-    payload: Dict[str, Any] = {}
-    sources_used: List[str] = []
-    matched_specific = bool(matched_cols or matched_analyses)
+    # 2. Unambiguous statistical scalar & interval contract fields
+    if norm in ("p_value", "pvalue", "primary_p_value", "omnibus_p_value", "test_p_value"):
+        return _accept(pt0.get("p_value"))
 
-    # 2. Match statistical & audit domain tokens
-    ols_kws = {"ols", "regress", "regression", "hc3", "vif", "r2", "rsquared", "predict", "predictor", "slope", "coef", "coefficient", "residual", "heteroscedasticity"}
-    grp_kws = {"group", "groups", "anova", "welch", "kruskal", "ttest", "mann", "whitney", "posthoc", "tukey", "dunn", "games", "howell", "compare", "comparison", "difference", "effect", "hedges", "cliff", "omega", "epsilon"}
-    corr_kws = {"corr", "correl", "correlation", "correlations", "pearson", "spearman", "kendall", "heatmap", "association", "matrix"}
-    pair_kws = {"paired", "pre", "post", "before", "after", "baseline", "followup", "wilcoxon"}
-    cont_kws = {"chi2", "chisquare", "chi", "fisher", "contingency", "crosstab", "cramer", "odds", "proportion", "categorical"}
-    clean_kws = {"clean", "cleaning", "missing", "outlier", "outliers", "duplicate", "duplicates", "dedup", "sentinel", "unit", "units", "quality", "audit"}
-    sql_kws = {"sql", "sqlite", "db", "database", "query", "schema", "typeof"}
-    chart_kws = {"chart", "charts", "plot", "plots", "fig", "figure", "figures", "visual", "graph"}
-    desc_kws = {"descript", "descriptive", "descriptives", "mean", "median", "sd", "iqr", "distribution", "normality", "shapiro"}
+    if norm in ("hedges_g", "hedge_g", "g_value"):
+        g_obj = es0.get("hedges_g_pooled") if res0.get("primary_test_key") == "student_t" else (es0.get("hedges_g_welch") or es0.get("hedges_g_pooled"))
+        g_est = g_obj.get("estimate") if isinstance(g_obj, dict) else None
+        if "object" in want_types and isinstance(g_obj, dict):
+            return _accept(g_obj)
+        return _accept(g_est)
 
-    if tok_set & ols_kws or any("regress" in t for t in tokens):
-        matched_specific = True
-        if ols_results:
-            payload["ols_regression"] = ols_results
-            sources_used.append("ols_regression")
-    if tok_set & grp_kws or any("compar" in t for t in tokens):
-        matched_specific = True
-        if group_results:
-            payload["group_comparisons"] = group_results
-            sources_used.append("group_comparisons")
-    if tok_set & corr_kws or any("correl" in t for t in tokens):
-        matched_specific = True
-        if correlation_matrix_res:
-            payload["correlation_matrix"] = {
-                "n_columns": correlation_matrix_res.get("n_columns"),
-                "n_pairs": correlation_matrix_res.get("n_pairs"),
-                "top_pairs_by_abs_spearman": correlation_matrix_res.get("top_pairs_by_abs_spearman", [])[:10],
-            }
-            sources_used.append("correlation_matrix")
-        elif corr_results:
-            payload["correlations"] = corr_results
-            sources_used.append("bivariate_correlation")
-    if tok_set & pair_kws:
-        matched_specific = True
-        if paired_results:
-            payload["paired_comparisons"] = paired_results
-            sources_used.append("paired_comparisons")
-    if tok_set & cont_kws:
-        matched_specific = True
-        if cont_results:
-            payload["contingency_analyses"] = cont_results
-            sources_used.append("contingency_analyses")
-    if tok_set & clean_kws:
-        matched_specific = True
-        payload["cleaning_audit"] = {
-            "duplicate_audit": cleaning.get("duplicate_audit"),
-            "missing_summary": cleaning.get("missing_summary"),
-            "outlier_audit": seven_coverage.get("outliers"),
-            "suspected_sentinels": cleaning.get("suspected_sentinels", {}),
-            "unit_conversions": cleaning.get("unit_conversions", {}),
-        }
-        sources_used.append("cleaning_audit")
-    if tok_set & sql_kws:
-        matched_specific = True
-        payload["database_audit"] = list(sqlite_audits)
-        if multi_source_audit:
-            payload["multi_source_audit"] = multi_source_audit
-        sources_used.append("database_audit")
-    if tok_set & chart_kws:
-        matched_specific = True
-        payload["chart_selection"] = seven_coverage.get("chart_selection")
-        sources_used.append("chart_selection")
-    if tok_set & desc_kws or matched_cols:
-        if matched_cols and global_descriptives:
-            sub_desc = {c: global_descriptives[c] for c in matched_cols if c in global_descriptives}
-            if sub_desc:
-                payload["matched_column_descriptives"] = sub_desc
-                sources_used.append("global_descriptives")
-        elif tok_set & desc_kws:
-            matched_specific = True
-            payload["global_descriptives"] = global_descriptives or {}
-            if categorical_summaries:
-                payload["categorical_summaries"] = categorical_summaries
-            sources_used.append("global_descriptives")
+    if norm in ("cohens_d", "cohen_d", "cohens_dz"):
+        if "cohens_dz" in es0 and isinstance(es0["cohens_dz"], dict):
+            return _accept(es0["cohens_dz"].get("estimate"))
+        gw = es0.get("hedges_g_welch") or {}
+        return _accept(gw.get("cohens_d_uncorrected") or gw.get("estimate"))
 
-    if matched_analyses:
-        payload["matched_analyses"] = matched_analyses
-        sources_used.append("matched_analyses")
+    if norm in ("cliffs_delta", "cliff_delta"):
+        cd = es0.get("cliffs_delta") or {}
+        return _accept(cd if "object" in want_types else cd.get("estimate"))
 
-    # Grounded summary headline
-    if matched_analyses:
-        headlines = [
-            (a.get("interpretation") or {}).get("headline")
-            for a in matched_analyses
-            if (a.get("interpretation") or {}).get("headline")
-        ]
-        summary_text = " | ".join(headlines) if headlines else executive_summary
-    else:
-        summary_text = executive_summary
+    if norm in ("omega_squared", "eta_squared", "epsilon_squared", "cramers_v"):
+        key_lookup = "epsilon_squared_kruskal" if norm == "epsilon_squared" else norm
+        e_obj = es0.get(key_lookup) or {}
+        return _accept(e_obj if "object" in want_types else (e_obj.get("estimate") if isinstance(e_obj, dict) else e_obj))
 
-    if not payload:
-        payload["key_findings"] = list(key_findings)
-        payload["cleaning_row_counts"] = {
-            "raw_row_count": cleaning.get("duplicate_audit", {}).get("raw_row_count"),
-            "cleaned_row_count": cleaning.get("duplicate_audit", {}).get("cleaned_row_count"),
-        }
-        sources_used.append("key_findings")
+    if norm in ("effect_size", "primary_effect_size"):
+        # Select matching primary effect size
+        pk = res0.get("primary_test_key")
+        cand_obj = None
+        cand_name = ""
+        if pk == "mann_whitney_u":
+            cand_name, cand_obj = "cliffs_delta", es0.get("cliffs_delta")
+        elif pk in ("welch_t", "student_t"):
+            cand_name = "hedges_g"
+            cand_obj = es0.get("hedges_g_pooled") if pk == "student_t" else es0.get("hedges_g_welch")
+        elif pk == "kruskal_wallis":
+            cand_name, cand_obj = "epsilon_squared", es0.get("epsilon_squared_kruskal")
+        elif pk in ("one_way_anova", "welch_anova"):
+            cand_name, cand_obj = "omega_squared", es0.get("omega_squared")
+        elif pk in ("paired_t", "wilcoxon_signed_rank"):
+            cand_name, cand_obj = "cohens_dz", es0.get("cohens_dz")
+        elif res0.get("design") == "categorical_contingency":
+            cand_name, cand_obj = "cramers_v", es0.get("cramers_v")
+        elif res0.get("design") == "bivariate_correlation":
+            est_r = pt0.get("r") if "r" in pt0 else pt0.get("rho")
+            cand_name = pk or "correlation"
+            cand_obj = {"name": cand_name, "estimate": est_r, "ci95": pt0.get("ci95_fisher_z") or pt0.get("ci95_bootstrap")}
+        elif res0.get("design") == "ols_regression":
+            cand_name = "r_squared"
+            cand_obj = {"name": "r_squared", "estimate": pt0.get("r_squared"), "adjusted_r_squared": pt0.get("adjusted_r_squared")}
+        if isinstance(cand_obj, dict):
+            if ("number" in want_types or "float" in want_types) or ("value" in desc_text and "object" not in want_types and not want_types):
+                if "number" in want_types or "float" in want_types:
+                    return _accept(cand_obj.get("estimate"))
+            if "string" in want_types:
+                return _accept(f"{cand_name}={cand_obj.get('estimate')}")
+            return _accept({"name": cand_name, **cand_obj})
 
-    synthesized = {
-        "synthesized_from": list(dict.fromkeys(sources_used)),
-        "summary": summary_text,
-        **payload,
-        "note": (
-            "Auto-synthesized from verified computed statistical outputs to satisfy custom output_contract key; "
-            "review and optionally refine via --extra-fields-json."
-        ),
-    }
-    return synthesized, matched_specific
+    if norm in ("mean_difference", "raw_difference", "hodges_lehmann_shift"):
+        target_k = "hodges_lehmann_shift" if norm == "hodges_lehmann_shift" else "mean_difference"
+        m_obj = es0.get(target_k) or es0.get("mean_paired_difference") or {}
+        if isinstance(m_obj, dict):
+            return _accept(m_obj if "object" in want_types else m_obj.get("estimate"))
+
+    if norm == "mean_difference_ci":
+        md_obj = es0.get("mean_difference") or es0.get("mean_paired_difference") or {}
+        ci_pair = md_obj.get("ci95") if isinstance(md_obj, dict) else pt0.get("mean_diff_ci")
+        if isinstance(ci_pair, list) and len(ci_pair) == 2 and ci_pair[0] is not None:
+            if "array" in want_types or "list" in want_types:
+                return _accept(ci_pair)
+            ci_method = "Student-t pooled mean-difference interval" if res0.get("primary_test_key") == "student_t" else "Welch/Student-t mean-difference interval"
+            return _accept({"level": 0.95, "low": ci_pair[0], "high": ci_pair[1], "method": ci_method})
+
+    if norm in ("confidence_interval", "primary_ci", "ci_95", "ci95"):
+        ci_pair = (
+            pt0.get("mean_diff_ci")
+            or pt0.get("ci95_fisher_z")
+            or pt0.get("ci95_bootstrap")
+            or pt0.get("hodges_lehmann_ci_order_stat")
+            or pt0.get("hodges_lehmann_ci_bootstrap")
+            or pt0.get("pseudomedian_ci_bootstrap")
+        )
+        if isinstance(ci_pair, list) and len(ci_pair) == 2 and ci_pair[0] is not None:
+            if "array" in want_types or "list" in want_types:
+                return _accept(ci_pair)
+            ci_method = str(pt0.get("test") or res0.get("primary_test_key") or "95% confidence interval")
+            return _accept({"level": 0.95, "low": ci_pair[0], "high": ci_pair[1], "method": ci_method})
+
+    if norm in ("test_statistic", "statistic", "primary_statistic"):
+        for sk in ("t", "F", "H", "U1", "W_plus", "chi2", "r", "rho", "f_statistic"):
+            if sk in pt0 and pt0[sk] is not None:
+                return _accept(pt0[sk])
+
+    if norm in ("df", "degrees_of_freedom"):
+        if pt0.get("df") is not None:
+            return _accept(pt0["df"])
+        if pt0.get("df1") is not None and pt0.get("df2") is not None:
+            return _accept([pt0["df1"], pt0["df2"]] if "array" in want_types else {"df1": pt0["df1"], "df2": pt0["df2"]})
+        if pt0.get("df_model") is not None and pt0.get("df_resid") is not None:
+            return _accept([pt0["df_model"], pt0["df_resid"]] if "array" in want_types else {"df_model": pt0["df_model"], "df_resid": pt0["df_resid"]})
+
+    if norm in ("r_squared", "r2"):
+        return _accept(pt0.get("r_squared"))
+    if norm in ("adjusted_r_squared", "adj_r_squared", "adj_r2"):
+        return _accept(pt0.get("adjusted_r_squared"))
+
+    if norm in ("method", "primary_method", "selected_method", "selected_test", "statistical_test"):
+        return _accept(pt0.get("test") or res0.get("primary_test_key"))
+
+    if norm in ("n_rows", "raw_rows", "raw_row_count", "total_rows", "sample_size"):
+        return _accept(dup.get("raw_row_count"))
+    if norm in ("cleaned_rows", "cleaned_row_count", "n_cleaned", "valid_rows"):
+        return _accept(dup.get("cleaned_row_count"))
+    if norm in ("duplicate_rows", "n_duplicates", "exact_duplicate_rows"):
+        return _accept(dup.get("exact_duplicate_row_count"))
+
+    if norm in ("interpretation", "conclusion", "guarded_interpretation", "answer_summary"):
+        if "array" in want_types:
+            return _accept([a.get("interpretation", {}).get("headline") for a in analyses if a.get("interpretation")])
+        if interp0.get("headline"):
+            full_interp = (
+                f"{interp0['headline']} {interp0.get('statistical_vs_practical', '')} "
+                f"{interp0.get('ci_interpretation_guard', '')}"
+            ).strip()
+            return _accept(full_interp)
+        return _accept(executive_summary)
+
+    return None, False
 
 
 def assemble_result_json(
@@ -1128,6 +1365,11 @@ def assemble_result_json(
     task_guidance: Optional[Dict[str, Any]] = None,
     auto_suite_mode: bool = False,
     audit_out: Optional[Dict[str, Any]] = None,
+    analysis_mode: str = "exploratory",
+    familywise_multiplicity: Optional[Dict[str, Any]] = None,
+    derived_columns_audit: Optional[Sequence[Dict[str, Any]]] = None,
+    secondary_dataset_summaries: Optional[Sequence[Dict[str, Any]]] = None,
+    prune_strict: bool = True,
 ) -> Dict[str, Any]:
     """Assemble contract-compliant /app/output/result.json with 7-category coverage."""
     status_enum = output_contract.get("status_enum") or []
@@ -1323,11 +1565,16 @@ def assemble_result_json(
         "case_id": case_id or "unspecified_case_id",
         "skill": {"name": SKILL_NAME, "version": __version__},
         "status": status,
+        "analysis_mode": analysis_mode,
         "summary": answers["executive_summary"],
         "answers": answers,
         "key_findings": key_findings,
         "sources": sources,
         "analysis_results": primary_findings,
+        "inferential_results": primary_findings,
+        "familywise_multiplicity": familywise_multiplicity,
+        "derived_columns": list(derived_columns_audit or []),
+        "secondary_datasets": list(secondary_dataset_summaries or []),
         "descriptive_and_cleaning_summary": {
             "raw_row_count": cleaning.get("duplicate_audit", {}).get("raw_row_count"),
             "cleaned_row_count": cleaning.get("duplicate_audit", {}).get("cleaned_row_count"),
@@ -1352,10 +1599,12 @@ def assemble_result_json(
             "limitations": [
                 "Statistical significance does not establish causal proof or practical importance.",
                 "Confidence intervals quantify parameter estimation uncertainty, not individual value spread.",
-                "Complete-case analysis assumes missingness is MCAR/MAR; MNAR bias cannot be ruled out without domain follow-up.",
+                "Missing-data mechanism (MCAR/MAR/MNAR) cannot be identified from observed data alone; available-case n is reported transparently without zero-imputation.",
+                "Rank-based tests evaluate stochastic dominance / distribution shifts rather than pure population median equality unless group distributions share identical shape.",
             ],
         },
         "change_records": cleaning.get("change_records", []),
+        "change_record": cleaning.get("change_records", []),
         "total_change_records": cleaning.get("total_change_records", 0),
         "artifacts": list(artifacts),
         "reproducibility": env_snapshot,
@@ -1474,13 +1723,19 @@ def assemble_result_json(
         "cannot_determine": three_way["cannot_determine"],
         "execution_failures": three_way["execution_failures"],
         "changes": result["change_records"],
+        "change_record": result["change_records"],
         "limitations": result["uncertainty"]["limitations"],
+        "manual_confirmation": cleaning.get("human_confirmations", []),
+        "assumptions": seven_coverage["statistical_assumptions"],
+        "posthoc": [f.get("post_hoc") for f in primary_findings if f.get("post_hoc")],
+        "post_hoc": [f.get("post_hoc") for f in primary_findings if f.get("post_hoc")],
         "plan": [a.get("spec") for a in analyses],
         "analysis_plan": [a.get("spec") for a in analyses],
         "metadata": {"case_id": result["case_id"], "skill": result["skill"], "reproducibility": env_snapshot},
         # Statistical & domain convenience aliases
         "findings": result["analysis_results"],
         "results": result["analysis_results"],
+        "inferential_results": result["analysis_results"],
         "statistical_results": result["analysis_results"],
         "statistics": result["analysis_results"],
         "descriptives": global_descriptives or {},
@@ -1490,11 +1745,11 @@ def assemble_result_json(
         "regression_results": ols_results,
         "regression": ols_results,
         "correlations": correlation_matrix_res or corr_results,
-        "interpretation": [a.get("interpretation") for a in analyses],
-        "conclusions": [a.get("interpretation", {}).get("headline") for a in analyses],
         "cleaning_log": result["change_records"],
         "cleaning_rules": cleaning.get("cleaning_rules"),
         "cleaning_summary": result["descriptive_and_cleaning_summary"],
+        "cleaned_data": cleaned_csv_path,
+        "report": report_md_path,
         "data_quality": seven_coverage,
         "database_audit": sqlite_audits,
         "sql_audit": sqlite_audits,
@@ -1515,62 +1770,72 @@ def assemble_result_json(
         "report_path": report_md_path,
     }
 
+    field_specs = output_contract.get("field_specs") or {}
+    explicit_overlay_keys = set((extra_fields or {}).keys())
     satisfied: List[str] = []
-    auto_synthesized: List[str] = []
-    missing_contract: List[str] = []
+    auto_mapped_keys: List[str] = []
+    pending_contract: List[str] = []
     for rk in req_keys:
-        if rk in result and result[rk] is not None:
+        fspec = field_specs.get(rk)
+        if rk in explicit_overlay_keys and (result.get(rk) is not None or _field_allows_null(fspec)) and check_value_against_field_spec(result.get(rk), fspec) is None:
             satisfied.append(rk)
-        elif rk in alias_map and alias_map[rk] is not None:
-            result[rk] = alias_map[rk]
+        elif rk in result and rk not in explicit_overlay_keys and (result[rk] is not None or _field_allows_null(fspec)) and check_value_against_field_spec(result[rk], fspec) is None:
             satisfied.append(rk)
         else:
-            synth_val, matched_specific = _synthesize_custom_contract_value(
+            mapped_val, is_mapped = _auto_map_unambiguous_contract_field(
                 key_name=rk,
-                primary_findings=primary_findings,
-                key_findings=key_findings,
+                field_spec=fspec,
+                alias_map=alias_map,
+                analyses=analyses,
                 cleaning=cleaning,
-                seven_coverage=seven_coverage,
-                global_descriptives=global_descriptives,
-                categorical_summaries=categorical_summaries,
-                correlation_matrix_res=correlation_matrix_res,
-                sqlite_audits=sqlite_audits,
-                multi_source_audit=multi_source_audit,
                 executive_summary=answers["executive_summary"],
             )
-            if auto_suite_mode or matched_specific:
-                result[rk] = synth_val
+            if is_mapped:
+                result[rk] = mapped_val
                 satisfied.append(rk)
-                auto_synthesized.append(rk)
+                auto_mapped_keys.append(rk)
             else:
-                missing_contract.append(rk)
+                if prune_strict and rk not in ("case_id", "status", "sources", "uncertainty", "change_records", "seven_scenario_coverage"):
+                    result.pop(rk, None)
+                pending_contract.append(rk)
 
-    if missing_contract and result.get("status") == _resolve_status_for_enum("completed", status_enum):
-        result["status"] = _resolve_status_for_enum("partial", status_enum)
-
-    strict_prune = (output_contract.get("additional_properties") is False) or bool(
-        output_contract.get("allowed_top_level_keys")
+    strict_prune = prune_strict and (
+        (output_contract.get("additional_properties") is False) or bool(output_contract.get("allowed_top_level_keys"))
     )
     allowed_keys = list(output_contract.get("allowed_top_level_keys") or req_keys) if strict_prune else []
 
     contract_audit: Dict[str, Any] = {
         "required_keys": req_keys,
         "satisfied_keys": satisfied,
-        "auto_synthesized_keys": auto_synthesized,
-        "missing_custom_keys": missing_contract,
+        "auto_mapped_keys": auto_mapped_keys,
+        "pending_contract_keys": pending_contract,
+        "missing_custom_keys": pending_contract,
+        "contract_fill_status": (
+            "not_required"
+            if not req_keys
+            else ("complete" if not pending_contract else "pending_finalize")
+        ),
         "expected_files": output_contract.get("expected_files", []),
         "additional_properties": output_contract.get("additional_properties", True),
         "allowed_top_level_keys": allowed_keys,
         "pruned_to_allowed_keys": strict_prune,
-        "all_contract_keys_satisfied": len(missing_contract) == 0,
+        "all_contract_keys_satisfied": len(pending_contract) == 0,
     }
     result["output_contract_audit"] = contract_audit
 
     if strict_prune and allowed_keys:
-        # Also populate any optional allowed keys if present in alias_map
         for ak in allowed_keys:
-            if ak not in result and ak in alias_map and alias_map[ak] is not None:
-                result[ak] = alias_map[ak]
+            if ak not in result:
+                mv, ok = _auto_map_unambiguous_contract_field(
+                    key_name=ak,
+                    field_spec=field_specs.get(ak),
+                    alias_map=alias_map,
+                    analyses=analyses,
+                    cleaning=cleaning,
+                    executive_summary=answers["executive_summary"],
+                )
+                if ok:
+                    result[ak] = mv
         result = {k: result[k] for k in allowed_keys if k in result}
         contract_audit["top_level_keys_written"] = list(result.keys())
 
@@ -1581,7 +1846,355 @@ def assemble_result_json(
     return _sanitize_json(result)
 
 
-def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Path] = None) -> Dict[str, Any]:
+def _resolve_artifact_on_disk(root: Path, art_path_str: str) -> Optional[Path]:
+    """Resolve an artifact strictly inside ``root`` (never falling back to external/old directories)."""
+    raw_s = str(art_path_str or "").strip()
+    if not raw_s:
+        return None
+    root_res = root.resolve()
+
+    def _inside_root(cand: Path) -> bool:
+        try:
+            cr = cand.resolve()
+            return cr != root_res and root_res in cr.parents
+        except Exception:
+            return False
+
+    p = Path(raw_s)
+    if not p.is_absolute():
+        cand_rel = root / p
+        if cand_rel.is_file() and _inside_root(cand_rel):
+            return cand_rel
+    else:
+        if p.is_file() and _inside_root(p):
+            return p
+    if not p.name or p.name in (".", ".."):
+        return None
+    for sub in ("", "figures", "audit", "evidence"):
+        cand = (root / sub / p.name) if sub else (root / p.name)
+        if cand.is_file() and _inside_root(cand):
+            return cand
+    return None
+
+
+_REQUIRED_EVIDENCE_SCHEMA: Tuple[Tuple[str, type], ...] = (
+    ("case_id", str),
+    ("status", str),
+    ("sources", list),
+    ("descriptive_and_cleaning_summary", dict),
+    ("analysis_results", list),
+    ("seven_scenario_coverage", dict),
+    ("uncertainty", dict),
+    ("change_records", list),
+    ("output_contract_audit", dict),
+    ("artifacts", list),
+)
+
+
+def _validate_canonical_evidence_schema(ev_disk: Any) -> List[str]:
+    """Validate mandatory top-level structure and types of analysis_evidence.json."""
+    if not isinstance(ev_disk, dict):
+        return ["analysis_evidence.json must be a JSON object."]
+    errs: List[str] = []
+    for key, expected_type in _REQUIRED_EVIDENCE_SCHEMA:
+        if key not in ev_disk or not isinstance(ev_disk[key], expected_type):
+            errs.append(
+                f"analysis_evidence.json missing or invalid required field '{key}' (expected {expected_type.__name__})."
+            )
+        elif expected_type is str and not ev_disk[key].strip():
+            errs.append(f"analysis_evidence.json field '{key}' must be a non-empty string.")
+    if isinstance(ev_disk.get("artifacts"), list) and len(ev_disk["artifacts"]) == 0:
+        errs.append("Empty artifact manifest in analysis_evidence.json.")
+    return errs
+
+
+_LOCKED_COMPUTED_CONTRACT_KEYS = {
+    "p_value",
+    "pvalue",
+    "primary_p_value",
+    "omnibus_p_value",
+    "test_p_value",
+    "hedges_g",
+    "hedge_g",
+    "g_value",
+    "cohens_d",
+    "cohen_d",
+    "cohens_dz",
+    "cliffs_delta",
+    "cliff_delta",
+    "omega_squared",
+    "eta_squared",
+    "epsilon_squared",
+    "cramers_v",
+    "mean_difference",
+    "raw_difference",
+    "hodges_lehmann_shift",
+    "mean_difference_ci",
+    "test_statistic",
+    "statistic",
+    "primary_statistic",
+    "df",
+    "degrees_of_freedom",
+    "r_squared",
+    "r2",
+    "adjusted_r_squared",
+    "adj_r_squared",
+    "adj_r2",
+    "n_rows",
+    "raw_rows",
+    "raw_row_count",
+    "total_rows",
+    "sample_size",
+    "cleaned_rows",
+    "cleaned_row_count",
+    "n_cleaned",
+    "valid_rows",
+    "duplicate_rows",
+    "n_duplicates",
+    "exact_duplicate_rows",
+}
+
+
+_PROTECTED_EVIDENCE_KEYS = {
+    "artifacts",
+    "sources",
+    "change_records",
+    "seven_scenario_coverage",
+    "uncertainty",
+    "output_contract_audit",
+    "reproducibility",
+    "analysis_results",
+    "inferential_results",
+}
+
+
+def _values_contradict_locked_evidence(ev_val: Any, ov_val: Any) -> bool:
+    if isinstance(ev_val, bool) or isinstance(ov_val, bool):
+        return ev_val != ov_val
+    if isinstance(ev_val, (int, float)) and isinstance(ov_val, (int, float)):
+        fe, fo = float(ev_val), float(ov_val)
+        if not (math.isfinite(fe) and math.isfinite(fo)):
+            return True
+        if fe == 0.0 or fo == 0.0:
+            return fe != fo
+        if (fe > 0.0) != (fo > 0.0):
+            return True
+        return abs(fe - fo) > 1e-4 * max(abs(fe), abs(fo))
+    if isinstance(ev_val, list) and isinstance(ov_val, list):
+        if len(ev_val) != len(ov_val):
+            return True
+        return any(_values_contradict_locked_evidence(a, b) for a, b in zip(ev_val, ov_val))
+    if isinstance(ev_val, dict) and isinstance(ov_val, dict):
+        if set(ev_val.keys()) != set(ov_val.keys()):
+            return True
+        return any(_values_contradict_locked_evidence(ev_val[k], ov_val[k]) for k in ev_val)
+    return ev_val != ov_val
+
+
+def finalize_contract_output(
+    out_dir: str | Path,
+    values_path: str | Path,
+    case_json_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Atomically overlay Agent-computed contract_values.json onto analysis_evidence.json -> result.json.
+
+    Preserves analysis_evidence.json byte-for-byte immutable, forbids overriding execution
+    status or artifact manifests, locks verified statistical scalars, validates candidate output
+    before transactional two-file commit (with rollback on error), and updates receipts.
+    """
+    root = Path(out_dir)
+    resolved_cpath = _discover_case_json_fallback(root, case_json_path)
+    ev_path = root / "analysis_evidence.json"
+    res_path = root / "result.json"
+    if not ev_path.is_file():
+        raise FileNotFoundError(f"Missing mandatory analysis_evidence.json in {root}")
+
+    canonical = json.loads(ev_path.read_text(encoding="utf-8-sig"))
+    overlay_raw_text = Path(values_path).read_text(encoding="utf-8-sig")
+    overlay = json.loads(overlay_raw_text)
+    if not isinstance(canonical, dict) or not isinstance(overlay, dict):
+        raise ValueError("Both canonical analysis_evidence.json and contract_values.json must be JSON objects.")
+    ev_schema_errs = _validate_canonical_evidence_schema(canonical)
+    if ev_schema_errs:
+        raise ValueError("Corrupted analysis_evidence.json: " + "; ".join(ev_schema_errs))
+
+    case_obj: Optional[Dict[str, Any]] = None
+    output_contract: Dict[str, Any] = {"required_keys": [], "field_specs": {}, "expected_files": [], "additional_properties": True, "allowed_top_level_keys": [], "status_enum": []}
+    expected_cid = canonical.get("case_id")
+    if resolved_cpath and Path(resolved_cpath).exists():
+        case_obj = json.loads(Path(resolved_cpath).read_text(encoding="utf-8-sig"))
+        case_cid = case_obj.get("case_id") or case_obj.get("id")
+        if case_cid and canonical.get("case_id") != case_cid:
+            raise ValueError(
+                f"case_id mismatch between analysis_evidence.json ({canonical.get('case_id')!r}) and case.json ({case_cid!r})."
+            )
+        expected_cid = case_cid or expected_cid
+        output_contract = extract_contract_fields(case_obj)
+
+    if "case_id" in overlay and expected_cid and str(overlay["case_id"]) != str(expected_cid):
+        raise ValueError(f"case_id mismatch in overlay: expected {expected_cid!r}, got {overlay['case_id']!r}")
+
+    field_specs = output_contract.get("field_specs") or {}
+    canonical_pending = set(((canonical.get("output_contract_audit") or {}).get("pending_contract_keys")) or [])
+    expected_status = _resolve_status_for_enum(
+        str(canonical.get("status") or "completed"),
+        output_contract.get("status_enum"),
+    )
+
+    merged = dict(canonical)
+    for k, v in overlay.items():
+        if k.startswith("_") or k == "case_id":
+            continue
+        if k == "status":
+            if v != expected_status:
+                raise ValueError(
+                    f"Overlay cannot override computed execution status {expected_status!r} with {v!r}."
+                )
+            continue
+        if k in _PROTECTED_EVIDENCE_KEYS and k not in canonical_pending:
+            if k in canonical and v != canonical[k]:
+                raise ValueError(f"Overlay cannot overwrite protected evidence field '{k}'.")
+            continue
+        norm_k = re.sub(r"[^a-z0-9]+", "_", str(k).strip().lower()).strip("_")
+        if (
+            norm_k in _LOCKED_COMPUTED_CONTRACT_KEYS
+            and k in canonical
+            and canonical[k] is not None
+            and k not in canonical_pending
+            and check_value_against_field_spec(canonical[k], field_specs.get(k)) is None
+        ):
+            if _values_contradict_locked_evidence(canonical[k], v):
+                raise ValueError(
+                    f"Overlay value for computed statistical field '{k}' ({v!r}) contradicts verified evidence ({canonical[k]!r})."
+                )
+            merged[k] = canonical[k]
+            continue
+        merged[k] = v
+    if expected_cid:
+        merged["case_id"] = expected_cid
+    merged["status"] = expected_status
+
+    req_keys = output_contract.get("required_keys", [])
+    satisfied: List[str] = []
+    pending: List[str] = []
+    type_errors: List[str] = []
+    for rk in req_keys:
+        fspec = field_specs.get(rk)
+        if rk not in merged or (merged[rk] is None and not _field_allows_null(fspec)):
+            pending.append(rk)
+        else:
+            terr = check_value_against_field_spec(merged[rk], fspec)
+            if terr:
+                type_errors.append(f"Field '{rk}': {terr}")
+            else:
+                satisfied.append(rk)
+
+    strict_prune = (output_contract.get("additional_properties") is False) or bool(output_contract.get("allowed_top_level_keys"))
+    allowed_keys = list(output_contract.get("allowed_top_level_keys") or req_keys) if strict_prune else []
+    audit_meta = {
+        "required_keys": req_keys,
+        "satisfied_keys": satisfied,
+        "overlay_keys_applied": [k for k in overlay.keys() if not k.startswith("_") and k != "case_id"],
+        "pending_contract_keys": pending,
+        "schema_type_errors": type_errors,
+        "contract_fill_status": "complete" if (not pending and not type_errors) else "incomplete",
+        "additional_properties": output_contract.get("additional_properties", True),
+        "pruned_to_allowed_keys": strict_prune,
+        "all_contract_keys_satisfied": (len(pending) == 0 and len(type_errors) == 0),
+    }
+    merged["output_contract_audit"] = audit_meta
+    if strict_prune and allowed_keys:
+        merged = {k: merged[k] for k in allowed_keys if k in merged}
+
+    clean_merged = _sanitize_json(merged)
+    persisted_cv = root / "contract_values.json"
+    prev_res_bytes = res_path.read_bytes() if res_path.is_file() else None
+    prev_cv_bytes = persisted_cv.read_bytes() if persisted_cv.is_file() else None
+
+    tmp_res = root / ".result.json.tmp"
+    tmp_cv = root / ".contract_values.json.tmp"
+    tmp_res.write_text(json.dumps(clean_merged, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp_cv.write_text(json.dumps(_sanitize_json(overlay), ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+    try:
+        verify_res = verify_output_bundle(root, case_json_path=resolved_cpath, candidate_result_path=tmp_res)
+        if not verify_res["all_pass"]:
+            return {
+                "status": "validation_failed",
+                "result_path": str(res_path),
+                "case_id": expected_cid,
+                "contract_audit": audit_meta,
+                "verification": verify_res,
+            }
+        try:
+            os.replace(tmp_res, res_path)
+            os.replace(tmp_cv, persisted_cv)
+        except BaseException:
+            if prev_res_bytes is not None:
+                res_path.write_bytes(prev_res_bytes)
+            elif res_path.exists():
+                res_path.unlink(missing_ok=True)
+            if prev_cv_bytes is not None:
+                persisted_cv.write_bytes(prev_cv_bytes)
+            elif persisted_cv.exists():
+                persisted_cv.unlink(missing_ok=True)
+            raise
+    finally:
+        if tmp_res.exists():
+            tmp_res.unlink(missing_ok=True)
+        if tmp_cv.exists():
+            tmp_cv.unlink(missing_ok=True)
+
+    # Refresh run.log and verification_report.json receipts
+    log_path = root / "run.log"
+    if log_path.exists():
+        try:
+            prev_log = log_path.read_text(encoding="utf-8").rstrip("\n")
+            receipt_line = (
+                f"[{datetime.now(timezone.utc).isoformat()}] finalize: status={clean_merged.get('status')} "
+                f"fill=complete satisfied={len(satisfied)}/{len(req_keys)} pending=0 pending_keys=[] all_pass=True"
+            )
+            log_path.write_text(prev_log + "\n" + receipt_line + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    ver_targets: List[Path] = []
+    env_p = root / "environment_snapshot.json"
+    if env_p.exists():
+        try:
+            env_obj = json.loads(env_p.read_text(encoding="utf-8-sig"))
+            if env_obj.get("work_dir") and Path(env_obj["work_dir"]).is_dir():
+                ver_targets.append(Path(env_obj["work_dir"]) / "verification_report.json")
+        except Exception:
+            pass
+    if (root / "_work").is_dir():
+        ver_targets.append(root / "_work" / "verification_report.json")
+    if Path(values_path).parent.is_dir() and (Path(values_path).parent / "verification_report.json").exists():
+        ver_targets.append(Path(values_path).parent / "verification_report.json")
+    seen_vp: set[str] = set()
+    for vp in ver_targets:
+        vp_key = str(vp.resolve())
+        if vp_key not in seen_vp:
+            seen_vp.add(vp_key)
+            try:
+                vp.write_text(json.dumps(_sanitize_json(verify_res), ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+
+    return {
+        "status": "ok",
+        "result_path": str(res_path),
+        "case_id": expected_cid,
+        "contract_audit": audit_meta,
+        "verification": verify_res,
+    }
+
+
+def verify_output_bundle(
+    out_dir: str | Path,
+    case_json_path: Optional[str | Path] = None,
+    candidate_result_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Independently re-read output files on disk and audit completeness & zero-drift."""
     root = Path(out_dir)
     checks: Dict[str, Any] = {
@@ -1591,44 +2204,49 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
         "errors": [],
         "warnings": [],
     }
-    res_path = root / "result.json"
+    res_path = candidate_result_path if candidate_result_path is not None else (root / "result.json")
     if not res_path.exists():
         checks["all_pass"] = False
         checks["errors"].append("Missing required result.json in output directory.")
         return checks
 
+    def _reject_nonfinite_constant(tok: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant {tok!r} is forbidden by RFC-8259")
+
     try:
         raw_text = res_path.read_text(encoding="utf-8")
-        # Reject non-standard NaN/Infinity tokens in JSON
-        if re.search(r"\b(NaN|Infinity|-Infinity)\b", raw_text):
-            checks["errors"].append("Non-standard NaN/Infinity literal found in result.json.")
-            checks["all_pass"] = False
-        res = json.loads(raw_text)
+        res = json.loads(raw_text, parse_constant=_reject_nonfinite_constant)
         checks["checks"]["valid_rfc8259_json"] = True
     except Exception as exc:
         checks["all_pass"] = False
         checks["errors"].append(f"Failed parsing result.json: {exc}")
         return checks
 
+    resolved_cpath = _discover_case_json_fallback(root, case_json_path)
     case_obj: Optional[Dict[str, Any]] = None
     ec: Optional[Dict[str, Any]] = None
     strict_pruning = False
     allowed_set: set[str] = set()
-    if case_json_path and Path(case_json_path).exists():
-        case_obj = json.loads(Path(case_json_path).read_text(encoding="utf-8-sig"))
+    if resolved_cpath and Path(resolved_cpath).exists():
+        case_obj = json.loads(Path(resolved_cpath).read_text(encoding="utf-8-sig"))
         ec = extract_contract_fields(case_obj)
         strict_pruning = (ec.get("additional_properties") is False) or bool(ec.get("allowed_top_level_keys"))
         if strict_pruning:
             allowed_set = set(ec.get("allowed_top_level_keys") or ec.get("required_keys") or [])
 
-    # 1. Core metadata & 7-scenario coverage (respecting strict additionalProperties pruning)
+    # 1. Core metadata & 7-scenario coverage (Harbor always requires case_id in result.json)
     required_core = ("case_id", "status", "sources", "uncertainty", "change_records", "seven_scenario_coverage")
-    core_to_check = tuple(k for k in required_core if (not strict_pruning or k in allowed_set))
+    core_to_check = ("case_id",) + tuple(k for k in required_core[1:] if (not strict_pruning or k in allowed_set))
     missing_core = [k for k in core_to_check if (k not in res) or (res[k] is None)]
     checks["checks"]["core_fields_present"] = len(missing_core) == 0
     if missing_core:
         checks["all_pass"] = False
-        checks["errors"].append(f"Missing core fields in result.json: {missing_core}")
+        if "case_id" in missing_core and strict_pruning and "case_id" not in allowed_set:
+            checks["errors"].append(
+                "Contract conflict: Harbor requires 'case_id' in result.json, but output_contract additionalProperties=false excluded 'case_id'."
+            )
+        else:
+            checks["errors"].append(f"Missing core fields in result.json: {missing_core}")
 
     if strict_pruning and allowed_set:
         disallowed_keys = [k for k in res.keys() if k not in allowed_set]
@@ -1669,14 +2287,51 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
             checks["all_pass"] = False
             checks["errors"].append("Strict-pruned output missing cleaning_audit.json or stats_summary.json sidecars.")
 
-    # 2. Check contract keys & expected files against actual case.json if supplied
+    # 2. Check contract keys, JSON schema types & expected files against actual case.json if supplied
     # Note: empty lists (e.g. "exceptions": [], "errors": [], "change_records": []) are valid populated values!
     if case_obj is not None and ec is not None:
-        miss_c = [k for k in ec["required_keys"] if (k not in res) or (res[k] is None)]
-        checks["checks"]["case_output_contract_satisfied"] = len(miss_c) == 0
+        fspecs = ec.get("field_specs") or {}
+        miss_c = [
+            k
+            for k in ec["required_keys"]
+            if (k not in res) or (res[k] is None and not _field_allows_null(fspecs.get(k)))
+        ]
+        type_errs: List[str] = []
+        for k in ec["required_keys"]:
+            if k in res and (res[k] is not None or _field_allows_null(fspecs.get(k))):
+                terr = check_value_against_field_spec(res[k], fspecs.get(k))
+                if terr:
+                    type_errs.append(f"'{k}': {terr}")
+        for k, fsp in fspecs.items():
+            if k in res and k not in ec["required_keys"] and (res[k] is not None or _field_allows_null(fsp)):
+                terr_opt = check_value_against_field_spec(res[k], fsp)
+                if terr_opt:
+                    type_errs.append(f"'{k}': {terr_opt}")
+        raw_c = ec.get("raw_contract")
+        if (
+            not miss_c
+            and not type_errs
+            and isinstance(raw_c, dict)
+            and isinstance(raw_c.get("properties"), dict)
+            and not raw_c.get("allowed_top_level_keys")
+        ):
+            try:
+                import jsonschema as _js
+
+                for js_err in _js.Draft202012Validator(raw_c).iter_errors(res):
+                    p_str = ".".join(str(x) for x in js_err.path) or "<root>"
+                    type_errs.append(f"jsonschema[{p_str}]: {js_err.message}")
+            except ImportError:
+                pass
+            except Exception:
+                pass
+        checks["checks"]["case_output_contract_satisfied"] = (len(miss_c) == 0 and len(type_errs) == 0)
         if miss_c:
             checks["all_pass"] = False
-            checks["errors"].append(f"Missing or null case.json output_contract fields: {miss_c}")
+            checks["errors"].append(f"Pending/missing case.json output_contract fields (map via finalize --values): {miss_c}")
+        if type_errs:
+            checks["all_pass"] = False
+            checks["errors"].append(f"JSON Schema type mismatch on output_contract fields: {type_errs}")
         if ec.get("status_enum") and res.get("status") not in ec["status_enum"]:
             checks["checks"]["status_enum_valid"] = False
             checks["all_pass"] = False
@@ -1687,7 +2342,12 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
         if expected_files:
             miss_files: List[str] = []
             for ef in expected_files:
-                ef_clean = ef.lstrip("/\\")
+                ef_norm = ef.strip().replace("\\", "/")
+                for out_prefix in ("/app/output/", "app/output/", "./output/", "output/"):
+                    if ef_norm.startswith(out_prefix):
+                        ef_norm = ef_norm[len(out_prefix):]
+                        break
+                ef_clean = ef_norm.lstrip("/")
                 if any(ch in ef_clean for ch in ("*", "?", "[")):
                     matches = [p for p in root.glob(ef_clean) if p.is_file() and p.stat().st_size > 0]
                     if not matches:
@@ -1700,33 +2360,178 @@ def verify_output_bundle(out_dir: str | Path, case_json_path: Optional[str | Pat
             if miss_files:
                 checks["all_pass"] = False
                 checks["errors"].append(f"Missing or empty expected_files from output_contract: {miss_files}")
-        if case_obj.get("case_id") and res.get("case_id") != case_obj.get("case_id"):
+        if (not strict_pruning or "case_id" in allowed_set) and case_obj.get("case_id") and res.get("case_id") != case_obj.get("case_id"):
             checks["all_pass"] = False
             checks["errors"].append(
                 f"case_id mismatch: result.json has '{res.get('case_id')}', expected '{case_obj.get('case_id')}'."
             )
 
-    # 3. Verify every referenced artifact exists and matches SHA-256
+    # 3. Verify canonical analysis_evidence.json schema, 3-way case_id, core deliverables, and SHA-256 manifest
     art_errors: List[str] = []
-    art_list: List[Dict[str, Any]] = []
-    if isinstance(res.get("artifacts"), list):
-        art_list = res["artifacts"]
-    elif isinstance(res.get("export_artifact"), dict) and isinstance(res["export_artifact"].get("all_artifacts"), list):
-        art_list = res["export_artifact"]["all_artifacts"]
-    for art in art_list:
-        if not isinstance(art, dict):
-            continue
-        p = Path(art.get("path", ""))
-        if not p.exists():
-            art_errors.append(f"Missing artifact: {p}")
-        elif p.stat().st_size == 0:
-            art_errors.append(f"Empty artifact (0 bytes): {p}")
-        elif art.get("sha256") and sha256_file(p) != art["sha256"]:
-            art_errors.append(f"SHA-256 mismatch for artifact: {p}")
+    ev_path = root / "analysis_evidence.json"
+    ev_disk: Optional[Dict[str, Any]] = None
+    ev_schema_valid = False
+    if not ev_path.is_file():
+        art_errors.append("Missing mandatory analysis_evidence.json in output directory.")
+    else:
+        try:
+            parsed_ev = json.loads(
+                ev_path.read_text(encoding="utf-8-sig"),
+                parse_constant=_reject_nonfinite_constant,
+            )
+            schema_errs = _validate_canonical_evidence_schema(parsed_ev)
+            if isinstance(parsed_ev, dict):
+                ev_disk = parsed_ev
+            if schema_errs:
+                art_errors.extend(schema_errs)
+            else:
+                ev_schema_valid = True
+        except Exception as exc:
+            art_errors.append(f"Failed parsing analysis_evidence.json: {exc}")
+
+    expected_case_id = (case_obj.get("case_id") or case_obj.get("id")) if isinstance(case_obj, dict) else None
+    if isinstance(ev_disk, dict):
+        ev_cid = ev_disk.get("case_id")
+        if expected_case_id and ev_cid != expected_case_id:
+            art_errors.append(
+                f"case_id mismatch: analysis_evidence.json has {ev_cid!r}, expected {expected_case_id!r} from case.json."
+            )
+        if isinstance(ev_cid, str) and ev_cid.strip() and "case_id" in res and res.get("case_id") != ev_cid:
+            art_errors.append(
+                f"case_id mismatch: result.json has {res.get('case_id')!r}, analysis_evidence.json has {ev_cid!r}."
+            )
+
+    ev_raw_rows = 0
+    if isinstance(ev_disk, dict) and isinstance(ev_disk.get("descriptive_and_cleaning_summary"), dict):
+        try:
+            ev_raw_rows = int(ev_disk["descriptive_and_cleaning_summary"].get("raw_row_count") or 0)
+        except Exception:
+            ev_raw_rows = 0
+    if (root / "cleaning_audit.json").is_file():
+        try:
+            ca_obj = json.loads((root / "cleaning_audit.json").read_text(encoding="utf-8-sig"))
+            ca_rows = int(((ca_obj.get("duplicate_audit") or {}).get("raw_row_count")) or 0)
+            ev_raw_rows = max(ev_raw_rows, ca_rows)
+        except Exception:
+            pass
+
+    required_core_files: List[str] = ["cleaning_audit.json", "stats_summary.json", "report.md"]
+    if ev_raw_rows > 0:
+        required_core_files.append("cleaned_data.csv")
+    for core_fn in required_core_files:
+        cp = root / core_fn
+        if not cp.is_file() or cp.stat().st_size == 0:
+            art_errors.append(f"Missing or empty core evidence file: {core_fn}")
+
+    verified_resolved_paths: set[Path] = set()
+    ev_art_raw = ev_disk.get("artifacts") if isinstance(ev_disk, dict) else None
+    if isinstance(ev_art_raw, list):
+        for idx, art in enumerate(ev_art_raw):
+            if not isinstance(art, dict):
+                art_errors.append(f"Invalid non-object artifact entry at index {idx} in analysis_evidence.json.")
+                continue
+            p_raw = art.get("path")
+            sz_raw = art.get("size_bytes")
+            sha_raw = art.get("sha256")
+            if (
+                not isinstance(p_raw, str)
+                or not p_raw.strip()
+                or not isinstance(sz_raw, int)
+                or isinstance(sz_raw, bool)
+                or sz_raw <= 0
+                or not isinstance(sha_raw, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", sha_raw)
+            ):
+                art_errors.append(
+                    f"Malformed artifact manifest entry at index {idx} in analysis_evidence.json "
+                    "(requires non-empty path, positive int size_bytes, and 64-hex sha256)."
+                )
+                continue
+            p = _resolve_artifact_on_disk(root, p_raw)
+            if p is None or not p.is_file():
+                art_errors.append(f"Missing or outside-root artifact: {p_raw}")
+                continue
+            actual_sz = p.stat().st_size
+            if actual_sz <= 0:
+                art_errors.append(f"Empty artifact (0 bytes): {p}")
+                continue
+            if actual_sz != sz_raw:
+                art_errors.append(f"Size mismatch for artifact {p.name}: manifest={sz_raw}, actual={actual_sz}")
+                continue
+            if sha256_file(p).lower() != sha_raw.lower():
+                art_errors.append(f"SHA-256 mismatch for artifact: {p}")
+                continue
+            verified_resolved_paths.add(p.resolve())
+
+    if ev_schema_valid:
+        for core_fn in required_core_files:
+            cp = root / core_fn
+            if cp.is_file() and cp.resolve() not in verified_resolved_paths:
+                art_errors.append(f"Mandatory core deliverable '{core_fn}' missing from verified analysis_evidence.json artifact manifest.")
+
+    if "artifacts" in res:
+        res_arts = res.get("artifacts")
+        if not isinstance(res_arts, list):
+            art_errors.append("Deliverable result.json 'artifacts' field must be a list.")
+        else:
+            if isinstance(ev_art_raw, list) and len(res_arts) < len(ev_art_raw):
+                art_errors.append(
+                    f"Deliverable result.json artifacts list truncated ({len(res_arts)} < {len(ev_art_raw)} in analysis_evidence.json)."
+                )
+            for idx, r_art in enumerate(res_arts):
+                if not isinstance(r_art, dict):
+                    art_errors.append(f"Invalid non-object artifact entry at index {idx} in result.json.")
+                    continue
+                rp = _resolve_artifact_on_disk(root, str(r_art.get("path", "")))
+                r_sha = r_art.get("sha256")
+                if rp is None or not rp.is_file():
+                    art_errors.append(f"Missing or outside-root deliverable artifact in result.json: {r_art.get('path')}")
+                elif not isinstance(r_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", r_sha) or sha256_file(rp).lower() != r_sha.lower():
+                    art_errors.append(f"Invalid or mismatched SHA-256 in result.json artifact manifest: {rp}")
+
     checks["checks"]["artifacts_verified_on_disk"] = len(art_errors) == 0
     if art_errors:
         checks["all_pass"] = False
         checks["errors"].extend(art_errors)
+
+    # 3b. Cross-check result.json status & locked statistical scalars against analysis_evidence.json
+    evidence_parity_errors: List[str] = []
+    if not isinstance(ev_disk, dict) or not ev_schema_valid:
+        evidence_parity_errors.append("Cannot verify scalar/status parity without a schema-valid analysis_evidence.json.")
+    else:
+        expected_st = _resolve_status_for_enum(
+            str(ev_disk.get("status") or "completed"),
+            ec.get("status_enum") if ec else None,
+        )
+        if "status" in res and res.get("status") != expected_st:
+            evidence_parity_errors.append(
+                f"Deliverable status {res.get('status')!r} contradicts computed evidence status {expected_st!r}."
+            )
+        ev_audit = ev_disk.get("output_contract_audit") if isinstance(ev_disk.get("output_contract_audit"), dict) else {}
+        ev_pending = set(ev_audit.get("pending_contract_keys") or [])
+        ev_satisfied = set(ev_audit.get("satisfied_keys") or [])
+        for sk in sorted(ev_satisfied):
+            if sk not in ev_disk:
+                evidence_parity_errors.append(f"analysis_evidence.json missing satisfied contract field '{sk}'.")
+        req_keys_set = set((ec.get("required_keys") if ec else None) or [])
+        fspecs_all = (ec.get("field_specs") if ec else None) or {}
+        for k, val_res in res.items():
+            norm_k = re.sub(r"[^a-z0-9]+", "_", str(k).strip().lower()).strip("_")
+            if norm_k not in _LOCKED_COMPUTED_CONTRACT_KEYS or k in ev_pending:
+                continue
+            if k in ev_disk and ev_disk[k] is not None and check_value_against_field_spec(ev_disk[k], fspecs_all.get(k)) is None:
+                if _values_contradict_locked_evidence(ev_disk[k], val_res):
+                    evidence_parity_errors.append(
+                        f"Deliverable field '{k}' ({val_res!r}) contradicts verified evidence ({ev_disk[k]!r})."
+                    )
+            elif k in req_keys_set and val_res is not None:
+                evidence_parity_errors.append(
+                    f"Deliverable computed contract field '{k}' is missing from canonical analysis_evidence.json."
+                )
+    checks["checks"]["evidence_scalar_and_status_parity"] = len(evidence_parity_errors) == 0
+    if evidence_parity_errors:
+        checks["all_pass"] = False
+        checks["errors"].extend(evidence_parity_errors)
 
     # 4. Zero-drift check between computed JSON and report.md (hard gate, works even under strict pruning)
     report_p = root / "report.md"
