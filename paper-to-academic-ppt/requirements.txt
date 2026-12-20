@@ -1,16 +1,4 @@
-# Python runtime dependencies for paper-to-academic-ppt
-# All scripts degrade gracefully when optional libraries are absent and report exact tool provenance.
-python-pptx>=0.6.23
-pymupdf>=1.24.0
-pdfplumber>=0.11.0
-pypdf>=4.0.0
+# Core OOXML builder (deck.py, visual_components.py, verify.py) uses Python >= 3.9 stdlib only.
+# Optional scientific PDF/image extraction dependencies (preinstalled in Harbor container):
+pymupdf>=1.23.0
 Pillow>=10.0.0
-numpy>=1.24.0
-lxml>=4.9.0
-PyYAML>=6.0
-
-# Optional system tools (auto-discovered from PATH and environment/resources.yaml):
-# - LibreOffice (soffice / libreoffice) for .pptx -> PDF preview export
-# - Poppler (pdftoppm, pdftotext, pdfinfo) for PDF -> PNG rasterization & text fallback
-# - Fontconfig (fc-list) for installed font discovery & cross-machine reflow auditing
-# - Tesseract (tesseract) for OCR fallback on scanned / image-only PDF pages

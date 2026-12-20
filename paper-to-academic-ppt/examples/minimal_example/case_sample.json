@@ -1,15 +1,14 @@
 {
   "is_example": true,
-  "note": "ILLUSTRATIVE EXAMPLE ONLY (仅示意接口与调用流程，不冒充正式测试案例结果) — NOT an official benchmark case.",
-  "case_id": "example-illustrative-001",
-  "paper_path": "sample_paper.pdf",
-  "template_path": "seminar_template.pptx",
+  "note": "ILLUSTRATIVE SYNTHETIC EXAMPLE ONLY — demonstrates CLI invocation and schema; NOT an official test case.",
+  "case_id": "EXAMPLE-SYNTHETIC-001",
+  "deliverable_filename": "presentation.pptx",
   "constraints": {
     "language": "en",
-    "audience": "Machine learning lab journal club",
-    "duration_minutes": 10,
-    "slide_count_min": 6,
-    "slide_count_max": 10
+    "audience": "Departmental journal club",
+    "slide_count_min": 3,
+    "slide_count_max": 5,
+    "duration_minutes": 4
   },
   "output_contract": {
     "type": "object",
@@ -25,7 +24,7 @@
       "case_id": { "type": "string" },
       "status": { "type": "string", "enum": ["success", "partial", "cannot_determine", "refused"] },
       "presentation_path": { "type": "file" },
-      "slides": { "type": "array", "minItems": 6 },
+      "slides": { "type": "array", "minItems": 3 },
       "evidence_map": { "type": "array" },
       "speaker_notes": { "type": "array" }
     }

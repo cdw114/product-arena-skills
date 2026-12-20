@@ -1,0 +1,103 @@
+{
+  "deck_title": "Polymer Encapsulation Elevates CO2-to-CO Selectivity to 91.2% (Synthetic Demo)",
+  "language": "en",
+  "audience": "Departmental journal club",
+  "slides": [
+    {
+      "layout_type": "cover",
+      "narrative_stage": "cover",
+      "attribution": "this_work",
+      "kicker": "Illustrative Synthetic Demo · Journal Club",
+      "title": "Polymer Encapsulation Elevates CO2-to-CO Selectivity to 91.2%",
+      "subtitle": "Axial coordination suppresses competing H2 evolution across 2-h neutral electrolysis",
+      "kpis": [
+        {"value": "91.2%", "label": "CO Faradaic Efficiency", "sub": "M-L@P vs 54.0% bare M-L"},
+        {"value": "6.8%", "label": "Competing H2 FE", "sub": "Down from 42.0% baseline"},
+        {"value": "KIE 2.05", "label": "Proton-Coupled RDS", "sub": "Measured in 0.1 M KHCO3/D2O"}
+      ],
+      "meta": ["Synthetic Demo Material (Not an Official Test Case)", "Audience: Journal Club · 4 min"],
+      "claim": "Encapsulating M-L inside polymer P raises CO Faradaic efficiency from 54.0% to 91.2% while curbing H2 to 6.8%.",
+      "sources": ["material_sample.txt (Abstract)"],
+      "seconds": 60,
+      "notes_structured": {
+        "transition": "Welcome everyone. Today we walk through a short synthetic example illustrating the full paper-to-slides evidence workflow.",
+        "emphasis": "Notice the two headline shifts on the cover KPI strip: CO selectivity rises sharply while H2 drops six-fold.",
+        "caveats": "All figures in this walkthrough come solely from the synthetic demo text file.",
+        "qa_backup": "Operating condition is -1.10 V vs. RHE in 0.1 M KHCO3 at pH 6.8."
+      }
+    },
+    {
+      "layout_type": "table_split",
+      "narrative_stage": "comparison",
+      "attribution": "mixed",
+      "kicker": "02 · Quantitative Comparison",
+      "title": "M-L@P outperforms bare M-L baseline by +37.2 percentage points in CO FE",
+      "table": {
+        "headers": ["Catalyst", "CO FE (%)", "H2 FE (%)", "Formate FE (%)"],
+        "rows": [
+          ["Bare M-L (Baseline)", 54.0, 42.0, 0.0],
+          ["M-L@P (This Work)", 91.2, 6.8, 0.0]
+        ],
+        "baseline_rows": [0],
+        "highlight_rows": [1],
+        "caption": "Table 1 · 2-h controlled-potential electrolysis at -1.10 V vs. RHE (n=3; 0.0% formate preserved)",
+        "source": "material_sample.txt (Abstract & Methods)"
+      },
+      "cards": [
+        {
+          "tag": "MECHANISM",
+          "title": "Kinetic Isotope Signature",
+          "highlight": true,
+          "bullets": [
+            "Proton-coupled RDS: KIE = 2.05 in D2O confirms proton transfer participates in the rate-determining step.",
+            "Zero formate byproduct: 0.0% formate detected in both systems."
+          ]
+        }
+      ],
+      "claim": "Polymer encapsulation shifts selectivity decisively from H2 to CO without generating formate.",
+      "sources": ["material_sample.txt (Abstract & Methods)"],
+      "seconds": 100,
+      "notes_structured": {
+        "transition": "Moving from the high-level takeaway to the quantitative comparison between bare M-L and the encapsulated system.",
+        "emphasis": "Walk the audience across the highlighted bottom row first, then contrast against the shaded baseline row above it.",
+        "caveats": "Error bar is +/- 1.5% across n=3 replicates; baseline replicates were not separately itemized in the demo text.",
+        "qa_backup": "If asked why formate is listed explicitly as 0.0%, point out that distinguishing measured zero from missing data prevents reporting ambiguity."
+      }
+    },
+    {
+      "layout_type": "stacked_rows",
+      "narrative_stage": "limitations",
+      "attribution": "this_work",
+      "kicker": "03 · Scope Boundaries & Next Steps",
+      "title": "Evidence is bounded to 2-h neutral H-cell tests; GDE durability remains open",
+      "cards": [
+        {
+          "tag": "VERIFIED",
+          "title": "Established Mechanism",
+          "highlight": true,
+          "bullets": [
+            "Selectivity gain: 91.2% (+/- 1.5%) CO FE at -1.10 V vs. RHE in neutral 0.1 M KHCO3 (pH 6.8)."
+          ]
+        },
+        {
+          "tag": "BOUNDARY",
+          "title": "Unverified Operating Regimes",
+          "bullets": [
+            "Long-term stability: 100-h durability and high-current gas-diffusion electrode (GDE) operation remain untested."
+          ]
+        }
+      ],
+      "claim": "Current proof supports neutral 2-h selectivity gains; scale-up requires 100-h GDE durability validation.",
+      "sources": ["material_sample.txt (Limitations)"],
+      "seconds": 80,
+      "notes_structured": {
+        "transition": "To close, let us separate what the evidence establishes from what remains outside current experimental scope.",
+        "emphasis": "Highlight the boundary row clearly so listeners do not extrapolate 2-hour H-cell metrics to industrial 100-hour GDE stacks.",
+        "caveats": "No external template was provided in this synthetic run, so the built-in 16:9 academic theme was applied cleanly.",
+        "qa_backup": "Recommended follow-up experiment: 100-hour chronopotentiometry in a membrane electrode assembly."
+      }
+    }
+  ],
+  "missing_materials": [],
+  "cannot_determine": ["Long-term 100-h GDE durability is explicitly unverified in source text."]
+}

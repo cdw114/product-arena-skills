@@ -1,0 +1,5 @@
+[ILLUSTRATIVE SYNTHETIC MATERIAL — NOT A REAL BENCHMARK CASE]
+Title: Catalytic CO2-to-CO Selectivity Enhancement via Axial Ligand Encapsulation (Synthetic Demo)
+Abstract: Encapsulating catalyst M-L inside polymer P increases CO Faradaic efficiency from 54.0% (baseline M-L) to 91.2% (+/- 1.5%, n=3) at -1.10 V vs. RHE while suppressing H2 evolution from 42.0% to 6.8% (0.0% formate detected).
+Methods: 2-hour controlled-potential electrolysis in 0.1 M KHCO3 (pH 6.8); kinetic isotope effect KIE = 2.05 in D2O indicates proton participation in the rate-determining step.
+Limitations: Tested only in neutral bicarbonate over 2 hours; long-term 100-hour stability in gas-diffusion electrodes remains unverified.
