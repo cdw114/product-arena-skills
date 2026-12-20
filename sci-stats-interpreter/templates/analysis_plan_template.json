@@ -1,53 +1,31 @@
 {
-  "_comment": "INTERFACE EXAMPLE ONLY — replace placeholder column names with actual columns discovered from /input.",
   "data_dictionary": null,
   "sql_table": null,
   "sql_query": null,
   "id_column": null,
   "group_column": null,
-  "group_order": [],
   "missing_sentinels": [],
   "dedup_policy": "auto",
   "normalize_category_case": false,
   "drop_domain_impossible": false,
-  "derive": [
-    {
-      "name": "derived_ratio_col",
-      "op": "ratio",
-      "left": "numerator_col",
-      "right": "denominator_col",
-      "unit": "ratio"
-    },
-    {
-      "name": "derived_tier_bin",
-      "op": "bin",
-      "source": "numeric_col",
-      "edges": [0, 10, 50, 200],
-      "labels": ["low", "medium", "high"]
-    }
-  ],
   "analyses": [
     {
       "name": "primary_group_comparison",
       "design": "group",
       "outcome": "outcome_col",
-      "group": "group_col",
-      "requested_method": "auto",
-      "group_order": ["control", "treatment"]
+      "group": "group_col"
     },
     {
       "name": "paired_pre_post",
       "design": "paired",
       "col1": "post_col",
-      "col2": "pre_col",
-      "requested_method": "auto"
+      "col2": "pre_col"
     },
     {
       "name": "bivariate_corr",
       "design": "corr",
       "x": "predictor_col",
-      "y": "outcome_col",
-      "requested_method": "auto"
+      "y": "outcome_col"
     },
     {
       "name": "multiple_ols",

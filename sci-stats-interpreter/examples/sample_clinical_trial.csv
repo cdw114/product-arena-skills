@@ -1,0 +1,26 @@
+subject_id,treatment_arm,baseline_crp_mg_L,followup_crp,clinical_response
+S001,Placebo,12.4,11.8 mg/L,No
+S002,Placebo,10.9,10.5 mg/L,No
+S003,Placebo ,14.1,13600 ug/L,No
+S004,Placebo,11.6,12.0 mg/L,No
+S005,Placebo,13.2,12.9 mg/L,Yes
+S006,Placebo,15.0,NA,No
+S007,Placebo,12.8,12.4 mg/L,No
+S008,Placebo,11.2,11.5 mg/L,No
+S009,LowDose,12.5,9.4 mg/L,Yes
+S010,LowDose,13.8,10.1 mg/L,Yes
+S011,LowDose,11.9,8900 ug/L,Yes
+S012,LowDose,14.2,10.8 mg/L,No
+S013,LowDose,12.1,9.6 mg/L,Yes
+S014,LowDose,13.0,9.8 mg/L,Yes
+S015,LowDose,11.4,8.7 mg/L,Yes
+S016,LowDose,12.7,9.5 mg/L,No
+S016,LowDose,12.7,9.5 mg/L,No
+S017,HighDose,13.1,6.2 mg/L,Yes
+S018,HighDose,12.6,5.8 mg/L,Yes
+S019,HighDose,14.0,6400 ug/L,Yes
+S020,HighDose,11.8,5.5 mg/L,Yes
+S021,HighDose,13.5,6.1 mg/L,Yes
+S022,HighDose,12.2,5.9 mg/L,Yes
+S023,HighDose,12.9,28.5 mg/L,No
+S024,HighDose,13.3,6.0 mg/L,Yes

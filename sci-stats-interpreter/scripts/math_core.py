@@ -575,69 +575,40 @@ def _studentized_range_normal_cdf(q: float, k: int) -> float:
     return max(0.0, min(1.0, k * total))
 
 
-def _studentized_range_normal_sf(w: float, k: int) -> float:
-    """Cancellation-free upper tail P(max Z_i - min Z_i >= w) for k i.i.d. N(0,1).
-
-    Uses the disjoint-minimum identity:
-    P(R_k > w) = k * \\int phi(z) * Phi(-z - w) * \\sum_{m=0}^{k-2} Phi(-z)^{k-2-m} [Phi(z+w) - Phi(z)]^m dz,
-    whose integrand is strictly non-negative and localized around z = -w/2, avoiding 1 - CDF cancellation
-    all the way down to IEEE-754 ~1e-308.
-    """
-    if w <= 0.0:
-        return 1.0
-    if k == 2:
-        return math.erfc(w / 2.0)
-    z0 = -0.5 * w
-    edges = (z0 - 10.0, z0 - 3.5, z0, z0 + 3.5, z0 + 10.0)
-    inv_sqrt2 = 1.0 / math.sqrt(2.0)
-    inv_sqrt2pi = 1.0 / math.sqrt(2.0 * math.pi)
-    total = 0.0
-    for a, b in zip(edges[:-1], edges[1:]):
-        half = 0.5 * (b - a)
-        mid = 0.5 * (a + b)
-        sub = 0.0
-        for node, wt in _GL24:
-            z = mid + half * node
-            sf_zw = 0.5 * math.erfc((z + w) * inv_sqrt2)
-            if sf_zw <= 0.0:
-                continue
-            phi_z = inv_sqrt2pi * math.exp(-0.5 * z * z)
-            if phi_z <= 0.0:
-                continue
-            sf_z = 0.5 * math.erfc(z * inv_sqrt2)
-            diff_cdf = max(0.0, sf_z - sf_zw)
-            poly = 0.0
-            for m in range(k - 1):
-                poly += (sf_z ** (k - 2 - m)) * (diff_cdf ** m)
-            sub += wt * phi_z * sf_zw * poly
-        total += half * sub
-    return max(0.0, min(1.0, k * total))
-
-
-def _studentized_range_saddle_sf(q: float, k: int, df: float) -> float:
-    """Cancellation-free saddle-point quadrature for P(Q_{k, df} >= q) down to ~1e-305."""
+def studentized_range_sf(q: float, k: int, df: float) -> float:
+    """Upper-tail p-value P(Q_{k, df} >= q) for Tukey HSD & Games-Howell."""
     if q <= 0.0:
         return 1.0
-    if k == 2:
-        return t_sf_two_sided(q / math.sqrt(2.0), df)
-    if df > 2000.0:
-        return _studentized_range_normal_sf(q, k)
+    if k < 2 or df <= 0.0 or not math.isfinite(q):
+        return float("nan")
+    if sp_stats is not None and hasattr(sp_stats, "studentized_range"):
+        try:
+            val = float(sp_stats.studentized_range.sf(q, k, df))
+            if math.isfinite(val):
+                return max(0.0, min(1.0, val))
+        except Exception:
+            pass
+    if df > 500.0:
+        return max(0.0, min(1.0, 1.0 - _studentized_range_normal_cdf(q, k)))
+
+    # Integrate over s = sqrt(chi2_df / df):
+    # P(Q <= q) = \int_0^\infty P(W <= q * s) * f_S(s) ds
+    # where f_S(s) = 2 * (df/2)^{df/2} / Gamma(df/2) * s^{df - 1} * exp(-df * s^2 / 2)
     half_df = 0.5 * df
     log_norm = math.log(2.0) + half_df * math.log(half_df) - math.lgamma(half_df)
-    s_mode = math.sqrt(max(1e-6, max(0.25, df - 1.0) / (df + 0.5 * q * q)))
-    sd_s = 1.0 / math.sqrt(max(1.0, 2.0 * df + q * q))
-    s_lo = max(1e-7, s_mode - 10.5 * sd_s)
-    s_hi = s_mode + 11.5 * sd_s
-    if df < 8.0 and q < 10.0:
+    # Peak of f_S(s) is near s = sqrt((df-1)/df) ~ 1, width ~ 1/sqrt(2*df)
+    sd_s = 1.0 / math.sqrt(max(1.0, 2.0 * df))
+    s_lo = max(1e-6, 1.0 - 7.0 * sd_s)
+    s_hi = 1.0 + 8.0 * sd_s
+    if df < 10.0:
         s_lo = 1e-6
-        s_hi = max(s_hi, 4.0)
-    m1 = max(s_lo + 1e-7, s_mode - 2.5 * sd_s)
-    m2 = min(s_hi - 1e-7, s_mode + 2.5 * sd_s)
-    edges = sorted({s_lo, m1, s_mode, m2, s_hi})
-    acc = 0.0
+        s_hi = max(s_hi, 4.5)
+    # Split [s_lo, s_hi] into 3 sub-intervals around mode ~ 1.0
+    m1 = min(max(0.5, s_lo + 0.25 * (s_hi - s_lo)), 0.95)
+    m2 = max(1.15, min(1.8, s_lo + 0.6 * (s_hi - s_lo)))
+    edges = sorted({s_lo, m1, m2, s_hi})
+    cdf = 0.0
     for a, b in zip(edges[:-1], edges[1:]):
-        if b <= a:
-            continue
         half = 0.5 * (b - a)
         mid = 0.5 * (a + b)
         sub = 0.0
@@ -645,39 +616,12 @@ def _studentized_range_saddle_sf(q: float, k: int, df: float) -> float:
             s = mid + half * node
             if s <= 0.0:
                 continue
-            r_sf = _studentized_range_normal_sf(q * s, k)
-            if r_sf <= 0.0:
+            log_fs = log_norm + (df - 1.0) * math.log(s) - 0.5 * df * s * s
+            if log_fs < -700.0:
                 continue
-            log_val = log_norm + (df - 1.0) * math.log(s) - half_df * s * s + math.log(r_sf)
-            if log_val > -740.0:
-                sub += wt * math.exp(log_val)
-        acc += half * sub
-    return max(0.0, min(1.0, acc))
-
-
-def studentized_range_sf(q: float, k: int, df: float) -> float:
-    """Upper-tail p-value P(Q_{k, df} >= q) for Tukey HSD & Games-Howell.
-
-    Switches automatically to cancellation-free saddle-point survival integration whenever
-    SciPy is unavailable or SciPy's quadrature suffers float64 1-CDF cancellation / noise
-    in deep tails (p <= 1e-11 or exceeding the strict Bonferroni-t union upper bound).
-    """
-    if q <= 0.0:
-        return 1.0
-    if k < 2 or df <= 0.0 or not math.isfinite(q):
-        return float("nan")
-    bonf_ub = min(1.0, 0.5 * k * (k - 1) * t_sf_two_sided(q / math.sqrt(2.0), df))
-    if k == 2:
-        return bonf_ub
-    if sp_stats is not None and hasattr(sp_stats, "studentized_range"):
-        try:
-            val = float(sp_stats.studentized_range.sf(q, k, df))
-            if math.isfinite(val) and val > 1e-11 and val <= bonf_ub:
-                return max(0.0, min(1.0, val))
-        except Exception:
-            pass
-    exact_tail = _studentized_range_saddle_sf(q, k, df)
-    return max(0.0, min(bonf_ub, exact_tail))
+            sub += wt * _studentized_range_normal_cdf(q * s, k) * math.exp(log_fs)
+        cdf += half * sub
+    return max(0.0, min(1.0, 1.0 - cdf))
 
 
 def studentized_range_ppf(p: float, k: int, df: float) -> float:
@@ -832,7 +776,7 @@ def bootstrap_ci(
         if any(len(s) < 2 for s in samples):
             return float("nan"), float("nan"), 0
         for _ in range(n_boot):
-            resamp = [rng.choices(s, k=len(s)) for s in samples]
+            resamp = [[s[rng.randrange(len(s))] for _ in range(len(s))] for s in samples]
             v = statistic_fn(*resamp)
             if is_finite(v):
                 boot_vals.append(float(v))
@@ -856,136 +800,6 @@ def wilson_ci(successes: int, total: int, alpha: float = 0.05) -> Tuple[float, f
     center = (p + (z * z) / (2.0 * total)) / denom
     half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)) / denom
     return max(0.0, center - half), min(1.0, center + half)
-
-
-def noncentral_t_ci_for_smd(
-    t_obs: float,
-    df: float,
-    scale: float,
-    j_factor: float = 1.0,
-    alpha: float = 0.05,
-) -> Tuple[Optional[float], Optional[float]]:
-    """Invert the noncentral-t distribution for a standardized mean difference (Cohen's d or Hedges' g).
-
-    ``scale`` maps noncentrality ``delta`` to ``d = delta * scale`` (e.g. ``sqrt(1/n1 + 1/n2)``
-    for independent two-sample t or ``1/sqrt(n)`` for paired t), and ``j_factor`` applies
-    Hedges' small-sample bias correction ``J(df)``.
-    """
-    if not (is_finite(t_obs) and is_finite(df) and df > 1.0 and is_finite(scale) and scale > 0.0):
-        return None, None
-    if abs(t_obs) > 250.0:
-        return None, None
-    if t_obs < 0.0:
-        lo_p, hi_p = noncentral_t_ci_for_smd(-t_obs, df, scale, j_factor=j_factor, alpha=alpha)
-        return (-hi_p, -lo_p) if (lo_p is not None and hi_p is not None) else (None, None)
-
-    if sp_stats is not None:
-        try:
-            def _solve_ncp(target_cdf: float) -> Optional[float]:
-                lo = t_obs - 12.0
-                hi = t_obs + 12.0
-                for _ in range(12):
-                    if float(sp_stats.nct.cdf(t_obs, df, lo)) < target_cdf:
-                        lo -= 20.0
-                    else:
-                        break
-                for _ in range(12):
-                    if float(sp_stats.nct.cdf(t_obs, df, hi)) > target_cdf:
-                        hi += 20.0
-                    else:
-                        break
-                f_lo = float(sp_stats.nct.cdf(t_obs, df, lo)) - target_cdf
-                f_hi = float(sp_stats.nct.cdf(t_obs, df, hi)) - target_cdf
-                if not (math.isfinite(f_lo) and math.isfinite(f_hi)) or f_lo * f_hi > 0.0:
-                    return None
-                for _ in range(64):
-                    mid = 0.5 * (lo + hi)
-                    f_mid = float(sp_stats.nct.cdf(t_obs, df, mid)) - target_cdf
-                    if not math.isfinite(f_mid):
-                        return None
-                    if abs(f_mid) < 1e-10 or (hi - lo) < 1e-10:
-                        return mid
-                    if f_mid > 0.0:
-                        lo = mid
-                    else:
-                        hi = mid
-                return 0.5 * (lo + hi)
-
-            d_lo = _solve_ncp(1.0 - alpha / 2.0)
-            d_hi = _solve_ncp(alpha / 2.0)
-            if d_lo is not None and d_hi is not None:
-                return d_lo * scale * j_factor, d_hi * scale * j_factor
-        except Exception:
-            pass
-
-    # Pure-stdlib fallback: Johnson-Welch normal approximation to noncentral-t
-    z = norm_ppf(1.0 - alpha / 2.0)
-    c_df = 1.0 - 1.0 / (4.0 * df)
-    rad = math.sqrt(1.0 + (t_obs * t_obs) / (2.0 * df))
-    ncp_lo = t_obs * c_df - z * rad
-    ncp_hi = t_obs * c_df + z * rad
-    return ncp_lo * scale * j_factor, ncp_hi * scale * j_factor
-
-
-def hodges_lehmann_order_stat_ci(
-    x1: Sequence[float],
-    x2: Sequence[float],
-    alpha: float = 0.05,
-) -> Tuple[Optional[float], Optional[float]]:
-    """Distribution-free Bauer (1972) order-statistic CI for two-sample Hodges-Lehmann shift.
-
-    Uses the exact untied Mann-Whitney U permutation distribution when N = n1 + n2 <= 28
-    and all combined observations are distinct; falls back to asymptotic normal rank
-    approximation when ties exist or N > 28.
-    """
-    n1, n2 = len(x1), len(x2)
-    m = n1 * n2
-    if n1 < 2 or n2 < 2 or (n1 + n2) < 6 or m > 40000:
-        return None, None
-    total_n = n1 + n2
-    if total_n <= 20 and math.comb(total_n, n1) < math.ceil(2.0 / max(1e-9, alpha)):
-        return None, None
-    diffs = sorted(float(a) - float(b) for a in x1 for b in x2)
-    untied = len({float(v) for v in (*x1, *x2)}) == total_n
-    rank_lo: Optional[int] = None
-    if untied and total_n <= 28:
-        u_lim = m // 2
-        dp = [[0] * (u_lim + 1) for _ in range(n1 + 1)]
-        dp[0][0] = 1
-        for idx_m in range(total_n):
-            k_hi = min(n1 - 1, idx_m)
-            for k in range(k_hi, -1, -1):
-                inc = idx_m - k
-                if inc <= u_lim:
-                    src = dp[k]
-                    dst = dp[k + 1]
-                    for u in range(u_lim - inc + 1):
-                        val = src[u]
-                        if val:
-                            dst[u + inc] += val
-        tot_comb = float(math.comb(total_n, n1))
-        half_alpha = 0.5 * alpha + 1e-15
-        cum = 0
-        best_k = 0
-        for k_cand in range(1, u_lim + 1):
-            cum += dp[n1][k_cand - 1]
-            if (cum / tot_comb) <= half_alpha:
-                best_k = k_cand
-            else:
-                break
-        if best_k < 1:
-            return None, None
-        rank_lo = best_k
-    else:
-        mu_u = 0.5 * m
-        sd_u = math.sqrt(n1 * n2 * (total_n + 1.0) / 12.0)
-        z = norm_ppf(1.0 - alpha / 2.0)
-        rank_lo = int(round(mu_u - z * sd_u))
-    if rank_lo is None or rank_lo < 1 or rank_lo > m:
-        return None, None
-    lo_idx = max(0, min(m - 1, rank_lo - 1))
-    hi_idx = max(lo_idx, min(m - 1, m - rank_lo))
-    return float(diffs[lo_idx]), float(diffs[hi_idx])
 
 
 # ---------------------------------------------------------------------------

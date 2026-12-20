@@ -23,14 +23,12 @@ if str(SCRIPT_DIR) not in sys.path:
 from common_io import (
     default_value_for_spec,
     detect_python_capabilities,
-    extract_status_enum,
     list_sqlite_objects,
     list_xlsx_sheets,
     parse_output_contract,
     read_json,
     read_text_with_fallback,
     sha256_file,
-    split_contract_fields,
     utc_now_iso,
     write_json,
 )
@@ -99,8 +97,6 @@ def discover_environment(
     input_dir: Path,
     resources_yaml: Optional[Path],
 ) -> Dict[str, Any]:
-    resolved_input_dir = input_dir.resolve() if input_dir.exists() else input_dir
-    resolved_case_path = case_path.resolve() if (case_path and case_path.exists()) else None
     manifest: Dict[str, Any] = {
         "stage": "stage0_discover",
         "generated_at": utc_now_iso(),
@@ -108,8 +104,8 @@ def discover_environment(
         "platform": platform.platform(),
         "capabilities": detect_python_capabilities(),
         "case_id": None,
-        "case_path": str(resolved_case_path) if resolved_case_path else None,
-        "input_dir": str(resolved_input_dir),
+        "case_path": str(case_path) if case_path and case_path.exists() else None,
+        "input_dir": str(input_dir),
         "task_md_paths": [],
         "workorder_files": [],
         "workorder_summary": [],
@@ -117,7 +113,6 @@ def discover_environment(
         "resources_summary": [],
         "output_contract": {
             "required_fields": {},
-            "allowed_fields": {},
             "required_artifacts": [],
             "additional_properties_allowed": True,
         },
@@ -163,13 +158,15 @@ def discover_environment(
     if isinstance(case_data.get("description"), str):
         manifest["case_description_preview"] = case_data["description"][:400]
 
-    parsed_fields, req_artifacts, add_allowed = parse_output_contract(case_data)
-    req_fields, allowed_fields = split_contract_fields(parsed_fields)
+    req_fields, req_artifacts, add_allowed = parse_output_contract(case_data)
     oc_raw = case_data.get("output_contract")
-    status_enum = extract_status_enum(oc_raw, allowed_fields)
+    status_enum = (
+        list(oc_raw["status_enum"])
+        if isinstance(oc_raw, dict) and isinstance(oc_raw.get("status_enum"), list)
+        else None
+    )
     manifest["output_contract"] = {
         "required_fields": req_fields,
-        "allowed_fields": allowed_fields,
         "required_artifacts": req_artifacts,
         "additional_properties_allowed": add_allowed,
         **({"status_enum": status_enum} if status_enum else {}),
@@ -188,7 +185,7 @@ def discover_environment(
                 rp = str(tc.resolve())
                 if rp not in seen_paths:
                     seen_paths.add(rp)
-                    manifest["task_md_paths"].append(rp)
+                    manifest["task_md_paths"].append(str(tc))
         except OSError:
             continue
 
@@ -229,12 +226,12 @@ def discover_environment(
         })
         return manifest
 
-    for root, dirs, files in os.walk(resolved_input_dir):
+    for root, dirs, files in os.walk(input_dir):
         dirs.sort()
         files.sort()
         for fname in files:
-            fp = (Path(root) / fname).resolve()
-            rel = str(fp.relative_to(resolved_input_dir)).replace("\\", "/")
+            fp = Path(root) / fname
+            rel = str(fp.relative_to(input_dir)).replace("\\", "/")
             role = classify_input_file(fp, rel)
             entry: Dict[str, Any] = {
                 "relative_path": rel,
@@ -280,40 +277,13 @@ def discover_environment(
                             "mode": wobj.get("mode"),
                             "question_count": len(wobj.get("questions", [])) if isinstance(wobj.get("questions"), list) else None,
                         })
-                        # Inherit or merge output_contract declared in a workorder (case.json wins on conflicts)
-                        if wobj.get("output_contract"):
-                            w_parsed, w_arts, w_add = parse_output_contract(wobj)
-                            w_req, w_allowed = split_contract_fields(w_parsed)
-                            w_status_enum = extract_status_enum(wobj.get("output_contract"), w_allowed)
-                            oc_cur = manifest["output_contract"]
-                            oc_cur.setdefault("allowed_fields", dict(oc_cur.get("required_fields", {})))
-                            if not oc_cur["required_fields"] and not oc_cur["allowed_fields"]:
-                                oc_cur["required_fields"] = w_req
-                                oc_cur["allowed_fields"] = w_allowed
-                                oc_cur["additional_properties_allowed"] = w_add
-                            else:
-                                for wk, wspec in w_req.items():
-                                    if wk in oc_cur["required_fields"]:
-                                        merged_sp = dict(wspec)
-                                        merged_sp.update(oc_cur["required_fields"][wk])
-                                        oc_cur["required_fields"][wk] = merged_sp
-                                    elif oc_cur.get("additional_properties_allowed", True):
-                                        oc_cur["required_fields"][wk] = wspec
-                                for wk, wspec in w_allowed.items():
-                                    if wk in oc_cur["allowed_fields"]:
-                                        merged_sp = dict(wspec)
-                                        merged_sp.update(oc_cur["allowed_fields"][wk])
-                                        oc_cur["allowed_fields"][wk] = merged_sp
-                                    elif oc_cur.get("additional_properties_allowed", True):
-                                        oc_cur["allowed_fields"][wk] = wspec
-                                if not w_add:
-                                    oc_cur["additional_properties_allowed"] = False
+                        # If case.json lacked an output_contract, inherit one declared in a workorder
+                        if not manifest["output_contract"]["required_fields"] and wobj.get("output_contract"):
+                            w_req, w_arts, w_add = parse_output_contract(wobj)
+                            manifest["output_contract"]["required_fields"] = w_req
                             if w_arts:
-                                for wa in w_arts:
-                                    if wa not in oc_cur["required_artifacts"]:
-                                        oc_cur["required_artifacts"].append(wa)
-                            if w_status_enum and not oc_cur.get("status_enum"):
-                                oc_cur["status_enum"] = w_status_enum
+                                manifest["output_contract"]["required_artifacts"] = w_arts
+                            manifest["output_contract"]["additional_properties_allowed"] = w_add
                 except Exception as exc:
                     manifest["warnings"].append({
                         "code": "WORKORDER_JSON_PARSE_WARNING",
@@ -352,14 +322,14 @@ def discover_environment(
 def build_initial_result_draft(manifest: Dict[str, Any]) -> Dict[str, Any]:
     """Create an honest early draft of /app/output/result.json respecting output_contract."""
     oc = manifest.get("output_contract", {})
-    req_fields, _ = split_contract_fields(oc.get("required_fields", {}), oc.get("allowed_fields"))
+    req_fields: Dict[str, Dict[str, Any]] = oc.get("required_fields", {})
     add_allowed: bool = bool(oc.get("additional_properties_allowed", True))
 
     result: Dict[str, Any] = {}
     for fname, fspec in req_fields.items():
         result[fname] = default_value_for_spec(fspec)
 
-    # Bind case_id when required or additionalProperties allowed
+    # Always bind case_id
     if "case_id" in result or add_allowed:
         result["case_id"] = manifest.get("case_id")
 

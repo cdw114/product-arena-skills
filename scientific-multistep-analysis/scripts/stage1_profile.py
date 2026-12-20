@@ -24,7 +24,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from common_io import (
     DEFAULT_MISSING_TOKENS,
-    disambiguate_key_map,
     extract_unit_from_header,
     is_missing_value,
     list_sqlite_objects,
@@ -104,39 +103,6 @@ def numeric_summary(vals: Sequence[float]) -> Dict[str, Any]:
         "iqr_1_5_outlier_count": iqr_outliers,
         "mad_3_5_outlier_count": mad_outliers,
     }
-
-
-def _detect_row_id_column(cols: Sequence[str], rows: Sequence[Dict[str, Any]], mtoks: set) -> Optional[str]:
-    """Detect a unique key/ID column (e.g. mix_id, sample_id, id) for human-auditable row references."""
-    if not rows:
-        return None
-    n_rows = len(rows)
-    candidates: List[str] = []
-    for c in cols:
-        nc = normalize_col_name(c)
-        if nc in ("id", "row_id", "record_id", "sample_id", "mix_id", "index", "idx") or nc.endswith("_id"):
-            candidates.append(c)
-    for c in candidates:
-        vals = [str(r.get(c)).strip() for r in rows if not is_missing_value(r.get(c), mtoks)]
-        if len(vals) == n_rows and len(set(vals)) == n_rows:
-            return c
-    return None
-
-
-def _is_monotonic_id_col(col_name: str, rows: Sequence[Dict[str, Any]], mtoks: set) -> bool:
-    nc = normalize_col_name(col_name)
-    if not (nc in ("id", "row_id", "record_id", "sample_id", "mix_id", "index", "idx", "seq") or nc.endswith("_id")):
-        return False
-    if len(rows) < 5:
-        return False
-    vals: List[float] = []
-    for r in rows:
-        fv, ok = try_parse_float(r.get(col_name), mtoks)
-        if not ok or fv is None:
-            return False
-        vals.append(fv)
-    diffs = {round(vals[i + 1] - vals[i], 6) for i in range(len(vals) - 1)}
-    return diffs == {1.0}
 
 
 def profile_table(
@@ -258,37 +224,6 @@ def profile_table(
             ),
         })
 
-    # Non-ID measurement replicate detection (e.g., Concrete DB with unique surrogate mix_id PK)
-    row_id_col = _detect_row_id_column(cols, rows, mtoks)
-    id_cols_excl = [c for c in cols if _is_monotonic_id_col(c, rows, mtoks)]
-    non_id_replicates = {
-        "id_columns_excluded": id_cols_excl,
-        "duplicate_group_count": 0,
-        "extra_duplicate_rows": 0,
-        "examples": [],
-    }
-    if id_cols_excl and len(cols) - len(id_cols_excl) >= 3:
-        non_id_cols = [c for c in cols if c not in id_cols_excl]
-        rep_sigs: Dict[str, List[int]] = {}
-        for idx, r in enumerate(rows):
-            sig_t = tuple("" if is_missing_value(r.get(c), mtoks) else str(r.get(c)).strip() for c in non_id_cols)
-            sh = hashlib.sha256(json.dumps(sig_t, ensure_ascii=False).encode("utf-8")).hexdigest()
-            rep_sigs.setdefault(sh, []).append(idx)
-        rep_groups = [idxs for idxs in rep_sigs.values() if len(idxs) > 1]
-        rep_extra = sum(len(idxs) - 1 for idxs in rep_groups)
-        rep_examples = []
-        for idxs in sorted(rep_groups, key=lambda x: x[0])[:10]:
-            ex: Dict[str, Any] = {"row_indices": idxs[:10], "occurrences": len(idxs)}
-            if row_id_col:
-                ex["row_keys"] = [rows[i].get(row_id_col) for i in idxs[:10]]
-            rep_examples.append(ex)
-        non_id_replicates = {
-            "id_columns_excluded": id_cols_excl,
-            "duplicate_group_count": len(rep_groups),
-            "extra_duplicate_rows": rep_extra,
-            "examples": rep_examples,
-        }
-
     # Optional primary-key duplicate check
     pk_audit = None
     if key_cols:
@@ -332,14 +267,12 @@ def profile_table(
         "column_count": len(cols),
         "columns": cols,
         "column_profiles": col_profiles,
-        "row_id_column": row_id_col,
         "exact_duplicates": {
             "duplicate_group_count": len(dup_groups),
             "extra_duplicate_rows": exact_dup_extra_rows,
             "unique_row_count": len(row_sigs),
             "examples": dup_examples,
         },
-        "non_id_replicates": non_id_replicates,
         "primary_key_audit": pk_audit,
         "warnings": warnings,
         "exceptions": exceptions,
@@ -397,9 +330,8 @@ def _canonicalize_source_columns(
     columns: Sequence[str],
     dict_payload: Any = None,
 ) -> Dict[str, Dict[str, str]]:
-    """Map source columns to collision-free canonical comparison keys using dictionary aliases when provided."""
+    """Map source columns to canonical comparison keys using dictionary aliases when provided."""
     exact_map, norm_map = build_dictionary_alias_map(dict_payload) if dict_payload is not None else ({}, {})
-    disambig_norm = disambiguate_key_map(columns)
     mapped: Dict[str, Dict[str, str]] = {}
     for col in columns:
         key = None
@@ -412,25 +344,14 @@ def _canonicalize_source_columns(
             mode = "dictionary_casefold"
         else:
             nc = normalize_col_name(col)
-            d_key = disambig_norm.get(col, nc)
-            if d_key == nc and nc in norm_map:
+            if nc in norm_map:
                 key = norm_map[nc]
                 mode = "dictionary_normalized"
             else:
-                key = d_key
+                key = nc
                 mode = "normalized_header"
-        if not key:
-            key = f"col_{len(mapped) + 1}"
-        if key in mapped:
-            d_alt = disambig_norm.get(col)
-            if d_alt and d_alt not in mapped:
-                key = d_alt
-            else:
-                suf = 2
-                while f"{key}_{suf}" in mapped:
-                    suf += 1
-                key = f"{key}_{suf}"
-        mapped[key] = {"raw": col, "match_mode": mode}
+        if key and key not in mapped:
+            mapped[key] = {"raw": col, "match_mode": mode}
     return mapped
 
 
@@ -490,11 +411,9 @@ def reconcile_dictionary(
         elif exp_unit and not det_unit:
             unit_status = "header_unit_absent"
 
-        # Range & allowed-values checks (capture exact offending row IDs for auditability)
+        # Range & allowed-values checks
         out_of_range = 0
-        out_of_range_examples: List[Dict[str, Any]] = []
         invalid_cat = 0
-        invalid_cat_examples: List[Dict[str, Any]] = []
         valid_min = ef.get("min")
         valid_max = ef.get("max")
         vr = ef.get("valid_range") or ef.get("range")
@@ -505,10 +424,9 @@ def reconcile_dictionary(
                 valid_max = vr[1]
         allowed_vals = ef.get("allowed_values") or ef.get("enum")
         allowed_set = set(str(x) for x in allowed_vals) if isinstance(allowed_vals, list) else None
-        rk_col = table_prof.get("row_id_column")
 
         if valid_min is not None or valid_max is not None or allowed_set is not None:
-            for r_idx, r in enumerate(rows):
+            for r in rows:
                 v = r.get(src_col)
                 if is_missing_value(v):
                     continue
@@ -519,25 +437,8 @@ def reconcile_dictionary(
                             valid_max is not None and fv > float(valid_max)
                         ):
                             out_of_range += 1
-                            if len(out_of_range_examples) < 15:
-                                out_of_range_examples.append({
-                                    "row_index": r_idx,
-                                    "row_key_col": rk_col or "row_num",
-                                    "row_key": r.get(rk_col) if rk_col else (r_idx + 1),
-                                    "column": src_col,
-                                    "value": fv,
-                                    "valid_range": [valid_min, valid_max],
-                                })
                 if allowed_set is not None and str(v).strip() not in allowed_set:
                     invalid_cat += 1
-                    if len(invalid_cat_examples) < 10:
-                        invalid_cat_examples.append({
-                            "row_index": r_idx,
-                            "row_key_col": rk_col or "row_num",
-                            "row_key": r.get(rk_col) if rk_col else (r_idx + 1),
-                            "column": src_col,
-                            "value": str(v).strip(),
-                        })
 
         field_mappings.append({
             "canonical_name": canon,
@@ -548,11 +449,8 @@ def reconcile_dictionary(
             "expected_unit": exp_unit,
             "detected_unit": det_unit,
             "unit_status": unit_status,
-            "valid_range": [valid_min, valid_max] if (valid_min is not None or valid_max is not None) else None,
             "out_of_range_count": out_of_range,
-            "out_of_range_examples": out_of_range_examples,
             "invalid_category_count": invalid_cat,
-            "invalid_category_examples": invalid_cat_examples,
         })
 
     unexpected_extra = [c for c in table_prof["columns"] if c not in matched_actual]
@@ -618,11 +516,7 @@ def compare_two_sources(
                 return ""
             fv, ok = try_parse_float(v)
             if ok and fv is not None:
-                if fv == 0.0:
-                    return "0"
-                if fv.is_integer() and abs(fv) < 1e16:
-                    return str(int(fv))
-                return repr(fv)
+                return f"{fv:.8g}"
             return str(v).strip()
 
         l_rows_sig = [
@@ -642,60 +536,8 @@ def compare_two_sources(
             "rows_only_in_left": only_left,
             "rows_only_in_right": only_right,
         }
-        # Prefer key-aligned cell diff when a shared unique ID column exists (robust to row reordering!)
-        key_col_canon = None
-        for sk in shared_keys:
-            nk = normalize_col_name(sk)
-            if nk in ("id", "row_id", "record_id", "sample_id", "mix_id") or nk.endswith("_id"):
-                l_keys = [_canon_val(r.get(l_canon[sk]["raw"])) for r in left_loaded["rows"]]
-                r_keys = [_canon_val(r.get(r_canon[sk]["raw"])) for r in right_loaded["rows"]]
-                if (
-                    len(l_keys) == len(set(l_keys))
-                    and len(r_keys) == len(set(r_keys))
-                    and all(k != "" for k in l_keys)
-                    and all(k != "" for k in r_keys)
-                ):
-                    key_col_canon = sk
-                    break
-
-        if key_col_canon is not None:
-            l_by_k = {_canon_val(r.get(l_canon[key_col_canon]["raw"])): (idx, r) for idx, r in enumerate(left_loaded["rows"])}
-            r_by_k = {_canon_val(r.get(r_canon[key_col_canon]["raw"])): (idx, r) for idx, r in enumerate(right_loaded["rows"])}
-            common_ks = [k for k in l_by_k.keys() if k in r_by_k]
-            key_diffs = []
-            for kv in common_ks:
-                l_idx, lr = l_by_k[kv]
-                _, rr = r_by_k[kv]
-                changed_cols = []
-                for sk in shared_keys:
-                    if sk == key_col_canon:
-                        continue
-                    lv = _canon_val(lr.get(l_canon[sk]["raw"]))
-                    rv = _canon_val(rr.get(r_canon[sk]["raw"]))
-                    if lv != rv:
-                        changed_cols.append({
-                            "column": sk,
-                            "left_column": l_canon[sk]["raw"],
-                            "right_column": r_canon[sk]["raw"],
-                            "left_value": lv,
-                            "right_value": rv,
-                        })
-                if changed_cols:
-                    key_diffs.append({
-                        "row_index": l_idx,
-                        "row_key_col": key_col_canon,
-                        "row_key": kv,
-                        "differences": changed_cols,
-                    })
-            comp["positional_comparison"] = {
-                "alignment_mode": f"key_aligned:{key_col_canon}",
-                "differing_row_count": len(key_diffs),
-                "left_only_keys": [k for k in l_by_k if k not in r_by_k][:15],
-                "right_only_keys": [k for k in r_by_k if k not in l_by_k][:15],
-                "sample_differences": key_diffs[:25],
-            }
-        elif len(l_rows_sig) == len(r_rows_sig):
-            # Positional cell diffs (catches source-variant edits like Bezdek vs Fisher Iris rows 35 & 38!)
+        # If same row count, also check positional cell diffs (catches source-variant edits like Bezdek vs Fisher!)
+        if len(l_rows_sig) == len(r_rows_sig):
             pos_diffs = []
             for idx, (ls, rs) in enumerate(zip(l_rows_sig, r_rows_sig)):
                 if ls != rs:
@@ -710,16 +552,10 @@ def compare_two_sources(
                         for j in range(len(shared_keys))
                         if ls[j] != rs[j]
                     ]
-                    pos_diffs.append({
-                        "row_index": idx,
-                        "row_key_col": "row_num",
-                        "row_key": idx + 1,
-                        "differences": changed_cols,
-                    })
+                    pos_diffs.append({"row_index": idx, "differences": changed_cols})
             comp["positional_comparison"] = {
-                "alignment_mode": "positional",
                 "differing_row_count": len(pos_diffs),
-                "sample_differences": pos_diffs[:25],
+                "sample_differences": pos_diffs[:10],
             }
     return comp
 
@@ -865,51 +701,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         prof["label"] = label
         if loaded.get("source_type") == "sqlite" and tname:
             db_meta = list_sqlite_objects(path)
-            if tname.startswith("__auto_join__"):
-                aj_meta = loaded.get("auto_join_meta") or {}
-                src_tbls: List[Any] = [aj_meta.get("left_table")]
-                if isinstance(aj_meta.get("right_tables"), list) and aj_meta["right_tables"]:
-                    src_tbls.extend(aj_meta["right_tables"])
-                elif aj_meta.get("right_table"):
-                    src_tbls.append(aj_meta.get("right_table"))
-                merged_st: Dict[str, Any] = {}
-                merged_anoms: List[Dict[str, Any]] = []
-                for st_name in src_tbls:
-                    tm = db_meta.get("tables", {}).get(st_name) if st_name else None
-                    if isinstance(tm, dict):
-                        merged_st.update(tm.get("storage_types", {}))
-                        merged_anoms.extend(tm.get("type_affinity_anomalies", []))
-                if merged_st:
-                    prof["sqlite_storage_types"] = merged_st
-                if merged_anoms:
-                    prof["sqlite_type_affinity_anomalies"] = merged_anoms
-                    for an in merged_anoms:
+            t_meta = db_meta.get("tables", {}).get(tname) or db_meta.get("views", {}).get(tname)
+            if isinstance(t_meta, dict):
+                prof["sqlite_storage_types"] = t_meta.get("storage_types", {})
+                anoms = t_meta.get("type_affinity_anomalies", [])
+                if anoms:
+                    prof["sqlite_type_affinity_anomalies"] = anoms
+                    for an in anoms:
                         prof["warnings"].append({
                             "code": "SQLITE_TYPE_AFFINITY_ANOMALY",
-                            "table": an.get("table"),
+                            "table": tname,
                             "column": an.get("column"),
                             "declared_type": an.get("declared_type"),
                             "storage_classes": an.get("storage_classes"),
-                            "sample_rows": an.get("sample_rows", []),
                             "message": an.get("message"),
                         })
-            else:
-                t_meta = db_meta.get("tables", {}).get(tname) or db_meta.get("views", {}).get(tname)
-                if isinstance(t_meta, dict):
-                    prof["sqlite_storage_types"] = t_meta.get("storage_types", {})
-                    anoms = t_meta.get("type_affinity_anomalies", [])
-                    if anoms:
-                        prof["sqlite_type_affinity_anomalies"] = anoms
-                        for an in anoms:
-                            prof["warnings"].append({
-                                "code": "SQLITE_TYPE_AFFINITY_ANOMALY",
-                                "table": tname,
-                                "column": an.get("column"),
-                                "declared_type": an.get("declared_type"),
-                                "storage_classes": an.get("storage_classes"),
-                                "sample_rows": an.get("sample_rows", []),
-                                "message": an.get("message"),
-                            })
         if dict_payload is not None:
             prof["dictionary_reconciliation"] = reconcile_dictionary(prof, dict_payload, loaded["rows"])
         tables_out.append(prof)

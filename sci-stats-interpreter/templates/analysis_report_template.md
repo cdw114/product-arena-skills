@@ -58,4 +58,4 @@
 - **材料与数据缺失说明 (`missing_materials`)**：`{{missing_materials}}`
 - **无法判断与需人工确认事项 (`cannot_determine`)**：`{{cannot_determine}}`
 - **运行与查询失败说明 (`execution_failures`)**：`{{execution_failures}}`
-- **适用边界与异地复现方式**：切换工作目录运行 `python3 -B <output_dir>/reproduce_analysis.py` 可复算全部统计结果、契约值与终验检查。
+- **适用边界与异地复现方式**：在任意目录运行 `python3 -B <output_dir>/reproduce_analysis.py` 可逐字节复算全部数字。

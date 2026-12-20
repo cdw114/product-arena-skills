@@ -35,7 +35,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -48,13 +48,6 @@ from common_io import (
     normalize_col_name,
     read_json,
     write_json,
-    write_text,
-)
-from stage1_profile import (
-    _canonicalize_source_columns,
-    compare_two_sources,
-    expand_inputs,
-    render_profile_markdown,
 )
 
 DEFAULT_SAFE_RULES: Dict[str, Any] = {
@@ -136,149 +129,6 @@ def _discover_inputs_from_manifest(
     }
 
 
-def _table_corruption_score(t: Dict[str, Any]) -> int:
-    """Count verifiable range/category violations + extreme isolated sentinels (-999/-9999/9999) in a profiled table."""
-    score = 0
-    recon = t.get("dictionary_reconciliation") or {}
-    for fm in recon.get("field_mappings", []):
-        if isinstance(fm, dict):
-            score += int(fm.get("out_of_range_count") or 0)
-            score += int(fm.get("invalid_category_count") or 0)
-    sentinel_vals = (-999.0, -9999.0, 9999.0)
-    for cp in t.get("column_profiles", []):
-        ns = cp.get("numeric_summary")
-        if isinstance(ns, dict) and ns.get("n", 0) >= 8:
-            iqr = float(ns.get("iqr") or 0.0)
-            q25, q75 = ns.get("q25"), ns.get("q75")
-            cmin, cmax = ns.get("min"), ns.get("max")
-            if iqr > 0 and q25 is not None and q75 is not None:
-                for sv in sentinel_vals:
-                    if (cmin == sv and sv < q25 - 10.0 * iqr) or (cmax == sv and sv > q75 + 10.0 * iqr):
-                        score += 1
-    return score
-
-
-def select_primary_source(
-    profile: Dict[str, Any],
-    explicit_primary: Optional[str],
-    sqlite_dbs: Sequence[str],
-    auto_joins_by_db: Dict[str, List[Dict[str, Any]]],
-) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
-    """
-    Intelligently select the authoritative primary analysis source.
-    Returns (primary_spec, matched_profile_table, promoted_auto_join_meta, rationale).
-    """
-    tables = profile.get("tables", [])
-
-    def _best_clean_join(db_path: str) -> Optional[Dict[str, Any]]:
-        cands = [
-            aj for aj in (auto_joins_by_db.get(db_path) or [])
-            if not aj.get("fanout_detected") and aj.get("inner_join_rows", 0) > 0 and aj.get("added_columns")
-        ]
-        if not cands:
-            return None
-        return max(
-            cands,
-            key=lambda j: (j["inner_join_rows"], len(j["added_columns"]), len(j.get("right_tables") or [1])),
-        )
-
-    if explicit_primary:
-        ep = explicit_primary.strip()
-        if ep.lower() == "sqlite" and sqlite_dbs:
-            db0 = sqlite_dbs[0]
-            bj = _best_clean_join(db0)
-            if bj:
-                return f"{db0}::__auto_join__:{bj['id']}", None, bj, "explicit sqlite -> promoted clean auto-JOIN"
-            sq_t = [t for t in tables if t.get("source_type") == "sqlite"]
-            if sq_t:
-                best_t = max(sq_t, key=lambda t: (int(t.get("row_count") or 0), int(t.get("column_count") or 0)))
-                return _table_to_spec(best_t), best_t, None, "explicit sqlite -> largest table"
-        if "::__auto_join__:" in ep:
-            db_part_ep, aj_rest = ep.split("::", 1)
-            aj_id_ep = aj_rest.split(":", 1)[1] if ":" in aj_rest else ""
-            for db_p in sqlite_dbs:
-                if Path(db_p).name == Path(db_part_ep).name or str(Path(db_p)) == db_part_ep:
-                    matched_aj = next((aj for aj in (auto_joins_by_db.get(db_p) or []) if aj.get("id") == aj_id_ep), None)
-                    return f"{db_p}::__auto_join__:{aj_id_ep}", None, matched_aj, "explicit --primary-input auto-JOIN match"
-            return ep, None, None, "explicit --primary-input auto-JOIN spec"
-        if "::" not in ep:
-            for db_p in sqlite_dbs:
-                if Path(db_p).name == Path(ep).name or str(Path(db_p)) == ep:
-                    bj = _best_clean_join(db_p)
-                    if bj:
-                        return f"{db_p}::__auto_join__:{bj['id']}", None, bj, "explicit sqlite DB -> promoted clean auto-JOIN"
-        ep_base_res = None
-        try:
-            ep_b = ep.split("::", 1)[0]
-            if Path(ep_b).exists():
-                ep_base_res = str(Path(ep_b).resolve())
-        except OSError:
-            ep_base_res = None
-        ep_tbl = ep.split("::", 1)[1] if "::" in ep else None
-        for t in tables:
-            sp = str(t.get("source_path") or "")
-            tname = t.get("table_name")
-            spec = f"{sp}::{tname}" if (t.get("source_type") in ("sqlite", "xlsx") and tname) else sp
-            if spec == ep or sp == ep or t.get("label") == ep:
-                return spec, t, None, "explicit --primary-input match"
-            if ep_base_res:
-                try:
-                    sp_res = str(Path(sp).resolve()) if Path(sp).exists() else sp
-                    if sp_res == ep_base_res and (ep_tbl is None or ep_tbl == tname):
-                        return spec, t, None, "explicit --primary-input match"
-                except OSError:
-                    pass
-        return ep, None, None, "explicit --primary-input spec"
-
-    if not tables:
-        return None, None, None, "no tables discovered"
-
-    type_priority = {"csv": 4, "tsv": 4, "xlsx": 3, "json": 2, "jsonl": 2, "sqlite": 1}
-    candidates: List[Tuple[Tuple[Any, ...], str, Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]] = []
-
-    # Candidate 1: every profiled individual table
-    for t in tables:
-        rc = int(t.get("row_count") or 0)
-        cc = int(t.get("column_count") or 0)
-        corr = _table_corruption_score(t)
-        tp = type_priority.get(str(t.get("source_type", "")), 0)
-        spec = _table_to_spec(t)
-        score = (1 if rc > 0 else 0, rc, -corr, cc, 0, tp)
-        reason = f"{t.get('label')} ({rc}x{cc}, range/sentinel_issues={corr})"
-        candidates.append((score, spec, t, None, reason))
-
-    # Candidate 2: clean non-fanout multi-table SQLite auto-JOINs
-    tbl_by_db_name: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for t in tables:
-        if t.get("source_type") == "sqlite" and t.get("source_path") and t.get("table_name"):
-            tbl_by_db_name[(str(Path(t["source_path"]).resolve()), str(t["table_name"]))] = t
-
-    for db_p in sqlite_dbs:
-        bj = _best_clean_join(db_p)
-        if not bj:
-            continue
-        db_res = str(Path(db_p).resolve())
-        lt_prof = tbl_by_db_name.get((db_res, bj["left_table"]))
-        r_tbl_names = list(bj.get("right_tables") or []) or ([bj["right_table"]] if bj.get("right_table") else [])
-        rt_profs = [tbl_by_db_name.get((db_res, rtn)) for rtn in r_tbl_names]
-        rc = int(bj.get("left_join_rows") or 0)
-        l_cc = int((lt_prof or {}).get("column_count") or 0)
-        cc = l_cc + len(bj.get("added_columns") or [])
-        corr = (_table_corruption_score(lt_prof) if lt_prof else 0) + sum(
-            _table_corruption_score(rp) for rp in rt_profs if rp
-        )
-        spec = f"{db_p}::__auto_join__:{bj['id']}"
-        score = (1 if rc > 0 else 0, rc, -corr, cc, 1, 5)
-        reason = (
-            f"SQLite auto-JOIN {Path(db_p).name}::{bj['left_table']}+{bj['right_table']} "
-            f"({rc}x{cc}, range/sentinel_issues={corr}, zero fan-out)"
-        )
-        candidates.append((score, spec, lt_prof, bj, reason))
-
-    best = max(candidates, key=lambda x: x[0])
-    return best[1], best[2], best[3], best[4]
-
-
 def _select_primary_table(profile: Dict[str, Any], explicit_primary: Optional[str]) -> Optional[Dict[str, Any]]:
     tables = profile.get("tables", [])
     if not tables:
@@ -296,9 +146,8 @@ def _select_primary_table(profile: Dict[str, Any], explicit_primary: Optional[st
     def _score(t: Dict[str, Any]):
         rc = int(t.get("row_count") or 0)
         cc = int(t.get("column_count") or 0)
-        corr = _table_corruption_score(t)
         tp = type_priority.get(str(t.get("source_type", "")), 0)
-        return (1 if rc > 0 else 0, rc, -corr, cc, tp)
+        return (1 if rc > 0 else 0, rc, cc, tp)
 
     return max(tables, key=_score)
 
@@ -335,98 +184,36 @@ def _infer_smart_default_rules(
         return rules
 
     numeric_cols: List[str] = []
-    integer_cols: List[str] = []
     missing_tokens: List[str] = []
 
-    # 1. Columns reconciled as numeric/float/integer & physical units from field dictionary
+    # 1. Columns reconciled as numeric/float/integer in field dictionary
     recon = primary_prof.get("dictionary_reconciliation") or {}
-    dict_units: Dict[str, str] = {}
-    dict_to_src: Dict[str, str] = {}
     for fm in recon.get("field_mappings", []):
         src_col = fm.get("source_column")
-        canon = str(fm.get("canonical_name") or "").strip()
         exp_t = str(fm.get("expected_type") or "").lower().strip()
-        exp_u = fm.get("expected_unit")
-        if src_col and canon:
-            dict_to_src[canon] = src_col
-            dict_to_src[normalize_col_name(canon)] = src_col
-        if src_col and exp_u:
-            dict_units[src_col] = str(exp_u).strip()
-        if src_col and exp_t in ("int", "integer"):
-            if src_col not in integer_cols:
-                integer_cols.append(src_col)
-        elif src_col and exp_t in ("float", "number", "numeric", "double", "real"):
+        if src_col and exp_t in ("float", "number", "numeric", "double", "real", "int", "integer"):
             if src_col not in numeric_cols:
                 numeric_cols.append(src_col)
 
-    col_exact_set = {cp.get("column") for cp in primary_prof.get("column_profiles", []) if cp.get("column")}
-    col_norm_map = {
-        normalize_col_name(str(cp.get("column"))): cp.get("column")
-        for cp in primary_prof.get("column_profiles", [])
-        if cp.get("column")
-    }
-
-    def _resolve_dict_field_col(f_obj: Dict[str, Any], fallback_name: str = "") -> Optional[str]:
-        cands: List[str] = []
-        for k in ("name", "field", "column"):
-            v = f_obj.get(k)
-            if v:
-                cands.append(str(v).strip())
-        if fallback_name:
-            cands.append(str(fallback_name).strip())
-        for al in (f_obj.get("aliases") or []):
-            if al:
-                cands.append(str(al).strip())
-        for c in cands:
-            if c in dict_to_src:
-                return dict_to_src[c]
-            if c in col_exact_set:
-                return c
-        for c in cands:
-            nc = normalize_col_name(c)
-            if nc in dict_to_src:
-                return dict_to_src[nc]
-            if nc in col_norm_map:
-                return col_norm_map[nc]
-        return None
-
-    column_sentinel_values: Dict[str, List[str]] = {}
-
-    def _add_col_sentinel(col_name: str, tok_raw: Any) -> None:
-        ts = str(tok_raw).strip()
-        if not ts or ts.lower() in DEFAULT_MISSING_TOKENS:
-            return
-        bucket = column_sentinel_values.setdefault(col_name, [])
-        if ts not in bucket:
-            bucket.append(ts)
-
-    # 2. Check dictionary for explicitly declared global vs column-scoped sentinels/missing tokens
+    # 2. Check dictionary for explicitly declared sentinels/missing tokens
     if dict_path and Path(dict_path).exists():
         try:
             d_obj = read_json(dict_path)
             if isinstance(d_obj, dict):
-                for tok in (d_obj.get("missing_tokens") or []) + (d_obj.get("sentinels") or []):
+                for tok in d_obj.get("missing_tokens", []) or d_obj.get("sentinels", []):
                     ts = str(tok).strip()
                     if ts and ts.lower() not in DEFAULT_MISSING_TOKENS and ts not in missing_tokens:
                         missing_tokens.append(ts)
-                raw_fields = d_obj.get("fields")
-                field_items: List[Tuple[str, Dict[str, Any]]] = []
-                if isinstance(raw_fields, list):
-                    field_items = [("", f) for f in raw_fields if isinstance(f, dict)]
-                elif isinstance(raw_fields, dict):
-                    field_items = [(str(k), f) for k, f in raw_fields.items() if isinstance(f, dict)]
-                for fname_k, f in field_items:
-                    f_toks = list(f.get("sentinels") or []) + list(f.get("missing_tokens") or [])
-                    if not f_toks:
-                        continue
-                    src_c = _resolve_dict_field_col(f, fname_k)
-                    if src_c:
-                        for tok in f_toks:
-                            _add_col_sentinel(src_c, tok)
+                for f in d_obj.get("fields", []) if isinstance(d_obj.get("fields"), list) else []:
+                    if isinstance(f, dict):
+                        for tok in f.get("sentinels", []) or f.get("missing_tokens", []):
+                            ts = str(tok).strip()
+                            if ts and ts.lower() not in DEFAULT_MISSING_TOKENS and ts not in missing_tokens:
+                                missing_tokens.append(ts)
         except Exception:
             pass
 
-    # 3. Any column profiled as mixed_numeric_text + column-scoped extreme isolated sentinel guard (-999/-9999/9999)
+    # 3. Any column profiled as mixed_numeric_text + extreme isolated sentinel guard (-999/-9999/9999)
     sentinel_candidates = {-999.0: "-999", -9999.0: "-9999", 9999.0: "9999"}
     for cp in primary_prof.get("column_profiles", []):
         col = cp.get("column")
@@ -434,7 +221,7 @@ def _infer_smart_default_rules(
         if col and itype == "mixed_numeric_text" and col not in numeric_cols:
             numeric_cols.append(col)
         ns = cp.get("numeric_summary")
-        if col and isinstance(ns, dict) and ns.get("n", 0) >= 8:
+        if isinstance(ns, dict) and ns.get("n", 0) >= 8:
             iqr = float(ns.get("iqr") or 0.0)
             q25 = ns.get("q25")
             q75 = ns.get("q75")
@@ -443,18 +230,13 @@ def _infer_smart_default_rules(
             if iqr > 0 and q25 is not None and q75 is not None:
                 for sval, stok in sentinel_candidates.items():
                     if (cmin == sval and sval < q25 - 10.0 * iqr) or (cmax == sval and sval > q75 + 10.0 * iqr):
-                        _add_col_sentinel(col, stok)
+                        if stok not in missing_tokens:
+                            missing_tokens.append(stok)
 
     if numeric_cols:
         rules["numeric_columns"] = numeric_cols
-    if integer_cols:
-        rules["integer_columns"] = integer_cols
     if missing_tokens:
         rules["missing_tokens"] = missing_tokens
-    if column_sentinel_values:
-        rules["column_sentinel_values"] = column_sentinel_values
-    if dict_units:
-        rules["column_units"] = dict_units
     return rules
 
 
@@ -482,12 +264,6 @@ def _deep_merge_rules(base_rules: Dict[str, Any], patch_rules: Dict[str, Any]) -
                     nested = dict(sub[sk])
                     nested.update(sv)
                     sub[sk] = nested
-                elif isinstance(sv, list) and isinstance(sub.get(sk), list) and not replace_lists and k not in ("valid_ranges", "range_rules"):
-                    merged_sub = list(sub[sk])
-                    for elem in sv:
-                        if elem not in merged_sub:
-                            merged_sub.append(elem)
-                    sub[sk] = merged_sub
                 else:
                     sub[sk] = sv
             merged[k] = sub
@@ -548,17 +324,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--extra-fields", default=None, help="Optional JSON with extra case-specific output_contract fields")
     parser.add_argument("--key-cols", default=None, help="Optional comma-separated primary key columns for Stage 1 audit")
     parser.add_argument("--max-figures", type=int, default=4, help="Maximum auto-generated figures in Stage 4")
-    parser.add_argument("--probe-only", action="store_true", help="Run 1-call Stage 0+1+SQLite intelligence probe only (no output mutation)")
     args = parser.parse_args(argv)
-
-    if args.probe_only:
-        probe_cmd = ["--case", str(args.case), "--work", str(args.work)]
-        if args.input_dir:
-            probe_cmd.extend(["--input-dir", str(args.input_dir)])
-        if args.dictionary:
-            probe_cmd.extend(["--dictionary", str(args.dictionary)])
-        proc_p = _run_stage("probe_data.py", probe_cmd)
-        return proc_p.returncode
 
     work = Path(args.work)
     out = Path(args.out)
@@ -581,29 +347,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     discovered = _discover_inputs_from_manifest(manifest, args.dictionary)
     data_inputs: List[str] = list(discovered["data_inputs"])
-    if args.primary_input and args.primary_input.strip().lower() != "sqlite":
+    if args.primary_input:
         base_in = args.primary_input.split("::", 1)[0]
-        existing_resolved = set()
-        for di_cur in data_inputs:
-            di_b = di_cur.split("::", 1)[0]
-            try:
-                if Path(di_b).exists():
-                    existing_resolved.add(str(Path(di_b).resolve()))
-            except OSError:
-                pass
-        base_in_res = None
-        try:
-            if Path(base_in).exists():
-                base_in_res = str(Path(base_in).resolve())
-        except OSError:
-            pass
-        if (
-            base_in not in data_inputs
-            and args.primary_input not in data_inputs
-            and (base_in_res is None or base_in_res not in existing_resolved)
-        ):
-            insert_spec = base_in if "::__auto_join__:" in args.primary_input else args.primary_input
-            data_inputs.insert(0, insert_spec)
+        if base_in not in data_inputs and args.primary_input not in data_inputs:
+            data_inputs.insert(0, args.primary_input)
 
     if not data_inputs:
         print(
@@ -632,26 +379,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     _run_stage("stage1_profile.py", cmd1)
     profile = read_json(profile_path)
 
-    # ------------------------------------------------------------------
-    # Stage 1.5 — Discover multi-table SQLite JOINs & choose clean primary source
-    # ------------------------------------------------------------------
-    sqlite_dbs = list(discovered["sqlite_dbs"])
-    if args.sqlite_db and args.sqlite_db not in sqlite_dbs:
-        sqlite_dbs.insert(0, args.sqlite_db)
-    sqlite_db = args.sqlite_db or (sqlite_dbs[0] if sqlite_dbs else None)
-
-    auto_joins_by_db: Dict[str, List[Dict[str, Any]]] = {}
-    for db_p in sqlite_dbs:
-        if db_p and Path(db_p).exists():
-            auto_joins_by_db[db_p] = discover_sqlite_auto_joins(db_p)
-    auto_joins: List[Dict[str, Any]] = auto_joins_by_db.get(sqlite_db, []) if sqlite_db else []
-
-    primary_spec, primary_tbl, used_auto_join, primary_rationale = select_primary_source(
-        profile=profile,
-        explicit_primary=args.primary_input,
-        sqlite_dbs=sqlite_dbs,
-        auto_joins_by_db=auto_joins_by_db,
-    )
+    primary_tbl = _select_primary_table(profile, args.primary_input)
+    primary_spec = args.primary_input or (_table_to_spec(primary_tbl) if primary_tbl else None)
     if not primary_spec:
         print(
             json.dumps({
@@ -662,64 +391,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             }, ensure_ascii=False, indent=2)
         )
         return 0
-    print(f"[run_pipeline] selected_primary={primary_spec} ({primary_rationale})")
 
-    # If primary_spec is a virtual SQLite auto-JOIN, profile the joined view directly so smart rules see all joined columns,
-    # AND compare the promoted SQLite auto-JOIN against other tabular sources (e.g., CSV snapshots) for full parity!
-    if used_auto_join is not None or "::__auto_join__" in primary_spec:
-        j_prof_path = work / "joined_profile.json"
-        j_cmd1 = ["--input", str(primary_spec), "--out-json", str(j_prof_path)]
-        if discovered["dictionary"]:
-            j_cmd1.extend(["--dictionary", str(discovered["dictionary"])])
-        _run_stage("stage1_profile.py", j_cmd1)
-        j_prof = read_json(j_prof_path)
-        if j_prof.get("tables"):
-            primary_tbl = j_prof["tables"][0]
-
-        db_part, tbl_part = primary_spec.split("::", 1)
-        j_loaded = load_tabular_file(db_part, sheet_or_table=tbl_part)
-        if j_loaded.get("rows"):
-            dict_payload = None
-            if discovered["dictionary"] and Path(discovered["dictionary"]).exists():
-                try:
-                    dict_payload = read_json(discovered["dictionary"])
-                except Exception:
-                    dict_payload = None
-            j_label = f"{Path(db_part).name}::{tbl_part}"
-            j_src_res = str(Path(db_part).resolve())
-            j_cols_set = set(_canonicalize_source_columns(j_loaded["columns"], dict_payload).keys())
-            existing_pairs = {
-                (c.get("left_source"), c.get("right_source"))
-                for c in profile.get("cross_source_comparisons", [])
-            }
-            added_cmp = False
-            for o_label, o_path, o_tname in expand_inputs(data_inputs):
-                try:
-                    if str(Path(o_path).resolve()) == j_src_res:
-                        continue
-                except OSError:
-                    pass
-                if (j_label, o_label) in existing_pairs or (o_label, j_label) in existing_pairs:
-                    continue
-                o_loaded = load_tabular_file(o_path, sheet_or_table=o_tname)
-                if not o_loaded.get("rows"):
-                    continue
-                o_cols_set = set(_canonicalize_source_columns(o_loaded["columns"], dict_payload).keys())
-                if len(j_cols_set & o_cols_set) >= 2:
-                    profile.setdefault("cross_source_comparisons", []).append(
-                        compare_two_sources(j_label, j_loaded, o_label, o_loaded, dict_payload=dict_payload)
-                    )
-                    existing_pairs.add((j_label, o_label))
-                    added_cmp = True
-            if added_cmp:
-                write_json(profile_path, profile)
-                write_text(profile_md, render_profile_markdown(profile))
-
+    # ------------------------------------------------------------------
+    # Stage 1.5 — Automatic multi-table SQLite read-only JOIN discovery
+    # ------------------------------------------------------------------
+    sqlite_db = args.sqlite_db or (discovered["sqlite_dbs"][0] if discovered["sqlite_dbs"] else None)
+    auto_joins: List[Dict[str, Any]] = []
     merged_sql_queries: List[Dict[str, Any]] = []
     if args.sql_spec and Path(args.sql_spec).exists():
         loaded_sql = read_json(args.sql_spec)
         merged_sql_queries.extend(loaded_sql if isinstance(loaded_sql, list) else loaded_sql.get("queries", []))
-    if sqlite_db and auto_joins:
+    if sqlite_db and Path(sqlite_db).exists():
+        auto_joins = discover_sqlite_auto_joins(sqlite_db)
         existing_ids = {str(q.get("id")) for q in merged_sql_queries if isinstance(q, dict)}
         for aj in auto_joins:
             if aj["id"] not in existing_ids:
@@ -759,18 +442,57 @@ def main(argv: Optional[List[str]] = None) -> int:
         ])
     _run_stage("stage2_clean.py", cmd2)
 
-    # Record full multi-source, dictionary & auto-join provenance inside stage2_cleaning_audit.json for exact replay
-    if cleaning_audit_path.exists():
+    # If primary source came from a multi-table SQLite DB (no explicit override & no larger CSV)
+    # and a clean non-fanout auto-JOIN enriched it with extra dimension columns, clean the joined CSV!
+    used_auto_join = None
+    if (
+        not args.primary_input
+        and primary_tbl
+        and primary_tbl.get("source_type") == "sqlite"
+        and auto_joins
+    ):
+        clean_joins = [
+            aj for aj in auto_joins
+            if aj["left_table"] == primary_tbl.get("table_name")
+            and not aj.get("fanout_detected")
+            and aj.get("inner_join_rows", 0) > 0
+            and aj.get("added_columns")
+        ]
+        if clean_joins:
+            best_join = max(clean_joins, key=lambda j: (j["inner_join_rows"], len(j["added_columns"])))
+            joined_csv = work / "sql_results" / f"sql_{best_join['id']}.csv"
+            if joined_csv.exists() and joined_csv.stat().st_size > 0:
+                used_auto_join = best_join
+                # Re-infer smart default rules on joined table (preserving any --rules-patch / merge_with_defaults)
+                if not args.rules or (Path(args.rules).exists() and bool((read_json(args.rules) or {}).get("merge_with_defaults"))):
+                    j_prof_path = work / "joined_profile.json"
+                    j_cmd1 = ["--input", str(joined_csv), "--out-json", str(j_prof_path)]
+                    if discovered["dictionary"]:
+                        j_cmd1.extend(["--dictionary", str(discovered["dictionary"])])
+                    _run_stage("stage1_profile.py", j_cmd1)
+                    j_prof = read_json(j_prof_path)
+                    j_tbl = (j_prof.get("tables") or [None])[0]
+                    write_json(rules_path, _build_effective_rules(j_tbl, discovered["dictionary"], args.rules, args.rules_patch))
+                primary_spec = str(joined_csv)
+                cmd2_j = [
+                    "--input", primary_spec,
+                    "--rules", str(rules_path),
+                    "--out-clean", str(cleaned_csv),
+                    "--out-audited", str(audited_csv),
+                    "--out-audit", str(cleaning_audit_path),
+                ]
+                if sqlite_db and sql_spec_to_run:
+                    cmd2_j.extend([
+                        "--sqlite-db", str(sqlite_db),
+                        "--sql-spec", str(sql_spec_to_run),
+                        "--sql-out-dir", str(work / "sql_results"),
+                    ])
+                _run_stage("stage2_clean.py", cmd2_j)
+
+    # Record auto-join provenance inside stage2_cleaning_audit.json if any JOINs were discovered
+    if auto_joins and cleaning_audit_path.exists():
         c2_obj = read_json(cleaning_audit_path)
-        c2_obj["primary_input_spec"] = primary_spec
-        c2_obj["primary_selection_rationale"] = primary_rationale
-        c2_obj["discovered_data_inputs"] = list(data_inputs)
-        if discovered.get("dictionary"):
-            c2_obj["dictionary_path"] = str(discovered["dictionary"])
-        if args.key_cols:
-            c2_obj["key_cols"] = str(args.key_cols)
-        if auto_joins:
-            c2_obj["sqlite_auto_joins"] = auto_joins
+        c2_obj["sqlite_auto_joins"] = auto_joins
         if used_auto_join:
             c2_obj["primary_source_promoted_from_auto_join"] = used_auto_join["id"]
         write_json(cleaning_audit_path, c2_obj)
@@ -827,51 +549,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     audit5 = read_json(out / "stage5_audit_report.json")
     result_final = read_json(out / "result.json")
-    ledger_final = read_json(ledger_path) if ledger_path.exists() else {}
-    m_map = ledger_final.get("metrics", {})
-    # Write compact 1-line-per-metric lookup file so agent never runs 10 JSON one-liners
-    ledger_idx_path = work / "ledger_index.txt"
-    idx_lines = [f"{k} = {v.get('formatted', v.get('value'))}" for k, v in sorted(m_map.items())]
-    write_text(ledger_idx_path, "\n".join(idx_lines) + "\n")
-    key_preview = {
-        k: v.get("formatted", v.get("value"))
-        for k, v in m_map.items()
-        if (
-            ".coef." not in k
-            and ".ph_" not in k
-            and (
-                k.startswith(("dataset.", "clean.", "ols.", "sensitivity."))
-                or k.endswith((".primary_test", ".primary_stat", ".primary_p", ".effect_name", ".effect_value", ".welch_stat", ".welch_p"))
-            )
-        )
-    }
     print(json.dumps({
         "pipeline": "scientific-multistep-analysis",
         "case_id": result_final.get("case_id"),
         "status": result_final.get("status"),
         "primary_input": primary_spec,
-        "primary_rationale": primary_rationale,
         "dictionary": discovered["dictionary"],
         "auto_joins_discovered": len(auto_joins),
         "auto_join_promoted": used_auto_join["id"] if used_auto_join else None,
         "audit_passed": audit5.get("audit_passed"),
         "exit_code": audit5.get("exit_code"),
-        "blocking_errors": audit5.get("blocking_errors", []),
         "out_dir": str(out),
         "result_json": str(out / "result.json"),
-        "report_md": str(out / "analysis_report.md"),
-        "ledger_index_txt": str(ledger_idx_path),
-        "ledger_metric_count": len(m_map),
-        "key_ledger_ids_for_backfill": key_preview,
-        "next_step_hint": (
-            "Read analysis_report.md and work/ledger_index.txt directly (Shapiro-Wilk, Brown-Forsythe, "
-            "post-hoc, HC3, VIF, Cook's D, and sensitivity metrics are already indexed); avoid python -c loops on stage3_stats.json."
-        ),
     }, ensure_ascii=False, indent=2))
-    print(
-        f"[run_pipeline] NEXT STEP: Read {out / 'analysis_report.md'} + {ledger_idx_path} directly "
-        "(all detail metrics are indexed); do NOT run ad-hoc python -c loops on stage3_stats.json."
-    )
     return proc5.returncode
 
 

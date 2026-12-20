@@ -72,8 +72,6 @@ UNIT_CONVERSION_MAP: Dict[str, Tuple[str, str, float]] = {
     "ug/ml": ("conc_mass_vol", "mg/L", 1.0),
     "μg/ml": ("conc_mass_vol", "mg/L", 1.0),
     "µg/ml": ("conc_mass_vol", "mg/L", 1.0),
-    "ng/ml": ("conc_mass_vol", "mg/L", 1e-3),
-    "pg/ml": ("conc_mass_vol", "mg/L", 1e-6),
     "mg/dl": ("conc_mass_vol", "mg/L", 10.0),
     # Length -> cm
     "m": ("length", "cm", 100.0),
@@ -107,14 +105,9 @@ _INLINE_NUM_UNIT_RE = re.compile(
 )
 _HEADER_UNIT_BRACKET_RE = re.compile(r"[\(\[\{（【]\s*([^()\[\]{}（）【】]+?)\s*[\)\]\}）】]\s*$")
 _HEADER_UNIT_SUFFIX_RE = re.compile(
-    r"_(kg_m3|kg_per_m3|mg_ml|ug_ml|μg_ml|µg_ml|ng_ml|pg_ml|mg_dl|"
-    r"mg_l|ug_l|μg_l|µg_l|ng_l|g_l|mmol_l|umol_l|μmol_l|µmol_l|mol_l|kj_mol|wt_pct|"
-    r"mpa|kpa|pa|mmhg|cm|mm|um|μm|m|kg|g|mg|ug|μg|ng|ml|ul|μl|l|rpm|"
+    r"_(kg_m3|kg_per_m3|mpa|kpa|pa|cm|mm|um|μm|m|kg|g|mg|ug|μg|ng|ml|ul|μl|l|"
+    r"mg_l|ug_l|μg_l|g_l|mmol_l|mol_l|mmhg|kj_mol|rpm|wt_pct|"
     r"days?|hrs?|min|sec|s|pct|percent|ratio|degc|°c|℃|c|k)$",
-    re.IGNORECASE,
-)
-_AMBIGUOUS_COMPOUND_DENOM_RE = re.compile(
-    r"_(?:per|iu|u|cfu|copies|cells|eq|meq|nmol|pmol|fmol)_(?:ml|ul|μl|l|g|kg|dl|m3)$",
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?)?$")
@@ -131,8 +124,6 @@ def parse_header_unit(col_name: str) -> Optional[str]:
         cand = m.group(1).strip()
         if cand and len(cand) <= 24:
             return cand
-    if _AMBIGUOUS_COMPOUND_DENOM_RE.search(col_name):
-        return None
     m2 = _HEADER_UNIT_SUFFIX_RE.search(col_name)
     if m2:
         raw = m2.group(1)
@@ -142,23 +133,11 @@ def parse_header_unit(col_name: str) -> Optional[str]:
             "mpa": "MPa",
             "kpa": "kPa",
             "pa": "Pa",
-            "mg_ml": "mg/mL",
-            "ug_ml": "ug/mL",
-            "μg_ml": "μg/mL",
-            "µg_ml": "μg/mL",
-            "ng_ml": "ng/mL",
-            "pg_ml": "pg/mL",
-            "mg_dl": "mg/dL",
             "mg_l": "mg/L",
             "ug_l": "ug/L",
             "μg_l": "μg/L",
-            "µg_l": "μg/L",
-            "ng_l": "ng/L",
             "g_l": "g/L",
             "mmol_l": "mmol/L",
-            "umol_l": "umol/L",
-            "μmol_l": "μmol/L",
-            "µmol_l": "μmol/L",
             "mol_l": "mol/L",
             "mmhg": "mmHg",
             "kj_mol": "kJ/mol",
@@ -171,24 +150,6 @@ def parse_header_unit(col_name: str) -> Optional[str]:
         }
         return mapping.get(raw.lower(), raw)
     return None
-
-
-def resolve_paired_unit_scale(unit1: Optional[str], unit2: Optional[str]) -> Tuple[str, Optional[float], str]:
-    """Check unit compatibility for paired difference (col1 - col2).
-
-    Returns ``(status, factor_for_col2_to_unit1, resolved_unit)`` where status is
-    ``'same'``, ``'converted'``, or ``'incompatible'``.
-    """
-    u1 = (unit1 or "unspecified").strip() or "unspecified"
-    u2 = (unit2 or "unspecified").strip() or "unspecified"
-    k1, k2 = _norm_unit_key(u1), _norm_unit_key(u2)
-    if k1 == k2:
-        return "same", 1.0, u1
-    info1 = UNIT_CONVERSION_MAP.get(k1)
-    info2 = UNIT_CONVERSION_MAP.get(k2)
-    if info1 is not None and info2 is not None and info1[0] == info2[0]:
-        return "converted", float(info2[2]) / float(info1[2]), u1
-    return "incompatible", None, f"{u1} vs {u2}"
 
 
 def load_data_dictionary(dict_path: Optional[str | Path]) -> Dict[str, Dict[str, Any]]:
@@ -764,9 +725,9 @@ def clean_and_audit_dataset(
                     }
                 )
             else:
-                # Target canonical unit (or dictionary / explicit header unit if compatible, so bare numbers stay in declared column scale)
+                # Target canonical unit (or dictionary unit if compatible)
                 dim_name, target_u, _ = next(iter(groups.values()))
-                dict_u = merged_dict.get(col, {}).get("unit") or parse_header_unit(col)
+                dict_u = merged_dict.get(col, {}).get("unit")
                 target_factor = 1.0
                 if dict_u and _norm_unit_key(str(dict_u)) in UNIT_CONVERSION_MAP:
                     d_dim, _, d_fac = UNIT_CONVERSION_MAP[_norm_unit_key(str(dict_u))]
@@ -1172,10 +1133,6 @@ def clean_and_audit_dataset(
         "deduplicated_rows": deduplicated_rows,
         "raw_parsed_rows": parsed_rows,
         "dropped_rows": dropped_rows,
-        "exact_duplicate_row_indices": sorted(exact_dup_row_indices),
-        "dropped_duplicate_row_indices": sorted(dropped_set),
-        "unparseable_all_records": unparseable_records,
-        "domain_impossible_all_records": domain_impossible_records,
         "cleaning_rules": cleaning_rules,
         "missing_summary": missing_summary,
         "suspected_sentinels": suspected_sentinels,
@@ -1213,115 +1170,4 @@ def write_cleaned_csv(
         "row_count": len(rows),
         "columns": list(columns),
         "sha256": sha256_file(path),
-        "size_bytes": path.stat().st_size,
-    }
-
-
-def write_raw_snapshot_csv(
-    columns: Sequence[str],
-    raw_rows: Sequence[Dict[str, Any]],
-    out_path: str | Path,
-) -> Dict[str, Any]:
-    """Write an untouched raw-input CSV snapshot for provenance verification."""
-    path = Path(out_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    cols = list(columns)
-    with path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["_raw_row_index"] + cols)
-        writer.writeheader()
-        for idx, r in enumerate(raw_rows):
-            row_out = {"_raw_row_index": idx}
-            for c in cols:
-                v = r.get(c)
-                row_out[c] = "" if v is None else v
-            writer.writerow(row_out)
-    return {
-        "path": str(path),
-        "row_count": len(raw_rows),
-        "columns": ["_raw_row_index"] + cols,
-        "sha256": sha256_file(path),
-        "size_bytes": path.stat().st_size,
-    }
-
-
-def write_row_quality_csv(
-    cleaning: Dict[str, Any],
-    out_path: str | Path,
-) -> Dict[str, Any]:
-    """Write a row-level quality ledger CSV flagging missing, invalid, duplicate, and outlier cells."""
-    path = Path(out_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    profiles = cleaning.get("profiles") or {}
-    cols = [c for c in (cleaning.get("columns") or []) if not (profiles.get(c) or {}).get("derived")]
-    parsed_rows = cleaning.get("raw_parsed_rows") or []
-    exact_dups = set(cleaning.get("exact_duplicate_row_indices") or [])
-    dropped_dups = set(cleaning.get("dropped_duplicate_row_indices") or [])
-
-    unp_by_row: Dict[int, List[str]] = defaultdict(list)
-    for rec in cleaning.get("unparseable_all_records") or cleaning.get("unparseable_records") or []:
-        ridx = rec.get("row_index")
-        col = rec.get("column")
-        if ridx is not None and col:
-            unp_by_row[int(ridx)].append(str(col))
-
-    dom_by_row: Dict[int, List[str]] = defaultdict(list)
-    for rec in cleaning.get("domain_impossible_all_records") or cleaning.get("domain_impossible_records") or []:
-        ridx = rec.get("row_index")
-        col = rec.get("column")
-        if ridx is not None and col:
-            dom_by_row[int(ridx)].append(str(col))
-
-    iqr_by_row: Dict[int, List[str]] = defaultdict(list)
-    mad_by_row: Dict[int, List[str]] = defaultdict(list)
-    for col, oa in (cleaning.get("outlier_audit") or {}).items():
-        for ridx in oa.get("iqr_mild_indices") or []:
-            iqr_by_row[int(ridx)].append(str(col))
-        for ridx in oa.get("mad_outlier_indices") or []:
-            mad_by_row[int(ridx)].append(str(col))
-
-    fieldnames = [
-        "_raw_row_index",
-        "retained_in_primary",
-        "is_exact_duplicate",
-        "n_missing_cells",
-        "missing_columns",
-        "invalid_numeric_columns",
-        "domain_range_flag_columns",
-        "iqr_outlier_columns",
-        "mad_outlier_columns",
-    ]
-    flagged_count = 0
-    with path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in parsed_rows:
-            ridx = int(r.get("_raw_row_index", 0))
-            miss_cols = [c for c in cols if r.get(c) is None]
-            inv_cols = sorted(set(unp_by_row.get(ridx, [])))
-            dom_cols = sorted(set(dom_by_row.get(ridx, [])))
-            iqr_cols = sorted(set(iqr_by_row.get(ridx, [])))
-            mad_cols = sorted(set(mad_by_row.get(ridx, [])))
-            is_dup = ridx in exact_dups
-            if miss_cols or inv_cols or dom_cols or iqr_cols or mad_cols or is_dup:
-                flagged_count += 1
-            writer.writerow(
-                {
-                    "_raw_row_index": ridx,
-                    "retained_in_primary": ridx not in dropped_dups,
-                    "is_exact_duplicate": is_dup,
-                    "n_missing_cells": len(miss_cols),
-                    "missing_columns": ";".join(miss_cols),
-                    "invalid_numeric_columns": ";".join(inv_cols),
-                    "domain_range_flag_columns": ";".join(dom_cols),
-                    "iqr_outlier_columns": ";".join(iqr_cols),
-                    "mad_outlier_columns": ";".join(mad_cols),
-                }
-            )
-    return {
-        "path": str(path),
-        "row_count": len(parsed_rows),
-        "flagged_row_count": flagged_count,
-        "columns": fieldnames,
-        "sha256": sha256_file(path),
-        "size_bytes": path.stat().st_size,
     }

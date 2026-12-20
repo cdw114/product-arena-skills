@@ -1,3 +1,0 @@
-{
-  "primary_conclusion": "ILLUSTRATIVE SYNTHETIC RESULT ONLY: Welch's t-test on catalyst_A (n=9) vs control (n=8 valid; 1 'sensor_err' token recoded to NA) gave t(14.8475) = 19.606923, two-sided p = 5.045349e-12. Mean difference (catalyst_A - control) = 24.826389 mg (95% CI [22.12512, 27.527658]), Hedges' g = 9.036321 (95% noncentral-t CI [5.685965, 12.363447]). Sensitivity check removing 1 ID-free exact duplicate row remains consistent (robustness=robust)."
-}
