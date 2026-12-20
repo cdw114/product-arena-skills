@@ -31,13 +31,16 @@ import matplotlib.colors as mcolors
 import matplotlib.font_manager as fm
 import matplotlib.ft2font as ft2font
 import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import Collection
+from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 from matplotlib.image import AxesImage, FigureImage
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyArrowPatch, Patch
 from matplotlib.spines import Spine
 from matplotlib.text import Annotation, Text
+from matplotlib.ticker import MaxNLocator
 
 # Metric-compatible Linux / cross-platform font fallback groups
 _METRIC_FALLBACKS: Dict[str, List[str]] = {
@@ -245,11 +248,10 @@ def _resolve_font_chain(requested: List[str], include_cjk: bool = False) -> Tupl
     return chain, exact_match
 
 
-def configure_pre_rcparams(spec: ExportSpec) -> None:
-    """Apply safe technical matplotlib rcParams before calling make_figure()."""
-    plt.rcdefaults()
+def enforce_export_rcparams(spec: ExportSpec) -> None:
+    """Re-assert technical export rcParams (safe to call after make_figure() even if
+    user code invoked plt.rcdefaults() or plt.style.use())."""
     matplotlib.rcParams["backend"] = "Agg"
-    # TrueType (Type 42) fonts by default for editable vector text in PDF/EPS
     fonttype = 42
     if spec.allow_type3_fonts is True and spec.editable_text is False:
         fonttype = 3
@@ -258,10 +260,16 @@ def configure_pre_rcparams(spec: ExportSpec) -> None:
     matplotlib.rcParams["svg.fonttype"] = "path" if spec.outline_fonts else "none"
     matplotlib.rcParams["pdf.compression"] = 6
     matplotlib.rcParams["savefig.transparent"] = bool(spec.allow_transparency is True and not spec.should_flatten_transparency)
+
+
+def configure_pre_rcparams(spec: ExportSpec) -> None:
+    """Apply safe technical matplotlib rcParams before calling make_figure()."""
+    plt.rcdefaults()
+    enforce_export_rcparams(spec)
     matplotlib.rcParams["axes.unicode_minus"] = True
 
     if spec.font_family_specified and spec.font_families:
-        chain, _ = _resolve_font_chain(spec.font_families, include_cjk=False)
+        chain, _ = _resolve_font_chain(spec.font_families, include_cjk=True)
         first_low = spec.font_families[0].lower()
         if any(k in first_low for k in ("serif", "times", "cambria", "georgia", "garamond")) and "sans" not in first_low:
             matplotlib.rcParams["font.family"] = "serif"
@@ -275,6 +283,13 @@ def configure_pre_rcparams(spec: ExportSpec) -> None:
             matplotlib.rcParams["font.family"] = "sans-serif"
             matplotlib.rcParams["font.sans-serif"] = chain
             matplotlib.rcParams["mathtext.fontset"] = "dejavusans"
+    else:
+        # Append an installed CJK fallback at the tail of sans-serif so make_figure()'s
+        # initial Agg tight_layout() avoids spurious pre-remediation missing-glyph warnings
+        # while keeping DejaVu Sans as the primary Latin/math font.
+        default_chain, _ = _resolve_font_chain(["DejaVu Sans"], include_cjk=True)
+        if default_chain:
+            matplotlib.rcParams["font.sans-serif"] = default_chain
 
 
 def load_figure_from_script(plot_script: Path, spec: ExportSpec) -> Tuple[Figure, List[str]]:
@@ -321,6 +336,11 @@ def load_figure_from_script(plot_script: Path, spec: ExportSpec) -> Tuple[Figure
 
     if fig is None:
         raise TypeError(f"make_figure() must return a matplotlib.figure.Figure, got {type(ret).__name__}")
+    # Ensure a real Agg canvas is attached (OO matplotlib.figure.Figure() uses FigureCanvasBase which lacks get_renderer)
+    if not isinstance(getattr(fig, "canvas", None), FigureCanvasAgg):
+        FigureCanvasAgg(fig)
+    # Re-assert technical export rcParams in case make_figure() called plt.rcdefaults() or plt.style.use()
+    enforce_export_rcparams(spec)
     return fig, caught_warnings
 
 
@@ -451,27 +471,69 @@ def _split_mathtext_segments(text: str, parse_math: bool = True) -> Tuple[str, L
     return "".join(plain_parts), math_parts
 
 
+def _all_axes(fig: Figure) -> List[Any]:
+    """Return all axes including nested child_axes (e.g., ax.inset_axes())."""
+    result: List[Any] = []
+    seen: Set[int] = set()
+    queue = list(getattr(fig, "axes", []) or [])
+    while queue:
+        ax = queue.pop(0)
+        if id(ax) in seen:
+            continue
+        seen.add(id(ax))
+        result.append(ax)
+        for ch in getattr(ax, "child_axes", []) or []:
+            if id(ch) not in seen:
+                queue.append(ch)
+    return result
+
+
 def _collect_out_of_range_tick_labels(fig: Figure) -> Set[int]:
-    """Collect out-of-range unrendered tick labels so off-axis ticks are ignored."""
+    """Collect out-of-range unrendered tick labels (including 3D zaxis and inset child_axes)."""
     out_of_range: Set[int] = set()
-    for ax in fig.axes:
+    for ax in _all_axes(fig):
         if not ax.get_visible():
             continue
-        xlo, xhi = sorted(ax.get_xlim())
-        ylo, yhi = sorted(ax.get_ylim())
-        eps_x = max(1e-9, abs(xhi - xlo) * 1e-6)
-        eps_y = max(1e-9, abs(yhi - ylo) * 1e-6)
-        for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < xlo - eps_x or loc > xhi + eps_x:
-                out_of_range.add(id(tick.label1))
-                out_of_range.add(id(tick.label2))
-        for tick in list(ax.yaxis.get_major_ticks()) + list(ax.yaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < ylo - eps_y or loc > yhi + eps_y:
-                out_of_range.add(id(tick.label1))
-                out_of_range.add(id(tick.label2))
+        is_polar = getattr(ax, "name", "") == "polar"
+        axis_specs: List[Tuple[Any, Any, bool]] = [
+            (getattr(ax, "xaxis", None), getattr(ax, "get_xlim", None), is_polar),
+            (getattr(ax, "yaxis", None), getattr(ax, "get_ylim", None), False),
+        ]
+        if hasattr(ax, "zaxis") and hasattr(ax, "get_zlim"):
+            axis_specs.append((ax.zaxis, ax.get_zlim, False))
+        for axis_obj, lim_fn, skip_bounds in axis_specs:
+            if axis_obj is None or lim_fn is None:
+                continue
+            try:
+                lo, hi = sorted(float(v) for v in lim_fn())
+                eps = max(1e-9, abs(hi - lo) * 1e-6)
+                ticks = list(axis_obj.get_major_ticks()) + list(axis_obj.get_minor_ticks())
+            except Exception:
+                continue
+            for tick in ticks:
+                try:
+                    loc = float(tick.get_loc())
+                except Exception:
+                    continue
+                off = (not tick.get_visible()) or ((not skip_bounds) and (loc < lo - eps or loc > hi + eps))
+                if off:
+                    out_of_range.add(id(tick.label1))
+                    out_of_range.add(id(tick.label2))
     return out_of_range
+
+
+def _all_figure_texts(fig: Figure) -> List[Text]:
+    out = list(getattr(fig, "texts", []) or [])
+    for sf in getattr(fig, "subfigs", []) or []:
+        out.extend(_all_figure_texts(sf))
+    return out
+
+
+def _all_figure_legends(fig: Figure) -> List[Any]:
+    out = list(getattr(fig, "legends", []) or [])
+    for sf in getattr(fig, "subfigs", []) or []:
+        out.extend(_all_figure_legends(sf))
+    return out
 
 
 def _measure_visible_font_sizes(fig: Figure) -> Tuple[Optional[float], Optional[float]]:
@@ -529,8 +591,11 @@ def _apply_fonts_and_glyph_audit(fig: Figure, spec: ExportSpec, report: PrepRepo
     min_fs = spec.min_font_size_pt
     max_fs = spec.max_font_size_pt
     if min_fs is not None or max_fs is not None:
-        for ax in fig.axes:
-            for axis in (ax.xaxis, ax.yaxis):
+        for ax in _all_axes(fig):
+            ax_list = [ax.xaxis, ax.yaxis]
+            if hasattr(ax, "zaxis"):
+                ax_list.append(ax.zaxis)
+            for axis in ax_list:
                 for tick in list(axis.get_major_ticks()) + list(axis.get_minor_ticks()):
                     for lbl in (tick.label1, tick.label2):
                         if lbl.get_visible() and lbl.get_text():
@@ -719,8 +784,8 @@ def _enforce_line_widths(fig: Figure, spec: ExportSpec, report: PrepReport) -> N
             new_lw = max_lw
         return new_lw, abs(new_lw - lw) > 1e-6
 
-    # 1. Spines
-    for ax in fig.axes:
+    # 1. Spines (including inset child_axes)
+    for ax in _all_axes(fig):
         for spine in ax.spines.values():
             if not spine.get_visible():
                 continue
@@ -733,7 +798,20 @@ def _enforce_line_widths(fig: Figure, spec: ExportSpec, report: PrepReport) -> N
                 measured_lws.append(new_lw)
 
         # 2. Axis ticks (note: ticks render via markeredgewidth!)
-        for axis in (ax.xaxis, ax.yaxis):
+        tick_axes = [ax.xaxis, ax.yaxis]
+        if hasattr(ax, "zaxis"):
+            tick_axes.append(ax.zaxis)
+        for axis in tick_axes:
+            # Also clamp tick_params defaults so ticks regenerated during reflow stay compliant
+            if min_lw is not None:
+                for kw_attr in ("_major_tick_kw", "_minor_tick_kw"):
+                    kw = getattr(axis, kw_attr, None)
+                    if isinstance(kw, dict) and "width" in kw:
+                        try:
+                            if float(kw["width"]) < min_lw:
+                                kw["width"] = min_lw
+                        except Exception:
+                            pass
             for tick in list(axis.get_major_ticks()) + list(axis.get_minor_ticks()):
                 for tline in (tick.tick1line, tick.tick2line):
                     if not tline.get_visible():
@@ -811,6 +889,10 @@ def _enforce_line_widths(fig: Figure, spec: ExportSpec, report: PrepReport) -> N
             elif ecs_arr.size > 0:
                 has_visible_edge = True
         if not has_visible_edge:
+            orig_ec = getattr(coll, "_original_edgecolor", None)
+            if isinstance(orig_ec, str) and orig_ec.lower() == "face":
+                has_visible_edge = True
+        if not has_visible_edge:
             continue
         new_lws = []
         changed = False
@@ -849,6 +931,8 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
     bg_rgb = mcolors.to_rgb(spec.background_color)
     should_flatten = spec.should_flatten_transparency
 
+    all_axes = _all_axes(fig)
+
     # Always make figure/axes facecolors opaque when flattening
     if should_flatten:
         fig_fc = mcolors.to_rgba(fig.patch.get_facecolor())
@@ -859,7 +943,7 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
         fig.patch.set_linewidth(0.0)
         fig.patch.set_alpha(1.0)
 
-        for ax in fig.axes:
+        for ax in all_axes:
             ax_fc = mcolors.to_rgba(ax.patch.get_facecolor())
             if ax_fc[3] <= 1e-6:
                 flat_ax_fc = flat_fig_fc[:3]
@@ -869,6 +953,24 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
             ax.patch.set_edgecolor(flat_ax_fc)
             ax.patch.set_linewidth(0.0)
             ax.patch.set_alpha(1.0)
+
+            # Flatten Axes3D semi-transparent panes (default alpha=0.5 in matplotlib!)
+            if hasattr(ax, "zaxis"):
+                for axis3d in (ax.xaxis, ax.yaxis, ax.zaxis):
+                    pane = getattr(axis3d, "pane", None)
+                    if pane is not None:
+                        try:
+                            pfc = mcolors.to_rgba(pane.get_facecolor())
+                            pa = pane.get_alpha()
+                            eff_pa = pfc[3] * (float(pa) if pa is not None else 1.0)
+                            if (1e-6 < eff_pa < 0.999) or (pa is not None and float(pa) < 0.999):
+                                report.transparency_artists_found += 1
+                                blended_p = _blend_rgba_over_rgb((pfc[0], pfc[1], pfc[2], eff_pa), flat_ax_fc)[:3]
+                                axis3d.set_pane_color((*blended_p, 1.0))
+                                pane.set_alpha(1.0)
+                                report.transparency_artists_flattened += 1
+                        except Exception:
+                            pass
 
     def _local_bg(artist) -> Tuple[float, float, float]:
         ax = getattr(artist, "axes", None)
@@ -888,27 +990,67 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
         if not line.get_visible():
             continue
         a = line.get_alpha()
+        a_f = float(a) if a is not None else 1.0
         col = mcolors.to_rgba(line.get_color())
-        eff_a = col[3] * (float(a) if a is not None else 1.0)
-        if 1e-6 < eff_a < 0.999:
+        eff_a = col[3] * a_f
+
+        mfc = line.get_markerfacecolor()
+        mfca = None
+        eff_mfc_a = 1.0
+        if mfc is not None and str(mfc).lower() != "none":
+            try:
+                mfca = mcolors.to_rgba(mfc)
+                eff_mfc_a = mfca[3] * a_f
+            except Exception:
+                mfca = None
+
+        mec = line.get_markeredgecolor()
+        meca = None
+        eff_mec_a = 1.0
+        if mec is not None and str(mec).lower() != "none":
+            try:
+                meca = mcolors.to_rgba(mec)
+                eff_mec_a = meca[3] * a_f
+            except Exception:
+                meca = None
+
+        has_trans = (
+            (1e-6 < eff_a < 0.999)
+            or (a is not None and a_f < 0.999)
+            or (mfca is not None and 1e-6 < eff_mfc_a < 0.999)
+            or (meca is not None and 1e-6 < eff_mec_a < 0.999)
+        )
+        if has_trans:
             report.transparency_artists_found += 1
             if should_flatten:
                 lbg = _local_bg(line)
-                blended = _blend_rgba_over_rgb((col[0], col[1], col[2], eff_a), lbg)
                 line.set_alpha(1.0)
-                line.set_color(blended[:3])
-                # Also flatten marker face/edge colors if set
-                mfc = line.get_markerfacecolor()
-                if mfc is not None and str(mfc).lower() != "none":
-                    mfca = mcolors.to_rgba(mfc)
-                    if mfca[3] > 1e-6:
-                        line.set_markerfacecolor(_blend_rgba_over_rgb((mfca[0], mfca[1], mfca[2], mfca[3] * (float(a) if a is not None else 1.0)), lbg)[:3])
-                mec = line.get_markeredgecolor()
-                if mec is not None and str(mec).lower() != "none":
-                    meca = mcolors.to_rgba(mec)
-                    if meca[3] > 1e-6:
-                        line.set_markeredgecolor(_blend_rgba_over_rgb((meca[0], meca[1], meca[2], meca[3] * (float(a) if a is not None else 1.0)), lbg)[:3])
+                if eff_a > 1e-6:
+                    blended = _blend_rgba_over_rgb((col[0], col[1], col[2], eff_a), lbg)
+                    line.set_color(blended[:3])
+                if mfca is not None and eff_mfc_a > 1e-6:
+                    line.set_markerfacecolor(_blend_rgba_over_rgb((mfca[0], mfca[1], mfca[2], eff_mfc_a), lbg)[:3])
+                if meca is not None and eff_mec_a > 1e-6:
+                    line.set_markeredgecolor(_blend_rgba_over_rgb((meca[0], meca[1], meca[2], eff_mec_a), lbg)[:3])
                 report.transparency_artists_flattened += 1
+
+    # Flatten semi-transparent spines explicitly
+    for ax in all_axes:
+        for spine in ax.spines.values():
+            if not spine.get_visible():
+                continue
+            sa = spine.get_alpha()
+            sa_f = float(sa) if sa is not None else 1.0
+            sec = mcolors.to_rgba(spine.get_edgecolor())
+            eff_sa = sec[3] * sa_f
+            if (1e-6 < eff_sa < 0.999) or (sa is not None and sa_f < 0.999):
+                report.transparency_artists_found += 1
+                if should_flatten:
+                    lbg = _local_bg(spine)
+                    spine.set_alpha(1.0)
+                    if eff_sa > 1e-6:
+                        spine.set_edgecolor(_blend_rgba_over_rgb((sec[0], sec[1], sec[2], eff_sa), lbg)[:3])
+                    report.transparency_artists_flattened += 1
 
     for patch in fig.findobj(Patch):
         if isinstance(patch, Spine) or not patch.get_visible():
@@ -932,8 +1074,9 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
             if eff_ea > 1e-6 and float(patch.get_linewidth()) > 0:
                 new_ec = _blend_rgba_over_rgb((ec[0], ec[1], ec[2], eff_ea), lbg)[:3]
                 patch.set_edgecolor(new_ec)
-            elif eff_fa > 1e-6 and float(patch.get_linewidth()) == 0:
-                # Avoid /CA 0 in PDF ExtGState for fill-only patches
+            elif eff_fa > 1e-6 and (float(patch.get_linewidth()) == 0 or eff_ea <= 1e-6):
+                # Avoid /CA 0 in PDF ExtGState for fill-only or edgecolor='none' patches
+                patch.set_linewidth(0.0)
                 patch.set_edgecolor(patch.get_facecolor())
             if has_trans:
                 report.transparency_artists_flattened += 1
@@ -942,10 +1085,13 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
         if not coll.get_visible():
             continue
         a = coll.get_alpha()
+        a_f = float(a) if a is not None else 1.0
         fcs = coll.get_facecolors()
         ecs = coll.get_edgecolors()
+        has_array = coll.get_array() is not None
+        cmap_obj = getattr(coll, "cmap", None)
         has_trans = False
-        if a is not None and float(a) < 0.999:
+        if a is not None and a_f < 0.999:
             has_trans = True
         if fcs is not None and len(fcs) > 0:
             fa = np.asarray(fcs)
@@ -965,13 +1111,34 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
                 pass
         if should_flatten:
             lbg = _local_bg(coll)
-            if fcs is not None and len(fcs) > 0:
-                new_fcs, _ = _flatten_rgba_array(np.asarray(fcs), lbg, float(a) if a is not None else None)
+            if has_trans and has_array and cmap_obj is not None:
+                # Bake alpha-blended colormap so pcolormesh/scatter(c=z)/contourf keep
+                # exact visual blended color after set_alpha(1.0) and colorbars stay synced!
+                try:
+                    samples = cmap_obj(np.linspace(0.0, 1.0, 256))
+                    eff_ca = samples[:, 3:4] * a_f
+                    bg_vec = np.array(lbg, dtype=float).reshape(1, 3)
+                    blended_rgb = np.clip(eff_ca * samples[:, :3] + (1.0 - eff_ca) * bg_vec, 0.0, 1.0)
+                    blended_rgba = np.concatenate([blended_rgb, np.ones((256, 1), dtype=float)], axis=1)
+                    new_cmap = ListedColormap(blended_rgba, name=f"{getattr(cmap_obj, 'name', 'cmap')}_flat")
+                    # Clear colorbar.alpha BEFORE set_cmap so update_normal() doesn't re-apply alpha to cbar.solids!
+                    cb = getattr(coll, "colorbar", None)
+                    if cb is not None:
+                        cb.alpha = 1.0
+                        if getattr(cb, "solids", None) is not None:
+                            cb.solids.set_alpha(1.0)
+                    coll.set_cmap(new_cmap)
+                    if cb is not None and getattr(cb, "solids", None) is not None:
+                        cb.solids.set_alpha(1.0)
+                except Exception:
+                    pass
+            elif fcs is not None and len(fcs) > 0:
+                new_fcs, _ = _flatten_rgba_array(np.asarray(fcs), lbg, a_f if a is not None else None)
                 coll.set_facecolors(new_fcs)
             if ecs is not None and len(ecs) > 0:
-                new_ecs, _ = _flatten_rgba_array(np.asarray(ecs), lbg, float(a) if a is not None else None)
+                new_ecs, _ = _flatten_rgba_array(np.asarray(ecs), lbg, a_f if a is not None else None)
                 coll.set_edgecolors(new_ecs)
-            elif fcs is not None and len(fcs) > 0 and np.all(np.asarray(coll.get_linewidths()) == 0):
+            elif (not has_array) and fcs is not None and len(fcs) > 0 and np.all(np.asarray(coll.get_linewidths()) == 0):
                 coll.set_edgecolors(coll.get_facecolors())
             coll.set_alpha(1.0)
             if has_trans:
@@ -979,6 +1146,20 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
                 # Keep flattened translucent fills below data Line2D curves when at default zorder
                 if coll.get_zorder() >= 2.0 and type(coll).__name__ == "PolyCollection":
                     coll.set_zorder(1.5)
+
+    # Second sweep on colorbar solids in case any colorbar callback re-applied alpha
+    if should_flatten:
+        for coll in fig.findobj(Collection):
+            if coll.get_visible():
+                ca = coll.get_alpha()
+                if ca is not None and float(ca) < 0.999:
+                    coll.set_alpha(1.0)
+                    fcs2 = coll.get_facecolors()
+                    if fcs2 is not None and len(fcs2) > 0:
+                        arr2 = np.asarray(fcs2, dtype=float)
+                        if arr2.ndim == 2 and arr2.shape[1] >= 4 and np.any((arr2[:, 3] > 1e-6) & (arr2[:, 3] < 0.999)):
+                            nf2, _ = _flatten_rgba_array(arr2, _local_bg(coll), None)
+                            coll.set_facecolors(nf2)
 
     for im in list(fig.findobj(AxesImage)) + list(fig.findobj(FigureImage)):
         if not im.get_visible():
@@ -1007,7 +1188,7 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
                 report.transparency_artists_flattened += 1
 
     # Flatten legend frames explicitly (matplotlib defaults framealpha=0.8!)
-    for leg in list(fig.legends) + [ax.get_legend() for ax in fig.axes if ax.get_legend() is not None]:
+    for leg in _all_figure_legends(fig) + [ax.get_legend() for ax in fig.axes if ax.get_legend() is not None]:
         frame = leg.get_frame()
         if frame is not None and frame.get_visible():
             fa = frame.get_alpha()
@@ -1024,54 +1205,47 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
                     if eff_ea > 1e-6:
                         frame.set_edgecolor(_blend_rgba_over_rgb((ec[0], ec[1], ec[2], eff_ea), lbg)[:3])
                     else:
+                        frame.set_linewidth(0.0)
                         frame.set_edgecolor(frame.get_facecolor())
                     report.transparency_artists_flattened += 1
 
-    # Flatten text alpha & bbox alpha
-    # Collect out-of-range unrendered tick labels so matplotlib's off-axis tick
-    # objects (e.g., tick at -5 on [0, 23] imshow) are NOT treated as visible text.
-    out_of_range_tick_labels: Set[int] = set()
-    for ax in fig.axes:
-        if not ax.get_visible():
-            continue
-        xlo, xhi = sorted(ax.get_xlim())
-        ylo, yhi = sorted(ax.get_ylim())
-        eps_x = max(1e-9, abs(xhi - xlo) * 1e-6)
-        eps_y = max(1e-9, abs(yhi - ylo) * 1e-6)
-        for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < xlo - eps_x or loc > xhi + eps_x:
-                out_of_range_tick_labels.add(id(tick.label1))
-                out_of_range_tick_labels.add(id(tick.label2))
-        for tick in list(ax.yaxis.get_major_ticks()) + list(ax.yaxis.get_minor_ticks()):
-            loc = float(tick.get_loc())
-            if (not tick.get_visible()) or loc < ylo - eps_y or loc > yhi + eps_y:
-                out_of_range_tick_labels.add(id(tick.label1))
-                out_of_range_tick_labels.add(id(tick.label2))
+    # Flatten text alpha & RGBA text color & bbox alpha
+    out_of_range_tick_labels = _collect_out_of_range_tick_labels(fig)
 
     for t in fig.findobj(Text):
         if not t.get_visible() or id(t) in out_of_range_tick_labels:
             continue
         a = t.get_alpha()
-        if a is not None and float(a) < 0.999:
+        a_f = float(a) if a is not None else 1.0
+        tc = mcolors.to_rgba(t.get_color())
+        eff_ta = tc[3] * a_f
+        if (1e-6 < eff_ta < 0.999) or (a is not None and a_f < 0.999):
             report.transparency_artists_found += 1
             if should_flatten:
                 lbg = _local_bg(t)
-                tc = mcolors.to_rgba(t.get_color())
-                t.set_color(_blend_rgba_over_rgb((tc[0], tc[1], tc[2], tc[3] * float(a)), lbg)[:3])
+                t.set_color(_blend_rgba_over_rgb((tc[0], tc[1], tc[2], eff_ta), lbg)[:3])
                 t.set_alpha(1.0)
                 report.transparency_artists_flattened += 1
         bbox_patch = t.get_bbox_patch()
         if bbox_patch is not None and bbox_patch.get_visible():
             ba = bbox_patch.get_alpha()
+            ba_f = float(ba) if ba is not None else 1.0
             bfc = mcolors.to_rgba(bbox_patch.get_facecolor())
-            if (ba is not None and float(ba) < 0.999) or (1e-6 < bfc[3] < 0.999):
+            bec = mcolors.to_rgba(bbox_patch.get_edgecolor())
+            eff_ba = bfc[3] * ba_f
+            eff_bea = bec[3] * ba_f
+            if (ba is not None and ba_f < 0.999) or (1e-6 < eff_ba < 0.999) or (1e-6 < eff_bea < 0.999):
                 report.transparency_artists_found += 1
                 if should_flatten:
                     lbg = _local_bg(t)
-                    eff_ba = bfc[3] * (float(ba) if ba is not None else 1.0)
                     bbox_patch.set_alpha(1.0)
-                    bbox_patch.set_facecolor(_blend_rgba_over_rgb((bfc[0], bfc[1], bfc[2], eff_ba), lbg)[:3])
+                    if eff_ba > 1e-6:
+                        bbox_patch.set_facecolor(_blend_rgba_over_rgb((bfc[0], bfc[1], bfc[2], eff_ba), lbg)[:3])
+                    if eff_bea > 1e-6 and float(bbox_patch.get_linewidth()) > 0:
+                        bbox_patch.set_edgecolor(_blend_rgba_over_rgb((bec[0], bec[1], bec[2], eff_bea), lbg)[:3])
+                    elif eff_ba > 1e-6:
+                        bbox_patch.set_linewidth(0.0)
+                        bbox_patch.set_edgecolor(bbox_patch.get_facecolor())
                     report.transparency_artists_flattened += 1
 
     # Check if multiple translucent fills overlapped
@@ -1082,7 +1256,33 @@ def _flatten_transparency_and_background(fig: Figure, spec: ExportSpec, report: 
                 break
 
 
-def _audit_embedded_images(fig: Figure, report: PrepReport) -> None:
+def _snapshot_embedded_image_sources(fig: Figure) -> Dict[int, Dict[str, Any]]:
+    """Capture original image array dimensionality BEFORE alpha flattening converts 2D heatmaps to 3D RGB."""
+    snap: Dict[int, Dict[str, Any]] = {}
+    for im in list(fig.findobj(AxesImage)) + list(fig.findobj(FigureImage)):
+        if not im.get_visible():
+            continue
+        arr = im.get_array()
+        if arr is None:
+            continue
+        np_arr = np.asarray(arr)
+        if np_arr.ndim < 2:
+            continue
+        src_h, src_w = int(np_arr.shape[0]), int(np_arr.shape[1])
+        snap[id(im)] = {
+            "source_pixel_width": src_w,
+            "source_pixel_height": src_h,
+            "channels": 1 if np_arr.ndim == 2 else int(np_arr.shape[2]),
+            "likely_data_matrix_heatmap": bool(np_arr.ndim == 2 and max(src_w, src_h) <= 64),
+        }
+    return snap
+
+
+def _audit_embedded_images(
+    fig: Figure,
+    report: PrepReport,
+    source_snapshot: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> None:
     """Measure true native effective DPI of embedded AxesImage/FigureImage artists."""
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
@@ -1098,7 +1298,9 @@ def _audit_embedded_images(fig: Figure, report: PrepReport) -> None:
         np_arr = np.asarray(arr)
         if np_arr.ndim < 2:
             continue
-        src_h, src_w = int(np_arr.shape[0]), int(np_arr.shape[1])
+        orig = (source_snapshot or {}).get(id(im))
+        src_h = int(orig["source_pixel_height"]) if orig else int(np_arr.shape[0])
+        src_w = int(orig["source_pixel_width"]) if orig else int(np_arr.shape[1])
         try:
             bb = im.get_window_extent(renderer)
             ren_w_in = float(bb.width) / dpi
@@ -1109,8 +1311,13 @@ def _audit_embedded_images(fig: Figure, report: PrepReport) -> None:
             continue
         eff_dpi_x = src_w / ren_w_in
         eff_dpi_y = src_h / ren_h_in
-        # Heuristic: 2D scalar matrices (e.g., correlation heatmaps with shape <= 64x64) vs embedded photos/micrographs
-        is_small_matrix = (np_arr.ndim == 2 and max(src_w, src_h) <= 64)
+        # Preserve original 2D small-matrix classification even if alpha flattening baked it into 3D RGB
+        is_small_matrix = (
+            bool(orig["likely_data_matrix_heatmap"])
+            if orig is not None
+            else (np_arr.ndim == 2 and max(src_w, src_h) <= 64)
+        )
+        channels = int(orig["channels"]) if orig is not None else (1 if np_arr.ndim == 2 else int(np_arr.shape[2]))
         report.embedded_images.append({
             "index": idx,
             "source_pixel_width": src_w,
@@ -1120,7 +1327,7 @@ def _audit_embedded_images(fig: Figure, report: PrepReport) -> None:
             "native_effective_dpi_x": round(eff_dpi_x, 2),
             "native_effective_dpi_y": round(eff_dpi_y, 2),
             "min_native_effective_dpi": round(min(eff_dpi_x, eff_dpi_y), 2),
-            "channels": 1 if np_arr.ndim == 2 else int(np_arr.shape[2]),
+            "channels": channels,
             "likely_data_matrix_heatmap": is_small_matrix,
         })
 
@@ -1165,7 +1372,7 @@ def _measure_content_bbox_px_detailed(fig: Figure) -> Tuple[float, float, float,
             except Exception:
                 pass
 
-    for leg in fig.legends:
+    for leg in _all_figure_legends(fig):
         if leg.get_visible():
             try:
                 _include_bbox(leg.get_window_extent(renderer))
@@ -1466,25 +1673,47 @@ def _resolve_text_overlaps(fig: Figure, spec: ExportSpec, report: PrepReport) ->
         if not wrapped_any:
             break
 
-    # Step 3: Handle non-title colliding texts (e.g., dense x-ticks or sibling axis labels)
+    # Step 3: Handle non-title colliding texts (e.g., dense x-ticks, inset corner x/y ticks, ylabel vs title, or sibling axis labels)
     ov_cur, overlaps_cur, pairs_cur = _compute_overflow_detailed(fig, spec.margin_mm)
     if overlaps_cur:
-        xtick_to_ax: Dict[int, Any] = {}
-        for ax in fig.axes:
-            for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
-                xtick_to_ax[id(tick.label1)] = ax
-                xtick_to_ax[id(tick.label2)] = ax
-
-        for _ in range(4):
+        for _ in range(6):
             ov_cur, overlaps_cur, pairs_cur = _compute_overflow_detailed(fig, spec.margin_mm)
             if not overlaps_cur:
                 break
+            xtick_to_ax: Dict[int, Any] = {}
+            ytick_to_ax: Dict[int, Any] = {}
+            for ax in _all_axes(fig):
+                for tick in list(ax.xaxis.get_major_ticks()) + list(ax.xaxis.get_minor_ticks()):
+                    xtick_to_ax[id(tick.label1)] = ax
+                    xtick_to_ax[id(tick.label2)] = ax
+                for tick in list(ax.yaxis.get_major_ticks()) + list(ax.yaxis.get_minor_ticks()):
+                    ytick_to_ax[id(tick.label1)] = ax
+                    ytick_to_ax[id(tick.label2)] = ax
+
             step_changed = False
-            # 3a. Colliding x-tick labels on same axis: rotate gently or reduce size down to floor_pt
+            # 3a. Colliding x-tick labels on same axis, OR corner x-tick vs y-tick on same axis (including inset_axes!)
             tick_axes_to_fix = set()
+            corner_xy_axes_to_fix = set()
             for a1, a2 in pairs_cur:
                 if id(a1) in xtick_to_ax and xtick_to_ax.get(id(a1)) is xtick_to_ax.get(id(a2)):
                     tick_axes_to_fix.add(xtick_to_ax[id(a1)])
+                elif (id(a1) in xtick_to_ax and id(a2) in ytick_to_ax and xtick_to_ax[id(a1)] is ytick_to_ax[id(a2)]):
+                    corner_xy_axes_to_fix.add(xtick_to_ax[id(a1)])
+                elif (id(a2) in xtick_to_ax and id(a1) in ytick_to_ax and xtick_to_ax[id(a2)] is ytick_to_ax[id(a1)]):
+                    corner_xy_axes_to_fix.add(xtick_to_ax[id(a2)])
+            for ax in corner_xy_axes_to_fix:
+                try:
+                    cur_x_vis = [lbl for lbl in ax.get_xticklabels() if lbl.get_visible() and lbl.get_text().strip()]
+                    if len(cur_x_vis) >= 3:
+                        ax.xaxis.set_major_locator(MaxNLocator(nbins=max(2, len(cur_x_vis) - 1), prune="lower"))
+                    else:
+                        ax.yaxis.set_major_locator(MaxNLocator(nbins=3, prune="lower"))
+                    step_changed = True
+                    changed = True
+                    report.layout_reflow_applied = True
+                    report.notes.append("Pruned lower corner tick on compact/inset axis to eliminate x/y tick label overlap.")
+                except Exception:
+                    pass
             for ax in tick_axes_to_fix:
                 lbls = [lbl for lbl in ax.get_xticklabels() if lbl.get_visible() and lbl.get_text().strip()]
                 if lbls and all(abs(float(lbl.get_rotation())) < 5.0 for lbl in lbls):
@@ -1501,7 +1730,7 @@ def _resolve_text_overlaps(fig: Figure, spec: ExportSpec, report: PrepReport) ->
                     changed = True
                     report.layout_reflow_applied = True
 
-            # 3b. Colliding texts on distinct sibling axes: slightly widen inter-axes gap
+            # 3b. Colliding texts on distinct sibling axes: slightly widen inter-axes gap (skip inset axes_locator children)
             if not step_changed and len(fig.axes) >= 2:
                 cross_ax = any(
                     a1.axes is not None and a2.axes is not None and a1.axes is not a2.axes
@@ -1513,6 +1742,8 @@ def _resolve_text_overlaps(fig: Figure, spec: ExportSpec, report: PrepReport) ->
                     except Exception:
                         pass
                     for ax in fig.axes:
+                        if getattr(ax, "get_axes_locator", lambda: None)() is not None:
+                            continue
                         b = ax.get_position().frozen()
                         if b.width > 0.12:
                             cx = b.x0 + 0.5 * b.width
@@ -1522,7 +1753,7 @@ def _resolve_text_overlaps(fig: Figure, spec: ExportSpec, report: PrepReport) ->
                             changed = True
                             report.layout_reflow_applied = True
 
-            # 3c. Fallback: reduce colliding text font sizes down to floor_pt
+            # 3c. Fallback: reduce colliding text font sizes down to floor_pt, or wrap long colliding axis labels
             if not step_changed:
                 colliding_arts = list({id(a): a for pair in pairs_cur for a in pair}.values())
                 for a in colliding_arts:
@@ -1532,11 +1763,80 @@ def _resolve_text_overlaps(fig: Figure, spec: ExportSpec, report: PrepReport) ->
                         step_changed = True
                         changed = True
                         report.layout_reflow_applied = True
+            if not step_changed:
+                colliding_arts = list({id(a): a for pair in pairs_cur for a in pair}.values())
+                colliding_arts.sort(key=lambda a: len(a.get_text()), reverse=True)
+                for a in colliding_arts:
+                    wrapped = _wrap_text_outside_math(a.get_text())
+                    if wrapped is not None:
+                        a.set_text(wrapped)
+                        step_changed = True
+                        changed = True
+                        report.layout_reflow_applied = True
+                        report.notes.append(f"Wrapped colliding label {wrapped!r} onto two lines within fixed canvas.")
+                        break
 
             if not step_changed:
                 break
 
     return changed
+
+
+def _pull_figure_legends_inside(fig: Figure, pad_x_frac: float, pad_y_frac: float, report: PrepReport) -> Dict[str, float]:
+    """Pull any overflowing figure-level legends inside the safe canvas band and return
+    extra margin fractions to reserve on each side so axes don't collide with the legend."""
+    reserved = {"left": 0.0, "right": 0.0, "bottom": 0.0, "top": 0.0}
+    fig_legends = [lg for lg in _all_figure_legends(fig) if lg.get_visible()]
+    if not fig_legends:
+        return reserved
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    w_px = float(fig.bbox.width)
+    h_px = float(fig.bbox.height)
+    px_pad_x = pad_x_frac * w_px
+    px_pad_y = pad_y_frac * h_px
+
+    for lg in fig_legends:
+        moved = False
+        for _ in range(3):
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            try:
+                bb = lg.get_window_extent(renderer)
+            except Exception:
+                break
+            ov_top = max(0.0, bb.y1 - (h_px - px_pad_y))
+            ov_bot = max(0.0, px_pad_y - bb.y0)
+            ov_left = max(0.0, px_pad_x - bb.x0)
+            ov_right = max(0.0, bb.x1 - (w_px - px_pad_x))
+            if ov_top <= 0.5 and ov_bot <= 0.5 and ov_left <= 0.5 and ov_right <= 0.5:
+                break
+            # Account for matplotlib borderaxespad by shifting directly by measured bb overflow
+            new_x0 = (bb.x0 + ov_left - ov_right) / w_px
+            new_y0 = (bb.y0 + ov_bot - ov_top) / h_px
+            leg_w = bb.width / w_px
+            leg_h = bb.height / h_px
+            new_x0 = max(pad_x_frac, min(1.0 - pad_x_frac - leg_w, new_x0))
+            new_y0 = max(pad_y_frac, min(1.0 - pad_y_frac - leg_h, new_y0))
+            try:
+                lg.borderaxespad = 0.0
+                lg.set_loc("lower left")
+                lg.set_bbox_to_anchor((new_x0, new_y0), transform=fig.transFigure)
+                moved = True
+                report.layout_reflow_applied = True
+            except Exception:
+                break
+            if ov_top > 0.5:
+                reserved["top"] = max(reserved["top"], min(0.32, (1.0 - new_y0) + 0.02))
+            if ov_bot > 0.5:
+                reserved["bottom"] = max(reserved["bottom"], min(0.32, (new_y0 + leg_h) + 0.02))
+            if ov_left > 0.5:
+                reserved["left"] = max(reserved["left"], min(0.35, (new_x0 + leg_w) + 0.02))
+            if ov_right > 0.5:
+                reserved["right"] = max(reserved["right"], min(0.35, (1.0 - new_x0) + 0.02))
+        if moved:
+            report.notes.append("Pulled overflowing figure-level legend inside safe canvas margin and reserved axes clearance.")
+    return reserved
 
 
 def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allow_reflow: bool = True) -> None:
@@ -1560,53 +1860,66 @@ def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allo
         report.overlapping_text_pairs = overlaps0
         return
 
+    w_px = float(fig.bbox.width)
+    h_px = float(fig.bbox.height)
+    pad_x_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / w_px
+    pad_y_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / h_px
+
+    # Step 0: Pull any overflowing figure-level legends cleanly inside safe margins first
+    leg_reserved = _pull_figure_legends_inside(fig, pad_x_frac, pad_y_frac, report)
+
+    movable_axes = [ax for ax in fig.axes if getattr(ax, "get_axes_locator", lambda: None)() is None]
+
     # Save original axes positions so we can roll back if tight_layout worsens things
-    orig_positions = [ax.get_position().frozen() for ax in fig.axes]
+    orig_positions = [ax.get_position().frozen() for ax in movable_axes]
 
     # Stage 1: try tight_layout if not constrained_layout and not already clean
-    if not fig.get_constrained_layout() and len(fig.axes) >= 1:
+    if not fig.get_constrained_layout() and len(movable_axes) >= 1:
+        rect = [
+            leg_reserved["left"],
+            leg_reserved["bottom"],
+            max(0.25, 1.0 - leg_reserved["right"]),
+            max(0.25, 1.0 - leg_reserved["top"]),
+        ]
         best_pos = orig_positions
-        best_score = (len(overlaps0), total_ov0)
+        ov_base, overlaps_base = _compute_overflow(fig, spec.margin_mm)
+        best_score = (len(overlaps_base), ov_base["left"] + ov_base["right"] + ov_base["bottom"] + ov_base["top"])
         pad_trials = [(0.6, 1.0, 0.8)]
-        if len(fig.axes) >= 2 and len(overlaps0) > 0:
+        if len(movable_axes) >= 2 and (len(overlaps_base) > 0 or _has_crowded_titles()):
             pad_trials.append((0.6, 1.6, 1.2))
         for pad_v, w_pad_v, h_pad_v in pad_trials:
             try:
-                for ax, pos in zip(fig.axes, orig_positions):
+                for ax, pos in zip(movable_axes, orig_positions):
                     ax.set_position(pos)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    fig.tight_layout(pad=pad_v, w_pad=w_pad_v, h_pad=h_pad_v)
+                    fig.tight_layout(pad=pad_v, w_pad=w_pad_v, h_pad=h_pad_v, rect=rect)
                 ov_try, overlaps_try = _compute_overflow(fig, spec.margin_mm)
                 score_try = (len(overlaps_try), ov_try["left"] + ov_try["right"] + ov_try["bottom"] + ov_try["top"])
                 if score_try < best_score:
                     best_score = score_try
-                    best_pos = [ax.get_position().frozen() for ax in fig.axes]
+                    best_pos = [ax.get_position().frozen() for ax in movable_axes]
                     report.layout_reflow_applied = True
             except Exception:
                 continue
-        for ax, pos in zip(fig.axes, best_pos):
+        for ax, pos in zip(movable_axes, best_pos):
             ax.set_position(pos)
 
-    # Outer 2-cycle loop: resolve text overlaps / crowded titles + affine-inset any edge overflow
-    for _cycle in range(2):
+    # Outer 3-cycle loop: resolve text overlaps / crowded titles + affine-inset any edge overflow
+    for _cycle in range(3):
         ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
         if len(overlaps_cur) > 0 or _has_crowded_titles():
             _resolve_text_overlaps(fig, spec, report)
 
         ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
-        if (ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]) > 0.5 and fig.axes:
+        if (ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]) > 0.5 and movable_axes:
             try:
                 fig.set_layout_engine(None)
             except Exception:
                 pass
 
-            w_px = float(fig.bbox.width)
-            h_px = float(fig.bbox.height)
-            pad_x_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / w_px
-            pad_y_frac = min(spec.margin_mm / MM_PER_INCH * float(fig.dpi), 0.04 * min(w_px, h_px)) / h_px
-
             for it in range(1, 9):
+                _pull_figure_legends_inside(fig, pad_x_frac, pad_y_frac, report)
                 ov_cur, overlaps_cur = _compute_overflow(fig, spec.margin_mm)
                 rem = ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]
                 if rem <= 0.5:
@@ -1617,7 +1930,7 @@ def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allo
 
                 # Clamp figure-level texts (suptitle, supxlabel, supylabel, fig.text) inside safe band
                 renderer = fig.canvas.get_renderer()
-                for ft in fig.texts:
+                for ft in _all_figure_texts(fig):
                     if not ft.get_visible() or not ft.get_text().strip():
                         continue
                     try:
@@ -1625,16 +1938,16 @@ def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allo
                         x, y = ft.get_position()
                         if bb.y1 > h_px - pad_y_frac * h_px:
                             dy = (bb.y1 - (h_px - pad_y_frac * h_px)) / h_px
-                            ft.set_y(max(0.5, y - dy))
+                            ft.set_y(max(pad_y_frac, y - dy))
                         if bb.y0 < pad_y_frac * h_px:
                             dy = (pad_y_frac * h_px - bb.y0) / h_px
-                            ft.set_y(min(0.5, y + dy))
+                            ft.set_y(min(1.0 - pad_y_frac, y + dy))
                         if bb.x0 < pad_x_frac * w_px:
                             dx = (pad_x_frac * w_px - bb.x0) / w_px
-                            ft.set_x(min(0.5, x + dx))
+                            ft.set_x(min(1.0 - pad_x_frac, x + dx))
                         if bb.x1 > w_px - pad_x_frac * w_px:
                             dx = (bb.x1 - (w_px - pad_x_frac * w_px)) / w_px
-                            ft.set_x(max(0.5, x - dx))
+                            ft.set_x(max(pad_x_frac, x - dx))
                     except Exception:
                         pass
 
@@ -1643,8 +1956,8 @@ def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allo
                 if (ov_cur["left"] + ov_cur["right"] + ov_cur["bottom"] + ov_cur["top"]) <= 0.5:
                     break
 
-                # Compute union bounding box of all axes in figure coordinates
-                ax_boxes = [ax.get_position().frozen() for ax in fig.axes]
+                # Compute union bounding box of movable axes in figure coordinates
+                ax_boxes = [ax.get_position().frozen() for ax in movable_axes]
                 ax_x0 = min(b.x0 for b in ax_boxes)
                 ax_x1 = max(b.x1 for b in ax_boxes)
                 ax_y0 = min(b.y0 for b in ax_boxes)
@@ -1675,7 +1988,7 @@ def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allo
                 sx = (new_x1 - new_x0) / ax_w
                 sy = (new_y1 - new_y0) / ax_h
 
-                for ax, b in zip(fig.axes, ax_boxes):
+                for ax, b in zip(movable_axes, ax_boxes):
                     nx0 = new_x0 + (b.x0 - ax_x0) * sx
                     ny0 = new_y0 + (b.y0 - ax_y0) * sy
                     nw = max(0.02, b.width * sx)
@@ -1693,6 +2006,10 @@ def _reflow_fixed_canvas(fig: Figure, spec: ExportSpec, report: PrepReport, allo
 
 def prepare_figure(fig: Figure, spec: ExportSpec, allow_reflow: bool = True) -> PrepReport:
     """Run all non-destructive technical preparations on fig in-place."""
+    if not isinstance(getattr(fig, "canvas", None), FigureCanvasAgg):
+        FigureCanvasAgg(fig)
+    enforce_export_rcparams(spec)
+
     orig_w_in, orig_h_in = fig.get_size_inches()
     target_w_mm, target_h_mm = _compute_target_size_mm(fig, spec)
     target_w_in = mm_to_inches(target_w_mm)
@@ -1717,14 +2034,36 @@ def prepare_figure(fig: Figure, spec: ExportSpec, allow_reflow: bool = True) -> 
         target_size_mm=(round(target_w_mm, 4), round(target_h_mm, 4)),
     )
 
+    # Snapshot original embedded image metadata BEFORE alpha flattening converts 2D heatmaps to 3D RGB
+    img_source_snapshot = _snapshot_embedded_image_sources(fig)
+
     _apply_fonts_and_glyph_audit(fig, spec, report)
     _enforce_line_widths(fig, spec, report)
     _flatten_transparency_and_background(fig, spec, report)
     _reflow_fixed_canvas(fig, spec, report, allow_reflow=allow_reflow)
+
+    # Post-reflow pass: clamp any newly generated ticks' stroke widths & font sizes
+    _enforce_line_widths(fig, spec, report)
+    min_fs = spec.min_font_size_pt
+    max_fs = spec.max_font_size_pt
+    if min_fs is not None or max_fs is not None:
+        for t in fig.findobj(Text):
+            if t.get_visible() and t.get_text():
+                sz = float(t.get_fontsize())
+                new_sz = sz
+                if min_fs is not None and new_sz < min_fs:
+                    new_sz = min_fs
+                if max_fs is not None and new_sz > max_fs:
+                    new_sz = max_fs
+                if abs(new_sz - sz) > 1e-6:
+                    t.set_fontsize(new_sz)
+                    report.font_size_adjustments += 1
+    enforce_export_rcparams(spec)
+
     min_m, max_m = _measure_visible_font_sizes(fig)
     if min_m is not None:
         report.min_font_size_pt_measured = min_m
     if max_m is not None:
         report.max_font_size_pt_measured = max_m
-    _audit_embedded_images(fig, report)
+    _audit_embedded_images(fig, report, source_snapshot=img_source_snapshot)
     return report

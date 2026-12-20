@@ -100,6 +100,59 @@ def rgb_uint8_array_to_gray(rgb: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(gray), 0, 255).astype(np.uint8)
 
 
+def _find_gs_binary() -> Optional[str]:
+    for cand in ("gs", "gswin64c", "gswin32c"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def _parse_pdf_indirect_objects(data: bytes) -> Dict[int, Tuple[int, bytes]]:
+    """Stream-aware indirect object parser (avoids splitting binary FontFile2/Image streams
+    that accidentally contain 'endobj' or 'endstream' bytes)."""
+    objects: Dict[int, Tuple[int, bytes]] = {}
+    hdr_re = re.compile(rb"(?:^|[\r\n])(\d+)\s+(\d+)\s+obj\b")
+    pos = 0
+    n = len(data)
+    while pos < n:
+        m = hdr_re.search(data, pos)
+        if not m:
+            break
+        oid = int(m.group(1))
+        gen = int(m.group(2))
+        body_start = m.end()
+        # Look for either 'stream' or 'endobj' next
+        sm = re.search(rb"\bstream(?:\r\n|\n|\r)", data[body_start : min(n, body_start + 8192)])
+        em_obj = re.search(rb"\bendobj\b", data[body_start : min(n, body_start + 8192)])
+        if sm and (em_obj is None or sm.start() < em_obj.start()):
+            dict_slice = data[body_start : body_start + sm.start()]
+            stream_data_start = body_start + sm.end()
+            # Try direct integer /Length first (not indirect 'N 0 R')
+            len_m = re.search(rb"/Length\s+(\d+)(?!\s+\d+\s+R\b)", dict_slice)
+            body_end = -1
+            if len_m:
+                slen = int(len_m.group(1))
+                after_stream = stream_data_start + slen
+                end_m = re.search(rb"\s*endstream\s*endobj\b", data[after_stream : min(n, after_stream + 64)])
+                if end_m:
+                    body_end = after_stream + end_m.end() - len(b"endobj")
+                    pos = after_stream + end_m.end()
+            if body_end < 0:
+                end_m = re.search(rb"(?:\r\n|\n|\r)?endstream\s*endobj\b", data[stream_data_start:])
+                if not end_m:
+                    break
+                body_end = stream_data_start + end_m.end() - len(b"endobj")
+                pos = stream_data_start + end_m.end()
+            objects[oid] = (gen, data[body_start:body_end])
+        else:
+            end_m = re.search(rb"\bendobj\b", data[body_start:])
+            if not end_m:
+                break
+            body_end = body_start + end_m.start()
+            objects[oid] = (gen, data[body_start:body_end])
+            pos = body_start + end_m.end()
+    return objects
 def _find_system_cmyk_icc() -> Optional[str]:
     candidates = [
         "/usr/share/color/icc/colord/FOGRA39L_coated.icc",
@@ -347,19 +400,94 @@ def _mask_pdf_strings(text: str) -> Tuple[str, List[str]]:
     return "".join(out), placeholders
 
 
+def _rewrite_cs_scn_sequences(masked: str, target_mode: str) -> str:
+    """Safely rewrite /DeviceRGB|/DeviceGray cs/CS together with matching sc/scn/SC/SCN operands."""
+    num_pat = rf"^{_PDF_NUM}$"
+    num_re = re.compile(num_pat)
+    tok_re = re.compile(r"\x00STR\d+\x00|/[^\s/<>\[\]()%]+|[^\s/<>\[\]()%]+|<<|>>|\[|\]")
+    parts: List[str] = []
+    pos = 0
+    stroke_cs: Optional[str] = None
+    fill_cs: Optional[str] = None
+    # Track pending operands as (start_idx, end_idx, token_str)
+    operands: List[Tuple[int, int, str]] = []
+    replacements: List[Tuple[int, int, str]] = []
+
+    for m in tok_re.finditer(masked):
+        tok = m.group(0)
+        s_idx, e_idx = m.start(), m.end()
+        if tok in ("CS", "cs"):
+            if operands:
+                cs_s, cs_e, cs_tok = operands[-1]
+                new_cs = None
+                if target_mode == "CMYK" and cs_tok in ("/DeviceRGB", "/DeviceGray"):
+                    new_cs = "/DeviceCMYK"
+                elif target_mode == "GRAYSCALE" and cs_tok == "/DeviceRGB":
+                    new_cs = "/DeviceGray"
+                elif target_mode == "RGB" and cs_tok == "/DeviceGray":
+                    new_cs = "/DeviceRGB"
+                if tok == "CS":
+                    stroke_cs = cs_tok if new_cs else None
+                else:
+                    fill_cs = cs_tok if new_cs else None
+                if new_cs:
+                    replacements.append((cs_s, cs_e, new_cs))
+            operands.clear()
+        elif tok in ("SC", "SCN", "sc", "scn"):
+            active = stroke_cs if tok in ("SC", "SCN") else fill_cs
+            if active == "/DeviceRGB" and len(operands) >= 3:
+                o3 = operands[-3:]
+                if all(num_re.match(x[2]) for x in o3):
+                    r, g, b = float(o3[0][2]), float(o3[1][2]), float(o3[2][2])
+                    if target_mode == "CMYK":
+                        c, mm, y, k = rgb_float_to_cmyk(r, g, b)
+                        replacements.append((o3[0][0], o3[2][1], f"{c:.6g} {mm:.6g} {y:.6g} {k:.6g}"))
+                    elif target_mode == "GRAYSCALE":
+                        y = rgb_float_to_gray(r, g, b)
+                        replacements.append((o3[0][0], o3[2][1], f"{y:.6g}"))
+            elif active == "/DeviceGray" and len(operands) >= 1:
+                o1 = operands[-1]
+                if num_re.match(o1[2]):
+                    v = max(0.0, min(1.0, float(o1[2])))
+                    if target_mode == "CMYK":
+                        replacements.append((o1[0], o1[1], f"0 0 0 {1.0 - v:.6g}"))
+                    elif target_mode == "RGB":
+                        replacements.append((o1[0], o1[1], f"{v:.6g} {v:.6g} {v:.6g}"))
+            operands.clear()
+        elif tok in ("rg", "RG", "k", "K", "g", "G"):
+            if tok in ("RG", "K", "G"):
+                stroke_cs = None
+            else:
+                fill_cs = None
+            operands.clear()
+        elif tok in ("q", "Q", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n", "BT", "ET", "Do", "cm", "w", "gs", "m", "l", "c", "re", "h", "W", "W*", "Tj", "TJ", "Tf", "Tm", "Td"):
+            operands.clear()
+        else:
+            operands.append((s_idx, e_idx, tok))
+
+    if not replacements:
+        return masked
+    replacements.sort(key=lambda r: r[0])
+    for rs, re_i, rep in replacements:
+        if rs < pos:
+            continue
+        parts.append(masked[pos:rs])
+        parts.append(rep)
+        pos = re_i
+    parts.append(masked[pos:])
+    return "".join(parts)
+
+
 def _rewrite_pdf_content_stream(stream_bytes: bytes, target_mode: str) -> bytes:
-    """Rewrite PDF content stream color operators to DeviceCMYK or DeviceGray,
-    preserving literal strings (including balanced nested parentheses), hex strings
-    <...>, and % comments untouched."""
+    """Rewrite PDF content stream color operators to DeviceCMYK, DeviceGray, or DeviceRGB,
+    preserving literal strings (balanced nested parentheses), hex strings <...>, and % comments."""
     text = stream_bytes.decode("latin1")
     masked, placeholders = _mask_pdf_strings(text)
 
-    if target_mode == "CMYK":
-        masked = re.sub(r"/DeviceRGB\s+CS\b", "/DeviceCMYK CS", masked)
-        masked = re.sub(r"/DeviceRGB\s+cs\b", "/DeviceCMYK cs", masked)
-        masked = re.sub(r"/DeviceGray\s+CS\b", "/DeviceCMYK CS", masked)
-        masked = re.sub(r"/DeviceGray\s+cs\b", "/DeviceCMYK cs", masked)
+    if any(tok in masked for tok in ("/DeviceRGB", "/DeviceGray")):
+        masked = _rewrite_cs_scn_sequences(masked, target_mode)
 
+    if target_mode == "CMYK":
         def _repl_rg(m: re.Match) -> str:
             c, mm, y, k = rgb_float_to_cmyk(float(m.group(1)), float(m.group(2)), float(m.group(3)))
             op = "k" if m.group(4) == "rg" else "K"
@@ -375,9 +503,6 @@ def _rewrite_pdf_content_stream(stream_bytes: bytes, target_mode: str) -> bytes:
         masked = _RE_PDF_G.sub(_repl_g, masked)
 
     elif target_mode == "GRAYSCALE":
-        masked = re.sub(r"/DeviceRGB\s+CS\b", "/DeviceGray CS", masked)
-        masked = re.sub(r"/DeviceRGB\s+cs\b", "/DeviceGray cs", masked)
-
         def _repl_rg_gray(m: re.Match) -> str:
             y = rgb_float_to_gray(float(m.group(1)), float(m.group(2)), float(m.group(3)))
             op = "g" if m.group(4) == "rg" else "G"
@@ -385,10 +510,68 @@ def _rewrite_pdf_content_stream(stream_bytes: bytes, target_mode: str) -> bytes:
 
         masked = _RE_PDF_RG.sub(_repl_rg_gray, masked)
 
+    elif target_mode == "RGB":
+        def _repl_g_rgb(m: re.Match) -> str:
+            v = max(0.0, min(1.0, float(m.group(1))))
+            op = "rg" if m.group(2) == "g" else "RG"
+            return f"{v:.6g} {v:.6g} {v:.6g} {op}"
+
+        masked = _RE_PDF_G.sub(_repl_g_rgb, masked)
+
     if placeholders:
         masked = re.sub(r"\x00STR(\d+)\x00", lambda m: placeholders[int(m.group(1))], masked)
 
     return masked.encode("latin1")
+
+
+def _convert_pdf_shading4_stream(
+    dict_part: bytes,
+    raw_stream: bytes,
+    is_flate: bool,
+    target_mode: str,
+) -> Optional[Tuple[bytes, bytes]]:
+    """Convert matplotlib /ShadingType 4 (Gouraud RGB triangle mesh) stream to CMYK or Grayscale."""
+    if target_mode not in ("CMYK", "GRAYSCALE"):
+        return None
+    if not re.search(rb"/ShadingType\s+4\b", dict_part):
+        return None
+    if not re.search(rb"/ColorSpace\s*/DeviceRGB\b", dict_part):
+        return None
+    if not _is_single_flate_or_unfiltered(dict_part):
+        return None
+    bpf = _re_pdf_int(dict_part, rb"/BitsPerFlag\s+(\d+)", 0)
+    bpc_coord = _re_pdf_int(dict_part, rb"/BitsPerCoordinate\s+(\d+)", 0)
+    bpc_col = _re_pdf_int(dict_part, rb"/BitsPerComponent\s+(\d+)", 0)
+    if bpf != 8 or bpc_coord != 32 or bpc_col != 8:
+        return None
+    dec = zlib.decompress(raw_stream) if is_flate else raw_stream
+    # Each vertex: 1B flag + 4B x + 4B y + 3B RGB = 12 bytes
+    if len(dec) == 0 or len(dec) % 12 != 0:
+        return None
+    arr = np.frombuffer(dec, dtype=np.uint8).reshape(-1, 12)
+    head9 = arr[:, :9]
+    rgb = arr[:, 9:12]
+    if target_mode == "CMYK":
+        conv_col = rgb_uint8_array_to_cmyk(rgb)
+        new_cs = b"/ColorSpace /DeviceCMYK"
+        extra_decode = b"0 1 0 1 0 1 0 1"
+    else:
+        conv_col = rgb_uint8_array_to_gray(rgb)[:, None]
+        new_cs = b"/ColorSpace /DeviceGray"
+        extra_decode = b"0 1"
+    merged = np.concatenate([head9, conv_col], axis=1).tobytes()
+    new_raw = zlib.compress(merged) if is_flate else merged
+    new_dict = re.sub(rb"/ColorSpace\s*/DeviceRGB\b", new_cs, dict_part)
+    # Update /Decode [ xmin xmax ymin ymax 0 1 0 1 0 1 ] -> keep first 4 coord bounds + new color bounds
+    dec_m = re.search(rb"(/Decode\s*\[\s*)(-?[0-9.eE+-]+\s+-?[0-9.eE+-]+\s+-?[0-9.eE+-]+\s+-?[0-9.eE+-]+)\s+([^\]]+)(\])", new_dict)
+    if dec_m:
+        new_dict = (
+            new_dict[: dec_m.start()]
+            + dec_m.group(1) + dec_m.group(2) + b" " + extra_decode + b" " + dec_m.group(4)
+            + new_dict[dec_m.end() :]
+        )
+    new_dict = _replace_pdf_stream_length(new_dict, len(new_raw))
+    return new_dict, new_raw
 
 
 def _rewrite_pdf_indexed_palette(dict_bytes: bytes, target_mode: str) -> bytes:
@@ -436,11 +619,213 @@ def _rewrite_pdf_indexed_palette(dict_bytes: bytes, target_mode: str) -> bytes:
     return dict_bytes[: m.start()] + replacement + dict_bytes[rest_start:]
 
 
+def _re_pdf_int(data: bytes, pattern: bytes, default: int = 0) -> int:
+    m = re.search(pattern, data)
+    return int(m.group(1)) if m else default
+
+
+def _parse_pdf_image_decode_parms(
+    dict_bytes: bytes,
+    objects: Dict[int, Tuple[int, bytes]],
+    default_colors: int,
+) -> Dict[str, Any]:
+    """Parse /Width, /Height, /BitsPerComponent and /DecodeParms (/Predictor, /Colors,
+    /BitsPerComponent, /Columns) from a PDF Image XObject dictionary."""
+    width = _re_pdf_int(dict_bytes, rb"/Width\s+(\d+)", 0)
+    height = _re_pdf_int(dict_bytes, rb"/Height\s+(\d+)", 0)
+    outer_bpc = _re_pdf_int(dict_bytes, rb"/BitsPerComponent\s+(\d+)", 8)
+
+    dp_bytes: Optional[bytes] = None
+    m_direct = re.search(rb"/DecodeParms\s*<<(.*?)>>", dict_bytes, re.S)
+    if m_direct:
+        dp_bytes = m_direct.group(1)
+    else:
+        m_arr = re.search(rb"/DecodeParms\s*\[\s*<<(.*?)>>\s*\]", dict_bytes, re.S)
+        if m_arr:
+            dp_bytes = m_arr.group(1)
+        else:
+            m_ref = re.search(rb"/DecodeParms\s*(?:\[\s*)?(\d+)\s+\d+\s+R(?:\s*\])?", dict_bytes)
+            if m_ref:
+                ref_id = int(m_ref.group(1))
+                if ref_id in objects:
+                    dp_bytes = objects[ref_id][1]
+
+    if dp_bytes is not None:
+        predictor = _re_pdf_int(dp_bytes, rb"/Predictor\s+(\d+)", 1)
+        colors = _re_pdf_int(dp_bytes, rb"/Colors\s+(\d+)", default_colors)
+        bpc = _re_pdf_int(dp_bytes, rb"/BitsPerComponent\s+(\d+)", outer_bpc)
+        columns = _re_pdf_int(dp_bytes, rb"/Columns\s+(\d+)", width if width > 0 else 1)
+    else:
+        predictor = 1
+        colors = default_colors
+        bpc = outer_bpc
+        columns = width if width > 0 else 1
+
+    return {
+        "width": width,
+        "height": height,
+        "predictor": predictor,
+        "colors": colors,
+        "bpc": bpc,
+        "columns": columns,
+        "has_decode_parms": dp_bytes is not None,
+    }
+
+
+def _remove_pdf_decode_parms(dict_bytes: bytes) -> bytes:
+    """Remove /DecodeParms entry when rewriting an Image XObject as unpredicted FlateDecode."""
+    out = re.sub(rb"/DecodeParms\s*<<.*?>>\s*", b"", dict_bytes, flags=re.S)
+    out = re.sub(rb"/DecodeParms\s*\[\s*<<.*?>>\s*\]\s*", b"", out, flags=re.S)
+    out = re.sub(rb"/DecodeParms\s*(?:\[\s*)?\d+\s+\d+\s+R(?:\s*\])?\s*", b"", out)
+    return out
+
+
+def _unpredict_pdf_image_stream(
+    raw_dec: bytes,
+    predictor: int,
+    colors: int,
+    bpc: int,
+    columns: int,
+) -> bytes:
+    """Reverse PDF FlateDecode/LZWDecode predictor filtering (ISO 32000-1 Section 7.4.4.4).
+
+    Supports:
+      - Predictor 1: No prediction (pass-through)
+      - Predictor 2: TIFF Predictor 2 (horizontal differencing)
+      - Predictor 10..15: PNG scanline predictors (Filter 0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth)
+    Works both with numpy acceleration and in pure stdlib Python.
+    """
+    if predictor <= 1:
+        return raw_dec
+
+    if columns <= 0 or colors <= 0 or bpc <= 0:
+        raise ValueError(f"Invalid PDF predictor parameters: columns={columns}, colors={colors}, bpc={bpc}")
+
+    bpp = max(1, (colors * bpc + 7) // 8)
+    row_bytes = (columns * colors * bpc + 7) // 8
+    if row_bytes <= 0:
+        raise ValueError("Computed row_bytes <= 0")
+
+    if predictor == 2:
+        # TIFF Predictor 2 (horizontal differencing per component)
+        if len(raw_dec) % row_bytes != 0:
+            raise ValueError(f"TIFF Predictor 2 stream length {len(raw_dec)} is not a multiple of row_bytes {row_bytes}")
+        n_rows = len(raw_dec) // row_bytes
+        if bpc == 8:
+            if np is not None:
+                arr = np.frombuffer(raw_dec, dtype=np.uint8).reshape(n_rows, columns, colors)
+                out_arr = (np.cumsum(arr.astype(np.uint16), axis=1) & 0xFF).astype(np.uint8)
+                return out_arr.tobytes()
+            out = bytearray(raw_dec)
+            for r in range(n_rows):
+                base = r * row_bytes
+                for i in range(colors, row_bytes):
+                    out[base + i] = (out[base + i] + out[base + i - colors]) & 0xFF
+            return bytes(out)
+        if bpc == 16:
+            if np is not None:
+                arr = np.frombuffer(raw_dec, dtype=">u2").reshape(n_rows, columns, colors)
+                out_arr = (np.cumsum(arr.astype(np.uint32), axis=1) & 0xFFFF).astype(">u2")
+                return out_arr.tobytes()
+            out = bytearray(len(raw_dec))
+            for r in range(n_rows):
+                base = r * row_bytes
+                prev_vals = [0] * colors
+                for c in range(columns):
+                    for ch in range(colors):
+                        pos = base + (c * colors + ch) * 2
+                        diff = (raw_dec[pos] << 8) | raw_dec[pos + 1]
+                        val = (diff + prev_vals[ch]) & 0xFFFF
+                        prev_vals[ch] = val
+                        out[pos] = (val >> 8) & 0xFF
+                        out[pos + 1] = val & 0xFF
+            return bytes(out)
+        raise ValueError(f"Unsupported BitsPerComponent={bpc} for TIFF Predictor 2")
+
+    if 10 <= predictor <= 15:
+        # PNG predictors: every row begins with a 1-byte filter type (0..4)
+        stride = row_bytes + 1
+        if len(raw_dec) % stride != 0:
+            raise ValueError(
+                f"PNG Predictor {predictor} stream length {len(raw_dec)} is not a multiple of stride {stride}"
+            )
+        n_rows = len(raw_dec) // stride
+        out = bytearray(n_rows * row_bytes)
+        mv = memoryview(raw_dec)
+        prev = bytearray(row_bytes)
+
+        for r in range(n_rows):
+            off = r * stride
+            filt = raw_dec[off]
+            src = mv[off + 1 : off + 1 + row_bytes]
+
+            if filt == 0:
+                cur = bytearray(src)
+            elif filt == 1:
+                if np is not None and row_bytes % bpp == 0:
+                    arr = np.frombuffer(src, dtype=np.uint8).reshape(-1, bpp)
+                    cur = bytearray((np.cumsum(arr.astype(np.uint16), axis=0) & 0xFF).astype(np.uint8).tobytes())
+                else:
+                    cur = bytearray(src)
+                    for i in range(bpp, row_bytes):
+                        cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+            elif filt == 2:
+                if np is not None:
+                    a = np.frombuffer(src, dtype=np.uint8).astype(np.uint16)
+                    b = np.frombuffer(prev, dtype=np.uint8).astype(np.uint16)
+                    cur = bytearray(((a + b) & 0xFF).astype(np.uint8).tobytes())
+                else:
+                    cur = bytearray((src[i] + prev[i]) & 0xFF for i in range(row_bytes))
+            elif filt == 3:
+                cur = bytearray(row_bytes)
+                for i in range(row_bytes):
+                    left = cur[i - bpp] if i >= bpp else 0
+                    cur[i] = (src[i] + ((left + prev[i]) >> 1)) & 0xFF
+            elif filt == 4:
+                cur = bytearray(row_bytes)
+                for i in range(row_bytes):
+                    a = cur[i - bpp] if i >= bpp else 0
+                    b = prev[i]
+                    c = prev[i - bpp] if i >= bpp else 0
+                    p = a + b - c
+                    pa = p - a if p >= a else a - p
+                    pb = p - b if p >= b else b - p
+                    pc = p - c if p >= c else c - p
+                    if pa <= pb and pa <= pc:
+                        pr = a
+                    elif pb <= pc:
+                        pr = b
+                    else:
+                        pr = c
+                    cur[i] = (src[i] + pr) & 0xFF
+            else:
+                raise ValueError(f"Unsupported PNG filter byte {filt} at scanline {r}")
+
+            dst_off = r * row_bytes
+            out[dst_off : dst_off + row_bytes] = cur
+            prev = cur
+
+        return bytes(out)
+
+    raise ValueError(f"Unsupported PDF predictor value: {predictor}")
+
+
+def _is_single_flate_or_unfiltered(dict_part: bytes) -> bool:
+    if b"/Filter" not in dict_part:
+        return True
+    if any(
+        bad in dict_part
+        for bad in (b"/DCTDecode", b"/JPXDecode", b"/CCITTFaxDecode", b"/JBIG2Decode", b"/LZWDecode", b"/RunLengthDecode", b"/ASCII85Decode", b"/ASCIIHexDecode")
+    ):
+        return False
+    return b"/FlateDecode" in dict_part
+
+
 def _convert_pdf_colorspace_pure_python(pdf_path: Path, target_mode: str) -> None:
     """
     Pure-Python PDF rewriter converting DeviceRGB/DeviceGray content streams and
-    Image XObjects to DeviceCMYK or DeviceGray, preserving all vectors, fonts,
-    and rebuilding a valid xref table.
+    Image XObjects (including /DecodeParms /Predictor 1, 2, and 10..15 PNG predictors)
+    to DeviceCMYK or DeviceGray, preserving all vectors, fonts, and rebuilding a valid xref table.
     """
     data = pdf_path.read_bytes()
     header_m = re.match(rb"%PDF-\d+\.\d+[^\n]*\n(?:%[^\n]*\n)?", data)
@@ -452,17 +837,17 @@ def _convert_pdf_colorspace_pure_python(pdf_path: Path, target_mode: str) -> Non
     if not root_m:
         raise RuntimeError("Cannot locate PDF /Root trailer reference for pure-Python conversion.")
 
-    # Parse all indirect objects (N 0 obj ... endobj)
-    obj_pattern = re.compile(rb"(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj\b", re.S)
-    objects: Dict[int, Tuple[int, bytes]] = {}
-    for m in obj_pattern.finditer(data):
-        obj_num = int(m.group(1))
-        gen_num = int(m.group(2))
-        body = m.group(3)
-        objects[obj_num] = (gen_num, body)
+    # Parse all indirect objects using stream-aware scanner
+    objects = _parse_pdf_indirect_objects(data)
 
     if not objects:
         raise RuntimeError("No PDF indirect objects parsed for pure-Python conversion.")
+
+    # Collect indirect object IDs referenced as /SMask (PDF spec requires SMask streams to stay /DeviceGray)
+    smask_obj_ids = set()
+    for _oid, (_gen, _body) in objects.items():
+        for sm_ref in re.finditer(rb"/SMask\s+(\d+)\s+\d+\s+R\b", _body):
+            smask_obj_ids.add(int(sm_ref.group(1)))
 
     for obj_num, (gen_num, body) in list(objects.items()):
         sm = re.search(rb"\bstream\r?\n", body)
@@ -489,38 +874,79 @@ def _convert_pdf_colorspace_pure_python(pdf_path: Path, target_mode: str) -> Non
                     objects[obj_num] = (gen_num, new_dict + body[sm.start() :])
                     continue
 
-                if re.search(rb"/ColorSpace\s*/DeviceRGB\b", dict_part) and (not b"/Filter" in dict_part or is_flate):
+                if re.search(rb"/ColorSpace\s*/DeviceRGB\b", dict_part) and _is_single_flate_or_unfiltered(dict_part):
                     try:
                         dec = zlib.decompress(raw_stream) if is_flate else raw_stream
-                        if len(dec) % 3 == 0:
-                            rgb_arr = np.frombuffer(dec, dtype=np.uint8).reshape(-1, 3)
-                            if target_mode == "CMYK":
-                                conv = rgb_uint8_array_to_cmyk(rgb_arr).tobytes()
-                                new_cs = b"/ColorSpace /DeviceCMYK"
-                            else:
-                                conv = rgb_uint8_array_to_gray(rgb_arr).tobytes()
-                                new_cs = b"/ColorSpace /DeviceGray"
-                            new_raw = zlib.compress(conv) if is_flate else conv
-                            new_dict = re.sub(rb"/ColorSpace\s*/DeviceRGB\b", new_cs, dict_part)
-                            new_dict = _replace_pdf_stream_length(new_dict, len(new_raw))
-                            objects[obj_num] = (gen_num, new_dict + b"stream\n" + new_raw + b"\nendstream" + tail_part)
+                        dp = _parse_pdf_image_decode_parms(dict_part, objects, default_colors=3)
+                        if dp["bpc"] == 8:
+                            pixels = _unpredict_pdf_image_stream(
+                                dec,
+                                predictor=dp["predictor"],
+                                colors=dp["colors"],
+                                bpc=dp["bpc"],
+                                columns=dp["columns"],
+                            )
+                            expected_len = dp["width"] * dp["height"] * 3 if (dp["width"] > 0 and dp["height"] > 0) else 0
+                            if len(pixels) % 3 == 0 and (expected_len == 0 or len(pixels) == expected_len):
+                                rgb_arr = np.frombuffer(pixels, dtype=np.uint8).reshape(-1, 3)
+                                if target_mode == "CMYK":
+                                    conv = rgb_uint8_array_to_cmyk(rgb_arr).tobytes()
+                                    new_cs = b"/ColorSpace /DeviceCMYK"
+                                else:
+                                    conv = rgb_uint8_array_to_gray(rgb_arr).tobytes()
+                                    new_cs = b"/ColorSpace /DeviceGray"
+                                new_raw = zlib.compress(conv) if is_flate else conv
+                                new_dict = re.sub(rb"/ColorSpace\s*/DeviceRGB\b", new_cs, dict_part)
+                                if dp["has_decode_parms"]:
+                                    new_dict = _remove_pdf_decode_parms(new_dict)
+                                new_dict = _replace_pdf_stream_length(new_dict, len(new_raw))
+                                objects[obj_num] = (gen_num, new_dict + b"stream\n" + new_raw + b"\nendstream" + tail_part)
                     except Exception:
                         pass
-                elif target_mode == "CMYK" and re.search(rb"/ColorSpace\s*/DeviceGray\b", dict_part) and (not b"/Filter" in dict_part or is_flate):
-                    # Convert DeviceGray image to pure-K CMYK image (skip SMask images!)
+                elif (
+                    target_mode == "CMYK"
+                    and obj_num not in smask_obj_ids
+                    and re.search(rb"/ColorSpace\s*/DeviceGray\b", dict_part)
+                    and _is_single_flate_or_unfiltered(dict_part)
+                ):
+                    # Convert DeviceGray image to pure-K CMYK image (skip ImageMask & SMask streams!)
                     if b"/ImageMask true" not in dict_part:
                         try:
                             dec = zlib.decompress(raw_stream) if is_flate else raw_stream
-                            gray_arr = np.frombuffer(dec, dtype=np.uint8)
-                            cmyk_arr = np.zeros((gray_arr.size, 4), dtype=np.uint8)
-                            cmyk_arr[:, 3] = 255 - gray_arr
-                            conv = cmyk_arr.tobytes()
-                            new_raw = zlib.compress(conv) if is_flate else conv
-                            new_dict = re.sub(rb"/ColorSpace\s*/DeviceGray\b", b"/ColorSpace /DeviceCMYK", dict_part)
-                            new_dict = _replace_pdf_stream_length(new_dict, len(new_raw))
-                            objects[obj_num] = (gen_num, new_dict + b"stream\n" + new_raw + b"\nendstream" + tail_part)
+                            dp = _parse_pdf_image_decode_parms(dict_part, objects, default_colors=1)
+                            if dp["bpc"] == 8:
+                                pixels = _unpredict_pdf_image_stream(
+                                    dec,
+                                    predictor=dp["predictor"],
+                                    colors=dp["colors"],
+                                    bpc=dp["bpc"],
+                                    columns=dp["columns"],
+                                )
+                                expected_len = dp["width"] * dp["height"] if (dp["width"] > 0 and dp["height"] > 0) else 0
+                                if expected_len == 0 or len(pixels) == expected_len:
+                                    gray_arr = np.frombuffer(pixels, dtype=np.uint8)
+                                    cmyk_arr = np.zeros((gray_arr.size, 4), dtype=np.uint8)
+                                    cmyk_arr[:, 3] = 255 - gray_arr
+                                    conv = cmyk_arr.tobytes()
+                                    new_raw = zlib.compress(conv) if is_flate else conv
+                                    new_dict = re.sub(rb"/ColorSpace\s*/DeviceGray\b", b"/ColorSpace /DeviceCMYK", dict_part)
+                                    if dp["has_decode_parms"]:
+                                        new_dict = _remove_pdf_decode_parms(new_dict)
+                                    new_dict = _replace_pdf_stream_length(new_dict, len(new_raw))
+                                    objects[obj_num] = (gen_num, new_dict + b"stream\n" + new_raw + b"\nendstream" + tail_part)
                         except Exception:
                             pass
+                continue
+
+            # Convert Gouraud /ShadingType 4 streams from DeviceRGB to CMYK/Grayscale
+            if re.search(rb"/ShadingType\s+4\b", dict_part):
+                try:
+                    sh_res = _convert_pdf_shading4_stream(dict_part, raw_stream, is_flate, target_mode)
+                    if sh_res is not None:
+                        sh_dict, sh_raw = sh_res
+                        objects[obj_num] = (gen_num, sh_dict + b"stream\n" + sh_raw + b"\nendstream" + tail_part)
+                except Exception:
+                    pass
                 continue
 
             # Regular content stream (or Form XObject stream)
@@ -532,12 +958,19 @@ def _convert_pdf_colorspace_pure_python(pdf_path: Path, target_mode: str) -> Non
                 # Skip ToUnicode CMap streams
                 if b"begincmap" in dec or b"begincodespacerange" in dec:
                     continue
-                if any(tok in dec for tok in (b"rg", b"RG", b"DeviceRGB", b" g\n", b" G\n", b" g ", b" G ")):
-                    new_dec = _rewrite_pdf_content_stream(dec, target_mode)
-                    if new_dec != dec:
-                        new_raw = zlib.compress(new_dec) if is_flate else new_dec
-                        new_dict = _replace_pdf_stream_length(dict_part, len(new_raw))
-                        objects[obj_num] = (gen_num, new_dict + b"stream\n" + new_raw + b"\nendstream" + tail_part)
+                new_dict_part = dict_part
+                if target_mode == "CMYK" and b"/DeviceRGB" in new_dict_part and b"/Indexed" not in new_dict_part:
+                    new_dict_part = new_dict_part.replace(b"/DeviceRGB", b"/DeviceCMYK")
+                elif target_mode == "GRAYSCALE" and b"/DeviceRGB" in new_dict_part and b"/Indexed" not in new_dict_part:
+                    new_dict_part = new_dict_part.replace(b"/DeviceRGB", b"/DeviceGray")
+                needs_stream_rewrite = any(
+                    tok in dec for tok in (b"rg", b"RG", b"DeviceRGB", b"DeviceGray", b" g\n", b" G\n", b" g ", b" G ", b" g\r", b" G\r")
+                )
+                new_dec = _rewrite_pdf_content_stream(dec, target_mode) if needs_stream_rewrite else dec
+                if new_dec != dec or new_dict_part != dict_part:
+                    new_raw = zlib.compress(new_dec) if is_flate else new_dec
+                    new_dict_part = _replace_pdf_stream_length(new_dict_part, len(new_raw))
+                    objects[obj_num] = (gen_num, new_dict_part + b"stream\n" + new_raw + b"\nendstream" + tail_part)
         else:
             # Non-stream object: check if /ColorSpace /DeviceRGB appears in Shading or Group dicts
             if target_mode == "CMYK" and b"/DeviceRGB" in body and b"/Indexed" not in body:
@@ -577,8 +1010,9 @@ def _convert_pdf_colorspace_pure_python(pdf_path: Path, target_mode: str) -> Non
 
 
 def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
-    from artwork_prep import capture_matplotlib_glyph_issues
+    from artwork_prep import capture_matplotlib_glyph_issues, enforce_export_rcparams
 
+    enforce_export_rcparams(spec)
     meta = ExportMeta(
         output_path=str(out_path),
         format="PDF",
@@ -598,7 +1032,7 @@ def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
     meta.export_warnings.extend(cap["warnings"])
     meta.missing_glyph_events.extend(cap["missing_glyphs"])
 
-    gs_bin = shutil.which("gs")
+    gs_bin = _find_gs_binary()
     mode = spec.effective_color_mode
 
     # Optional Ghostscript font outlining if explicitly requested
@@ -609,7 +1043,7 @@ def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
             try:
                 cmd = [
                     gs_bin, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
-                    "-sDEVICE=pdfwrite", "-dNoOutputFonts",
+                    "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4", "-dNoOutputFonts",
                     f"-sOutputFile={tmp_pdf}", str(out_path),
                 ]
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -635,6 +1069,7 @@ def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
                 cmd = [
                     gs_bin, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
                     "-sDEVICE=pdfwrite",
+                    "-dCompatibilityLevel=1.4",
                     f"-sColorConversionStrategy={strategy}",
                     f"-dProcessColorModel={model}",
                     "-dEmbedAllFonts=true",
@@ -657,6 +1092,15 @@ def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
             _convert_pdf_colorspace_pure_python(out_path, mode)
             meta.color_conversion_method = f"pure_python_pdf_stream_to_{mode.lower()}"
             meta.tools_used.append("pure_python_pdf_colorspace_rewriter")
+    elif mode == "RGB" and spec.color_mode_specified:
+        # Ensure monochrome plots explicitly requested as RGB emit DeviceRGB operators rather than DeviceGray-only
+        raw_pdf = out_path.read_bytes()
+        if b"/DeviceRGB" not in raw_pdf:
+            try:
+                _convert_pdf_colorspace_pure_python(out_path, "RGB")
+                meta.color_conversion_method = "pure_python_pdf_gray_to_rgb"
+            except Exception:
+                pass
 
     return meta
 
@@ -692,6 +1136,10 @@ def _convert_eps_colorspace_pure_python(eps_path: Path, target_mode: str) -> Non
     def _rgb_to_gray_ps(m: re.Match) -> str:
         y = rgb_float_to_gray(float(m.group(1)), float(m.group(2)), float(m.group(3)))
         return f"{y:.6g} setgray"
+
+    def _gray_to_rgb_ps(m: re.Match) -> str:
+        v = max(0.0, min(1.0, float(m.group(1))))
+        return f"{v:.6g} {v:.6g} {v:.6g} setrgbcolor"
 
     # Linear-time line-by-line transform that cleanly converts colorimage hex blocks
     # and never runs regexes over multi-megabyte hex pixel payloads.
@@ -781,6 +1229,9 @@ def _convert_eps_colorspace_pure_python(eps_path: Path, target_mode: str) -> Non
         elif target_mode == "GRAYSCALE":
             if "setrgbcolor" in ln:
                 ln = _RE_EPS_RGB.sub(_rgb_to_gray_ps, ln)
+        elif target_mode == "RGB":
+            if "setgray" in ln:
+                ln = _RE_EPS_GRAY.sub(_gray_to_rgb_ps, ln)
 
         out_lines.append(ln)
         i += 1
@@ -789,8 +1240,9 @@ def _convert_eps_colorspace_pure_python(eps_path: Path, target_mode: str) -> Non
 
 
 def _export_eps(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
-    from artwork_prep import capture_matplotlib_glyph_issues
+    from artwork_prep import capture_matplotlib_glyph_issues, enforce_export_rcparams
 
+    enforce_export_rcparams(spec)
     meta = ExportMeta(
         output_path=str(out_path),
         format="EPS",
@@ -809,11 +1261,42 @@ def _export_eps(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
     meta.export_warnings.extend(cap["warnings"])
     meta.missing_glyph_events.extend(cap["missing_glyphs"])
 
+    if spec.outline_fonts:
+        gs_bin = _find_gs_binary()
+        if gs_bin:
+            with tempfile.NamedTemporaryFile(suffix=".eps", delete=False) as tf:
+                tmp_eps = Path(tf.name)
+            try:
+                cmd = [
+                    gs_bin, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+                    "-sDEVICE=eps2write", "-dNoOutputFonts",
+                    f"-sOutputFile={tmp_eps}", str(out_path),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                if proc.returncode == 0 and tmp_eps.stat().st_size > 0:
+                    shutil.move(str(tmp_eps), str(out_path))
+                    meta.tools_used.append("gs(eps2write:NoOutputFonts)")
+                else:
+                    meta.notes.append(f"Ghostscript EPS font outlining failed: {proc.stderr.strip()[:200]}")
+            finally:
+                if tmp_eps.exists():
+                    tmp_eps.unlink(missing_ok=True)
+        else:
+            meta.notes.append("outline_fonts requested for EPS, but Ghostscript (gs) is not installed; kept embedded fonts.")
+
     mode = spec.effective_color_mode
     if mode in ("CMYK", "GRAYSCALE"):
         _convert_eps_colorspace_pure_python(out_path, mode)
         meta.color_conversion_method = f"pure_python_eps_to_{mode.lower()}"
         meta.tools_used.append("pure_python_eps_colorspace_rewriter")
+    elif mode == "RGB" and spec.color_mode_specified:
+        # Ensure monochrome plots explicitly requested as RGB emit setrgbcolor rather than setgray-only
+        raw_eps = out_path.read_text(encoding="latin1", errors="replace")
+        body_eps = raw_eps.split("%%EndProlog", 1)[-1]
+        if "setrgbcolor" not in body_eps and "3 colorimage" not in body_eps and "setgray" in body_eps:
+            _convert_eps_colorspace_pure_python(out_path, "RGB")
+            meta.color_conversion_method = "pure_python_eps_gray_to_rgb"
+            meta.tools_used.append("pure_python_eps_colorspace_rewriter")
 
     return meta
 

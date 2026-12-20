@@ -156,6 +156,17 @@ def _write_failure_artifacts(
     }
 
 
+def _load_extra_fields(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    cand = Path(raw)
+    text = cand.read_text(encoding="utf-8-sig") if cand.is_file() else raw
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("--extra-fields must be a JSON object or path to a JSON object file.")
+    return parsed
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="export_artwork.py",
@@ -165,6 +176,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("plot_script", help="Path to Python plotting script providing make_figure()")
     p.add_argument("output_dir", help="Directory where exported artwork, preflight.json, and result.json are written")
     p.add_argument("--case-json", default=None, help="Optional path to case.json containing output_contract")
+    p.add_argument("--extra-fields", default=None, help="Optional JSON string or JSON file of additional domain fields for result.json")
     p.add_argument("--no-reflow", action="store_true", help="Disable fixed-canvas anti-clipping layout reflow")
     p.add_argument("--strict", action="store_true", help="Exit with code 2 if preflight all_pass is false")
     return p
@@ -194,6 +206,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     case_data = discover_case_json(req_path, explicit_case_path=case_path)
+    try:
+        extra_fields = _load_extra_fields(args.extra_fields)
+    except Exception as exc:
+        print(json.dumps({"status": "failed", "error_code": "INVALID_EXTRA_FIELDS", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
 
     # 2. Check third-party runtime dependencies BEFORE importing matplotlib/PIL/numpy
     missing_deps = _detect_missing_dependencies()
@@ -283,12 +300,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         req_path=req_path,
         plot_script_path=plot_path,
         spec_overview=_spec_overview(spec),
+        prep_report=prep_report,
+        export_meta=export_meta,
+        extra_fields=extra_fields,
     )
     result_path = out_dir / "result.json"
     result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Print concise machine-readable run summary to stdout
-    summary_out = {
+    summary_out: Dict[str, Any] = {
         "status": result["status"],
         "file_name": spec.file_name,
         "format": spec.format,
@@ -299,6 +319,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "summary": preflight["summary"],
         "warnings_count": len(preflight["warnings"]),
     }
+    if "output_contract_check" in result:
+        summary_out["output_contract_check"] = result["output_contract_check"]
     print(json.dumps(summary_out, ensure_ascii=False, indent=2))
 
     if args.strict and not preflight["all_pass"]:

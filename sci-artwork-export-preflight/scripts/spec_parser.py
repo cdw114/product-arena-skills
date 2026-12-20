@@ -91,17 +91,26 @@ _FORMAT_MAP = {
 _COLOR_MODE_MAP = {
     "rgb": "RGB",
     "srgb": "RGB",
+    "rgb8": "RGB",
+    "rgb24": "RGB",
+    "adobe rgb": "RGB",
+    "adobergb": "RGB",
     "rgba": "RGBA",
     "rgb+a": "RGBA",
     "cmyk": "CMYK",
     "gray": "GRAYSCALE",
     "grey": "GRAYSCALE",
+    "gray8": "GRAYSCALE",
     "grayscale": "GRAYSCALE",
     "greyscale": "GRAYSCALE",
     "l": "GRAYSCALE",
     "mono": "GRAYSCALE",
     "monochrome": "GRAYSCALE",
+    "b&w": "GRAYSCALE",
+    "bw": "GRAYSCALE",
     "black_and_white": "GRAYSCALE",
+    "黑白": "GRAYSCALE",
+    "灰度": "GRAYSCALE",
 }
 
 _COMPRESSION_MAP = {
@@ -156,8 +165,17 @@ def _as_float(val: Any) -> Optional[float]:
         s = val.strip()
         if not s:
             return None
-        # Strip trailing common units when parsing scalar strings like "89 mm", "300 dpi", "10 MB", "0.5 pt"
-        for suffix in ("mm", "cm", "in", "inch", "inches", "pt", "pts", "dpi", "ppi", "mb", "kb", "gb", "b", "%"):
+        # Strip leading comparison qualifiers like ">= 300 dpi", "<= 10 MB", "≥0.5 pt"
+        for prefix in ("<=", ">=", "==", "≤", "≥", "~", "≈", "<", ">", "="):
+            if s.startswith(prefix):
+                s = s[len(prefix):].strip()
+                break
+        # Strip trailing common units (longest suffixes first to avoid partial matches)
+        for suffix in (
+            "millimeters", "millimetres", "centimeters", "centimetres",
+            "inches", "inch", "points", "bytes", "byte",
+            "pts", "dpi", "ppi", "mm", "cm", "in", "pt", "gb", "mb", "kb", "b", "%",
+        ):
             if s.lower().endswith(suffix):
                 s = s[: -len(suffix)].strip()
                 break
@@ -240,11 +258,16 @@ def _parse_size_bytes(val: Any, default_unit: str = "mb") -> Optional[int]:
             return int(_as_float(val["max_kb"]) * 1024)
         if "max_mb" in val and _as_float(val["max_mb"]) is not None:
             return int(_as_float(val["max_mb"]) * 1024 * 1024)
-        if "value" in val:
-            return _parse_size_bytes(val["value"], str(val.get("unit", default_unit)))
+        for vkey in ("max", "limit", "value", "max_size", "max_file_size"):
+            if vkey in val and val[vkey] is not None:
+                return _parse_size_bytes(val[vkey], str(val.get("unit", default_unit)))
         return None
     if isinstance(val, str):
         s = val.strip().lower()
+        for prefix in ("<=", ">=", "==", "≤", "≥", "~", "≈", "<", ">", "="):
+            if s.startswith(prefix):
+                s = s[len(prefix):].strip()
+                break
         for unit, mult in (("gb", 1024**3), ("mb", 1024**2), ("kb", 1024), ("bytes", 1), ("byte", 1), ("b", 1)):
             if s.endswith(unit):
                 num = _as_float(s[: -len(unit)])
@@ -265,6 +288,34 @@ def _parse_size_bytes(val: Any, default_unit: str = "mb") -> Optional[int]:
     if u in ("kb",):
         return int(num * 1024)
     return int(num)
+
+
+def _sanitize_file_name(raw_name: str) -> str:
+    """Keep clean relative output filename without leading slashes or parent traversal."""
+    cleaned = raw_name.strip().replace("\\", "/")
+    while cleaned.startswith("/"):
+        cleaned = cleaned[1:]
+    parts = [p for p in cleaned.split("/") if p not in ("", ".", "..")]
+    if not parts:
+        raise ValueError(f"Invalid output file_name: {raw_name!r}")
+    return "/".join(parts)
+
+
+def _parse_dimension_pair_string(val: str, default_unit: str = "mm") -> Optional[Tuple[float, float]]:
+    """Parse dimension pair strings like '89x65 mm', '89 × 65 mm', '3.5 x 2.5 in'."""
+    import re as _re
+    s = val.strip().lower()
+    m = _re.match(
+        r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(mm|cm|inches|inch|in|pts|pt)?\s*[x×*]\s*"
+        r"([0-9]+(?:\.[0-9]+)?)\s*(mm|cm|inches|inch|in|pts|pt)?\s*$",
+        s,
+    )
+    if not m:
+        return None
+    w_val, w_u, h_val, h_u = m.group(1), m.group(2), m.group(3), m.group(4)
+    unit_h = h_u or w_u or default_unit
+    unit_w = w_u or h_u or default_unit
+    return to_mm(float(w_val), unit_w), to_mm(float(h_val), unit_h)
 
 
 @dataclass
@@ -419,7 +470,7 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
         if not fmt:
             raise ValueError(f"Unsupported format in requirements JSON: {raw_fmt!r}")
 
-    file_name: Optional[str] = str(raw_file_name).strip() if isinstance(raw_file_name, str) and raw_file_name.strip() else None
+    file_name: Optional[str] = _sanitize_file_name(raw_file_name) if isinstance(raw_file_name, str) and raw_file_name.strip() else None
     if file_name and not fmt:
         ext = Path(file_name).suffix.lower().lstrip(".")
         fmt = _FORMAT_MAP.get(ext)
@@ -439,9 +490,15 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
     # 2. Physical dimensions
     dim_obj = _lookup(views, "physical_size", "physical_dimensions", "dimensions", "size", "page_size")
     dim_views = [dim_obj] + views if isinstance(dim_obj, dict) else views
-    default_unit = str(_lookup(dim_views, "unit", "size_unit", "dimension_unit") or "mm")
+    dim_unit_val = (dim_obj.get("unit") if isinstance(dim_obj, dict) else None) or _lookup(views, "size_unit", "dimension_unit")
+    default_unit = str(dim_unit_val or "mm")
 
-    # Pair arrays e.g. size_mm: [89, 65]
+    if isinstance(dim_obj, str):
+        pair = _parse_dimension_pair_string(dim_obj, default_unit)
+        if pair is not None:
+            spec.width_mm, spec.height_mm = pair
+
+    # Pair arrays or nested {width, height} dicts e.g. size_mm: [89, 65] or {"width": 89, "height": 65}
     for arr_key, arr_unit in (
         ("size_mm", "mm"),
         ("dimensions_mm", "mm"),
@@ -461,6 +518,20 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
                 spec.width_mm = w
             if h is not None and spec.height_mm is None:
                 spec.height_mm = h
+        elif isinstance(arr, dict):
+            w = _parse_length_field(arr.get("width", arr.get("w")), arr_unit)
+            h = _parse_length_field(arr.get("height", arr.get("h")), arr_unit)
+            if w is not None and spec.width_mm is None:
+                spec.width_mm = w
+            if h is not None and spec.height_mm is None:
+                spec.height_mm = h
+        elif isinstance(arr, str):
+            pair = _parse_dimension_pair_string(arr, arr_unit)
+            if pair is not None:
+                if spec.width_mm is None:
+                    spec.width_mm = pair[0]
+                if spec.height_mm is None:
+                    spec.height_mm = pair[1]
 
     # Explicit unit scalar keys
     for key, unit, attr in (
@@ -548,7 +619,24 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
     if isinstance(res_obj, (int, float, str)):
         v = _as_float(res_obj)
         if v is not None:
-            spec.target_dpi = v
+            if isinstance(res_obj, str) and res_obj.strip().startswith((">=", "≥", ">")):
+                spec.min_dpi = v
+            else:
+                spec.target_dpi = v
+    elif isinstance(res_obj, dict):
+        # Support generic keys strictly inside res_obj (e.g. {"min": 300, "max": 600, "target": 300})
+        t_val = _lookup([res_obj], "target", "value", "exact")
+        if t_val is not None and _as_float(t_val) is not None:
+            spec.target_dpi = float(_as_float(t_val))
+        lo_val = _lookup([res_obj], "min", "minimum")
+        if lo_val is not None and _as_float(lo_val) is not None:
+            spec.min_dpi = float(_as_float(lo_val))
+        hi_val = _lookup([res_obj], "max", "maximum")
+        if hi_val is not None and _as_float(hi_val) is not None:
+            spec.max_dpi = float(_as_float(hi_val))
+        emb_val = _lookup([res_obj], "embedded_min", "embedded_min_dpi")
+        if emb_val is not None and _as_float(emb_val) is not None:
+            spec.embedded_image_min_dpi = float(_as_float(emb_val))
 
     for key in ("dpi", "target_dpi", "resolution_dpi", "raster_dpi", "export_dpi"):
         val = _lookup(res_views, key)
@@ -559,36 +647,44 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
                     spec.min_dpi = _as_float(val.get("min", val.get("min_dpi")))
                 if spec.max_dpi is None:
                     spec.max_dpi = _as_float(val.get("max", val.get("max_dpi")))
+            elif isinstance(val, str) and val.strip().startswith((">=", "≥", ">")):
+                v = _as_float(val)
+                if v is not None and spec.min_dpi is None:
+                    spec.min_dpi = v
             else:
                 spec.target_dpi = _as_float(val)
 
     min_dpi = _lookup(res_views, "min_dpi", "minimum_dpi", "min_resolution_dpi")
-    if min_dpi is not None and _as_float(min_dpi) is not None:
+    if min_dpi is not None and _as_float(min_dpi) is not None and spec.min_dpi is None:
         spec.min_dpi = float(_as_float(min_dpi))
     max_dpi = _lookup(res_views, "max_dpi", "maximum_dpi", "max_resolution_dpi")
-    if max_dpi is not None and _as_float(max_dpi) is not None:
+    if max_dpi is not None and _as_float(max_dpi) is not None and spec.max_dpi is None:
         spec.max_dpi = float(_as_float(max_dpi))
     dpi_tol = _lookup(res_views, "dpi_tolerance", "resolution_tolerance")
     if dpi_tol is not None and _as_float(dpi_tol) is not None:
         spec.dpi_tolerance = float(_as_float(dpi_tol))
     emb_dpi = _lookup(res_views, "embedded_image_min_dpi", "bitmap_min_dpi", "raster_min_dpi")
-    if emb_dpi is not None and _as_float(emb_dpi) is not None:
+    if emb_dpi is not None and _as_float(emb_dpi) is not None and spec.embedded_image_min_dpi is None:
         spec.embedded_image_min_dpi = float(_as_float(emb_dpi))
 
     if spec.target_dpi is None and spec.min_dpi is not None:
         spec.target_dpi = spec.min_dpi
     spec.dpi_specified = any(x is not None for x in (spec.target_dpi, spec.min_dpi, spec.max_dpi, spec.embedded_image_min_dpi))
 
-    # 4. Color mode & background
+    # 4. Color mode & background (generic key 'mode' only searched inside color_obj!)
     color_obj = _lookup(views, "color", "color_spec", "color_management")
     color_views = [color_obj] + views if isinstance(color_obj, dict) else views
-    raw_cm = _lookup(color_views, "color_mode", "color_space", "colorspace", "mode")
+    raw_cm = _lookup(color_views, "color_mode", "color_space", "colorspace")
+    if raw_cm is None and isinstance(color_obj, dict):
+        raw_cm = _lookup([color_obj], "mode", "space", "model")
     if raw_cm is None and isinstance(color_obj, str):
         raw_cm = color_obj
     if isinstance(raw_cm, str) and raw_cm.strip():
         low = raw_cm.strip().lower()
         if low == "srgb":
             spec.icc_profile = "sRGB"
+        elif low in ("adobe rgb", "adobergb"):
+            spec.icc_profile = "AdobeRGB"
         mapped = _COLOR_MODE_MAP.get(low)
         if mapped:
             spec.color_mode = mapped
@@ -605,8 +701,14 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
     if isinstance(bg, str) and bg.strip():
         spec.background_color = bg.strip()
 
-    # 5. Compression
+    # 5. Compression (supports scalar, list, bool, or nested dict e.g. {"method": "lzw"})
     raw_comp = _lookup(views, "compression", "tiff_compression", "compress")
+    if isinstance(raw_comp, dict):
+        allowed_sub = raw_comp.get("allowed") or raw_comp.get("options")
+        if isinstance(allowed_sub, list):
+            raw_comp = allowed_sub
+        else:
+            raw_comp = _lookup([raw_comp], "method", "type", "codec", "scheme", "value", "compression", "mode")
     if isinstance(raw_comp, list):
         allowed = []
         for item in raw_comp:
@@ -630,10 +732,12 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
             spec.compression = raw_comp.strip().lower()
             spec.compression_specified = True
 
-    # 6. Fonts
+    # 6. Fonts (generic keys 'family', 'embed', 'type', 'min_size_pt' scoped safely)
     font_obj = _lookup(views, "fonts", "font", "typography", "text")
     font_views = [font_obj] + views if isinstance(font_obj, dict) else views
-    raw_ff = _lookup(font_views, "font_family", "family", "families", "typeface", "preferred_fonts", "allowed_fonts")
+    raw_ff = _lookup(font_views, "font_family", "preferred_fonts", "allowed_fonts", "typeface")
+    if raw_ff is None and isinstance(font_obj, dict):
+        raw_ff = _lookup([font_obj], "family", "families")
     if raw_ff is None and isinstance(font_obj, str):
         raw_ff = font_obj
     if isinstance(raw_ff, str) and raw_ff.strip():
@@ -644,7 +748,9 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
         if spec.font_families:
             spec.font_family_specified = True
 
-    raw_embed = _lookup(font_views, "embed_fonts", "font_embed", "embed", "fonts_embedded")
+    raw_embed = _lookup(font_views, "embed_fonts", "font_embed", "fonts_embedded")
+    if raw_embed is None and isinstance(font_obj, dict):
+        raw_embed = _lookup([font_obj], "embed", "embedded")
     if raw_embed is not None:
         b = _as_bool(raw_embed)
         if b is not None:
@@ -652,18 +758,24 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
             spec.font_embed_specified = True
 
     raw_editable = _lookup(font_views, "editable_text", "editable_fonts", "keep_text_editable", "preserve_text", "preserve_fonts")
+    if raw_editable is None and isinstance(font_obj, dict):
+        raw_editable = _lookup([font_obj], "editable")
     if raw_editable is not None:
         b = _as_bool(raw_editable)
         if b is not None:
             spec.editable_text = b
 
     raw_outline = _lookup(font_views, "outline_fonts", "text_as_path", "convert_text_to_outlines", "fonts_as_paths")
+    if raw_outline is None and isinstance(font_obj, dict):
+        raw_outline = _lookup([font_obj], "outline", "outlines")
     if raw_outline is not None:
         b = _as_bool(raw_outline)
         if b is not None:
             spec.outline_fonts = b
 
-    raw_ft = _lookup(font_views, "font_type", "pdf_fonttype", "ps_fonttype", "type")
+    raw_ft = _lookup(font_views, "font_type", "pdf_fonttype", "ps_fonttype")
+    if raw_ft is None and isinstance(font_obj, dict):
+        raw_ft = _lookup([font_obj], "type")
     if raw_ft is not None:
         s = str(raw_ft).strip().lower()
         if s in ("42", "truetype", "ttf", "type42", "embedded_truetype"):
@@ -680,14 +792,18 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
     if raw_t3 is not None:
         spec.allow_type3_fonts = _as_bool(raw_t3)
 
-    min_fs = _lookup(font_views, "min_font_size_pt", "min_size_pt", "min_font_pt", "min_font_size")
+    min_fs = _lookup(font_views, "min_font_size_pt", "min_font_pt", "min_font_size")
+    if min_fs is None and isinstance(font_obj, dict):
+        min_fs = _lookup([font_obj], "min_size_pt", "min_pt", "min_size", "min")
     if min_fs is not None and _as_float(min_fs) is not None:
         spec.min_font_size_pt = float(_as_float(min_fs))
-    max_fs = _lookup(font_views, "max_font_size_pt", "max_size_pt", "max_font_pt", "max_font_size")
+    max_fs = _lookup(font_views, "max_font_size_pt", "max_font_pt", "max_font_size")
+    if max_fs is None and isinstance(font_obj, dict):
+        max_fs = _lookup([font_obj], "max_size_pt", "max_pt", "max_size", "max")
     if max_fs is not None and _as_float(max_fs) is not None:
         spec.max_font_size_pt = float(_as_float(max_fs))
 
-    # 7. Transparency
+    # 7. Transparency (generic keys 'allow', 'flatten' scoped inside trans_obj)
     trans_obj = _lookup(views, "transparency", "alpha")
     trans_views = [trans_obj] + views if isinstance(trans_obj, dict) else views
     if isinstance(trans_obj, bool):
@@ -705,13 +821,17 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
             spec.flatten_transparency = False
             spec.transparency_specified = True
 
-    raw_allow_t = _lookup(trans_views, "allow_transparency", "allow", "preserve_transparency", "allow_alpha")
+    raw_allow_t = _lookup(trans_views, "allow_transparency", "preserve_transparency", "allow_alpha")
+    if raw_allow_t is None and isinstance(trans_obj, dict):
+        raw_allow_t = _lookup([trans_obj], "allow", "preserve")
     if raw_allow_t is not None:
         b = _as_bool(raw_allow_t)
         if b is not None:
             spec.allow_transparency = b
             spec.transparency_specified = True
-    raw_flat_t = _lookup(trans_views, "flatten_transparency", "flatten", "remove_transparency", "no_transparency")
+    raw_flat_t = _lookup(trans_views, "flatten_transparency", "remove_transparency", "no_transparency")
+    if raw_flat_t is None and isinstance(trans_obj, dict):
+        raw_flat_t = _lookup([trans_obj], "flatten", "remove")
     if raw_flat_t is not None:
         b = _as_bool(raw_flat_t)
         if b is not None:
@@ -720,7 +840,7 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
                 spec.allow_transparency = not b
             spec.transparency_specified = True
 
-    # 8. Line widths
+    # 8. Line widths (generic keys 'min', 'max', 'min_pt', 'max_pt' scoped inside lw_obj)
     def _parse_pt_scalar(val: Any) -> Optional[float]:
         if val is None or isinstance(val, (bool, dict, list)):
             return None
@@ -728,6 +848,10 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
             return float(val)
         if isinstance(val, str):
             s = val.strip().lower()
+            for prefix in ("<=", ">=", "==", "≤", "≥", "~", "≈", "<", ">", "="):
+                if s.startswith(prefix):
+                    s = s[len(prefix):].strip()
+                    break
             for unit in ("mm", "cm", "inches", "inch", "in"):
                 if s.endswith(unit):
                     num = _as_float(s[: -len(unit)])
@@ -738,7 +862,9 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
 
     lw_obj = _lookup(views, "line_width", "linewidth", "stroke_width", "lines")
     lw_views = [lw_obj] + views if isinstance(lw_obj, dict) else views
-    min_lw = _lookup(lw_views, "min_line_width_pt", "min_linewidth_pt", "min_stroke_width_pt", "min_pt", "min_line_width", "min")
+    min_lw = _lookup(lw_views, "min_line_width_pt", "min_linewidth_pt", "min_stroke_width_pt", "min_line_width")
+    if min_lw is None and isinstance(lw_obj, dict):
+        min_lw = _lookup([lw_obj], "min_pt", "min", "minimum")
     if min_lw is not None:
         parsed_min = _parse_pt_scalar(min_lw)
         if parsed_min is not None:
@@ -748,7 +874,9 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
         if parsed_scalar is not None:
             spec.min_line_width_pt = parsed_scalar
             spec.parse_notes.append(f"Interpreted scalar line_width ({lw_obj!r}) as min_line_width_pt={parsed_scalar}.")
-    max_lw = _lookup(lw_views, "max_line_width_pt", "max_linewidth_pt", "max_stroke_width_pt", "max_pt", "max_line_width", "max")
+    max_lw = _lookup(lw_views, "max_line_width_pt", "max_linewidth_pt", "max_stroke_width_pt", "max_line_width")
+    if max_lw is None and isinstance(lw_obj, dict):
+        max_lw = _lookup([lw_obj], "max_pt", "max", "maximum")
     if max_lw is not None:
         parsed_max = _parse_pt_scalar(max_lw)
         if parsed_max is not None:
@@ -767,8 +895,8 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
         if b is not None:
             spec.disallow_full_page_raster = b
 
-    # 10. File size limits
-    fs_obj = _lookup(views, "file_size", "size_limit", "max_size")
+    # 10. File size limits (including scalar 'max_file_size': '5 MB')
+    fs_obj = _lookup(views, "file_size", "size_limit", "max_size", "max_file_size", "file_size_limit", "file_size_max")
     if isinstance(fs_obj, dict):
         spec.max_file_size_bytes = _parse_size_bytes(fs_obj)
     elif fs_obj is not None:

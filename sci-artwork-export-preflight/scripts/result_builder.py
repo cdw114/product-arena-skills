@@ -88,6 +88,165 @@ def _is_file_spec(spec: dict) -> bool:
     return any(isinstance(spec.get(k), str) and spec[k].lower() in _FILE_TYPES for k in ("type", "format"))
 
 
+def _normalize_contract_artifact_rel(raw_rel: str) -> str:
+    """Normalize Harbor/relative artifact paths like '/app/output/foo.tif', 'output/foo.tif', './foo.tif' -> 'foo.tif'."""
+    s = str(raw_rel).strip().replace("\\", "/")
+    for prefix in ("/app/output/", "app/output/", "/output/", "output/", "./"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+    while s.startswith("/"):
+        s = s[1:]
+    return s
+
+
+def _select_schema_status(base_status: str, status_spec: Optional[dict]) -> str:
+    """Align status string ('success'|'partial'|'failed') to an explicit JSON Schema enum if declared."""
+    if not isinstance(status_spec, dict):
+        return base_status
+    enum_vals = status_spec.get("enum")
+    if not isinstance(enum_vals, list) or not enum_vals:
+        return base_status
+    if base_status in enum_vals:
+        return base_status
+    alias_groups = {
+        "success": ("completed", "complete", "ok", "passed", "pass", "done", "succeeded"),
+        "partial": ("partial", "incomplete", "warning", "warnings", "needs_review"),
+        "failed": ("failed", "error", "fail"),
+    }
+    for cand in alias_groups.get(base_status, ()):
+        if cand in enum_vals:
+            return cand
+    return base_status
+
+
+def _build_artifacts_for_schema(
+    spec_file_name: str,
+    out_dir: Path,
+    artifacts_spec: Optional[dict],
+) -> Any:
+    """Return dict by default, or array (of strings or objects) when output_contract declares type='array'."""
+    default_dict = {
+        "artwork": spec_file_name,
+        "preflight": "preflight.json",
+        "result": "result.json",
+    }
+    if not isinstance(artifacts_spec, dict):
+        return default_dict
+    if str(artifacts_spec.get("type", "")).lower() != "array":
+        return default_dict
+    items = artifacts_spec.get("items")
+    if isinstance(items, dict) and str(items.get("type", "")).lower() == "object":
+        out_list = []
+        for role, fname in (("artwork", spec_file_name), ("preflight", "preflight.json"), ("result", "result.json")):
+            fp = out_dir / fname
+            entry: Dict[str, Any] = {"role": role, "path": fname}
+            if fp.is_file():
+                entry["size_bytes"] = fp.stat().st_size
+            out_list.append(entry)
+        return out_list
+    return [spec_file_name, "preflight.json", "result.json"]
+
+
+def _build_change_records(
+    preflight: Dict[str, Any],
+    prep_report: Optional[Any] = None,
+    export_meta: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """Build honest, auditable change records of every non-destructive adjustment applied."""
+    records: List[Dict[str, Any]] = []
+    if prep_report is not None:
+        orig_in = getattr(prep_report, "original_size_in", None)
+        tgt_in = getattr(prep_report, "target_size_in", None)
+        tgt_mm = getattr(prep_report, "target_size_mm", None)
+        if orig_in and tgt_in and (abs(orig_in[0] - tgt_in[0]) > 1e-3 or abs(orig_in[1] - tgt_in[1]) > 1e-3):
+            records.append({
+                "category": "physical_canvas_size",
+                "action": "resized_fixed_canvas",
+                "details": f"Resized canvas from {orig_in[0]:.3f}x{orig_in[1]:.3f} in to {tgt_mm[0]:.2f}x{tgt_mm[1]:.2f} mm without bbox_inches='tight'.",
+            })
+        for sub in getattr(prep_report, "font_substitutions", []) or []:
+            records.append({"category": "font_fallback", "action": "promoted_fallback_font", "details": sub})
+        fs_adj = int(getattr(prep_report, "font_size_adjustments", 0) or 0)
+        if fs_adj > 0:
+            records.append({
+                "category": "font_size",
+                "action": "clamped_font_sizes",
+                "count": fs_adj,
+                "details": f"Clamped {fs_adj} text artist(s) to requested font size bounds.",
+            })
+        lw_adj = int(getattr(prep_report, "line_width_adjustments", 0) or 0)
+        if lw_adj > 0:
+            records.append({
+                "category": "line_width",
+                "action": "clamped_stroke_widths",
+                "count": lw_adj,
+                "details": f"Enforced stroke width bounds across {lw_adj} stroked artist(s).",
+            })
+        tr_flat = int(getattr(prep_report, "transparency_artists_flattened", 0) or 0)
+        if tr_flat > 0:
+            records.append({
+                "category": "transparency",
+                "action": "flattened_alpha",
+                "count": tr_flat,
+                "details": f"Flattened {tr_flat} translucent artist(s) against local opaque background.",
+            })
+        if getattr(prep_report, "layout_reflow_applied", False):
+            records.append({
+                "category": "layout_reflow",
+                "action": "fixed_canvas_reflow",
+                "iterations": int(getattr(prep_report, "layout_reflow_iterations", 0) or 0),
+                "details": "Applied fixed-canvas anti-clipping/anti-overlap layout adjustment.",
+            })
+        for note in getattr(prep_report, "notes", []) or []:
+            records.append({"category": "prep_note", "action": "adjustment", "details": str(note)})
+    if export_meta is not None:
+        cm_method = getattr(export_meta, "color_conversion_method", None)
+        if cm_method:
+            records.append({
+                "category": "export_and_color",
+                "action": str(cm_method),
+                "tools": list(getattr(export_meta, "tools_used", []) or []),
+                "details": f"Exported {getattr(export_meta, 'format', '')} using {cm_method}.",
+            })
+        for note in getattr(export_meta, "notes", []) or []:
+            records.append({"category": "export_note", "action": "note", "details": str(note)})
+    if not records:
+        records.append({
+            "category": "export",
+            "action": "preflight_completed",
+            "details": f"Export/preflight executed with all_pass={bool(preflight.get('all_pass', False))}.",
+        })
+    return records
+
+
+def _build_sources(
+    req_path: Optional[Path],
+    plot_script_path: Optional[Path],
+    spec_file_name: str,
+) -> List[Dict[str, Any]]:
+    srcs: List[Dict[str, Any]] = []
+    if req_path:
+        srcs.append({"role": "requirements_spec", "file": req_path.name})
+    if plot_script_path:
+        srcs.append({"role": "plot_script", "file": plot_script_path.name, "entry_point": "make_figure()"})
+    srcs.append({"role": "measured_artwork", "file": spec_file_name})
+    srcs.append({"role": "preflight_report", "file": "preflight.json"})
+    return srcs
+
+
+def _build_uncertainty(preflight: Dict[str, Any]) -> List[str]:
+    items: List[str] = []
+    for w in preflight.get("warnings", []) or []:
+        s = str(w).strip()
+        if s and s not in items:
+            items.append(s)
+    for nt in preflight.get("not_tested_externally", []) or []:
+        s = str(nt).strip()
+        if s and s not in items:
+            items.append(s)
+    return items
+
+
 def discover_case_json(req_path: Path, explicit_case_path: Optional[Path] = None) -> Optional[dict]:
     if explicit_case_path and explicit_case_path.is_file():
         try:
@@ -107,12 +266,15 @@ def discover_case_json(req_path: Path, explicit_case_path: Optional[Path] = None
     except Exception:
         pass
 
-    # Check sibling or parent case.json and /input/case.json
-    candidates = [
+    # Check sibling or parent case.json, $INPUT_DIR/case.json, and /input/case.json
+    candidates: List[Path] = [
         req_path.parent / "case.json",
         req_path.parent.parent / "case.json",
-        Path("/input/case.json"),
     ]
+    env_in = os.environ.get("INPUT_DIR", "").strip()
+    if env_in:
+        candidates.append(Path(env_in) / "case.json")
+    candidates.append(Path("/input/case.json"))
     for cand in candidates:
         if cand and cand.is_file():
             try:
@@ -170,24 +332,34 @@ def build_result_json(
     spec_overview: Optional[Dict[str, Any]] = None,
     failure_reason: Optional[str] = None,
     missing_dependencies: Optional[List[str]] = None,
+    prep_report: Optional[Any] = None,
+    export_meta: Optional[Any] = None,
+    extra_fields: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat()
     all_pass = bool(preflight.get("all_pass", False))
     artwork_exists = (out_dir / spec_file_name).is_file()
     failed_checks = preflight.get("summary", {}).get("failed_checks", [])
 
+    # Pre-parse contract so status enum and artifacts type honor declared JSON Schema
+    field_specs, req_artifacts = parse_output_contract(case_data)
+    status_schema = field_specs.get("status")
+    artifacts_schema = field_specs.get("artifacts")
+
     if artwork_exists and all_pass:
-        status = "success"
+        base_status = "success"
         status_reason = "Artwork exported and passed all real-file preflight checks."
     elif artwork_exists:
-        status = "partial"
+        base_status = "partial"
         status_reason = (
             "Artwork exported, but one or more real-file preflight checks failed: "
             + ", ".join(failed_checks)
         )
     else:
-        status = "failed"
+        base_status = "failed"
         status_reason = failure_reason or "Target artwork file was not produced."
+
+    status = _select_schema_status(base_status, status_schema)
 
     case_id = None
     if isinstance(case_data, dict):
@@ -216,11 +388,10 @@ def build_result_json(
         else None
     )
 
-    artifacts = {
-        "artwork": spec_file_name,
-        "preflight": "preflight.json",
-        "result": "result.json",
-    }
+    artifacts = _build_artifacts_for_schema(spec_file_name, out_dir, artifacts_schema)
+    change_records = _build_change_records(preflight, prep_report=prep_report, export_meta=export_meta)
+    sources = _build_sources(req_path, plot_script_path, spec_file_name)
+    uncertainty = _build_uncertainty(preflight)
 
     measured_overview = {
         "format": checks.get("format", {}).get("measured"),
@@ -245,21 +416,27 @@ def build_result_json(
         "preflight_file": "preflight.json",
         "all_pass": all_pass,
         "artifacts": artifacts,
+        "sources": sources,
+        "uncertainty": uncertainty,
+        "change_records": change_records,
         "summary": preflight.get("summary", {}),
         "checks": checks,
         "warnings": preflight.get("warnings", []),
         "not_tested_externally": preflight.get("not_tested_externally", []),
         "inputs": {
-            "requirements_file": str(req_path) if req_path else None,
-            "plot_script": str(plot_script_path) if plot_script_path else None,
+            "requirements_file": req_path.name if req_path else None,
+            "plot_script": plot_script_path.name if plot_script_path else None,
         },
         "measured_overview": measured_overview,
     }
     if missing_dependencies:
         result["missing_dependencies"] = list(missing_dependencies)
+    if isinstance(extra_fields, dict):
+        for ek, ev in extra_fields.items():
+            if ek not in ("all_pass", "checks", "summary"):
+                result[ek] = ev
 
     # Resolve dynamic output_contract fields if declared by case.json
-    field_specs, req_artifacts = parse_output_contract(case_data)
     if field_specs or req_artifacts:
         export_summary_obj = {
             "file_name": spec_file_name,
@@ -279,12 +456,18 @@ def build_result_json(
             "artwork_file": lambda: spec_file_name,
             "artwork_path": lambda: spec_file_name,
             "exported_file": lambda: spec_file_name,
+            "exported_artwork": lambda: spec_file_name,
+            "output_artwork": lambda: spec_file_name,
             "figure_file": lambda: spec_file_name,
             "output_files": lambda: [spec_file_name, "preflight.json", "result.json"],
+            "files": lambda: [spec_file_name, "preflight.json", "result.json"],
+            "deliverables": lambda: [spec_file_name, "preflight.json", "result.json"],
             "preflight_file": lambda: "preflight.json",
             "preflight_path": lambda: "preflight.json",
             "preflight_report": lambda: "preflight.json" if _is_file_spec(field_specs.get("preflight_report", {})) else preflight,
             "preflight": lambda: "preflight.json" if _is_file_spec(field_specs.get("preflight", {})) else preflight,
+            "preflight_summary": lambda: preflight.get("summary", {}),
+            "checks_summary": lambda: preflight.get("summary", {}),
             "all_pass": lambda: all_pass,
             "passed": lambda: all_pass,
             "validation_passed": lambda: all_pass,
@@ -292,14 +475,17 @@ def build_result_json(
             "checks_passed": lambda: all_pass,
             "failed_checks": lambda: failed_checks,
             "checks": lambda: checks,
+            "metrics": lambda: checks,
             "format": lambda: checks.get("format", {}).get("measured") or spec_format,
             "width_mm": lambda: measured_overview["width_mm"],
             "height_mm": lambda: measured_overview["height_mm"],
             "physical_size_mm": lambda: physical_size_val,
             "dimensions_mm": lambda: physical_size_val,
+            "dimensions": lambda: physical_size_val,
             "size_mm": lambda: physical_size_val,
             "dpi": lambda: measured_dpi_val,
             "measured_dpi": lambda: measured_dpi_val,
+            "dpi_measured": lambda: measured_dpi_val,
             "actual_dpi": lambda: measured_dpi_val,
             "resolution_dpi": lambda: measured_dpi_val,
             "target_dpi": lambda: target_dpi_val,
@@ -312,9 +498,20 @@ def build_result_json(
             "has_transparency": lambda: (checks.get("transparency", {}).get("measured") or {}).get("has_transparency")
             if isinstance(checks.get("transparency", {}).get("measured"), dict)
             else None,
+            "vector_preserved": lambda: checks.get("vector_preservation", {}).get("pass"),
+            "visual_integrity_passed": lambda: checks.get("visual_integrity", {}).get("pass"),
             "warnings": lambda: preflight.get("warnings", []),
+            "notes": lambda: preflight.get("warnings", []),
+            "issues": lambda: failed_checks,
+            "errors": lambda: [checks[k].get("details", k) for k in failed_checks if k in checks],
             "not_tested_externally": lambda: preflight.get("not_tested_externally", []),
             "artifacts": lambda: artifacts,
+            "sources": lambda: sources,
+            "evidence": lambda: sources,
+            "uncertainty": lambda: uncertainty,
+            "change_records": lambda: change_records,
+            "changes": lambda: change_records,
+            "change_log": lambda: change_records,
             "export_summary": lambda: export_summary_obj,
             "result": lambda: {
                 "file_name": spec_file_name,
@@ -341,11 +538,11 @@ def build_result_json(
         art_errors: List[str] = []
         out_root = out_dir.resolve()
         for rel in req_artifacts:
-            norm_rel = Path(rel).as_posix().lstrip("./")
+            norm_rel = _normalize_contract_artifact_rel(rel)
             # result.json is written immediately after build_result_json returns
             if norm_rel == "result.json":
                 continue
-            p = (out_root / rel).resolve()
+            p = (out_root / norm_rel).resolve()
             try:
                 if os.path.commonpath([str(out_root), str(p)]) != str(out_root) or not p.is_file():
                     art_errors.append(rel)
@@ -360,8 +557,8 @@ def build_result_json(
             if art_errors:
                 gap_parts.append(f"missing required artifact(s): {', '.join(art_errors)}")
             gap_msg = "; ".join(gap_parts)
-            if result["status"] == "success":
-                result["status"] = "partial"
+            if base_status == "success":
+                result["status"] = _select_schema_status("partial", status_schema)
                 result["status_reason"] = f"Artwork exported and preflight passed, but output_contract is incomplete ({gap_msg})."
             else:
                 result["status_reason"] = f"{result['status_reason']} Also output_contract incomplete ({gap_msg})."

@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 else:
     PrepReport = Any
 
-from exporter import ExportMeta, _mask_pdf_strings
+from exporter import ExportMeta, _find_gs_binary, _mask_pdf_strings, _parse_pdf_indirect_objects
 from spec_parser import ExportSpec, MM_PER_INCH, MM_PER_PT
 
 try:
@@ -239,6 +239,7 @@ _PDF_TOKEN_RE = re.compile(
 def _parse_pdf_content_stream_metrics(
     stream_text: str,
     extgstate_alphas: Dict[str, Tuple[Optional[float], Optional[float]]],
+    cs_resource_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Walk PDF graphics state & drawing ops to extract exact line widths, color ops, and vector counts."""
     # Strip PDF literal strings (including balanced nested parens), hex strings,
@@ -256,6 +257,7 @@ def _parse_pdf_content_stream_metrics(
     }
 
     stroked_lws: List[float] = []
+    hairline_stroke_ops = 0
     color_ops: Set[str] = set()
     vector_path_ops = 0
     stroke_ops = 0
@@ -311,10 +313,14 @@ def _parse_pdf_content_stream_metrics(
             vector_path_ops += 1
         elif op in ("S", "s", "B", "B*", "b", "b*"):
             stroke_ops += 1
-            if state["stroke_alpha"] > 1e-6 and state["lw"] > 0:
-                eff_lw = state["lw"] * state["ctm_scale"]
-                if eff_lw > 1e-6:
-                    stroked_lws.append(eff_lw)
+            if state["stroke_alpha"] > 1e-6:
+                if state["lw"] > 0:
+                    eff_lw = state["lw"] * state["ctm_scale"]
+                    if eff_lw > 1e-6:
+                        stroked_lws.append(eff_lw)
+                elif state["lw"] == 0:
+                    hairline_stroke_ops += 1
+                    stroked_lws.append(0.0)
             if op in ("B", "B*", "b", "b*"):
                 fill_ops += 1
         elif op in ("f", "F", "f*"):
@@ -333,6 +339,8 @@ def _parse_pdf_content_stream_metrics(
                 color_ops.add("CMYK")
             elif cs_name == "/DeviceGray":
                 color_ops.add("GRAYSCALE")
+            elif cs_resource_map and cs_name.lstrip("/") in cs_resource_map:
+                color_ops.add(cs_resource_map[cs_name.lstrip("/")])
         elif op == "BT":
             text_blocks += 1
         elif op == "Do":
@@ -342,6 +350,7 @@ def _parse_pdf_content_stream_metrics(
 
     return {
         "stroked_lws": stroked_lws,
+        "hairline_stroke_ops": hairline_stroke_ops,
         "color_ops": color_ops,
         "vector_path_ops": vector_path_ops,
         "stroke_ops": stroke_ops,
@@ -367,6 +376,39 @@ def _classify_vector_color_mode(color_ops: Set[str], image_cs: Set[str]) -> str:
     return "UNKNOWN"
 
 
+def _resolve_pdf_colorspace_expr(expr: bytes, obj_map: Dict[int, bytes], depth: int = 0) -> Optional[str]:
+    """Resolve direct, indirect, /ICCBased, /CalRGB, /CalGray, or /Indexed PDF ColorSpace expressions."""
+    if depth > 4 or not expr:
+        return None
+    if b"/DeviceCMYK" in expr:
+        return "CMYK"
+    if b"/DeviceRGB" in expr or b"/CalRGB" in expr:
+        return "RGB"
+    if b"/DeviceGray" in expr or b"/CalGray" in expr:
+        return "GRAYSCALE"
+    icc_m = re.search(rb"/ICCBased\s+(\d+)\s+\d+\s+R\b", expr)
+    if icc_m:
+        icc_body = obj_map.get(int(icc_m.group(1)), b"")
+        n_m = re.search(rb"/N\s+(\d+)", icc_body)
+        if n_m:
+            n_val = int(n_m.group(1))
+            if n_val == 4:
+                return "CMYK"
+            if n_val == 3:
+                return "RGB"
+            if n_val == 1:
+                return "GRAYSCALE"
+    ref_m = re.match(rb"^\s*(\d+)\s+\d+\s+R\b", expr)
+    if ref_m:
+        ref_body = obj_map.get(int(ref_m.group(1)), b"")
+        return _resolve_pdf_colorspace_expr(ref_body, obj_map, depth + 1)
+    # Handle /Indexed with indirect base colorspace
+    idx_m = re.search(rb"/Indexed\s+(\d+)\s+\d+\s+R\b", expr)
+    if idx_m:
+        return _resolve_pdf_colorspace_expr(obj_map.get(int(idx_m.group(1)), b""), obj_map, depth + 1)
+    return None
+
+
 def _inspect_pdf(path: Path) -> Dict[str, Any]:
     info: Dict[str, Any] = {"readable": False, "tools": ["pure_python_pdf_parser"]}
     data = path.read_bytes()
@@ -375,10 +417,9 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
         info["error"] = "Missing %PDF- header or %%EOF trailer."
         return info
 
-    # Parse all indirect objects
-    obj_map: Dict[int, bytes] = {}
-    for m in re.finditer(rb"(\d+)\s+\d+\s+obj\b(.*?)\bendobj\b", data, re.S):
-        obj_map[int(m.group(1))] = m.group(2)
+    # Parse all indirect objects using stream-aware scanner
+    raw_objects = _parse_pdf_indirect_objects(data)
+    obj_map: Dict[int, bytes] = {oid: body for oid, (_gen, body) in raw_objects.items()}
 
     # MediaBox / CropBox
     mbox_m = re.search(rb"/MediaBox\s*\[\s*([-+]?[0-9.]+)\s+([-+]?[0-9.]+)\s+([-+]?[0-9.]+)\s+([-+]?[0-9.]+)\s*\]", data)
@@ -394,49 +435,103 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
 
     page_count = len(re.findall(rb"/Type\s*/Page(?![a-zA-Z])", data))
 
-    # Map ExtGState names (/A1 -> obj N -> /CA, /ca, /SMask, /BM)
+    # Build ColorSpace resource map (e.g. /CS0 5 0 R -> /ICCBased 8 0 R -> /N 4 => CMYK)
+    cs_resource_map: Dict[str, str] = {}
+    for obj_body in obj_map.values():
+        hdr = obj_body[: obj_body.find(b"stream")] if b"stream" in obj_body else obj_body
+        for csm in re.finditer(rb"/ColorSpace\s*<<(.*?)>>", hdr, re.S):
+            cs_dict = csm.group(1)
+            for entry_m in re.finditer(rb"/([A-Za-z0-9_]+)\s*(\[[^\]]+\]|/[A-Za-z0-9_]+|\d+\s+\d+\s+R)", cs_dict):
+                resolved = _resolve_pdf_colorspace_expr(entry_m.group(2), obj_map)
+                if resolved:
+                    cs_resource_map[entry_m.group(1).decode("latin1")] = resolved
+        # Also handle indirect /ColorSpace N 0 R resource dict
+        for cs_ref_m in re.finditer(rb"/ColorSpace\s+(\d+)\s+\d+\s+R\b", hdr):
+            ref_body = obj_map.get(int(cs_ref_m.group(1)), b"")
+            if b"<<" in ref_body:
+                for entry_m in re.finditer(rb"/([A-Za-z0-9_]+)\s*(\[[^\]]+\]|/[A-Za-z0-9_]+|\d+\s+\d+\s+R)", ref_body):
+                    resolved = _resolve_pdf_colorspace_expr(entry_m.group(2), obj_map)
+                    if resolved:
+                        cs_resource_map[entry_m.group(1).decode("latin1")] = resolved
+
+    # Collect indirect SMask object IDs (PDF spec mandates SMask streams stay DeviceGray)
+    smask_obj_ids: Set[int] = set()
+    for _oid, _body in obj_map.items():
+        _hdr = _body[: _body.find(b"stream")] if b"stream" in _body else _body
+        for sm_ref in re.finditer(rb"/SMask\s+(\d+)\s+\d+\s+R\b", _hdr):
+            smask_obj_ids.add(int(sm_ref.group(1)))
+
+    # Map ExtGState names BOTH inline (/a0 << /CA 1 /ca 1 >> /a1 << /CA 0.4 /ca 0.4 >>)
+    # and indirect (/GS1 10 0 R) — scan EVERY sub-dictionary (never stop at first /CA 1!)
     extgstate_alphas: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
     semi_transparent_states: List[Dict[str, Any]] = []
     zero_alpha_states: List[Dict[str, Any]] = []
+    seen_state_keys: Set[Tuple[int, str, float, float]] = set()
     has_smask = False
     has_transparency_group = bool(re.search(rb"/Group\s*<<[^>]*?/S\s*/Transparency", data, re.S))
 
-    # Extract ExtGState resource dictionary entries (/Name N 0 R)
-    for obj_body in obj_map.values():
-        for gm in re.finditer(rb"/([A-Za-z0-9_]+)\s+(\d+)\s+0\s+R", obj_body):
-            name = gm.group(1).decode("latin1")
+    def _record_alpha_pair(oid: int, tag: str, ca_s: Optional[float], ca_f: Optional[float]) -> None:
+        if ca_s is None and ca_f is None:
+            return
+        cs_v = 1.0 if ca_s is None else ca_s
+        cf_v = 1.0 if ca_f is None else ca_f
+        k = (oid, tag, round(cs_v, 6), round(cf_v, 6))
+        if k in seen_state_keys:
+            return
+        seen_state_keys.add(k)
+        if (1e-6 < cs_v < 0.999) or (1e-6 < cf_v < 0.999):
+            semi_transparent_states.append({"obj": oid, "name": tag, "CA": cs_v, "ca": cf_v})
+        elif cs_v <= 1e-6 or cf_v <= 1e-6:
+            zero_alpha_states.append({"obj": oid, "name": tag, "CA": cs_v, "ca": cf_v})
+
+    for oid, obj_body in obj_map.items():
+        hdr = obj_body[: obj_body.find(b"stream")] if b"stream" in obj_body else obj_body
+        if re.search(rb"/SMask\s+(?!/None\b)", hdr):
+            has_smask = True
+
+        # 1. Inline named ExtGState sub-dictionaries: /a1 << /CA 0.4 /ca 0.4 >>
+        found_inline_subdicts = False
+        for im in re.finditer(rb"/([A-Za-z0-9_]+)\s*<<([^<>]*?(?:/CA|/ca|/Type\s*/ExtGState)[^<>]*?)>>", hdr, re.S):
+            found_inline_subdicts = True
+            gs_name = im.group(1).decode("latin1")
+            sub_body = im.group(2)
+            ca_s_m = re.search(rb"/CA\s+([0-9.]+)", sub_body)
+            ca_f_m = re.search(rb"/ca\s+([0-9.]+)", sub_body)
+            ca_s = float(ca_s_m.group(1)) if ca_s_m else None
+            ca_f = float(ca_f_m.group(1)) if ca_f_m else None
+            if ca_s is not None or ca_f is not None:
+                extgstate_alphas[gs_name] = (ca_s, ca_f)
+                _record_alpha_pair(oid, gs_name, ca_s, ca_f)
+
+        # 2. Indirect named ExtGState refs: /GS1 12 0 R
+        for gm in re.finditer(rb"/([A-Za-z0-9_]+)\s+(\d+)\s+\d+\s+R", hdr):
+            gs_name = gm.group(1).decode("latin1")
             ref_id = int(gm.group(2))
             ref_body = obj_map.get(ref_id, b"")
-            if b"/CA " in ref_body or b"/ca " in ref_body or b"/Type /ExtGState" in ref_body:
+            if re.search(rb"/CA\s+[0-9.]|/ca\s+[0-9.]|/Type\s*/ExtGState\b", ref_body):
                 ca_s_m = re.search(rb"/CA\s+([0-9.]+)", ref_body)
                 ca_f_m = re.search(rb"/ca\s+([0-9.]+)", ref_body)
                 ca_s = float(ca_s_m.group(1)) if ca_s_m else None
                 ca_f = float(ca_f_m.group(1)) if ca_f_m else None
-                extgstate_alphas[name] = (ca_s, ca_f)
+                extgstate_alphas[gs_name] = (ca_s, ca_f)
+                _record_alpha_pair(ref_id, gs_name, ca_s, ca_f)
 
-    # Scan ALL objects for /CA, /ca, /SMask
-    for oid, body in obj_map.items():
-        if b"stream" in body:
-            hdr = body[: body.find(b"stream")]
-        else:
-            hdr = body
-        if re.search(rb"/SMask\s+(?!/None\b)", hdr):
-            has_smask = True
-        ca_s_m = re.search(rb"/CA\s+([0-9.]+)", hdr)
-        ca_f_m = re.search(rb"/ca\s+([0-9.]+)", hdr)
-        if ca_s_m or ca_f_m:
-            ca_s = float(ca_s_m.group(1)) if ca_s_m else 1.0
-            ca_f = float(ca_f_m.group(1)) if ca_f_m else 1.0
-            if (1e-6 < ca_s < 0.999) or (1e-6 < ca_f < 0.999):
-                semi_transparent_states.append({"obj": oid, "CA": ca_s, "ca": ca_f})
-            elif ca_s <= 1e-6 or ca_f <= 1e-6:
-                zero_alpha_states.append({"obj": oid, "CA": ca_s, "ca": ca_f})
+        # 3. Standalone ExtGState object (not a container of inline sub-dicts)
+        if not found_inline_subdicts and re.search(rb"/CA\s+[0-9.]|/ca\s+[0-9.]", hdr):
+            ca_s_vals = [float(x) for x in re.findall(rb"/CA\s+([0-9.]+)", hdr)]
+            ca_f_vals = [float(x) for x in re.findall(rb"/ca\s+([0-9.]+)", hdr)]
+            for idx_a in range(max(len(ca_s_vals), len(ca_f_vals))):
+                cs_v = ca_s_vals[idx_a] if idx_a < len(ca_s_vals) else None
+                cf_v = ca_f_vals[idx_a] if idx_a < len(ca_f_vals) else None
+                _record_alpha_pair(oid, f"obj{oid}_{idx_a}", cs_v, cf_v)
 
-    # Inspect Fonts
+    # Inspect Fonts (whitespace-tolerant for compact Ghostscript /Type/Font syntax!)
     fonts: List[Dict[str, Any]] = []
     seen_font_objs: Set[int] = set()
     for oid, body in obj_map.items():
-        if b"/Type /Font" not in body or b"/Type /FontDescriptor" in body:
+        if not re.search(rb"/Type\s*/Font(?![A-Za-z0-9_])", body):
+            continue
+        if re.search(rb"/Type\s*/FontDescriptor\b", body):
             continue
         if oid in seen_font_objs:
             continue
@@ -446,17 +541,18 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
         subtype = sub_m.group(1).decode("latin1") if sub_m else "Unknown"
         basefont = bf_m.group(1).decode("latin1") if bf_m else "Unknown"
 
-        # Skip Type0 wrapper if it only points to a DescendantFonts CIDFont we also inspect
         embedded = False
-        fd_m = re.search(rb"/FontDescriptor\s+(\d+)\s+0\s+R", body)
+        fd_m = re.search(rb"/FontDescriptor\s+(\d+)\s+\d+\s+R", body)
         if fd_m:
             fd_body = obj_map.get(int(fd_m.group(1)), b"")
             embedded = any(k in fd_body for k in (b"/FontFile", b"/FontFile2", b"/FontFile3"))
+        elif re.search(rb"/FontDescriptor\s*<<", body):
+            embedded = any(k in body for k in (b"/FontFile", b"/FontFile2", b"/FontFile3"))
         elif b"/DescendantFonts" in body:
-            desc_m = re.search(rb"/DescendantFonts\s*\[\s*(\d+)\s+0\s+R", body)
+            desc_m = re.search(rb"/DescendantFonts\s*\[\s*(\d+)\s+\d+\s+R", body)
             if desc_m:
                 desc_body = obj_map.get(int(desc_m.group(1)), b"")
-                dfd_m = re.search(rb"/FontDescriptor\s+(\d+)\s+0\s+R", desc_body)
+                dfd_m = re.search(rb"/FontDescriptor\s+(\d+)\s+\d+\s+R", desc_body)
                 if dfd_m:
                     fd_body = obj_map.get(int(dfd_m.group(1)), b"")
                     embedded = any(k in fd_body for k in (b"/FontFile", b"/FontFile2", b"/FontFile3"))
@@ -473,7 +569,7 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
             "is_type3": subtype == "Type3",
         })
 
-    # Inspect Image XObjects & Content Streams
+    # Inspect Image XObjects, Shading Objects & Content Streams
     images: List[Dict[str, Any]] = []
     image_cs: Set[str] = set()
     all_stroked_lws: List[float] = []
@@ -485,34 +581,47 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
     total_img_do = 0
 
     for oid, body in obj_map.items():
-        sm = re.search(rb"\bstream\r?\n", body)
-        em = re.search(rb"\r?\nendstream\b", body)
+        sm = re.search(rb"\bstream(?:\r\n|\n|\r)", body)
+        em = re.search(rb"(?:\r\n|\n|\r)?endstream\b", body)
         if not (sm and em and em.start() >= sm.end()):
+            # Non-stream Shading dicts (e.g., Type 2/3 Axial/Radial shading)
+            if re.search(rb"/ShadingType\s+\d+", body):
+                cs_m = re.search(rb"/ColorSpace\s*(\[[^\]]+\]|/[A-Za-z0-9_]+|\d+\s+\d+\s+R)", body)
+                if cs_m:
+                    sh_cs = _resolve_pdf_colorspace_expr(cs_m.group(1), obj_map)
+                    if sh_cs:
+                        all_color_ops.add(sh_cs)
             continue
         dict_part = body[: sm.start()]
         raw_stream = body[sm.end() : em.start()]
 
-        if b"/Subtype /Image" in dict_part or b"/Subtype/Image" in dict_part:
+        if re.search(rb"/Subtype\s*/Image\b", dict_part):
             w_m = re.search(rb"/Width\s+(\d+)", dict_part)
             h_m = re.search(rb"/Height\s+(\d+)", dict_part)
-            cs = "UNKNOWN"
-            if b"/DeviceCMYK" in dict_part:
-                cs = "CMYK"
-            elif b"/DeviceRGB" in dict_part:
-                cs = "RGB"
-            elif b"/DeviceGray" in dict_part:
-                cs = "GRAYSCALE"
-            image_cs.add(cs)
+            cs_m = re.search(rb"/ColorSpace\s*(\[[^\]]+\]|/[A-Za-z0-9_]+|\d+\s+\d+\s+R)", dict_part)
+            cs = _resolve_pdf_colorspace_expr(cs_m.group(1), obj_map) if cs_m else None
+            if cs is None:
+                cs = _resolve_pdf_colorspace_expr(dict_part, obj_map) or "UNKNOWN"
+            if oid not in smask_obj_ids and b"/ImageMask true" not in dict_part:
+                image_cs.add(cs)
             images.append({
                 "obj": oid,
                 "width_px": int(w_m.group(1)) if w_m else None,
                 "height_px": int(h_m.group(1)) if h_m else None,
                 "color_space": cs,
                 "has_smask": b"/SMask" in dict_part,
+                "is_smask": oid in smask_obj_ids,
             })
             continue
 
-        if any(k in dict_part for k in (b"/Length1", b"/Subtype /Type1C", b"/Type /Metadata")):
+        if re.search(rb"/ShadingType\s+\d+", dict_part):
+            cs_m = re.search(rb"/ColorSpace\s*(\[[^\]]+\]|/[A-Za-z0-9_]+|\d+\s+\d+\s+R)", dict_part)
+            sh_cs = _resolve_pdf_colorspace_expr(cs_m.group(1) if cs_m else dict_part, obj_map)
+            if sh_cs:
+                all_color_ops.add(sh_cs)
+            continue
+
+        if re.search(rb"/Length1\b|/Subtype\s*/Type1C\b|/Subtype\s*/CIDFontType0C\b|/Type\s*/Metadata\b|/Type\s*/ObjStm\b|/Type\s*/XRef\b", dict_part):
             continue
 
         is_flate = b"/FlateDecode" in dict_part
@@ -523,7 +632,7 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
         if b"begincmap" in dec or b"begincodespacerange" in dec:
             continue
         txt = dec.decode("latin1", errors="replace")
-        m = _parse_pdf_content_stream_metrics(txt, extgstate_alphas)
+        m = _parse_pdf_content_stream_metrics(txt, extgstate_alphas, cs_resource_map=cs_resource_map)
         all_stroked_lws.extend(m["stroked_lws"])
         all_color_ops |= m["color_ops"]
         total_vec_ops += m["vector_path_ops"]
@@ -565,9 +674,23 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
             arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
             visual = _check_pixel_image_integrity(arr)
             visual["render_tool"] = "PyMuPDF (fitz)"
-            # Cross-check fonts from fitz
+            # Cross-check fonts from fitz (also handles PDF 1.5+ /ObjStm compressed font dicts!)
             fitz_fonts = page.get_fonts(full=True)
             info["fitz_font_count"] = len(fitz_fonts)
+            if not fonts and fitz_fonts:
+                for ff in fitz_fonts:
+                    # tuple: (xref, ext, type, basefont, name, encoding, ...)
+                    f_xref = ff[0] if len(ff) > 0 else 0
+                    f_ext = str(ff[1]) if len(ff) > 1 else ""
+                    f_type = str(ff[2]) if len(ff) > 2 else "Unknown"
+                    f_base = str(ff[3]) if len(ff) > 3 else "Unknown"
+                    fonts.append({
+                        "obj": int(f_xref),
+                        "base_font": f_base,
+                        "subtype": f_type,
+                        "embedded": bool(f_ext and f_ext.lower() != "n/a") or (f_type == "Type3"),
+                        "is_type3": f_type == "Type3",
+                    })
             doc.close()
             mupdf_warn = ""
             if hasattr(fitz, "TOOLS") and hasattr(fitz.TOOLS, "mupdf_warnings"):
@@ -754,7 +877,7 @@ def _inspect_eps(path: Path, export_meta: ExportMeta) -> Dict[str, Any]:
 
     # Optional Ghostscript real render verification
     visual: Optional[Dict[str, Any]] = None
-    gs_bin = shutil.which("gs")
+    gs_bin = _find_gs_binary()
     if gs_bin:
         with tempfile.TemporaryDirectory() as td:
             out_png = Path(td) / "eps_render.png"
@@ -1163,6 +1286,16 @@ def run_preflight(
 
     for sub_msg in getattr(prep_report, "font_substitutions", []) or []:
         warnings_list.append(sub_msg)
+
+    # If final font audit + runtime export confirmed 0 missing glyphs, filter out stale
+    # pre-remediation glyph warnings captured during make_figure()'s initial draw().
+    if len(all_missing_glyphs) == 0 and getattr(prep_report, "plot_warnings", None):
+        stale_plot_glyph_warns = {
+            w for w in prep_report.plot_warnings
+            if "missing from font(s)" in w.lower() or "does not have a glyph" in w.lower()
+        }
+        if stale_plot_glyph_warns:
+            warnings_list[:] = [w for w in warnings_list if w not in stale_plot_glyph_warns]
 
     font_req: Dict[str, Any] = {
         "requested_families": spec.font_families if spec.font_family_specified else None,
