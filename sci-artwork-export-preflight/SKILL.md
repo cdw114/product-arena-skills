@@ -1,64 +1,57 @@
 ---
 name: sci-artwork-export-preflight
-description: 按给定 JSON 技术规范（TIFF/PDF/EPS 格式、物理尺寸、分辨率、色彩模式、压缩、字体嵌入、透明度、线宽与文件大小）调用提供 make_figure() 的 matplotlib 作图脚本导出科研图稿，并对磁盘实际生成的文件执行逐项真实预检，输出目标图文件、preflight.json 与对齐 output_contract 的 result.json。
+description: 按给定 JSON 技术规范（TIFF/PDF/EPS 格式、物理尺寸、分辨率、色彩模式、压缩、字体嵌入或纯 Python 转曲、透明度白底拼合、最小线宽与文件大小）调用提供 make_figure() 的 matplotlib 作图脚本导出科研图稿，并对磁盘实际生成的文件执行逐项真实预检，输出目标图文件、preflight.json 与 result.json。
 ---
 
 # 科研绘图：规范导出与文件检查 (`sci-artwork-export-preflight`)
 
-在不改动科学数据与图稿内容的前提下，读取技术要求 JSON，安全调用提供 `make_figure()` 的 Python（`matplotlib`）作图脚本，按规范导出 `TIFF` / `PDF` / `EPS`，并对**磁盘上实际生成的文件**执行逐项实测预检，交付 `<file_name>`、`preflight.json` 与 `result.json`。
+在不改动科学数据与图稿内容的前提下，读取技术要求 JSON，安全调用提供 `make_figure()` 的 Python（`matplotlib`）作图脚本，按规范导出 `TIFF` / `PDF` / `EPS`，并对**磁盘上实际生成的文件**执行逐项实测预检，交付 `<file_name>`、`preflight.json` 与 `result.json`。全流程离线、零外部程序依赖（不依赖 Ghostscript / Inkscape），仅使用标准库及预装的 `matplotlib`、`numpy`、`Pillow`、`pymupdf`（`fitz`）、`pypdf`。
 
-## 1. 标准调用（2–3 步快速完成）
+## 1. 标准调用
 
-优先使用环境提供的路径变量（Harbor 默认 `/skills/weekly-skill`、`/input`、`/app/output`；若环境提供 `$SKILL_DIR`/`$INPUT_DIR`/`$OUTPUT_DIR` 则直接使用对应变量）。Linux/容器用 `python3 -B`，Windows 用 `python -B`。
-
-### 步骤 1：一次命令检查输入与契约
-在一个命令中列出输入目录并查看技术要求 JSON 与 `case.json`（确认 `<要求.json>`、`<作图脚本.py>` 文件名及 `output_contract` 约束；**不要读取 `SUBMISSION.md`，不要单独探测 Python 包版本**）：
+根目录 `export_artwork.py` 为唯一主入口，自动加载同级 `scripts/` 辅助模块，支持直接由自动化评测器或 Agent 调用：
 
 ```bash
-ls -la "$INPUT_DIR"
-cat "$INPUT_DIR/case.json" 2>/dev/null || true
+python -X utf8 export_artwork.py <要求.json> <作图脚本.py> <输出目录>
 ```
 
-### 步骤 2：运行规范导出与实测预检主入口
-直接执行主入口脚本（根目录 `export_artwork.py` 与 `scripts/export_artwork.py` 等价）：
-
-```bash
-python3 -B "$SKILL_DIR/export_artwork.py" \
-  "$INPUT_DIR/<要求.json>" \
-  "$INPUT_DIR/<作图脚本.py>" \
-  "$OUTPUT_DIR" \
-  --case-json "$INPUT_DIR/case.json"
-```
-
-可选参数：
-- `--extra-fields <JSON串或JSON文件路径>`：当 `case.json` 的 `output_contract` 要求特定领域补充字段时，安全合并到 `result.json`（禁止覆写 `all_pass`/`checks`/`summary`）。
-- `--no-reflow`：关闭固定画幅防裁切/防重叠排版微调（默认开启，仅在检测到溢出或碰撞时介入）。
+可选参数（交互或容器带 `case.json` 时使用）：
+- `--case-json <case.json>`：对齐平台 `output_contract` 并输出 `result.json`。
+- `--extra-fields <JSON串或JSON文件路径>`：向 `result.json` 安全补充领域字段（禁止覆写 `all_pass`/`checks`/`summary`）。
+- `--no-reflow`：关闭固定画幅防裁切/防重叠排版微调（默认开启，仅在检测到溢出、碰撞或图例越界时介入）。
 - `--strict`：当 `preflight.json` 的 `all_pass` 为 `false` 时以退出码 `2` 结束。
 
-脚本在单次调用内自动完成全部规范化处理与真实磁盘预检：
-1. **多形态规范解析**：兼容扁平与嵌套要求 JSON（`export_spec`/`dimensions`/`resolution: {min, max}`/`compression: {method}`/`max_file_size: "5 MB"`/标量 `line_width`/字符串尺寸 `"89x65 mm"`），隔离通用键避免跨字段误读。
-2. **安全加载与鲁棒预处理**：自动兜底可写 `MPLCONFIGDIR`、为面向对象 `matplotlib.figure.Figure()` 补挂 `Agg` 画布、在 `make_figure()` 前后及导出前重申 `pdf.fonttype=42`/`ps.fonttype=42`（防止作图脚本调用 `plt.rcdefaults()` 退回 Type 3）；对全图（含 `inset_axes`、`Axes3D`、colorbar、MathTeX 非数学段）执行 `FT2Font` 逐字符审计与按需 CJK 回退提升及运行期缺字日志拦截；全图元线宽下限加固（含 reflow 后新生成刻度）；色准保持的透明度展平（含 `Axes3D` 面板、colormap 混色 `pcolormesh`/`scatter`/colorbar solids、RGBA 标记/文字/边框与消除 PDF `/CA 0`）；保留原始 2D 热图分类并在精确锁定物理画幅下执行 `fig.legend` 拉回、标题/标签防碰撞与 inset 角标去重。
-3. **多格式真实导出**：TIFF（精确整数像素、无损压缩、ICC/GCR 色彩转换）；PDF/EPS（矢量保留、字体嵌入，支持 Ghostscript `-dCompatibilityLevel=1.4`/字体转曲及纯 Python `DeviceCMYK`/`DeviceGray`/`DeviceRGB` 转换，含 Image XObject PNG/TIFF Predictor 1/2/10–15、Gouraud `/ShadingType 4` 与 `CS`/`cs`+`scn`/`SCN`）。
-4. **磁盘实测预检与契约绑定**：重新打开磁盘实际生成的文件逐项核验（TIFF IFD 标签与像素、PDF 全量多条目 `/ExtGState`、`/ICCBased`、`/Shading`、紧凑 `/Type/Font` 与 `PyMuPDF`/`pypdf`/`pdftoppm` 渲染、EPS DSC 与算子/Ghostscript 渲染），写入 `preflight.json`；按 `case.json` 自动对齐 `status` 枚举、`artifacts` 类型（`array`/`object`）、规范化 `/app/output/` 产物路径，并自动填充 `sources`、`uncertainty`、`change_records` 后写入 `result.json`。
+## 2. 执行流程与核心规则
 
-### 步骤 3：审阅 stdout 摘要并收尾
-- 查看脚本打印的 JSON 摘要：若 `all_pass: true` 且 `output_contract_check.contract_satisfied: true`（或无 `output_contract`），**即可直接验收完成**——确认 `$OUTPUT_DIR` 下 `<file_name>`、`preflight.json`、`result.json` 均非空后直接汇总汇报。
-- 若仅因 `case.json` 声明了自定义业务字段导致 `output_contract_check.missing` 非空，用 `--extra-fields` 补齐缺失字段并重跑一次，直至 `contract_satisfied: true`。
-- 若 `all_pass: false`，读取 `$OUTPUT_DIR/preflight.json` 中的 `summary.failed_checks` 与对应 `details`：
-  - 属于**输入本身不可满足的硬约束**（如内嵌低分辨率照片原生有效 DPI 低于要求、无压缩高 DPI TIFF 超出极小体积上限、环境缺少 `gs` 无法执行 `outline_fonts: true`、含不可渲染 PUA 字符、或环境缺失必需第三方库）时，**必须诚实保留 `all_pass: false` 及 `partial`/`failed` 状态**。
-  - 属于可修复的调用或路径问题时，修正后重跑并生成新的真实预检报告。
+单次调用自动完成全部规范化导出与真实磁盘预检：
 
-## 2. 运行依赖与降级约定
+1. **规范解析（`scripts/spec_parser.py`）**：
+   - 完整支持 12 字段官方要求 JSON：`journal`、`file_name`、`format`（`TIFF`/`PDF`/`EPS`）、`width_mm`（`±0.5 mm`）、`max_height_mm`、`dpi`（300–1200）、`color_mode`（TIFF：`RGB`/`CMYK`/`Grayscale`）、`compression`（TIFF：`LZW`/`null`）、`transparency_allowed`（布尔）、`fonts`（PDF/EPS：`"embed"` 或 `"outline"`；TIFF 为 `null`）、`min_line_width_pt`（PDF/EPS；TIFF 为 `null`）、`max_file_size_mb`（`1 MB = 1024×1024` 字节）。
+   - 同时兼容嵌套及变体键名，并对 `file_name` 执行路径穿越清理。
+2. **安全加载与规范化预处理（`scripts/artwork_prep.py`）**：
+   - 导入 `matplotlib` 前自动兜底可写 `MPLCONFIGDIR`；加载作图脚本并调用 `make_figure()` 后立即重申导出参数（隔离 import 期对 `savefig.bbox='tight'`、`savefig.dpi`、`pdf.fonttype=3`、`ps.fonttype=3`、细线默认值的篡改），并为面向对象 `Figure()` 补挂 `Agg` 画布。
+   - **物理尺寸与防裁切排版**：按 `width_mm` 与原图纵横比计算目标画幅（高度不超过 `max_height_mm`），严禁 `bbox_inches='tight'`；大画幅缩至单栏时平滑缩放字号并自动收敛越界多列图例、拉回 `fig.legend`、消除标题/刻度碰撞，确保文字、图例与坐标轴标题完整留在图幅内。
+   - **字体与字形审计**：全图（含 `inset_axes`、`Axes3D`、MathTeX 非数学段）执行 `FT2Font` 逐字符覆盖检查，按需提升已安装 CJK/Unicode 回退字体，并拦截运行期缺字日志与告警。
+   - **全图元最小线宽加固**：覆盖坐标轴边框、主/次刻度、网格、曲线、误差棒杆与端帽、柱状图与箱线图边框、等高线、散点描边、颜色条边框、图例框与图例句柄、`Annotation.arrow_patch` 及 `Text.bbox_patch`，并在排版后二次复检新生成刻度。
+   - **白底等效透明度拼合**：`transparency_allowed: false` 时，TIFF 在白底上原生 Alpha 合成后输出无 Alpha 通道的 `RGB`/`CMYK`/`L` 像素；PDF/EPS 按 `c_out = alpha * c + (1 - alpha) * 1.0` 准确展平所有半透明图元（避免重复乘算 `alpha²`，对 `pcolormesh`/`scatter`/`contourf` 烘焙混色 `ListedColormap` 并同步颜色条），且消除空心标记和无边填充产生的 `/CA 0`/`/ca 0`。
+   - **PDF/EPS 内嵌位图分辨率保障**：对 `AxesImage`/`FigureImage`（含热图与颜色条）启用矢量后端重采样（`interpolation='none'` 自动切为 `'nearest'` 保持像素块锐利），确保落盘内嵌位图有效 DPI 不低于要求。
+3. **离线多格式导出（`scripts/exporter.py`）**：
+   - **TIFF**：按目标 DPI 精确整数像素原生渲染，支持 `RGB`/`CMYK`（系统 ICC 或纯黑单 K GCR）/ `Grayscale`（BT.601 亮度）及 `LZW` 无损压缩，正确写入 DPI/色彩/压缩 IFD 标签。
+   - **PDF / EPS**：保留真实矢量图元与单页结构；`fonts: "embed"` 强制嵌入非 Type 3 TrueType 字体（`fonttype=42`）保持文字可选中可搜索；`fonts: "outline"` 通过纯 Python `matplotlib.textpath.TextToPath` 将全部普通文本、MathTeX 公式、旋转标签与 Unicode/CJK 文字转为纯填充 Bezier 曲线（0 字体对象、0 可提取文字、0 Ghostscript 依赖、不引入细于下限的描边）。
+4. **磁盘实测预检与报告（`scripts/preflight_checks.py`、`scripts/result_builder.py`）**：
+   - 重新打开磁盘实际生成的图文件量测并写入 `preflight.json`，顶层包含 `file`、`checks`、`all_pass`（及 `summary`/`diagnostics`/`warnings`）：
+     - 所有格式必含：`format`、`width_mm`（mm 数值）、`height_mm`（mm 数值）、`file_size_mb`（MB 数值）。
+     - `TIFF` 必含：`dpi`（数值）、`color_mode`（`RGB`/`CMYK`/`Grayscale`）；要求 `LZW` 时含 `compression`。
+     - `PDF`/`EPS` 必含：`fonts`（`embed`/`outline` 实测）、`min_line_width_pt`（pt 数值，融合内容流与 `PyMuPDF get_drawings`）；含嵌入位图时必含 `dpi`（位图有效分辨率数值）。
+     - `transparency_allowed: false` 时必含：`transparency`（合规为 `"none"`）。
+   - 同时输出 `result.json` 对齐平台约定与 `output_contract`。
 
-- **必需依赖**：Python 3.9+、`matplotlib`、`Pillow`（`PIL`）、`numpy`。若容器缺失必需包，脚本会在参数解析后优雅降级，输出结构化 JSON 错误并诚实写入 `preflight.json`（`all_pass: false`）与 `result.json`（`status: "failed"`，含 `missing_dependencies`），退出码 `2`。
-- **可选增强工具**（缺失时自动纯 Python 回退）：`PyMuPDF`（`pymupdf`/`fitz`）、`pypdf`、`pdftoppm`、`Ghostscript`（`gs`/`gswin64c`）。
+## 3. 运行依赖与严禁事项
 
-## 3. 严禁事项、边界与预算纪律
-
-- **禁止造假预检**：所有 `measured` 与 `pass` 必须来自磁盘实际生成文件的真实读取，绝不篡改报告。
-- **禁止伪造分辨率**：不得将修改文件头 DPI 标签或插值放大谎称为“恢复原生高分辨率细节”。
+- **依赖与降级**：需 Python 3.9+ 及预装的 `matplotlib`、`numpy`、`Pillow`、`pymupdf`（`fitz`）、`pypdf`。缺失核心依赖时脚本不抛出未捕获异常，而是诚实写出 `preflight.json`（`all_pass: false`）与 `result.json`（`status: "failed"`），退出码 `2`。
+- **禁止造假预检**：所有 `measured` 与 `pass` 必须来自磁盘实际文件的真实读取；导出未达标时必须诚实报告 `pass: false` 与 `all_pass: false`。
+- **禁止伪造分辨率**：不得将改写文件头 DPI 标签或插值放大谎称为“恢复原生高分辨率摄影细节”。
 - **禁止虚报外部软件兼容**：未实际运行 Adobe Illustrator、Acrobat Pro、Photoshop、CorelDRAW 等软件时，绝不声称已验证其兼容。
-- **不改科学内容**：不新增科学数据分析，不修改原始数据数值，不重绘科研结论。
-- **预算与工具纪律**：目标 `<= 5` 次工具调用完成常规案例。命令退出 `0` 且 `all_pass: true` 时**不要**去 grep 或通读 `$SKILL_DIR/scripts/*.py`；**严禁**对 `.tif`/`.pdf`/`.png` 等二进制文件调用 `read_text_file`。
+- **不改科学内容**：不新增科学数据分析，不修改作图脚本源文件与数据结果。
 
-详细字段映射、解析优先级、预检口径与限制见 [references/export-specs-and-checks.md](references/export-specs-and-checks.md)。
+详细字段映射、预检口径与能力边界见 [references/export-specs-and-checks.md](references/export-specs-and-checks.md)。

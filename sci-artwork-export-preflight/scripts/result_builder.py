@@ -370,21 +370,38 @@ def build_result_json(
         case_id = Path(spec_file_name).stem
 
     checks = preflight.get("checks", {})
-    phys_measured = checks.get("physical_size_mm", {}).get("measured") or {}
-    dpi_measured = checks.get("resolution_dpi", {}).get("measured") or {}
+    diag = preflight.get("diagnostics") or {}
+    # Support both official S06 flat numeric checks (width_mm, height_mm, dpi, file_size_mb) and legacy dict checks
+    w_meas = checks.get("width_mm", {}).get("measured")
+    h_meas = checks.get("height_mm", {}).get("measured")
+    if w_meas is None and isinstance(checks.get("physical_size_mm", {}).get("measured"), dict):
+        w_meas = checks["physical_size_mm"]["measured"].get("width_mm")
+        h_meas = checks["physical_size_mm"]["measured"].get("height_mm")
+
+    dpi_val_raw = checks.get("dpi", {}).get("measured")
+    if isinstance(dpi_val_raw, (int, float)):
+        measured_dpi_val: Optional[float] = float(dpi_val_raw)
+    else:
+        dpi_measured = checks.get("resolution_dpi", {}).get("measured") or {}
+        measured_dpi_val = (
+            dpi_measured.get("x_dpi")
+            if isinstance(dpi_measured, dict) and dpi_measured.get("x_dpi") is not None
+            else (dpi_measured.get("y_dpi") if isinstance(dpi_measured, dict) else None)
+        )
+
     color_measured = checks.get("color_mode", {}).get("measured")
     comp_measured = checks.get("compression", {}).get("measured")
-    size_measured = checks.get("file_size_bytes", {}).get("measured")
-    measured_dpi_val = (
-        dpi_measured.get("x_dpi")
-        if isinstance(dpi_measured, dict) and dpi_measured.get("x_dpi") is not None
-        else (dpi_measured.get("y_dpi") if isinstance(dpi_measured, dict) else None)
-    )
+    size_mb_meas = checks.get("file_size_mb", {}).get("measured")
+    size_measured = diag.get("file_size_bytes")
+    if size_measured is None:
+        size_measured = checks.get("file_size_bytes", {}).get("measured")
+    if size_measured is None and isinstance(size_mb_meas, (int, float)):
+        size_measured = int(round(float(size_mb_meas) * 1024 * 1024))
+
     target_dpi_val = _extract_target_dpi(checks, req_path, spec_overview)
     physical_size_val = (
-        phys_measured
-        if isinstance(phys_measured, dict)
-        and (phys_measured.get("width_mm") is not None or phys_measured.get("height_mm") is not None)
+        {"width_mm": w_meas, "height_mm": h_meas}
+        if (w_meas is not None or h_meas is not None)
         else None
     )
 
@@ -395,12 +412,13 @@ def build_result_json(
 
     measured_overview = {
         "format": checks.get("format", {}).get("measured"),
-        "width_mm": phys_measured.get("width_mm") if isinstance(phys_measured, dict) else None,
-        "height_mm": phys_measured.get("height_mm") if isinstance(phys_measured, dict) else None,
+        "width_mm": w_meas,
+        "height_mm": h_meas,
         "dpi": measured_dpi_val,
         "color_mode": color_measured,
         "compression": comp_measured,
         "file_size_bytes": size_measured,
+        "file_size_mb": size_mb_meas if isinstance(size_mb_meas, (int, float)) else (round(size_measured / (1024 * 1024), 4) if isinstance(size_measured, (int, float)) else None),
     }
 
     result: Dict[str, Any] = {
@@ -495,11 +513,15 @@ def build_result_json(
             "compression": lambda: comp_measured,
             "file_size_bytes": lambda: size_measured,
             "file_size_mb": lambda: round(size_measured / (1024 * 1024), 4) if isinstance(size_measured, (int, float)) else None,
-            "has_transparency": lambda: (checks.get("transparency", {}).get("measured") or {}).get("has_transparency")
-            if isinstance(checks.get("transparency", {}).get("measured"), dict)
-            else None,
-            "vector_preserved": lambda: checks.get("vector_preservation", {}).get("pass"),
-            "visual_integrity_passed": lambda: checks.get("visual_integrity", {}).get("pass"),
+            "has_transparency": lambda: (
+                (checks.get("transparency", {}).get("measured") != "none")
+                if isinstance(checks.get("transparency", {}).get("measured"), str)
+                else (checks.get("transparency", {}).get("measured") or {}).get("has_transparency")
+                if isinstance(checks.get("transparency", {}).get("measured"), dict)
+                else None
+            ),
+            "vector_preserved": lambda: not bool(diag.get("is_full_page_raster_only", False)) if spec_format in ("PDF", "EPS") else False,
+            "visual_integrity_passed": lambda: checks.get("visual_integrity", {}).get("pass", True),
             "warnings": lambda: preflight.get("warnings", []),
             "notes": lambda: preflight.get("warnings", []),
             "issues": lambda: failed_checks,

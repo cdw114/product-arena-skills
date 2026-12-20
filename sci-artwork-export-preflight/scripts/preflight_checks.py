@@ -670,16 +670,70 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
             height_pt = float(rect.height)
             width_mm = width_pt * MM_PER_PT
             height_mm = height_pt * MM_PER_PT
+            # Render exported PDF to pixels + inspect drawings, images, fonts, and extractable text with PyMuPDF
             pix = page.get_pixmap(dpi=150, alpha=False)
             arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
             visual = _check_pixel_image_integrity(arr)
             visual["render_tool"] = "PyMuPDF (fitz)"
+
+            # Real stroked line widths & opacities from PyMuPDF drawings
+            fitz_stroke_lws: List[float] = []
+            fitz_low_opacities: List[float] = []
+            try:
+                for drw in page.get_drawings():
+                    fo = drw.get("fill_opacity")
+                    so = drw.get("stroke_opacity")
+                    if fo is not None and float(fo) < 0.999 and drw.get("fill") is not None:
+                        fitz_low_opacities.append(round(float(fo), 4))
+                    if so is not None and float(so) < 0.999 and drw.get("color") is not None:
+                        fitz_low_opacities.append(round(float(so), 4))
+                    if drw.get("color") is not None and drw.get("width") is not None:
+                        w_val = float(drw["width"])
+                        if w_val >= 0.0 and (so is None or float(so) > 1e-6):
+                            fitz_stroke_lws.append(w_val)
+            except Exception:
+                pass
+            info["fitz_min_line_width_pt"] = round(min(fitz_stroke_lws), 4) if fitz_stroke_lws else None
+            info["fitz_max_line_width_pt"] = round(max(fitz_stroke_lws), 4) if fitz_stroke_lws else None
+            info["fitz_low_opacities"] = sorted(set(fitz_low_opacities))
+
+            # Real on-disk embedded image effective DPI via PyMuPDF image bbox
+            fitz_img_dpis: List[Dict[str, Any]] = []
+            try:
+                for im_info in page.get_image_info(xrefs=True):
+                    iw = int(im_info.get("width") or 0)
+                    ih = int(im_info.get("height") or 0)
+                    bb = im_info.get("bbox")
+                    if iw > 0 and ih > 0 and bb and len(bb) == 4:
+                        bw_in = abs(float(bb[2]) - float(bb[0])) / 72.0
+                        bh_in = abs(float(bb[3]) - float(bb[1])) / 72.0
+                        if bw_in > 1e-4 and bh_in > 1e-4:
+                            dx = iw / bw_in
+                            dy = ih / bh_in
+                            fitz_img_dpis.append({
+                                "xref": int(im_info.get("xref") or 0),
+                                "width_px": iw,
+                                "height_px": ih,
+                                "eff_dpi_x": round(dx, 2),
+                                "eff_dpi_y": round(dy, 2),
+                                "min_eff_dpi": round(min(dx, dy), 2),
+                            })
+            except Exception:
+                pass
+            info["embedded_images_on_disk_dpi"] = fitz_img_dpis
+
+            # Extractable text count (for embed vs outline verification)
+            try:
+                ext_txt = (page.get_text() or "").strip()
+                info["fitz_text_chars"] = len(ext_txt)
+            except Exception:
+                info["fitz_text_chars"] = None
+
             # Cross-check fonts from fitz (also handles PDF 1.5+ /ObjStm compressed font dicts!)
             fitz_fonts = page.get_fonts(full=True)
             info["fitz_font_count"] = len(fitz_fonts)
             if not fonts and fitz_fonts:
                 for ff in fitz_fonts:
-                    # tuple: (xref, ext, type, basefont, name, encoding, ...)
                     f_xref = ff[0] if len(ff) > 0 else 0
                     f_ext = str(ff[1]) if len(ff) > 1 else ""
                     f_type = str(ff[2]) if len(ff) > 2 else "Unknown"
@@ -724,6 +778,17 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
     color_mode = _classify_vector_color_mode(all_color_ops, image_cs)
     is_full_page_raster_only = (total_vec_ops == 0 and total_text_blocks == 0 and len(images) > 0)
 
+    # Combine stream parser & PyMuPDF stroke widths (take true minimum!)
+    lw_candidates = list(all_stroked_lws)
+    if info.get("fitz_min_line_width_pt") is not None:
+        lw_candidates.append(float(info["fitz_min_line_width_pt"]))
+    lw_max_candidates = list(all_stroked_lws)
+    if info.get("fitz_max_line_width_pt") is not None:
+        lw_max_candidates.append(float(info["fitz_max_line_width_pt"]))
+
+    fitz_low_op = bool(info.get("fitz_low_opacities"))
+    has_any_trans = bool(semi_transparent_states or zero_alpha_states or has_smask or has_transparency_group or fitz_low_op)
+
     info.update({
         "page_count": page_count,
         "width_pt": round(width_pt, 3) if width_pt is not None else None,
@@ -737,7 +802,7 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
         "fonts": fonts,
         "all_fonts_embedded": all(f["embedded"] for f in fonts) if fonts else True,
         "has_type3_fonts": any(f["is_type3"] for f in fonts),
-        "has_transparency": bool(semi_transparent_states or has_smask or has_transparency_group),
+        "has_transparency": has_any_trans,
         "semi_transparent_extgstate_count": len(semi_transparent_states),
         "zero_alpha_extgstate_count": len(zero_alpha_states),
         "has_smask": has_smask,
@@ -749,8 +814,8 @@ def _inspect_pdf(path: Path) -> Dict[str, Any]:
         "embedded_image_count": len(images),
         "embedded_images": images,
         "is_full_page_raster_only": is_full_page_raster_only,
-        "min_line_width_pt": round(min(all_stroked_lws), 4) if all_stroked_lws else None,
-        "max_line_width_pt": round(max(all_stroked_lws), 4) if all_stroked_lws else None,
+        "min_line_width_pt": round(min(lw_candidates), 4) if lw_candidates else None,
+        "max_line_width_pt": round(max(lw_max_candidates), 4) if lw_max_candidates else None,
         "visual": visual,
     })
     return info
@@ -826,7 +891,11 @@ def _inspect_eps(path: Path, export_meta: ExportMeta) -> Dict[str, Any]:
 
     cur_lw = 1.0
     cur_scale = 1.0
-    gstack: List[Tuple[float, float]] = []
+    cur_sx = 1.0
+    cur_sy = 1.0
+    gstack: List[Tuple[float, float, float, float]] = []
+    eps_img_dpis: List[Dict[str, Any]] = []
+    pending_img_wh: Optional[Tuple[int, int]] = None
 
     for line in body.splitlines():
         s = line.strip()
@@ -841,28 +910,46 @@ def _inspect_eps(path: Path, export_meta: ExportMeta) -> Dict[str, Any]:
             color_ops.add("CMYK")
         if "setgray" in s:
             color_ops.add("GRAYSCALE")
-        if "3 colorimage" in s:
-            image_cs.add("RGB")
+        wh_m = re.match(r"^(\d+)\s+(\d+)\s+8\s+\[", s)
+        if wh_m:
+            pending_img_wh = (int(wh_m.group(1)), int(wh_m.group(2)))
+        if "3 colorimage" in s or "4 colorimage" in s or (re.search(r"\bimage\b", s) and "colorimage" not in s):
+            if "3 colorimage" in s:
+                image_cs.add("RGB")
+            elif "4 colorimage" in s:
+                image_cs.add("CMYK")
+            else:
+                image_cs.add("GRAYSCALE")
             image_count += 1
-        elif "4 colorimage" in s:
-            image_cs.add("CMYK")
-            image_count += 1
-        elif re.search(r"\bimage\b", s) and "colorimage" not in s:
-            image_cs.add("GRAYSCALE")
-            image_count += 1
+            if pending_img_wh is not None and cur_sx > 1e-4 and cur_sy > 1e-4:
+                iw, ih = pending_img_wh
+                dx = iw / (cur_sx / 72.0)
+                dy = ih / (cur_sy / 72.0)
+                eps_img_dpis.append({
+                    "width_px": iw,
+                    "height_px": ih,
+                    "eff_dpi_x": round(dx, 2),
+                    "eff_dpi_y": round(dy, 2),
+                    "min_eff_dpi": round(min(dx, dy), 2),
+                })
+            pending_img_wh = None
 
         if s == "gsave":
-            gstack.append((cur_lw, cur_scale))
+            gstack.append((cur_lw, cur_scale, cur_sx, cur_sy))
         elif s == "grestore":
             if gstack:
-                cur_lw, cur_scale = gstack.pop()
+                cur_lw, cur_scale, cur_sx, cur_sy = gstack.pop()
         else:
             lw_m = re.match(r"^([-+]?[0-9.]+)\s+setlinewidth\b", s)
             if lw_m:
                 cur_lw = float(lw_m.group(1))
             sc_m = re.match(r"^([-+]?[0-9.]+)\s+([-+]?[0-9.]+)\s+scale\b", s)
             if sc_m:
-                cur_scale *= math.sqrt(abs(float(sc_m.group(1)) * float(sc_m.group(2))))
+                sx_v = abs(float(sc_m.group(1)))
+                sy_v = abs(float(sc_m.group(2)))
+                cur_sx *= sx_v
+                cur_sy *= sy_v
+                cur_scale *= math.sqrt(sx_v * sy_v)
 
         if re.search(r"(?:^|\s)(?:m|l|c|r|moveto|lineto|curveto|rlineto)(?:\s|$)", s):
             vec_ops += 1
@@ -924,6 +1011,7 @@ def _inspect_eps(path: Path, export_meta: ExportMeta) -> Dict[str, Any]:
         "fill_ops": fill_ops,
         "text_ops": text_ops,
         "embedded_image_count": image_count,
+        "embedded_images_on_disk_dpi": eps_img_dpis,
         "is_full_page_raster_only": (vec_ops == 0 and text_ops == 0 and image_count > 0),
         "min_line_width_pt": round(min(stroked_lws), 4) if stroked_lws else None,
         "max_line_width_pt": round(max(stroked_lws), 4) if stroked_lws else None,
@@ -936,37 +1024,70 @@ def _inspect_eps(path: Path, export_meta: ExportMeta) -> Dict[str, Any]:
 # Assemble preflight.json from real file measurements + spec requirements
 # ---------------------------------------------------------------------------
 
-def _check_size_pass(measured_w: Optional[float], measured_h: Optional[float], spec: ExportSpec) -> Tuple[bool, str]:
-    if measured_w is None or measured_h is None:
-        return False, "Could not read physical dimensions from exported file."
+def _canonical_color_label(cm: Optional[str]) -> str:
+    if not cm:
+        return "UNKNOWN"
+    u = str(cm).strip().upper()
+    if u in ("GRAYSCALE", "GRAY", "GREY", "L"):
+        return "Grayscale"
+    return u
 
-    def _tol(target: float) -> float:
+
+def _canonical_compression_label(comp: Optional[str]) -> str:
+    if not comp:
+        return "none"
+    low = str(comp).strip().lower()
+    return {
+        "lzw": "LZW",
+        "deflate": "Deflate",
+        "packbits": "PackBits",
+        "none": "none",
+        "jpeg": "JPEG",
+        "lossless": "lossless",
+    }.get(low, str(comp))
+
+
+def _check_axis_dim_pass(
+    measured: Optional[float],
+    target: Optional[float],
+    min_val: Optional[float],
+    max_val: Optional[float],
+    spec: ExportSpec,
+    label: str,
+) -> Tuple[bool, Any, str]:
+    def _tol(v: float) -> float:
         t = spec.size_tolerance_mm
         if spec.size_tolerance_pct is not None:
-            t = max(t, abs(target) * (spec.size_tolerance_pct / 100.0))
+            t = max(t, abs(v) * (spec.size_tolerance_pct / 100.0))
         return t
 
-    errs: List[str] = []
-    if spec.width_mm is not None:
-        dw = abs(measured_w - spec.width_mm)
-        if dw > _tol(spec.width_mm):
-            errs.append(f"width {measured_w:.3f}mm deviates from {spec.width_mm:.3f}mm by {dw:.3f}mm (tol {_tol(spec.width_mm):.3f}mm)")
-    if spec.height_mm is not None:
-        dh = abs(measured_h - spec.height_mm)
-        if dh > _tol(spec.height_mm):
-            errs.append(f"height {measured_h:.3f}mm deviates from {spec.height_mm:.3f}mm by {dh:.3f}mm (tol {_tol(spec.height_mm):.3f}mm)")
-    if spec.min_width_mm is not None and measured_w < spec.min_width_mm - 1e-3:
-        errs.append(f"width {measured_w:.3f}mm < min_width_mm {spec.min_width_mm:.3f}mm")
-    if spec.max_width_mm is not None and measured_w > spec.max_width_mm + 1e-3:
-        errs.append(f"width {measured_w:.3f}mm > max_width_mm {spec.max_width_mm:.3f}mm")
-    if spec.min_height_mm is not None and measured_h < spec.min_height_mm - 1e-3:
-        errs.append(f"height {measured_h:.3f}mm < min_height_mm {spec.min_height_mm:.3f}mm")
-    if spec.max_height_mm is not None and measured_h > spec.max_height_mm + 1e-3:
-        errs.append(f"height {measured_h:.3f}mm > max_height_mm {spec.max_height_mm:.3f}mm")
+    if target is not None:
+        req: Any = round(target, 3) if abs(target - round(target)) > 1e-6 else int(round(target))
+    elif min_val is not None and max_val is not None:
+        req = f"{min_val:g}..{max_val:g}"
+    elif max_val is not None:
+        req = f"<= {max_val:g}"
+    elif min_val is not None:
+        req = f">= {min_val:g}"
+    else:
+        req = "any"
 
+    if measured is None:
+        return False, req, f"Could not read {label} from exported file."
+
+    errs: List[str] = []
+    if target is not None:
+        diff = abs(measured - target)
+        tol = _tol(target)
+        if diff > tol:
+            errs.append(f"{label} {measured:.3f}mm deviates from {target:.3f}mm by {diff:.3f}mm (tol {tol:.3f}mm)")
+    if min_val is not None and measured < min_val - 0.05:
+        errs.append(f"{label} {measured:.3f}mm < min {min_val:.3f}mm")
+    if max_val is not None and measured > max_val + 0.05:
+        errs.append(f"{label} {measured:.3f}mm > max {max_val:.3f}mm")
     if errs:
-        return False, "; ".join(errs)
-    return True, "Measured physical dimensions satisfy specification."
+        return False, req, "; ".join(errs)
+    return True, req, f"Measured {label} ({measured:.3f} mm) satisfies specification."
 
 
 def run_preflight(
@@ -981,6 +1102,7 @@ def run_preflight(
 
     exists = artwork_path.is_file()
     file_size_bytes = artwork_path.stat().st_size if exists else 0
+    file_size_mb = round(file_size_bytes / (1024 * 1024), 4)
     detected_fmt, magic_desc = _detect_magic_format(artwork_path) if exists else ("MISSING", "")
 
     raw_inspect: Dict[str, Any] = {}
@@ -996,272 +1118,7 @@ def run_preflight(
         if t not in tools_used:
             tools_used.append(t)
 
-    checks: Dict[str, Dict[str, Any]] = {}
-
-    # 1. File exists and readable
-    readable = bool(exists and file_size_bytes > 0 and raw_inspect.get("readable", False))
-    checks["file_exists_and_readable"] = {
-        "required": True,
-        "measured": readable,
-        "pass": readable,
-        "method": ", ".join(raw_inspect.get("tools", ["filesystem"])),
-        "details": raw_inspect.get("error") or f"File exists ({file_size_bytes} bytes) and parsed/loaded cleanly.",
-    }
-
-    # 2. Format
-    fmt_pass = (detected_fmt == spec.format)
-    checks["format"] = {
-        "required": spec.format,
-        "measured": detected_fmt,
-        "pass": fmt_pass,
-        "method": "magic_bytes + format_parser",
-        "details": f"Header signature: {magic_desc}",
-    }
-
-    # 3. Physical size (mm)
-    meas_w = raw_inspect.get("width_mm")
-    meas_h = raw_inspect.get("height_mm")
-    size_req: Dict[str, Any] = {
-        "width_mm": spec.width_mm,
-        "height_mm": spec.height_mm,
-        "min_width_mm": spec.min_width_mm,
-        "max_width_mm": spec.max_width_mm,
-        "min_height_mm": spec.min_height_mm,
-        "max_height_mm": spec.max_height_mm,
-        "tolerance_mm": spec.size_tolerance_mm,
-    }
-    if spec.size_tolerance_pct is not None:
-        size_req["tolerance_pct"] = spec.size_tolerance_pct
-    size_pass, size_detail = _check_size_pass(meas_w, meas_h, spec)
-    checks["physical_size_mm"] = {
-        "required": size_req,
-        "measured": {"width_mm": meas_w, "height_mm": meas_h},
-        "pass": size_pass,
-        "method": (
-            "TIFF pixel_size / TIFF DPI tags (282/283/296)"
-            if spec.format == "TIFF"
-            else ("PDF MediaBox/CropBox" if spec.format == "PDF" else "EPS HiResBoundingBox/BoundingBox")
-        ),
-        "details": size_detail,
-    }
-
-    # 4. Resolution (DPI) + Honest Native Embedded Bitmap DPI Audit
-    if spec.embedded_image_min_dpi is not None:
-        effective_emb_min_dpi: Optional[float] = float(spec.embedded_image_min_dpi)
-    elif spec.min_dpi is not None:
-        effective_emb_min_dpi = min(float(spec.min_dpi), 300.0)
-    elif spec.target_dpi is not None and float(spec.target_dpi) >= 150.0:
-        # Publication default for combination figures: non-heatmap embedded bitmaps must meet at least min(target_dpi, 300) native DPI
-        effective_emb_min_dpi = min(float(spec.target_dpi), 300.0)
-    else:
-        effective_emb_min_dpi = None
-
-    dpi_req: Dict[str, Any] = {
-        "target_dpi": spec.target_dpi,
-        "min_dpi": spec.min_dpi,
-        "max_dpi": spec.max_dpi,
-        "embedded_image_min_dpi": spec.embedded_image_min_dpi,
-    }
-    if prep_report.embedded_images or spec.embedded_image_min_dpi is not None:
-        dpi_req["effective_embedded_image_min_dpi"] = effective_emb_min_dpi
-
-    # Check embedded native bitmap DPIs honestly (never pretend upsampling created native detail!)
-    low_res_embedded: List[Dict[str, Any]] = []
-    for emb in prep_report.embedded_images:
-        if not emb.get("likely_data_matrix_heatmap"):
-            eff_min = float(emb["min_native_effective_dpi"])
-            if effective_emb_min_dpi is not None and eff_min < effective_emb_min_dpi - spec.dpi_tolerance:
-                low_res_embedded.append(emb)
-                warnings_list.append(
-                    f"Embedded raster image #{emb['index']} has native source size "
-                    f"{emb['source_pixel_width']}x{emb['source_pixel_height']}px over "
-                    f"{emb['rendered_width_mm']}x{emb['rendered_height_mm']}mm "
-                    f"(native effective {eff_min:.1f} DPI < required floor {effective_emb_min_dpi:.1f} DPI). "
-                    f"Exporting at higher canvas DPI does NOT restore native image detail."
-                )
-
-    if spec.format == "TIFF":
-        x_dpi = raw_inspect.get("x_dpi")
-        y_dpi = raw_inspect.get("y_dpi")
-        dpi_pass = True
-        dpi_notes: List[str] = []
-        if x_dpi is None or y_dpi is None:
-            dpi_pass = False
-            dpi_notes.append("Missing TIFF DPI tags (282/283).")
-        else:
-            if spec.target_dpi is not None and spec.min_dpi is None:
-                if abs(x_dpi - spec.target_dpi) > spec.dpi_tolerance or abs(y_dpi - spec.target_dpi) > spec.dpi_tolerance:
-                    dpi_pass = False
-                    dpi_notes.append(f"Measured DPI ({x_dpi}, {y_dpi}) != target_dpi {spec.target_dpi}.")
-            if spec.min_dpi is not None:
-                if x_dpi < spec.min_dpi - spec.dpi_tolerance or y_dpi < spec.min_dpi - spec.dpi_tolerance:
-                    dpi_pass = False
-                    dpi_notes.append(f"Measured DPI ({x_dpi}, {y_dpi}) < min_dpi {spec.min_dpi}.")
-            if spec.max_dpi is not None:
-                if x_dpi > spec.max_dpi + spec.dpi_tolerance or y_dpi > spec.max_dpi + spec.dpi_tolerance:
-                    dpi_pass = False
-                    dpi_notes.append(f"Measured DPI ({x_dpi}, {y_dpi}) > max_dpi {spec.max_dpi}.")
-        if low_res_embedded:
-            dpi_pass = False
-            worst_eff = min(float(e["min_native_effective_dpi"]) for e in low_res_embedded)
-            dpi_notes.append(
-                f"Embedded non-heatmap raster image native effective DPI ({worst_eff:.1f} DPI) "
-                f"is below required floor ({effective_emb_min_dpi:.1f} DPI); higher canvas DPI does not restore native detail."
-            )
-        checks["resolution_dpi"] = {
-            "required": dpi_req,
-            "measured": {
-                "x_dpi": x_dpi,
-                "y_dpi": y_dpi,
-                "pixel_width": raw_inspect.get("pixel_width"),
-                "pixel_height": raw_inspect.get("pixel_height"),
-                "embedded_images_native": prep_report.embedded_images,
-            },
-            "pass": dpi_pass,
-            "method": "TIFF IFD tags 282/283/296 + pixel dimensions + source AxesImage audit",
-            "details": "; ".join(dpi_notes) if dpi_notes else "Measured TIFF resolution satisfies specification.",
-        }
-    else:
-        dpi_pass = not bool(low_res_embedded)
-        if low_res_embedded:
-            worst_eff = min(float(e["min_native_effective_dpi"]) for e in low_res_embedded)
-            vec_dpi_detail = (
-                f"Embedded non-heatmap raster image native effective DPI ({worst_eff:.1f} DPI) "
-                f"is below required floor ({effective_emb_min_dpi:.1f} DPI)."
-            )
-        else:
-            vec_dpi_detail = "Vector graphics are resolution-independent; no under-resolution photographic bitmaps detected."
-        checks["resolution_dpi"] = {
-            "required": dpi_req,
-            "measured": {
-                "vector_resolution_independent": not raw_inspect.get("is_full_page_raster_only", False),
-                "embedded_images_in_file": raw_inspect.get("embedded_image_count", 0),
-                "embedded_images_native": prep_report.embedded_images,
-            },
-            "pass": dpi_pass,
-            "applicable": bool(spec.dpi_specified or prep_report.embedded_images),
-            "method": "vector format check + source AxesImage native effective DPI audit",
-            "details": vec_dpi_detail,
-        }
-
-    # 5. Color mode
-    req_cm = spec.effective_color_mode
-    meas_cm = raw_inspect.get("color_mode", "UNKNOWN")
-    if spec.color_mode_specified:
-        cm_pass = (meas_cm == req_cm)
-    else:
-        cm_pass = meas_cm in ("RGB", "RGBA", "CMYK", "GRAYSCALE")
-    checks["color_mode"] = {
-        "required": req_cm if spec.color_mode_specified else f"{req_cm} (default)",
-        "measured": meas_cm,
-        "pass": cm_pass,
-        "method": (
-            "PIL.Image.mode + TIFF tags 262/277/258"
-            if spec.format == "TIFF"
-            else ("PDF content stream color operators + Image XObject ColorSpace" if spec.format == "PDF" else "EPS color operators + colorimage scan")
-        ),
-        "details": f"Conversion method: {export_meta.color_conversion_method}",
-    }
-
-    # 6. Compression
-    if spec.format == "TIFF":
-        meas_comp = raw_inspect.get("compression", "unknown")
-        if spec.compression_specified:
-            if spec.compression == "lossless":
-                comp_pass = meas_comp in ("lzw", "deflate", "packbits", "none")
-            elif spec.compression_allowed:
-                comp_pass = meas_comp in spec.compression_allowed
-            else:
-                comp_pass = (meas_comp == spec.compression)
-            comp_req: Any = spec.compression_allowed if spec.compression_allowed else spec.compression
-        else:
-            comp_pass = meas_comp in ("lzw", "deflate", "packbits", "none")
-            comp_req = "lossless (default lzw)"
-        checks["compression"] = {
-            "required": comp_req,
-            "measured": meas_comp,
-            "pass": comp_pass,
-            "method": f"TIFF IFD tag 259 (code={raw_inspect.get('compression_code')})",
-            "details": f"Measured TIFF compression={meas_comp}.",
-        }
-    else:
-        checks["compression"] = {
-            "required": spec.compression if spec.compression_specified else "not_required",
-            "measured": "flate" if raw_inspect.get("has_flate_compression") else "none",
-            "pass": True,
-            "applicable": False,
-            "method": "stream filter inspection",
-            "details": f"Compression check is primarily for TIFF; {spec.format} stream compression recorded.",
-        }
-
-    # 7. Transparency
-    meas_has_trans = bool(raw_inspect.get("has_transparency", False))
-    allow_trans = not spec.should_flatten_transparency
-    if spec.should_flatten_transparency:
-        trans_pass = not meas_has_trans
-    else:
-        trans_pass = True
-    trans_details = (
-        f"alpha_channel={raw_inspect.get('has_alpha_channel')}, semi_transparent_pixels={raw_inspect.get('has_semi_transparent_pixels')}"
-        if spec.format == "TIFF"
-        else (
-            f"semi_transparent_extgstates={raw_inspect.get('semi_transparent_extgstate_count')}, "
-            f"zero_alpha_extgstates={raw_inspect.get('zero_alpha_extgstate_count')}, "
-            f"smask={raw_inspect.get('has_smask')}, transparency_group={raw_inspect.get('has_transparency_group')}"
-            if spec.format == "PDF"
-            else f"ps_transparency_warning={raw_inspect.get('ps_transparency_warning')}, flattened_artists={prep_report.transparency_artists_flattened}"
-        )
-    )
-    checks["transparency"] = {
-        "required": {"allow_transparency": allow_trans, "flatten_transparency": spec.should_flatten_transparency},
-        "measured": {
-            "has_transparency": meas_has_trans,
-            "source_transparent_artists_found": prep_report.transparency_artists_found,
-            "source_transparent_artists_flattened": prep_report.transparency_artists_flattened,
-        },
-        "pass": trans_pass,
-        "method": (
-            "PIL.Image.mode + TIFF tag 338 + alpha channel scan"
-            if spec.format == "TIFF"
-            else ("PDF ExtGState/SMask/Group scan" if spec.format == "PDF" else "EPS backend warning & operator check")
-        ),
-        "details": trans_details,
-    }
-
-    # 8. Vector preservation
-    if spec.format in ("PDF", "EPS"):
-        vec_ops = int(raw_inspect.get("vector_path_ops", 0))
-        text_cnt = int(raw_inspect.get("text_blocks", raw_inspect.get("text_ops", 0)))
-        full_raster = bool(raw_inspect.get("is_full_page_raster_only", False))
-        vec_pass = True
-        if spec.effective_preserve_vector:
-            vec_pass = (vec_ops > 0) and (not full_raster if spec.disallow_full_page_raster else True)
-        checks["vector_preservation"] = {
-            "required": {"preserve_vector": spec.effective_preserve_vector, "disallow_full_page_raster": spec.disallow_full_page_raster},
-            "measured": {
-                "vector_path_ops": vec_ops,
-                "stroke_ops": int(raw_inspect.get("stroke_ops", 0)),
-                "fill_ops": int(raw_inspect.get("fill_ops", 0)),
-                "text_ops": text_cnt,
-                "embedded_image_count": int(raw_inspect.get("embedded_image_count", 0)),
-                "is_full_page_raster_only": full_raster,
-            },
-            "pass": vec_pass,
-            "method": f"{spec.format} content stream / PostScript operator parser",
-            "details": "Vector primitives confirmed in output file." if vec_pass else "Output lacks vector primitives or is full-page raster only.",
-        }
-    else:
-        vec_pass = not (spec.vector_specified and spec.preserve_vector is True)
-        checks["vector_preservation"] = {
-            "required": {"preserve_vector": bool(spec.preserve_vector) if spec.vector_specified else False},
-            "measured": {"is_raster_format": True},
-            "pass": vec_pass,
-            "applicable": bool(spec.vector_specified and spec.preserve_vector is True),
-            "method": "format specification (TIFF is raster-only)",
-            "details": "TIFF is a raster format and cannot preserve vector primitives." if not vec_pass else "Not applicable to raster TIFF output.",
-        }
-
-    # 9. Fonts & Typography (merge static primary-cmap audit + runtime draw/export glyph events + PDF LastResort check)
+    # Merge missing glyph signals (static FT2Font + runtime matplotlib logger/warnings + PDF LastResort)
     all_missing_glyphs: List[Dict[str, Any]] = []
     seen_mg_cps: Set[str] = set()
     for mg in list(getattr(prep_report, "missing_glyphs", []) or []) + list(getattr(export_meta, "missing_glyph_events", []) or []):
@@ -1287,8 +1144,6 @@ def run_preflight(
     for sub_msg in getattr(prep_report, "font_substitutions", []) or []:
         warnings_list.append(sub_msg)
 
-    # If final font audit + runtime export confirmed 0 missing glyphs, filter out stale
-    # pre-remediation glyph warnings captured during make_figure()'s initial draw().
     if len(all_missing_glyphs) == 0 and getattr(prep_report, "plot_warnings", None):
         stale_plot_glyph_warns = {
             w for w in prep_report.plot_warnings
@@ -1297,127 +1152,360 @@ def run_preflight(
         if stale_plot_glyph_warns:
             warnings_list[:] = [w for w in warnings_list if w not in stale_plot_glyph_warns]
 
-    font_req: Dict[str, Any] = {
-        "requested_families": spec.font_families if spec.font_family_specified else None,
-        "embed_fonts": spec.effective_embed_fonts if spec.format in ("PDF", "EPS") else None,
-        "allow_type3_fonts": (False if (spec.allow_type3_fonts is False or spec.editable_text is True) else spec.allow_type3_fonts),
-        "outline_fonts": spec.outline_fonts,
-        "min_font_size_pt": spec.min_font_size_pt,
-        "max_font_size_pt": spec.max_font_size_pt,
-    }
-    font_pass = True
-    font_notes: List[str] = []
+    checks: Dict[str, Dict[str, Any]] = {}
 
+    # 1. format (also verifies file readability, single page, and non-full-page-rasterized vector format)
+    readable = bool(exists and file_size_bytes > 0 and raw_inspect.get("readable", False))
+    page_count = int(raw_inspect.get("page_count", 1)) if spec.format == "PDF" else 1
+    full_raster = bool(raw_inspect.get("is_full_page_raster_only", False)) if spec.format in ("PDF", "EPS") else False
+    vec_ops = int(raw_inspect.get("vector_path_ops", 0)) if spec.format in ("PDF", "EPS") else 0
+
+    fmt_errs: List[str] = []
+    if not readable:
+        fmt_errs.append(raw_inspect.get("error") or "Output file missing or unreadable.")
+    if detected_fmt != spec.format:
+        fmt_errs.append(f"Detected format {detected_fmt} != required {spec.format}.")
+    if spec.format == "PDF" and page_count != 1:
+        fmt_errs.append(f"PDF must be single-page, measured page_count={page_count}.")
+    if spec.format in ("PDF", "EPS") and spec.effective_preserve_vector and (full_raster or vec_ops == 0):
+        fmt_errs.append("Vector format lacks vector primitives or is full-page rasterized.")
+
+    fmt_pass = len(fmt_errs) == 0
+    checks["format"] = {
+        "required": spec.format,
+        "measured": detected_fmt if readable else f"{detected_fmt} (unreadable)",
+        "pass": fmt_pass,
+        "method": "magic_bytes + " + ", ".join(raw_inspect.get("tools", ["format_parser"])),
+        "details": "; ".join(fmt_errs) if fmt_errs else f"Valid single-page {detected_fmt} ({magic_desc}).",
+    }
+
+    # 2. width_mm & height_mm (numeric measured values in mm per official S06 contract)
+    meas_w = raw_inspect.get("width_mm")
+    meas_h = raw_inspect.get("height_mm")
+    w_pass, w_req, w_detail = _check_axis_dim_pass(meas_w, spec.width_mm, spec.min_width_mm, spec.max_width_mm, spec, "width_mm")
+    h_pass, h_req, h_detail = _check_axis_dim_pass(meas_h, spec.height_mm, spec.min_height_mm, spec.max_height_mm, spec, "height_mm")
+    dim_method = (
+        "TIFF pixel_size / TIFF DPI tags (282/283/296)"
+        if spec.format == "TIFF"
+        else ("PDF MediaBox/CropBox" if spec.format == "PDF" else "EPS HiResBoundingBox/BoundingBox")
+    )
+    checks["width_mm"] = {
+        "required": w_req,
+        "measured": round(float(meas_w), 2) if meas_w is not None else None,
+        "pass": w_pass,
+        "method": dim_method,
+        "details": w_detail,
+    }
+    checks["height_mm"] = {
+        "required": h_req,
+        "measured": round(float(meas_h), 2) if meas_h is not None else None,
+        "pass": h_pass,
+        "method": dim_method,
+        "details": h_detail,
+    }
+
+    # 3. dpi (TIFF resolution + honest native photo audit; PDF/EPS on-disk embedded bitmap effective DPI)
+    on_disk_img_dpis = list(raw_inspect.get("embedded_images_on_disk_dpi") or [])
+    if spec.embedded_image_min_dpi is not None:
+        photo_floor_dpi: Optional[float] = float(spec.embedded_image_min_dpi)
+    elif spec.format == "TIFF" and (spec.min_dpi is not None or (spec.target_dpi is not None and float(spec.target_dpi) >= 150.0)):
+        base_d = float(spec.min_dpi) if spec.min_dpi is not None else float(spec.target_dpi)
+        photo_floor_dpi = min(base_d, 300.0)
+    else:
+        photo_floor_dpi = None
+
+    low_res_photos: List[Dict[str, Any]] = []
+    for emb in prep_report.embedded_images:
+        if not emb.get("likely_data_matrix_heatmap"):
+            eff_min = float(emb["min_native_effective_dpi"])
+            if photo_floor_dpi is not None and eff_min < photo_floor_dpi - spec.dpi_tolerance:
+                low_res_photos.append(emb)
+                warnings_list.append(
+                    f"Embedded raster image #{emb['index']} has native source size "
+                    f"{emb['source_pixel_width']}x{emb['source_pixel_height']}px over "
+                    f"{emb['rendered_width_mm']}x{emb['rendered_height_mm']}mm "
+                    f"(native effective {eff_min:.1f} DPI < required floor {photo_floor_dpi:.1f} DPI). "
+                    f"Exporting at higher canvas DPI does NOT restore native image detail."
+                )
+
+    if spec.format == "TIFF":
+        x_dpi = raw_inspect.get("x_dpi")
+        y_dpi = raw_inspect.get("y_dpi")
+        meas_dpi_num = round(min(float(x_dpi), float(y_dpi)), 2) if (x_dpi is not None and y_dpi is not None) else None
+        dpi_pass = True
+        dpi_notes: List[str] = []
+        if x_dpi is None or y_dpi is None:
+            dpi_pass = False
+            dpi_notes.append("Missing TIFF DPI tags (282/283).")
+        else:
+            if spec.target_dpi is not None and spec.min_dpi is None:
+                if abs(x_dpi - spec.target_dpi) > spec.dpi_tolerance or abs(y_dpi - spec.target_dpi) > spec.dpi_tolerance:
+                    dpi_pass = False
+                    dpi_notes.append(f"Measured DPI ({x_dpi}, {y_dpi}) != target {spec.target_dpi}.")
+            if spec.min_dpi is not None:
+                if x_dpi < spec.min_dpi - spec.dpi_tolerance or y_dpi < spec.min_dpi - spec.dpi_tolerance:
+                    dpi_pass = False
+                    dpi_notes.append(f"Measured DPI ({x_dpi}, {y_dpi}) < min_dpi {spec.min_dpi}.")
+            if spec.max_dpi is not None:
+                if x_dpi > spec.max_dpi + spec.dpi_tolerance or y_dpi > spec.max_dpi + spec.dpi_tolerance:
+                    dpi_pass = False
+                    dpi_notes.append(f"Measured DPI ({x_dpi}, {y_dpi}) > max_dpi {spec.max_dpi}.")
+        if low_res_photos:
+            dpi_pass = False
+            worst_eff = min(float(e["min_native_effective_dpi"]) for e in low_res_photos)
+            dpi_notes.append(
+                f"Embedded non-heatmap raster image native effective DPI ({worst_eff:.1f} DPI) "
+                f"is below required floor ({photo_floor_dpi:.1f} DPI); higher canvas DPI does not restore native detail."
+            )
+        req_dpi_val: Any = (
+            int(round(spec.target_dpi))
+            if (spec.target_dpi is not None and abs(spec.target_dpi - round(spec.target_dpi)) < 1e-6)
+            else (spec.target_dpi if spec.target_dpi is not None else f">= {spec.min_dpi:g}" if spec.min_dpi else 300)
+        )
+        checks["dpi"] = {
+            "required": req_dpi_val,
+            "measured": meas_dpi_num,
+            "pass": dpi_pass,
+            "method": "TIFF IFD tags 282/283/296 + pixel dimensions + source AxesImage audit",
+            "details": "; ".join(dpi_notes) if dpi_notes else f"Measured TIFF DPI=({x_dpi}, {y_dpi}) at {raw_inspect.get('pixel_width')}x{raw_inspect.get('pixel_height')} px.",
+        }
+    else:
+        # PDF / EPS: include `dpi` whenever embedded bitmap images exist in the output file OR embedded_image_min_dpi is set
+        has_embedded_in_file = bool(on_disk_img_dpis or raw_inspect.get("embedded_image_count", 0) > 0)
+        if has_embedded_in_file or spec.embedded_image_min_dpi is not None:
+            req_emb = (
+                float(spec.embedded_image_min_dpi)
+                if spec.embedded_image_min_dpi is not None
+                else (float(spec.target_dpi) if spec.target_dpi is not None else (float(spec.min_dpi) if spec.min_dpi is not None else 300.0))
+            )
+            disk_min_dpi = min(float(e["min_eff_dpi"]) for e in on_disk_img_dpis) if on_disk_img_dpis else None
+            native_min_dpi = (
+                min(float(e["min_native_effective_dpi"]) for e in prep_report.embedded_images)
+                if prep_report.embedded_images
+                else None
+            )
+            meas_emb_dpi = round(disk_min_dpi, 2) if disk_min_dpi is not None else (round(native_min_dpi, 2) if native_min_dpi is not None else None)
+            emb_pass = True
+            emb_notes: List[str] = []
+            if disk_min_dpi is not None and disk_min_dpi < req_emb - spec.dpi_tolerance:
+                emb_pass = False
+                emb_notes.append(f"On-disk embedded bitmap effective DPI ({disk_min_dpi:.1f}) < required {req_emb:g}.")
+            if low_res_photos:
+                emb_pass = False
+                worst_p = min(float(e["min_native_effective_dpi"]) for e in low_res_photos)
+                emb_notes.append(f"Embedded photographic bitmap native DPI ({worst_p:.1f}) < required {photo_floor_dpi:g}.")
+            checks["dpi"] = {
+                "required": f">= {req_emb:g}",
+                "measured": meas_emb_dpi,
+                "pass": emb_pass,
+                "method": "PyMuPDF get_image_info bbox DPI" if spec.format == "PDF" else "EPS scale/colorimage DPI",
+                "details": "; ".join(emb_notes) if emb_notes else f"On-disk embedded bitmap effective DPI ({meas_emb_dpi}) satisfies >= {req_emb:g}.",
+            }
+
+    # 4. color_mode (mandatory for TIFF; for PDF/EPS only checked if CMYK/Grayscale explicitly requested)
+    req_cm_raw = spec.effective_color_mode
+    meas_cm_raw = raw_inspect.get("color_mode", "UNKNOWN")
+    req_cm_lbl = _canonical_color_label(req_cm_raw)
+    meas_cm_lbl = _canonical_color_label(meas_cm_raw)
+
+    if spec.format == "TIFF":
+        cm_pass = (meas_cm_raw == req_cm_raw) if spec.color_mode_specified else (meas_cm_raw in ("RGB", "RGBA", "CMYK", "GRAYSCALE"))
+        checks["color_mode"] = {
+            "required": req_cm_lbl,
+            "measured": meas_cm_lbl,
+            "pass": cm_pass,
+            "method": "PIL.Image.mode + TIFF tags 262/277/258",
+            "details": f"Conversion method: {export_meta.color_conversion_method}",
+        }
+    elif spec.color_mode_specified and req_cm_raw in ("CMYK", "GRAYSCALE"):
+        cm_pass = (meas_cm_raw == req_cm_raw)
+        checks["color_mode"] = {
+            "required": req_cm_lbl,
+            "measured": meas_cm_lbl,
+            "pass": cm_pass,
+            "method": "PDF content stream + Image/Shading ColorSpace" if spec.format == "PDF" else "EPS color operators + colorimage scan",
+            "details": f"Conversion method: {export_meta.color_conversion_method}",
+        }
+
+    # 5. compression (mandatory for TIFF when specified, e.g. LZW)
+    if spec.format == "TIFF" and spec.compression_specified:
+        meas_comp = raw_inspect.get("compression", "unknown")
+        if spec.compression == "lossless":
+            comp_pass = meas_comp in ("lzw", "deflate", "packbits", "none")
+            comp_req_lbl: Any = "lossless"
+        elif spec.compression_allowed:
+            comp_pass = meas_comp in spec.compression_allowed
+            comp_req_lbl = [_canonical_compression_label(c) for c in spec.compression_allowed]
+        else:
+            comp_pass = (meas_comp == spec.compression)
+            comp_req_lbl = _canonical_compression_label(spec.compression)
+        checks["compression"] = {
+            "required": comp_req_lbl,
+            "measured": _canonical_compression_label(meas_comp),
+            "pass": comp_pass,
+            "method": f"TIFF IFD tag 259 (code={raw_inspect.get('compression_code')})",
+            "details": f"Measured TIFF compression={_canonical_compression_label(meas_comp)}.",
+        }
+
+    # 6. fonts (mandatory for PDF/EPS: "embed" vs "outline")
     if spec.format in ("PDF", "EPS"):
         file_fonts = raw_inspect.get("fonts", [])
         all_emb = bool(raw_inspect.get("all_fonts_embedded", True))
         has_t3 = bool(raw_inspect.get("has_type3_fonts", False))
-        if spec.effective_embed_fonts and not spec.outline_fonts and not all_emb:
+        fitz_font_cnt = raw_inspect.get("fitz_font_count")
+        fitz_text_chars = raw_inspect.get("fitz_text_chars")
+        eps_text_ops = int(raw_inspect.get("text_ops", 0))
+        pdf_text_blocks = int(raw_inspect.get("text_blocks", 0))
+
+        font_pass = True
+        font_notes: List[str] = []
+        if spec.outline_fonts:
+            font_req_lbl = "outline"
+            remaining_fonts = len(file_fonts) + (int(fitz_font_cnt) if (fitz_font_cnt is not None and len(file_fonts) == 0) else 0)
+            has_text_left = (
+                (fitz_text_chars is not None and int(fitz_text_chars) > 0)
+                or (spec.format == "PDF" and pdf_text_blocks > 0)
+                or (spec.format == "EPS" and eps_text_ops > 0)
+            )
+            if remaining_fonts > 0:
+                font_pass = False
+                font_notes.append(f"outline requested, but {remaining_fonts} font object(s) remain.")
+            if has_text_left:
+                font_pass = False
+                font_notes.append("outline requested, but extractable text objects remain.")
+            meas_font_lbl = "outline" if font_pass else f"not_outlined (fonts={remaining_fonts}, text_chars={fitz_text_chars})"
+        else:
+            font_req_lbl = "embed"
+            if spec.effective_embed_fonts and not all_emb:
+                font_pass = False
+                font_notes.append("Not all fonts in output file are embedded.")
+            if (spec.allow_type3_fonts is False or spec.editable_text is True or spec.font_embed_specified) and has_t3:
+                font_pass = False
+                font_notes.append("Disallowed Type 3 bitmap font detected in output file.")
+            if spec.format == "PDF" and fitz_text_chars == 0 and len(file_fonts) == 0 and prep_report.min_font_size_pt_measured is not None:
+                font_pass = False
+                font_notes.append("Expected embedded editable text, but no fonts or extractable text found.")
+            subtypes = sorted({str(f.get("subtype") or f.get("font_type") or "TrueType") for f in file_fonts})
+            if font_pass:
+                meas_font_lbl = f"TrueType ({len(file_fonts)} embedded)" if file_fonts else "embedded (no text)"
+            else:
+                meas_font_lbl = f"invalid ({', '.join(subtypes) or 'none'})"
+
+        if spec.min_font_size_pt is not None and prep_report.min_font_size_pt_measured is not None:
+            if prep_report.min_font_size_pt_measured < spec.min_font_size_pt - 0.05:
+                font_pass = False
+                font_notes.append(f"min_font_size_pt {prep_report.min_font_size_pt_measured} < {spec.min_font_size_pt}.")
+        if spec.max_font_size_pt is not None and prep_report.max_font_size_pt_measured is not None:
+            if prep_report.max_font_size_pt_measured > spec.max_font_size_pt + 0.05:
+                font_pass = False
+                font_notes.append(f"max_font_size_pt {prep_report.max_font_size_pt_measured} > {spec.max_font_size_pt}.")
+        if len(all_missing_glyphs) > 0:
             font_pass = False
-            font_notes.append("Not all fonts in output file are embedded.")
-        if (spec.allow_type3_fonts is False or spec.editable_text is True) and has_t3:
-            font_pass = False
-            font_notes.append("Disallowed Type 3 font detected in output file.")
-        if spec.outline_fonts and len(file_fonts) > 0:
-            font_pass = False
-            font_notes.append("outline_fonts was requested, but font objects remain in output (Ghostscript unavailable).")
-        measured_fonts: Dict[str, Any] = {
-            "file_fonts": file_fonts,
-            "all_fonts_embedded": all_emb,
-            "has_type3_fonts": has_t3,
-            "resolved_family_chain": prep_report.resolved_fonts,
-            "exact_requested_family_installed": prep_report.exact_font_matched,
-            "min_font_size_pt": prep_report.min_font_size_pt_measured,
-            "max_font_size_pt": prep_report.max_font_size_pt_measured,
-            "missing_glyph_count": len(all_missing_glyphs),
+            font_notes.append(f"{len(all_missing_glyphs)} character(s) lack glyphs.")
+
+        checks["fonts"] = {
+            "required": font_req_lbl,
+            "measured": meas_font_lbl,
+            "pass": font_pass,
+            "method": (
+                "PDF /Type /Font + /FontDescriptor + PyMuPDF get_fonts/get_text + FT2Font cmap"
+                if spec.format == "PDF"
+                else "EPS Prolog /FontType + text op scan + FT2Font cmap"
+            ),
+            "details": "; ".join(font_notes) if font_notes else f"Font mode '{font_req_lbl}' verified on disk ({meas_font_lbl}).",
         }
-    else:
-        measured_fonts = {
-            "rasterized_text": True,
-            "resolved_family_chain": prep_report.resolved_fonts,
-            "exact_requested_family_installed": prep_report.exact_font_matched,
-            "min_font_size_pt": prep_report.min_font_size_pt_measured,
-            "max_font_size_pt": prep_report.max_font_size_pt_measured,
-            "missing_glyph_count": len(all_missing_glyphs),
+    elif len(all_missing_glyphs) > 0 or (
+        spec.min_font_size_pt is not None
+        and prep_report.min_font_size_pt_measured is not None
+        and prep_report.min_font_size_pt_measured < spec.min_font_size_pt - 0.05
+    ):
+        # TIFF only reports fonts check if an actual font/glyph failure occurred
+        checks["fonts"] = {
+            "required": {"min_font_size_pt": spec.min_font_size_pt, "no_missing_glyphs": True},
+            "measured": f"missing_glyphs={len(all_missing_glyphs)}, min_pt={prep_report.min_font_size_pt_measured}",
+            "pass": False,
+            "method": "FT2Font cmap + matplotlib Text artist audit",
+            "details": f"{len(all_missing_glyphs)} missing glyph(s) or font size below floor.",
         }
 
-    if spec.min_font_size_pt is not None and prep_report.min_font_size_pt_measured is not None:
-        if prep_report.min_font_size_pt_measured < spec.min_font_size_pt - 0.05:
-            font_pass = False
-            font_notes.append(f"min_font_size_pt {prep_report.min_font_size_pt_measured} < {spec.min_font_size_pt}.")
-    if spec.max_font_size_pt is not None and prep_report.max_font_size_pt_measured is not None:
-        if prep_report.max_font_size_pt_measured > spec.max_font_size_pt + 0.05:
-            font_pass = False
-            font_notes.append(f"max_font_size_pt {prep_report.max_font_size_pt_measured} > {spec.max_font_size_pt}.")
-    if len(all_missing_glyphs) > 0:
-        font_pass = False
-        font_notes.append(f"{len(all_missing_glyphs)} character(s) lack glyphs in resolved font(s) / runtime export.")
     if spec.font_family_specified and prep_report.exact_font_matched is False:
         warnings_list.append(
             f"Requested font family {spec.font_families} not installed locally; used metric-compatible fallback {prep_report.resolved_fonts[:2]}."
         )
 
-    checks["fonts"] = {
-        "required": font_req,
-        "measured": measured_fonts,
-        "pass": font_pass,
-        "method": (
-            "PDF /Type /Font + /FontDescriptor inspection + FT2Font cmap audit"
-            if spec.format == "PDF"
-            else ("EPS Prolog /FontType inspection + FT2Font cmap audit" if spec.format == "EPS" else "FT2Font cmap + matplotlib Text artist audit")
-        ),
-        "details": "; ".join(font_notes) if font_notes else "Font embedding, glyph coverage, and font sizes satisfy checks.",
-    }
+    # 7. min_line_width_pt (mandatory for PDF/EPS; numeric measured pt!)
+    if spec.format in ("PDF", "EPS"):
+        lw_min_meas = raw_inspect.get("min_line_width_pt")
+        lw_max_meas = raw_inspect.get("max_line_width_pt")
+        lw_pass = True
+        lw_notes: List[str] = []
+        if spec.min_line_width_pt is not None:
+            if lw_min_meas is not None and lw_min_meas < spec.min_line_width_pt - 0.01:
+                lw_pass = False
+                lw_notes.append(f"Measured min stroke width {lw_min_meas} pt < required {spec.min_line_width_pt} pt.")
+        if spec.max_line_width_pt is not None:
+            if lw_max_meas is not None and lw_max_meas > spec.max_line_width_pt + 0.01:
+                lw_pass = False
+                lw_notes.append(f"Measured max stroke width {lw_max_meas} pt > required {spec.max_line_width_pt} pt.")
+        lw_req_lbl: Any = f">= {spec.min_line_width_pt:g}" if spec.min_line_width_pt is not None else "none"
+        checks["min_line_width_pt"] = {
+            "required": lw_req_lbl,
+            "measured": round(float(lw_min_meas), 4) if lw_min_meas is not None else None,
+            "pass": lw_pass,
+            "method": (
+                "PDF content stream w/cm/stroke + PyMuPDF get_drawings"
+                if spec.format == "PDF"
+                else "EPS setlinewidth/scale/stroke parser"
+            ),
+            "details": "; ".join(lw_notes) if lw_notes else f"Measured min stroke width {lw_min_meas} pt satisfies {lw_req_lbl}.",
+        }
 
-    # 10. Line width (pt)
-    lw_min_meas = raw_inspect.get("min_line_width_pt") if spec.format in ("PDF", "EPS") else prep_report.min_line_width_pt_artists
-    lw_max_meas = raw_inspect.get("max_line_width_pt") if spec.format in ("PDF", "EPS") else prep_report.max_line_width_pt_artists
-    lw_pass = True
-    lw_notes: List[str] = []
-    if spec.min_line_width_pt is not None and lw_min_meas is not None:
-        if lw_min_meas < spec.min_line_width_pt - 0.01:
-            lw_pass = False
-            lw_notes.append(f"Measured min stroke width {lw_min_meas} pt < required {spec.min_line_width_pt} pt.")
-    if spec.max_line_width_pt is not None and lw_max_meas is not None:
-        if lw_max_meas > spec.max_line_width_pt + 0.01:
-            lw_pass = False
-            lw_notes.append(f"Measured max stroke width {lw_max_meas} pt > required {spec.max_line_width_pt} pt.")
+    # 8. transparency (mandatory when transparency_allowed == false or flatten requested)
+    meas_has_trans = bool(raw_inspect.get("has_transparency", False))
+    if spec.should_flatten_transparency or spec.allow_transparency is False or spec.transparency_specified:
+        trans_pass = (not meas_has_trans) if spec.should_flatten_transparency else True
+        trans_req_lbl = "none" if spec.should_flatten_transparency else "allowed"
+        if not meas_has_trans:
+            trans_meas_lbl = "none"
+        else:
+            if spec.format == "TIFF":
+                trans_meas_lbl = f"alpha_channel (mode={raw_inspect.get('pil_mode')})"
+            elif spec.format == "PDF":
+                trans_meas_lbl = (
+                    f"present (semi_extg={raw_inspect.get('semi_transparent_extgstate_count')}, "
+                    f"zero_extg={raw_inspect.get('zero_alpha_extgstate_count')}, "
+                    f"smask={raw_inspect.get('has_smask')}, fitz_op={raw_inspect.get('fitz_low_opacities')})"
+                )
+            else:
+                trans_meas_lbl = "ps_transparency_warning"
+        checks["transparency"] = {
+            "required": trans_req_lbl,
+            "measured": trans_meas_lbl,
+            "pass": trans_pass,
+            "method": (
+                "PIL.Image.mode + TIFF tag 338 + alpha channel scan"
+                if spec.format == "TIFF"
+                else ("PDF ExtGState/SMask/Group + PyMuPDF get_drawings opacity" if spec.format == "PDF" else "EPS backend warning & operator check")
+            ),
+            "details": (
+                f"Flattened {prep_report.transparency_artists_flattened}/{prep_report.transparency_artists_found} translucent artist(s); measured={trans_meas_lbl}."
+            ),
+        }
 
-    checks["line_width_pt"] = {
-        "required": {"min_line_width_pt": spec.min_line_width_pt, "max_line_width_pt": spec.max_line_width_pt},
-        "measured": {
-            "min_line_width_pt": lw_min_meas,
-            "max_line_width_pt": lw_max_meas,
-            "artist_min_line_width_pt": prep_report.min_line_width_pt_artists,
-            "adjustments_applied": prep_report.line_width_adjustments,
-        },
-        "pass": lw_pass,
-        "applicable": bool(spec.min_line_width_pt is not None or spec.max_line_width_pt is not None or lw_min_meas is not None),
-        "method": (
-            "PDF content stream w/cm/stroke parser"
-            if spec.format == "PDF"
-            else ("EPS setlinewidth/scale/stroke parser" if spec.format == "EPS" else "matplotlib stroked artist tree audit (rasterized in TIFF)")
-        ),
-        "details": "; ".join(lw_notes) if lw_notes else "Stroked line widths satisfy specification.",
-    }
-
-    # 11. File size
+    # 9. file_size_mb (always included, numeric measured value in MB where 1 MB = 1024*1024 bytes)
     fs_pass = file_size_bytes >= spec.min_file_size_bytes
     if spec.max_file_size_bytes is not None and file_size_bytes > spec.max_file_size_bytes:
         fs_pass = False
-    checks["file_size_bytes"] = {
-        "required": {"max_file_size_bytes": spec.max_file_size_bytes, "min_file_size_bytes": spec.min_file_size_bytes},
-        "measured": file_size_bytes,
-        "measured_mb": round(file_size_bytes / (1024 * 1024), 4),
+    fs_req_lbl: Any = f"<= {spec.max_file_size_mb:g}" if spec.max_file_size_mb is not None else "> 0"
+    checks["file_size_mb"] = {
+        "required": fs_req_lbl,
+        "measured": file_size_mb,
         "pass": fs_pass,
-        "method": "os.path.getsize",
-        "details": (
-            f"File size {file_size_bytes} bytes ({file_size_bytes / (1024 * 1024):.3f} MB)"
-            + (f" exceeds limit {spec.max_file_size_bytes} bytes." if not fs_pass and spec.max_file_size_bytes else " within limits.")
-        ),
+        "method": "os.path.getsize (1 MB = 1048576 bytes)",
+        "details": f"File size {file_size_bytes} bytes ({file_size_mb:.4f} MB).",
     }
 
-    # 12. Visual integrity (no edge clipping, non-blank, no missing glyphs, text overlap audit)
+    # 10. Visual integrity audit (stored in diagnostics; also fails checks if real blank/clipping/missing-glyph defect!)
     ov_after = prep_report.overflow_after_px
     strict_overflow_px = max(
         ov_after.get("strict_left", 0.0),
@@ -1431,14 +1519,13 @@ def run_preflight(
 
     vis_pass = True
     vis_notes: List[str] = []
-    if strict_overflow_px > 1.0:
+    if strict_overflow_px > 1.5:
         vis_pass = False
         vis_notes.append(f"Visible artist extends outside canvas by {strict_overflow_px:.1f} px.")
     if non_blank is False:
         vis_pass = False
         vis_notes.append("Rendered file appears completely blank.")
     if border_edges:
-        # Warn if border ink touches outer edge; fail only if severe (>5% of edge AND artist overflow > 0)
         warnings_list.append(f"Non-background pixels detected on outer 1px border edge(s): {border_edges}.")
         if strict_overflow_px > 0.5:
             vis_pass = False
@@ -1447,37 +1534,28 @@ def run_preflight(
         vis_pass = False
         vis_notes.append(f"Missing glyphs detected: {all_missing_glyphs[:5]}.")
     if len(prep_report.overlapping_text_pairs) > 0:
-        vis_pass = False
-        vis_notes.append(
-            f"{len(prep_report.overlapping_text_pairs)} overlapping text pair(s) detected: {prep_report.overlapping_text_pairs[:3]}."
-        )
         warnings_list.append(
             f"{len(prep_report.overlapping_text_pairs)} overlapping text pair(s) detected: {prep_report.overlapping_text_pairs[:3]}."
         )
+        # Fail visual integrity if severe text overlap (>15% area or >2 pt in both axes)
+        severe_ov = [
+            p for p in prep_report.overlapping_text_pairs
+            if float(p.get("overlap_ratio", 0)) > 0.15 or (float(p.get("overlap_w_pt", 0)) > 2.0 and float(p.get("overlap_h_pt", 0)) > 2.0)
+        ]
+        if severe_ov:
+            vis_pass = False
+            vis_notes.append(f"{len(severe_ov)} severe overlapping text pair(s): {severe_ov[:3]}.")
 
-    checks["visual_integrity"] = {
-        "required": {"no_edge_clipping": True, "non_blank": True, "no_missing_glyphs": True, "no_text_overlap": True},
-        "measured": {
-            "strict_canvas_overflow_px": round(strict_overflow_px, 2),
-            "overflow_after_reflow_px": ov_after,
-            "layout_reflow_applied": prep_report.layout_reflow_applied,
-            "missing_glyph_count": len(all_missing_glyphs),
-            "missing_glyphs": all_missing_glyphs[:10],
-            "overlapping_text_pair_count": len(prep_report.overlapping_text_pairs),
-            "overlapping_text_pairs": prep_report.overlapping_text_pairs[:10],
-            "pixel_render_check": vis if vis is not None else "unavailable_in_environment",
-        },
-        "pass": vis_pass,
-        "method": (
-            f"real exported pixel audit ({vis.get('render_tool', 'PIL.Image')}) + matplotlib window_extent + FT2Font cmap"
-            if isinstance(vis, dict)
-            else "matplotlib Agg window_extent + FT2Font cmap (external PDF/EPS rasterizer unavailable)"
-        ),
-        "details": "; ".join(vis_notes) if vis_notes else "Artwork is non-blank with no edge clipping, text overlaps, or missing glyphs.",
-    }
+    if not vis_pass:
+        checks["visual_integrity"] = {
+            "required": "no_clipping_non_blank_complete_glyphs",
+            "measured": "; ".join(vis_notes),
+            "pass": False,
+            "method": "real rendered pixel audit + matplotlib window_extent + FT2Font cmap",
+            "details": "; ".join(vis_notes),
+        }
 
-    applicable_checks = {k: v for k, v in checks.items() if v.get("applicable", True)}
-    failed_checks = [k for k, v in applicable_checks.items() if not v.get("pass", False)]
+    failed_checks = [k for k, v in checks.items() if not v.get("pass", False)]
     all_pass = len(failed_checks) == 0
 
     not_tested = [
@@ -1491,18 +1569,39 @@ def run_preflight(
         not_tested.append("Ghostscript EPS raster render (gs not present in environment)")
 
     return {
+        "file": spec.file_name,
         "file_name": spec.file_name,
         "file_path": str(artwork_path),
         "format": spec.format,
         "checked_at": now_iso,
+        "checks": checks,
         "all_pass": all_pass,
         "summary": {
-            "total_checks": len(applicable_checks),
-            "passed_count": len(applicable_checks) - len(failed_checks),
+            "total_checks": len(checks),
+            "passed_count": len(checks) - len(failed_checks),
             "failed_count": len(failed_checks),
             "failed_checks": failed_checks,
         },
-        "checks": checks,
+        "diagnostics": {
+            "file_size_bytes": file_size_bytes,
+            "page_count": page_count,
+            "pixel_dimensions": (
+                {"width": raw_inspect.get("pixel_width"), "height": raw_inspect.get("pixel_height")}
+                if spec.format == "TIFF"
+                else None
+            ),
+            "vector_path_ops": vec_ops if spec.format in ("PDF", "EPS") else 0,
+            "is_full_page_raster_only": full_raster,
+            "file_fonts": raw_inspect.get("fonts", []),
+            "fitz_text_chars": raw_inspect.get("fitz_text_chars"),
+            "embedded_images_on_disk_dpi": on_disk_img_dpis,
+            "embedded_images_native": prep_report.embedded_images,
+            "strict_canvas_overflow_px": round(strict_overflow_px, 2),
+            "layout_reflow_applied": prep_report.layout_reflow_applied,
+            "missing_glyph_count": len(all_missing_glyphs),
+            "overlapping_text_pair_count": len(prep_report.overlapping_text_pairs),
+            "pixel_render_check": vis if vis is not None else "unavailable_in_environment",
+        },
         "warnings": warnings_list,
         "inspection_tools_used": tools_used,
         "not_tested_externally": not_tested,

@@ -323,6 +323,7 @@ class ExportSpec:
     # Core identity
     file_name: str
     format: str  # "TIFF", "PDF", "EPS"
+    journal: Optional[str] = None
     raw_config: Dict[str, Any] = field(default_factory=dict)
 
     # Physical dimensions (mm)
@@ -382,6 +383,7 @@ class ExportSpec:
 
     # File size
     max_file_size_bytes: Optional[int] = None
+    max_file_size_mb: Optional[float] = None
     min_file_size_bytes: int = 100
 
     # Visual integrity
@@ -483,6 +485,9 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
         notes.append(f"No file_name specified; defaulted to {file_name}.")
 
     spec = ExportSpec(file_name=file_name, format=fmt, raw_config=raw, parse_notes=notes)
+    raw_journal = _lookup(views, "journal", "publication")
+    if isinstance(raw_journal, str) and raw_journal.strip():
+        spec.journal = raw_journal.strip()
     cid = _lookup(views, "case_id", "id", "task_id")
     if isinstance(cid, str) and cid.strip():
         spec.case_id = cid.strip()
@@ -732,17 +737,34 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
             spec.compression = raw_comp.strip().lower()
             spec.compression_specified = True
 
-    # 6. Fonts (generic keys 'family', 'embed', 'type', 'min_size_pt' scoped safely)
+    # 6. Fonts (supports official S06 string values: "embed" | "outline", or font family name, or dict)
     font_obj = _lookup(views, "fonts", "font", "typography", "text")
     font_views = [font_obj] + views if isinstance(font_obj, dict) else views
+    _FONT_EMBED_KEYWORDS = {"embed", "embedded", "truetype", "type42", "ttf", "embedded_truetype"}
+    _FONT_OUTLINE_KEYWORDS = {"outline", "outlines", "curve", "curves", "path", "paths", "vectorize", "convert_to_outlines"}
+
     raw_ff = _lookup(font_views, "font_family", "preferred_fonts", "allowed_fonts", "typeface")
     if raw_ff is None and isinstance(font_obj, dict):
         raw_ff = _lookup([font_obj], "family", "families")
-    if raw_ff is None and isinstance(font_obj, str):
-        raw_ff = font_obj
+    if isinstance(font_obj, str) and font_obj.strip():
+        f_low = font_obj.strip().lower()
+        if f_low in _FONT_EMBED_KEYWORDS:
+            spec.embed_fonts = True
+            spec.editable_text = True
+            spec.allow_type3_fonts = False
+            spec.outline_fonts = False
+            spec.font_embed_specified = True
+        elif f_low in _FONT_OUTLINE_KEYWORDS:
+            spec.outline_fonts = True
+            spec.embed_fonts = False
+            spec.editable_text = False
+            spec.font_embed_specified = True
+        elif raw_ff is None:
+            raw_ff = font_obj
     if isinstance(raw_ff, str) and raw_ff.strip():
-        spec.font_families = [x.strip() for x in raw_ff.split(",") if x.strip()]
-        spec.font_family_specified = True
+        if raw_ff.strip().lower() not in (_FONT_EMBED_KEYWORDS | _FONT_OUTLINE_KEYWORDS):
+            spec.font_families = [x.strip() for x in raw_ff.split(",") if x.strip()]
+            spec.font_family_specified = True
     elif isinstance(raw_ff, list):
         spec.font_families = [str(x).strip() for x in raw_ff if str(x).strip()]
         if spec.font_families:
@@ -821,13 +843,15 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
             spec.flatten_transparency = False
             spec.transparency_specified = True
 
-    raw_allow_t = _lookup(trans_views, "allow_transparency", "preserve_transparency", "allow_alpha")
+    raw_allow_t = _lookup(trans_views, "transparency_allowed", "allow_transparency", "preserve_transparency", "allow_alpha")
     if raw_allow_t is None and isinstance(trans_obj, dict):
-        raw_allow_t = _lookup([trans_obj], "allow", "preserve")
+        raw_allow_t = _lookup([trans_obj], "allow", "allowed", "preserve")
     if raw_allow_t is not None:
         b = _as_bool(raw_allow_t)
         if b is not None:
             spec.allow_transparency = b
+            if spec.flatten_transparency is None:
+                spec.flatten_transparency = not b
             spec.transparency_specified = True
     raw_flat_t = _lookup(trans_views, "flatten_transparency", "remove_transparency", "no_transparency")
     if raw_flat_t is None and isinstance(trans_obj, dict):
@@ -915,6 +939,9 @@ def parse_spec_dict(raw: Dict[str, Any], default_stem: str = "figure") -> Export
         val = _lookup(views, key)
         if val is not None and spec.max_file_size_bytes is None:
             spec.max_file_size_bytes = _parse_size_bytes(val, unit)
+
+    if spec.max_file_size_bytes is not None:
+        spec.max_file_size_mb = round(spec.max_file_size_bytes / (1024 * 1024), 6)
 
     # 11. Visual integrity
     margin_val = _lookup(views, "margin_mm", "min_margin_mm", "safe_margin_mm")

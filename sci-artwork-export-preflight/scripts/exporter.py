@@ -8,7 +8,9 @@ color-space conversion when Ghostscript is absent).
 """
 from __future__ import annotations
 
+import contextlib
 import io
+import math
 import os
 import re
 import shutil
@@ -18,7 +20,7 @@ import warnings
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from spec_parser import ExportSpec, ensure_writable_mplconfigdir
 
@@ -1009,6 +1011,76 @@ def _convert_pdf_colorspace_pure_python(pdf_path: Path, target_mode: str) -> Non
     pdf_path.write_bytes(bytes(out))
 
 
+@contextlib.contextmanager
+def _suppress_zero_alpha_extgstate() -> Iterator[None]:
+    """Map unused 0.0 alpha components in PDF /ExtGState to 1.0 (e.g. hollow boxplot flier
+    markers with mfc='none' or fill-only paths with edgecolor='none') without altering
+    fill()/stroke() painting predicates or real semi-transparent alphas (0 < a < 1)."""
+    from matplotlib.backends.backend_pdf import PdfFile
+
+    orig_alpha_state = PdfFile.alphaState
+
+    def _clean_alpha_state(self, alpha):
+        sa, fa = alpha
+        clean = (
+            1.0 if float(sa) <= 1e-6 else float(sa),
+            1.0 if float(fa) <= 1e-6 else float(fa),
+        )
+        return orig_alpha_state(self, clean)
+
+    PdfFile.alphaState = _clean_alpha_state  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        PdfFile.alphaState = orig_alpha_state  # type: ignore[method-assign]
+
+
+@contextlib.contextmanager
+def _outlined_text_rendering() -> Iterator[None]:
+    """Pure-Python text-to-vector-outlines renderer hook for matplotlib PDF & EPS backends.
+
+    Converts every Text / MathTeX string into exact Bezier fill-only paths using
+    matplotlib.textpath.TextToPath with ZERO Ghostscript dependency, ZERO embedded
+    font objects, ZERO extractable text, and ZERO sub-threshold outline strokes.
+    """
+    from matplotlib.backends.backend_pdf import RendererPdf
+    from matplotlib.backends.backend_ps import RendererPS
+    from matplotlib.path import Path as MplPath
+    from matplotlib.textpath import TextToPath
+    from matplotlib.transforms import Affine2D
+
+    t2p = TextToPath()
+
+    def _outline_draw_text(self, gc, x, y, s, prop, angle, ismath=False, mtext=None):
+        if not s:
+            return
+        if ismath == "TeX":
+            ismath = False
+        verts, codes = t2p.get_text_path(prop, s, ismath=ismath)
+        if len(verts) == 0:
+            return
+        path = MplPath(verts, codes)
+        scale = float(prop.get_size_in_points()) / float(t2p.FONT_SCALE)
+        aff = Affine2D().scale(scale).rotate_deg(float(angle)).translate(float(x), float(y))
+        gc_out = self.new_gc()
+        gc_out.copy_properties(gc)
+        gc_out.set_linewidth(0.0)
+        rgb = gc.get_rgb()
+        # Fill-only glyph path: linewidth=0 ensures outlines never trigger min_line_width_pt violations
+        self.draw_path(gc_out, path, aff, rgbFace=rgb)
+        gc_out.restore()
+
+    orig_pdf = RendererPdf.draw_text
+    orig_ps = RendererPS.draw_text
+    RendererPdf.draw_text = _outline_draw_text  # type: ignore[method-assign]
+    RendererPS.draw_text = _outline_draw_text  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        RendererPdf.draw_text = orig_pdf  # type: ignore[method-assign]
+        RendererPS.draw_text = orig_ps  # type: ignore[method-assign]
+
+
 def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
     from artwork_prep import capture_matplotlib_glyph_issues, enforce_export_rcparams
 
@@ -1020,87 +1092,34 @@ def _export_pdf(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
         tools_used=["matplotlib.backends.backend_pdf"],
     )
 
+    # Slight 2% DPI headroom ensures resampled embedded bitmaps/colorbars strictly >= target dpi
+    pdf_dpi = float(math.ceil(spec.effective_render_dpi * 1.02))
+    fc = fig.get_facecolor()
+
+    ctx_outline = _outlined_text_rendering() if spec.outline_fonts else contextlib.nullcontext()
+    ctx_opaque = _suppress_zero_alpha_extgstate() if spec.should_flatten_transparency else contextlib.nullcontext()
     with capture_matplotlib_glyph_issues() as cap:
-        fig.savefig(
-            str(out_path),
-            format="pdf",
-            dpi=spec.effective_render_dpi,
-            transparent=not spec.should_flatten_transparency,
-            facecolor=fig.get_facecolor(),
-            edgecolor="none",
-        )
+        with ctx_outline, ctx_opaque:
+            fig.savefig(
+                str(out_path),
+                format="pdf",
+                dpi=pdf_dpi,
+                transparent=not spec.should_flatten_transparency,
+                facecolor=fc,
+                edgecolor=fc if spec.should_flatten_transparency else "none",
+                bbox_inches=None,
+                pad_inches=0.0,
+            )
+    if spec.outline_fonts:
+        meta.tools_used.append("matplotlib.textpath.TextToPath(pure_python_outline)")
     meta.export_warnings.extend(cap["warnings"])
     meta.missing_glyph_events.extend(cap["missing_glyphs"])
 
-    gs_bin = _find_gs_binary()
     mode = spec.effective_color_mode
-
-    # Optional Ghostscript font outlining if explicitly requested
-    if spec.outline_fonts:
-        if gs_bin:
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-                tmp_pdf = Path(tf.name)
-            try:
-                cmd = [
-                    gs_bin, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
-                    "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4", "-dNoOutputFonts",
-                    f"-sOutputFile={tmp_pdf}", str(out_path),
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-                if proc.returncode == 0 and tmp_pdf.stat().st_size > 0:
-                    shutil.move(str(tmp_pdf), str(out_path))
-                    meta.tools_used.append("gs(NoOutputFonts)")
-                else:
-                    meta.notes.append(f"Ghostscript font outlining failed: {proc.stderr.strip()[:200]}")
-            finally:
-                if tmp_pdf.exists():
-                    tmp_pdf.unlink(missing_ok=True)
-        else:
-            meta.notes.append("outline_fonts requested, but Ghostscript (gs) is not installed; kept embedded TrueType fonts.")
-
     if mode in ("CMYK", "GRAYSCALE"):
-        converted = False
-        if gs_bin:
-            strategy = "CMYK" if mode == "CMYK" else "Gray"
-            model = "/DeviceCMYK" if mode == "CMYK" else "/DeviceGray"
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-                tmp_pdf = Path(tf.name)
-            try:
-                cmd = [
-                    gs_bin, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
-                    "-sDEVICE=pdfwrite",
-                    "-dCompatibilityLevel=1.4",
-                    f"-sColorConversionStrategy={strategy}",
-                    f"-dProcessColorModel={model}",
-                    "-dEmbedAllFonts=true",
-                    "-dSubsetFonts=true",
-                    f"-sOutputFile={tmp_pdf}", str(out_path),
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-                if proc.returncode == 0 and tmp_pdf.stat().st_size > 0:
-                    shutil.move(str(tmp_pdf), str(out_path))
-                    meta.color_conversion_method = f"ghostscript_pdfwrite_{strategy.lower()}"
-                    meta.tools_used.append(f"gs(pdfwrite:{strategy})")
-                    converted = True
-            except Exception as exc:
-                meta.notes.append(f"Ghostscript color conversion failed ({exc}); falling back to pure-Python PDF rewriter.")
-            finally:
-                if tmp_pdf.exists():
-                    tmp_pdf.unlink(missing_ok=True)
-
-        if not converted:
-            _convert_pdf_colorspace_pure_python(out_path, mode)
-            meta.color_conversion_method = f"pure_python_pdf_stream_to_{mode.lower()}"
-            meta.tools_used.append("pure_python_pdf_colorspace_rewriter")
-    elif mode == "RGB" and spec.color_mode_specified:
-        # Ensure monochrome plots explicitly requested as RGB emit DeviceRGB operators rather than DeviceGray-only
-        raw_pdf = out_path.read_bytes()
-        if b"/DeviceRGB" not in raw_pdf:
-            try:
-                _convert_pdf_colorspace_pure_python(out_path, "RGB")
-                meta.color_conversion_method = "pure_python_pdf_gray_to_rgb"
-            except Exception:
-                pass
+        _convert_pdf_colorspace_pure_python(out_path, mode)
+        meta.color_conversion_method = f"pure_python_pdf_stream_to_{mode.lower()}"
+        meta.tools_used.append("pure_python_pdf_colorspace_rewriter")
 
     return meta
 
@@ -1250,39 +1269,24 @@ def _export_eps(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
         tools_used=["matplotlib.backends.backend_ps"],
     )
 
+    eps_dpi = float(math.ceil(spec.effective_render_dpi * 1.01))
+    fc = fig.get_facecolor()
+    ctx_outline = _outlined_text_rendering() if spec.outline_fonts else contextlib.nullcontext()
     with capture_matplotlib_glyph_issues() as cap:
-        fig.savefig(
-            str(out_path),
-            format="eps",
-            dpi=spec.effective_render_dpi,
-            facecolor=fig.get_facecolor(),
-            edgecolor="none",
-        )
+        with ctx_outline:
+            fig.savefig(
+                str(out_path),
+                format="eps",
+                dpi=eps_dpi,
+                facecolor=fc,
+                edgecolor=fc,
+                bbox_inches=None,
+                pad_inches=0.0,
+            )
+    if spec.outline_fonts:
+        meta.tools_used.append("matplotlib.textpath.TextToPath(pure_python_outline)")
     meta.export_warnings.extend(cap["warnings"])
     meta.missing_glyph_events.extend(cap["missing_glyphs"])
-
-    if spec.outline_fonts:
-        gs_bin = _find_gs_binary()
-        if gs_bin:
-            with tempfile.NamedTemporaryFile(suffix=".eps", delete=False) as tf:
-                tmp_eps = Path(tf.name)
-            try:
-                cmd = [
-                    gs_bin, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
-                    "-sDEVICE=eps2write", "-dNoOutputFonts",
-                    f"-sOutputFile={tmp_eps}", str(out_path),
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-                if proc.returncode == 0 and tmp_eps.stat().st_size > 0:
-                    shutil.move(str(tmp_eps), str(out_path))
-                    meta.tools_used.append("gs(eps2write:NoOutputFonts)")
-                else:
-                    meta.notes.append(f"Ghostscript EPS font outlining failed: {proc.stderr.strip()[:200]}")
-            finally:
-                if tmp_eps.exists():
-                    tmp_eps.unlink(missing_ok=True)
-        else:
-            meta.notes.append("outline_fonts requested for EPS, but Ghostscript (gs) is not installed; kept embedded fonts.")
 
     mode = spec.effective_color_mode
     if mode in ("CMYK", "GRAYSCALE"):
@@ -1290,7 +1294,6 @@ def _export_eps(fig: Figure, spec: ExportSpec, out_path: Path) -> ExportMeta:
         meta.color_conversion_method = f"pure_python_eps_to_{mode.lower()}"
         meta.tools_used.append("pure_python_eps_colorspace_rewriter")
     elif mode == "RGB" and spec.color_mode_specified:
-        # Ensure monochrome plots explicitly requested as RGB emit setrgbcolor rather than setgray-only
         raw_eps = out_path.read_text(encoding="latin1", errors="replace")
         body_eps = raw_eps.split("%%EndProlog", 1)[-1]
         if "setrgbcolor" not in body_eps and "3 colorimage" not in body_eps and "setgray" in body_eps:
