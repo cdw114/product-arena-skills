@@ -9,6 +9,7 @@ Python 3.9+ stdlib only. No network calls.
 """
 from __future__ import annotations
 
+import atexit
 import csv
 import datetime as _dt
 import hashlib
@@ -17,7 +18,9 @@ import math
 import os
 import posixpath
 import re
+import shutil
 import sqlite3
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -50,9 +53,10 @@ _SECRET_PATTERNS = [
 ]
 
 DEFAULT_MISSING_TOKENS = {
-    "", "na", "n/a", "nan", "null", "none", "nil", "missing",
+    "", "na", "n/a", "nan", "null", "nil", "missing",
     "?", "-", "--", "n.a.", "#n/a", "#na", "#null!", "inf", "-inf",
 }
+_NUMERIC_EXTRA_MISSING_TOKENS = {"none"}
 
 ENCODING_CASCADE = ("utf-8-sig", "utf-8", "gb18030", "latin-1")
 
@@ -152,6 +156,75 @@ def normalize_col_name(name: str) -> str:
     return s
 
 
+def _semantic_disambig_token(raw_name: str) -> str:
+    """Extract a deterministic ASCII/alnum suffix from units or sign tokens for colliding names."""
+    s = (raw_name or "").strip()
+    m_unit = re.search(r"[\(\[（]([^()\[\]（）]{1,32})[\)\]）]", s)
+    if m_unit:
+        u = m_unit.group(1).strip().lower()
+        u = u.replace("%", "pct").replace("+", "pos").replace("-", "neg").replace("/", "_per_")
+        u = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", u).strip("_")
+        if u:
+            return u
+    if s.endswith("+"):
+        return "pos"
+    if s.endswith("-"):
+        return "neg"
+    if "+" in s and "-" not in s:
+        return "pos"
+    if "-" in s and "+" not in s:
+        return "neg"
+    if "%" in s:
+        return "pct"
+    return ""
+
+
+def disambiguate_key_map(names: Sequence[str]) -> Dict[str, str]:
+    """
+    Build a deterministic, collision-free {original_name: ledger_key} mapping.
+    Non-colliding names keep their exact normalize_col_name() key for full backward compatibility.
+    Colliding names (e.g. 'yield (g)' vs 'yield (%)', 'Dose+' vs 'Dose-') receive semantic
+    unit/sign suffixes or numeric suffixes (_2, _3, ...).
+    """
+    ordered: List[str] = []
+    seen_orig = set()
+    for nm in names:
+        s = str(nm)
+        if s not in seen_orig:
+            seen_orig.add(s)
+            ordered.append(s)
+
+    buckets: Dict[str, List[str]] = {}
+    for s in ordered:
+        base = normalize_col_name(s) or "item"
+        buckets.setdefault(base, []).append(s)
+
+    key_map: Dict[str, str] = {}
+    used_keys = set()
+    # First assign all non-colliding keys directly
+    for base, items in buckets.items():
+        if len(items) == 1:
+            key_map[items[0]] = base
+            used_keys.add(base)
+
+    # Disambiguate colliding groups deterministically
+    for base, items in buckets.items():
+        if len(items) <= 1:
+            continue
+        for idx, orig in enumerate(items, start=1):
+            suf = _semantic_disambig_token(orig)
+            cand = f"{base}_{suf}" if suf else (base if idx == 1 and base not in used_keys else f"{base}_{idx}")
+            if cand in used_keys:
+                n_suf = 2
+                base_cand = cand
+                while f"{base_cand}_{n_suf}" in used_keys:
+                    n_suf += 1
+                cand = f"{base_cand}_{n_suf}"
+            key_map[orig] = cand
+            used_keys.add(cand)
+    return key_map
+
+
 def extract_unit_from_header(name: str) -> Optional[str]:
     """Extract parenthetical or bracketed unit annotation from a column header if present."""
     m = re.search(r"[\(\[（]([^()\[\]（）]{1,32})[\)\]）]\s*$", (name or "").strip())
@@ -160,6 +233,56 @@ def extract_unit_from_header(name: str) -> Optional[str]:
         if candidate and not candidate.isdigit():
             return candidate
     return None
+
+
+def portable_source_label(spec: Optional[str]) -> str:
+    """Format a source path or db::table spec cleanly without leaking absolute host directories."""
+    if not spec:
+        return "unknown_source"
+    s = str(spec)
+    if "::" in s:
+        fp, tbl = s.split("::", 1)
+        return f"{Path(fp).name}::{tbl}"
+    return Path(s).name
+
+
+def format_p_value(
+    p: Any,
+    digits: int = 4,
+    tail_status: Optional[str] = None,
+    upper_bound: Optional[float] = None,
+    include_prefix: bool = False,
+) -> str:
+    """
+    Unified 3-state scientific p-value formatter across Stage 3, Stage 4, and Stage 5:
+      1. Exact value (0 < p <= 1, tail_status in (None, 'exact'))
+      2. Verified upper / float64-underflow bound (tail_status in ('upper_bound', 'underflow_bound') or genuine float64 underflow p == 0.0)
+      3. Numerically indeterminate / unavailable (tail_status == 'indeterminate' or p is None / NaN)
+    """
+    pref_eq = "p = " if include_prefix else ""
+    if tail_status == "indeterminate":
+        return f"{pref_eq}indeterminate"
+    if p is None:
+        return f"{pref_eq}N/A"
+    try:
+        pf = float(p)
+    except (TypeError, ValueError):
+        return f"{pref_eq}{p}"
+    if math.isnan(pf) or pf < 0.0:
+        return f"{pref_eq}indeterminate"
+    if tail_status == "upper_bound":
+        ub = float(upper_bound) if (upper_bound is not None and upper_bound > 0.0) else pf
+        if ub <= 0.0:
+            return "p < 1e-300" if include_prefix else "< 1e-300"
+        fmt_e = f"{ub:.2e}" if include_prefix else f"{ub:.3e}"
+        return f"p <= {fmt_e}" if include_prefix else f"<= {fmt_e}"
+    if tail_status == "underflow_bound" or pf == 0.0:
+        ub = float(upper_bound) if (upper_bound is not None and upper_bound > 0.0) else 1e-300
+        return f"p < {ub:.0e}" if include_prefix else f"< {ub:.0e}"
+    if pf < 1e-4:
+        fmt_e = f"{pf:.2e}" if include_prefix else f"{pf:.3e}"
+        return f"{pref_eq}{fmt_e}"
+    return f"{pref_eq}{pf:.{digits}f}"
 
 
 def is_missing_value(val: Any, missing_tokens: Optional[Iterable[str]] = None) -> bool:
@@ -181,6 +304,8 @@ def try_parse_float(val: Any, missing_tokens: Optional[Iterable[str]] = None) ->
     but flags censored strings like '<0.01' or text as non-numeric.
     """
     if is_missing_value(val, missing_tokens):
+        return None, True
+    if isinstance(val, str) and val.strip().lower() in _NUMERIC_EXTRA_MISSING_TOKENS:
         return None, True
     if isinstance(val, bool):
         return None, False
@@ -706,10 +831,111 @@ def _load_xlsx_sheet(
     return out
 
 
+_SQLITE_SNAPSHOT_DIRS: List[str] = []
+
+
+def _cleanup_sqlite_snapshots() -> None:
+    while _SQLITE_SNAPSHOT_DIRS:
+        d = _SQLITE_SNAPSHOT_DIRS.pop()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_sqlite_snapshots)
+
+
+class _SnapshotSQLiteConnection(sqlite3.Connection):
+    _snapshot_dir: Optional[str] = None
+
+    def close(self) -> None:
+        snap_d = getattr(self, "_snapshot_dir", None)
+        try:
+            super().close()
+        finally:
+            if snap_d:
+                self._snapshot_dir = None
+                shutil.rmtree(snap_d, ignore_errors=True)
+
+
 def open_sqlite_readonly(path: str | Path) -> sqlite3.Connection:
     p = Path(path).resolve()
-    uri = p.as_uri() + "?mode=ro"
-    return sqlite3.connect(uri, uri=True)
+    wal_p = Path(str(p) + "-wal")
+    shm_p = Path(str(p) + "-shm")
+    has_nonempty_wal = False
+    wal_stat_failed = False
+    try:
+        if wal_p.exists():
+            has_nonempty_wal = wal_p.is_file() and wal_p.stat().st_size > 0
+    except OSError:
+        wal_stat_failed = True
+
+    uri_ro = p.as_uri() + "?mode=ro"
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(uri_ro, uri=True)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except sqlite3.Error:
+            pass
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError as ro_exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+        if wal_stat_failed:
+            raise sqlite3.OperationalError(
+                f"Cannot safely open read-only SQLite DB '{p.name}': '?mode=ro' failed ({ro_exc}) "
+                "and WAL sidecar status could not be verified."
+            ) from ro_exc
+        if has_nonempty_wal:
+            snap_dir = tempfile.mkdtemp(prefix="sqlite_ro_wal_")
+            _SQLITE_SNAPSHOT_DIRS.append(snap_dir)
+            try:
+                snap_db = Path(snap_dir) / p.name
+                shutil.copyfile(str(p), str(snap_db))
+                os.chmod(snap_db, 0o600)
+                snap_wal = Path(str(snap_db) + "-wal")
+                shutil.copyfile(str(wal_p), str(snap_wal))
+                os.chmod(snap_wal, 0o600)
+                if shm_p.exists() and shm_p.is_file():
+                    snap_shm = Path(str(snap_db) + "-shm")
+                    shutil.copyfile(str(shm_p), str(snap_shm))
+                    os.chmod(snap_shm, 0o600)
+                sconn = sqlite3.connect(str(snap_db), factory=_SnapshotSQLiteConnection)
+                sconn._snapshot_dir = snap_dir
+                sconn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                try:
+                    sconn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+                except sqlite3.Error:
+                    pass
+                try:
+                    sconn.execute("PRAGMA query_only = ON")
+                except sqlite3.Error:
+                    pass
+                return sconn
+            except Exception as snap_exc:
+                shutil.rmtree(snap_dir, ignore_errors=True)
+                raise sqlite3.OperationalError(
+                    f"Read-only SQLite DB '{p.name}' has an uncheckpointed WAL file and isolated "
+                    f"snapshot recovery failed (refusing unsafe immutable=1 fallback): {snap_exc}"
+                ) from snap_exc
+        uri_imm = p.as_uri() + "?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri_imm, uri=True)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except sqlite3.Error:
+            pass
+        return conn
+    except sqlite3.Error:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        raise
 
 
 def list_sqlite_objects(path: str | Path) -> Dict[str, Any]:
@@ -788,25 +1014,57 @@ def list_sqlite_objects(path: str | Path) -> Dict[str, Any]:
                                     for tok in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC")
                                 )
                                 non_null_types = {k: v for k, v in tcounts.items() if k != "null"}
+                                pk_col_name = next((c["name"] for c in cols_meta if c["pk"] > 0), None)
+                                key_expr = ('"' + pk_col_name.replace('"', '""') + '"') if pk_col_name else "rowid"
+                                key_label = pk_col_name or "rowid"
+
+                                def _fetch_anom_samples(target_types: Sequence[str]) -> List[Dict[str, Any]]:
+                                    samples_out: List[Dict[str, Any]] = []
+                                    if not target_types:
+                                        return samples_out
+                                    tlist = ",".join("'" + t.replace("'", "''") + "'" for t in target_types)
+                                    try:
+                                        cur.execute(
+                                            f"SELECT {key_expr}, typeof({qc}), {qc} FROM {qname} "
+                                            f"WHERE typeof({qc}) IN ({tlist}) LIMIT 15"
+                                        )
+                                        for rk, stype, rval in cur.fetchall():
+                                            samples_out.append({
+                                                "row_key_col": key_label,
+                                                "row_key": rk,
+                                                "column": cm["name"],
+                                                "storage_type": str(stype),
+                                                "raw_value": str(rval) if rval is not None else None,
+                                            })
+                                    except sqlite3.Error:
+                                        pass
+                                    return samples_out
+
                                 if is_num_decl and "text" in non_null_types:
+                                    s_rows = _fetch_anom_samples(["text"])
                                     type_anomalies.append({
                                         "table": name,
                                         "column": cm["name"],
                                         "declared_type": cm.get("type"),
                                         "storage_classes": tcounts,
                                         "issue": "text_in_numeric_declared_column",
+                                        "sample_rows": s_rows,
                                         "message": (
                                             f"SQLite column '{name}.{cm['name']}' declared as '{cm.get('type')}' "
                                             f"contains {non_null_types['text']} TEXT cell(s): {tcounts}."
                                         ),
                                     })
                                 elif len(non_null_types) > 1 and not (set(non_null_types.keys()) <= {"integer", "real"}):
+                                    minority = sorted(non_null_types.items(), key=lambda kv: kv[1])
+                                    min_types = [k for k, _ in minority[:-1]]
+                                    s_rows = _fetch_anom_samples(min_types)
                                     type_anomalies.append({
                                         "table": name,
                                         "column": cm["name"],
                                         "declared_type": cm.get("type"),
                                         "storage_classes": tcounts,
                                         "issue": "mixed_storage_classes",
+                                        "sample_rows": s_rows,
                                         "message": (
                                             f"SQLite column '{name}.{cm['name']}' has mixed storage classes: {tcounts}."
                                         ),
@@ -989,6 +1247,115 @@ def discover_sqlite_auto_joins(path: str | Path) -> List[Dict[str, Any]]:
                     if je:
                         joins.append(je)
                         break
+
+        # 3. Chain non-fanout lookups off each fact table into a single multi-table star/chain JOIN
+        clean_2tbl = [
+            j for j in joins
+            if not j.get("fanout_detected") and j.get("inner_join_rows", 0) > 0 and j.get("added_columns")
+        ]
+        by_left: Dict[str, List[Dict[str, Any]]] = {}
+        for j in clean_2tbl:
+            by_left.setdefault(j["left_table"], []).append(j)
+
+        for fact_tbl, direct_list in sorted(by_left.items()):
+            # Deduplicate direct right tables (prefer declared_foreign_key)
+            ordered_direct = sorted(
+                direct_list,
+                key=lambda x: (0 if x.get("basis") == "declared_foreign_key" else 1, x["right_table"], x["left_key"]),
+            )
+            chosen_edges: List[Tuple[str, str, str, str, str]] = []  # (src_tbl, dst_tbl, src_col, dst_col, basis)
+            joined_tbls = [fact_tbl]
+            seen_tbls = {fact_tbl}
+            for dj in ordered_direct:
+                rt = dj["right_table"]
+                if rt not in seen_tbls:
+                    seen_tbls.add(rt)
+                    joined_tbls.append(rt)
+                    chosen_edges.append((fact_tbl, rt, dj["left_key"], dj["right_key"], dj["basis"]))
+            # Also follow 1-hop chains (fact -> dim1 -> dim2) without fanout or cycles
+            idx_scan = 1
+            while idx_scan < len(joined_tbls) and len(joined_tbls) < 6:
+                cur_t = joined_tbls[idx_scan]
+                for cj in sorted(
+                    by_left.get(cur_t, []),
+                    key=lambda x: (0 if x.get("basis") == "declared_foreign_key" else 1, x["right_table"]),
+                ):
+                    rt2 = cj["right_table"]
+                    if rt2 not in seen_tbls:
+                        seen_tbls.add(rt2)
+                        joined_tbls.append(rt2)
+                        chosen_edges.append((cur_t, rt2, cj["left_key"], cj["right_key"], cj["basis"]))
+                idx_scan += 1
+
+            if len(chosen_edges) < 2:
+                continue
+
+            alias_by_tbl: Dict[str, str] = {fact_tbl: "t0"}
+            for e_idx, (_, dst_t, _, _, _) in enumerate(chosen_edges, start=1):
+                alias_by_tbl[dst_t] = f"t{e_idx}"
+
+            l_cols = [c["name"] for c in tables[fact_tbl]["columns"]]
+            select_parts = [f"t0.{_quote(c)} AS {_quote(c)}" for c in l_cols]
+            existing_cols = set(l_cols)
+            all_added: List[str] = []
+            left_join_clauses: List[str] = []
+            inner_join_clauses: List[str] = []
+            for src_t, dst_t, src_c, dst_c, _ in chosen_edges:
+                sa = alias_by_tbl[src_t]
+                da = alias_by_tbl[dst_t]
+                left_join_clauses.append(
+                    f"LEFT JOIN {_quote(dst_t)} AS {da} ON {sa}.{_quote(src_c)} = {da}.{_quote(dst_c)}"
+                )
+                inner_join_clauses.append(
+                    f"INNER JOIN {_quote(dst_t)} AS {da} ON {sa}.{_quote(src_c)} = {da}.{_quote(dst_c)}"
+                )
+                for rc_meta in tables[dst_t]["columns"]:
+                    rc = rc_meta["name"]
+                    if rc == dst_c:
+                        continue
+                    col_alias = f"{dst_t}__{rc}" if rc in existing_cols else rc
+                    if col_alias in existing_cols:
+                        continue
+                    select_parts.append(f"{da}.{_quote(rc)} AS {_quote(col_alias)}")
+                    existing_cols.add(col_alias)
+                    all_added.append(col_alias)
+
+            if not all_added:
+                continue
+            star_sql = f"SELECT {', '.join(select_parts)} FROM {_quote(fact_tbl)} AS t0 " + " ".join(left_join_clauses)
+            lcnt_sql = f"SELECT COUNT(*) FROM {_quote(fact_tbl)} AS t0 " + " ".join(left_join_clauses)
+            icnt_sql = f"SELECT COUNT(*) FROM {_quote(fact_tbl)} AS t0 " + " ".join(inner_join_clauses)
+            try:
+                star_l_rows = int(conn.execute(lcnt_sql).fetchone()[0])
+                star_i_rows = int(conn.execute(icnt_sql).fetchone()[0])
+            except sqlite3.Error:
+                continue
+            fact_rows = int(tables[fact_tbl]["row_count"])
+            if star_i_rows <= 0 or star_l_rows > fact_rows:
+                continue
+            right_tbls = [dst_t for _, dst_t, _, _, _ in chosen_edges]
+            joins.append({
+                "id": f"auto_join_star_{normalize_col_name(fact_tbl)}_{len(joined_tbls)}tbl",
+                "basis": "multi_table_star_join",
+                "left_table": fact_tbl,
+                "right_table": "+".join(right_tbls),
+                "right_tables": right_tbls,
+                "left_key": ",".join(src_c for _, _, src_c, _, _ in chosen_edges),
+                "right_key": ",".join(dst_c for _, _, _, dst_c, _ in chosen_edges),
+                "right_key_unique": True,
+                "left_rows": fact_rows,
+                "right_rows": sum(int(tables[rt]["row_count"]) for rt in right_tbls),
+                "left_join_rows": star_l_rows,
+                "inner_join_rows": star_i_rows,
+                "unmatched_left_rows": max(0, fact_rows - star_i_rows),
+                "fanout_detected": False,
+                "added_columns": all_added,
+                "sql": star_sql,
+                "description": (
+                    f"Audited read-only {len(joined_tbls)}-table star/chain LEFT JOIN "
+                    f"{fact_tbl} + {right_tbls} (left={fact_rows}, left_join={star_l_rows}, inner={star_i_rows})"
+                ),
+            })
     finally:
         conn.close()
 
@@ -1016,7 +1383,7 @@ def parse_task_md_hints(task_md_paths: Sequence[str | Path]) -> Dict[str, Any]:
     explicit_tokens: List[str] = []
 
     def _add_question(q: str) -> None:
-        qs = q.strip()[:220]
+        qs = q.strip()[:420]
         if len(qs) >= 6 and qs not in hints["questions"] and len(hints["questions"]) < 25:
             hints["questions"].append(qs)
 
@@ -1122,6 +1489,56 @@ def _load_sqlite_table(
             "message": f"SQLite database contains no user tables or views: {p.name}",
         })
         return out
+
+    # Virtual auto-JOIN table selector: db.sqlite::__auto_join__ or db.sqlite::__auto_join__:<join_id>
+    if table_name and (table_name == "__auto_join__" or table_name.startswith("__auto_join__:")):
+        req_jid = table_name.split(":", 1)[1].strip() if ":" in table_name else ""
+        joins = discover_sqlite_auto_joins(p)
+        clean_joins = [
+            aj for aj in joins
+            if not aj.get("fanout_detected") and aj.get("inner_join_rows", 0) > 0 and aj.get("added_columns")
+        ]
+        chosen = None
+        if req_jid:
+            for aj in clean_joins:
+                if aj["id"] == req_jid:
+                    chosen = aj
+                    break
+        if chosen is None and clean_joins:
+            chosen = max(
+                clean_joins,
+                key=lambda j: (j["inner_join_rows"], len(j["added_columns"]), len(j.get("right_tables") or [1])),
+            )
+        if chosen is None:
+            out["exceptions"].append({
+                "code": "SQLITE_AUTO_JOIN_NOT_FOUND",
+                "file": str(p),
+                "requested_table": table_name,
+                "available_tables": all_names,
+                "message": f"No clean non-fanout auto-JOIN available for '{table_name}' in {p.name}.",
+            })
+            return out
+        out["table_name"] = f"__auto_join__:{chosen['id']}"
+        out["auto_join_meta"] = chosen
+        conn = open_sqlite_readonly(p)
+        try:
+            cur = conn.execute(chosen["sql"])
+            cols = [d[0] for d in cur.description or []]
+            rows = [dict(zip(cols, rec)) for rec in cur.fetchall()]
+            out["columns"] = cols
+            out["rows"] = rows
+            out["raw_row_count"] = len(rows)
+        except sqlite3.Error as exc:
+            out["exceptions"].append({
+                "code": "SQL_QUERY_ERROR",
+                "file": str(p),
+                "table": out["table_name"],
+                "message": str(exc),
+            })
+        finally:
+            conn.close()
+        return out
+
     target = table_name or all_names[0]
     if target not in all_names:
         out["exceptions"].append({
@@ -1191,13 +1608,39 @@ def _norm_spec(val: Any) -> Dict[str, Any]:
     return {}
 
 
+def extract_status_enum(
+    contract_obj: Any,
+    req_fields: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[List[str]]:
+    """Extract allowed status enum values from output_contract.status_enum or properties.status.enum."""
+    if isinstance(contract_obj, dict):
+        se = contract_obj.get("status_enum")
+        if isinstance(se, list) and se:
+            return [str(v) for v in se]
+        props = contract_obj.get("properties")
+        if isinstance(props, dict) and isinstance(props.get("status"), dict):
+            ev = props["status"].get("enum")
+            if isinstance(ev, list) and ev:
+                return [str(v) for v in ev]
+        sub = contract_obj.get("schema")
+        if isinstance(sub, dict):
+            sub_se = extract_status_enum(sub, None)
+            if sub_se:
+                return sub_se
+    if isinstance(req_fields, dict) and isinstance(req_fields.get("status"), dict):
+        ev = req_fields["status"].get("enum")
+        if isinstance(ev, list) and ev:
+            return [str(v) for v in ev]
+    return None
+
+
 def parse_output_contract(
     case: Dict[str, Any]
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str], bool]:
     """
-    Parse Harbor case.json output_contract (supports JSON Schema, flat mapping,
-    required_keys/required_fields, expected_files/required_artifacts/deliverables,
-    and allowed_top_level_keys) into:
+    Parse Harbor case.json output_contract (supports JSON Schema, nested schema,
+    flat mapping, required_keys/required_fields, expected_files/required_artifacts/
+    deliverables, and allowed_top_level_keys) into:
       (required_field_specs, required_artifact_paths, additional_properties_allowed)
     """
     contract = case.get("output_contract") if isinstance(case, dict) else None
@@ -1215,79 +1658,126 @@ def parse_output_contract(
     if isinstance(contract, list):
         entries: List[Any] = list(contract)
     elif isinstance(contract, dict):
-        if contract.get("additionalProperties") is False:
-            additional_allowed = False
-        allowed_top = contract.get("allowed_top_level_keys")
-        if isinstance(allowed_top, list) and allowed_top:
-            additional_allowed = False
+        # Support nested output_contract.schema wrapper alongside top-level artifact lists
+        schema_obj = contract.get("schema") if isinstance(contract.get("schema"), dict) else None
+        containers = [contract] + ([schema_obj] if schema_obj is not None else [])
         entries = []
 
-        # Collect explicit required field lists (all Harbor schema variants)
-        explicit_req_names: List[str] = []
-        has_explicit_req = False
-        for rk in ("required", "required_keys", "required_fields"):
-            val = contract.get(rk)
-            if isinstance(val, list):
-                has_explicit_req = True
-                _collect_field_entries(val, entries)
-                for item in val:
-                    if isinstance(item, str):
-                        explicit_req_names.append(item)
-                    elif isinstance(item, dict) and (item.get("name") or item.get("field")):
-                        explicit_req_names.append(str(item.get("name") or item.get("field")))
-        if isinstance(allowed_top, list) and allowed_top and not has_explicit_req:
-            _collect_field_entries(allowed_top, entries)
+        for cont in containers:
+            if cont.get("additionalProperties") is False:
+                additional_allowed = False
+            allowed_top = cont.get("allowed_top_level_keys")
+            if isinstance(allowed_top, list) and allowed_top:
+                additional_allowed = False
 
-        props = contract.get("properties")
-        if isinstance(props, dict):
-            for name, schema in props.items():
-                if not has_explicit_req or name in explicit_req_names:
+            # Collect explicit required field lists (all Harbor schema variants)
+            explicit_req_names: List[str] = []
+            has_explicit_req = False
+            for rk in ("required", "required_keys", "required_fields"):
+                val = cont.get(rk)
+                if isinstance(val, list):
+                    has_explicit_req = True
+                    _collect_field_entries(val, entries)
+                    for item in val:
+                        if isinstance(item, str):
+                            explicit_req_names.append(item)
+                        elif isinstance(item, dict) and (item.get("name") or item.get("field")):
+                            explicit_req_names.append(str(item.get("name") or item.get("field")))
+            if isinstance(allowed_top, list) and allowed_top and not has_explicit_req:
+                _collect_field_entries(allowed_top, entries)
+
+            props = cont.get("properties")
+            if isinstance(props, dict):
+                for name, schema in props.items():
+                    sname = str(name)
+                    merged_p = dict(specs.get(sname, {}))
+                    merged_p.update(_norm_spec(schema))
+                    if has_explicit_req and name not in explicit_req_names:
+                        merged_p.setdefault("required", False)
+                    else:
+                        if merged_p.get("required") is False:
+                            merged_p.pop("required", None)
+                    specs[sname] = merged_p
+
+            if isinstance(allowed_top, list) and allowed_top and has_explicit_req:
+                for ak in allowed_top:
+                    if isinstance(ak, str) and ak.strip() and ak.strip() not in specs:
+                        specs[ak.strip()] = {"required": False}
+
+            fields = cont.get("fields")
+            if isinstance(fields, dict):
+                for name, schema in fields.items():
+                    specs[str(name)] = _norm_spec(schema)
+            elif isinstance(fields, list):
+                _collect_field_entries(fields, entries)
+
+            # Flat mapping style keys (excluding all known schema/meta keys)
+            for name, schema in cont.items():
+                if name not in _METADATA_KEYS and name != "schema":
                     specs[str(name)] = _norm_spec(schema)
 
-        fields = contract.get("fields")
-        if isinstance(fields, dict):
-            for name, schema in fields.items():
-                specs[str(name)] = _norm_spec(schema)
-        elif isinstance(fields, list):
-            _collect_field_entries(fields, entries)
-
-        # Flat mapping style keys (excluding all known schema/meta keys)
-        for name, schema in contract.items():
-            if name not in _METADATA_KEYS:
-                specs[str(name)] = _norm_spec(schema)
-
-        # Collect required artifact/file paths (all Harbor schema variants)
-        for art_key in (
-            "artifacts", "output_files", "files",
-            "expected_files", "expected_artifacts", "required_artifacts", "deliverables",
-        ):
-            arts = contract.get(art_key)
-            if isinstance(arts, list):
-                for item in arts:
-                    if isinstance(item, str) and item.strip():
-                        req_artifacts.append(item.strip())
-                    elif isinstance(item, dict) and item.get("required", True):
-                        p = item.get("path") or item.get("file") or item.get("filename") or item.get("name")
-                        if isinstance(p, str) and p.strip():
-                            req_artifacts.append(p.strip())
+            # Collect required artifact/file paths (all Harbor schema variants)
+            for art_key in (
+                "artifacts", "output_files", "files",
+                "expected_files", "expected_artifacts", "required_artifacts", "deliverables",
+            ):
+                arts = cont.get(art_key)
+                if isinstance(arts, list):
+                    for item in arts:
+                        if isinstance(item, str) and item.strip():
+                            req_artifacts.append(item.strip())
+                        elif isinstance(item, dict) and item.get("required", True):
+                            p = item.get("path") or item.get("file") or item.get("filename") or item.get("name")
+                            if isinstance(p, str) and p.strip():
+                                req_artifacts.append(p.strip())
     else:
         entries = []
 
     for entry in entries:
         if isinstance(entry, str) and entry.strip():
-            specs.setdefault(entry.strip(), {})
+            ename = entry.strip()
+            if ename in specs and specs[ename].get("required") is False:
+                specs[ename].pop("required", None)
+            else:
+                specs.setdefault(ename, {})
         elif isinstance(entry, dict):
             name = entry.get("name") or entry.get("field")
-            if isinstance(name, str) and name.strip() and entry.get("required", True):
-                merged = dict(specs.get(name.strip(), {}))
+            if isinstance(name, str) and name.strip():
+                sname = name.strip()
+                merged = dict(specs.get(sname, {}))
                 merged.update(entry)
-                specs[name.strip()] = merged
+                if entry.get("required", True) is False:
+                    merged["required"] = False
+                elif merged.get("required") is False:
+                    merged.pop("required", None)
+                specs[sname] = merged
 
     dedup_artifacts: List[str] = []
     for a in req_artifacts:
         if a not in dedup_artifacts:
             dedup_artifacts.append(a)
     return specs, dedup_artifacts, additional_allowed
+
+
+def split_contract_fields(
+    field_specs: Optional[Dict[str, Dict[str, Any]]],
+    explicit_allowed: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """
+    Split contract field specs into (required_fields, allowed_fields).
+    Entries with spec.get('required') is False are allowed optional properties, not required.
+    """
+    req_only: Dict[str, Dict[str, Any]] = {}
+    allowed_all: Dict[str, Dict[str, Any]] = {}
+    for k, sp in (field_specs or {}).items():
+        sp_d = dict(sp) if isinstance(sp, dict) else {}
+        allowed_all[k] = sp_d
+        if sp_d.get("required") is not False:
+            req_only[k] = sp_d
+    for k, sp in (explicit_allowed or {}).items():
+        if k not in allowed_all:
+            allowed_all[k] = dict(sp) if isinstance(sp, dict) else {}
+    return req_only, allowed_all
 
 
 def default_value_for_spec(spec: Dict[str, Any]) -> Any:
