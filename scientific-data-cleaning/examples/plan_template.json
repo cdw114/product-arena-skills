@@ -1,0 +1,143 @@
+{
+  "case_id": "replace_with_case_id_from_case_json",
+  "basis": "Replace with explicit citation to /input/dictionary and workorder rules (>= 8 chars).",
+  "rule_sources": [
+    "dictionary.json"
+  ],
+  "output_filename": "cleaned_data.csv",
+  "allow_empty_output": false,
+  "guardrails": {
+    "data_granularity": "published_aggregate_table",
+    "allow_imputation": false,
+    "allow_population_inference": false
+  },
+  "sources": {
+    "primary_csv": {
+      "file": "raw_table.csv",
+      "encoding": null,
+      "delimiter": null,
+      "skip_rows": 0,
+      "footer_rows": 0,
+      "auto_strip_preamble_footer": true
+    },
+    "archive_mirror": {
+      "file": "archive.sqlite",
+      "table": "measurements"
+    }
+  },
+  "stack": [
+    "primary_csv"
+  ],
+  "mirrors": [
+    {
+      "left": "primary_csv",
+      "right": "archive_mirror",
+      "fields": [
+        "sample_id",
+        "cohort",
+        "conc",
+        "unit"
+      ]
+    }
+  ],
+  "sentinels": [
+    -999
+  ],
+  "columns": {
+    "sample_id": {
+      "type": "id",
+      "meaning": "Primary specimen or study identifier (leading zeros preserved; sentinels/missing quarantined when in PK)."
+    },
+    "cohort": {
+      "type": "string",
+      "allowed_values": [
+        "Ctrl",
+        "Treated",
+        "NA"
+      ],
+      "meaning": "Study arm or region (explicit allowed_values preserves legitimate category 'NA')."
+    },
+    "sample_date": {
+      "type": "date",
+      "date_format": "%Y-%m-%d",
+      "meaning": "Strict calendar-validated ISO date."
+    },
+    "conc": {
+      "type": "number",
+      "unit_column": "unit",
+      "target_unit": "mg/L",
+      "min": 0,
+      "on_qc_fail": "flag_only",
+      "on_unit_error": "flag_and_preserve",
+      "strip_footnote_markers": true,
+      "meaning": "Analyte concentration harmonized to mg/L without fabricating censored values."
+    },
+    "unit": {
+      "type": "string",
+      "meaning": "Measurement unit column (do NOT set allowed_values before unit conversion)."
+    },
+    "temp_mean_sd": {
+      "type": "string",
+      "meaning": "Composite mean ± sd column (e.g. '298.15 ± 2.0 K')."
+    },
+    "temp_mean_c": {
+      "type": "number",
+      "target_unit": "degC",
+      "min": -273.15,
+      "meaning": "Derived mean temperature (affine K/degF -> degC)."
+    },
+    "temp_sd_c": {
+      "type": "number",
+      "target_unit": "degC",
+      "scale_mode": "width",
+      "min": 0,
+      "meaning": "Derived temperature SD (interval width: scaled by |slope| only, never affine offset)."
+    },
+    "ci_low": {
+      "type": "number",
+      "source_unit": "mg/L",
+      "target_unit": "mg/L",
+      "meaning": "Lower confidence interval bound in mg/L."
+    },
+    "ci_high": {
+      "type": "number",
+      "source_unit": "mg/L",
+      "target_unit": "mg/L",
+      "meaning": "Upper confidence interval bound in mg/L."
+    }
+  },
+  "composite_splits": [
+    {
+      "source_column": "temp_mean_sd",
+      "pattern": "mean_plus_minus_sd",
+      "target_columns": [
+        "temp_mean_c",
+        "temp_sd_c"
+      ],
+      "target_unit": "degC",
+      "keep_source": true
+    }
+  ],
+  "cross_checks": [
+    {
+      "id": "ci_order",
+      "type": "order",
+      "columns": [
+        "ci_low",
+        "conc",
+        "ci_high"
+      ]
+    }
+  ],
+  "deduplication": {
+    "mode": "collapse",
+    "primary_key": [
+      "sample_id",
+      "cohort"
+    ],
+    "on_conflict": "flag_and_isolate"
+  },
+  "report_options": {
+    "note": "Optional report annotation (modifying report_options triggers HHR checkpoint reuse)."
+  }
+}

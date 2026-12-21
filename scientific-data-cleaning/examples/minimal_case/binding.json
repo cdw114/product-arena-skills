@@ -1,0 +1,24 @@
+{
+  "required": [
+    "/case_id",
+    "/status",
+    "/row_reconciliation/cleaned_rows",
+    "/cleaned_table",
+    "/quality_report",
+    "/artifacts"
+  ],
+  "artifacts": [
+    "/cleaned_table",
+    "/quality_report"
+  ],
+  "template": {
+    "case_id": {"$ref": "/case/case_id"},
+    "status": {"$ref": "/index/status"},
+    "row_reconciliation": {"$ref": "/report/row_reconciliation"},
+    "cleaned_table": {"$ref": "/index/cleaned_filename"},
+    "quality_report": "quality_report.md",
+    "change_records": {"$ref": "/change_log"},
+    "uncertainty": {"$ref": "/report/cannot_determine"},
+    "artifacts": {"$ref": "/artifacts"}
+  }
+}

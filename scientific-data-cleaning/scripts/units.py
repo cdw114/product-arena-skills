@@ -1,1005 +1,459 @@
-"""Exact Decimal scientific unit canonicalization, conversion, and reversibility checking.
-
-Uses Python decimal.Decimal to prevent binary float precision drift.
-Supports linear conversions, affine temperature conversions, explicit custom factors,
-and molecular-weight-mediated molar <-> mass concentration conversions ONLY when MW is provided.
-"""
+"""Exact 50-digit Decimal unit conversion with case-sensitive SI prefixes, affine/ratio conflict guards, and ULP-aware round-trip verification."""
 
 from __future__ import annotations
 
 import re
-import unicodedata
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, getcontext
 from typing import Any, Dict, List, Optional, Tuple
 
-from encoding_io import repair_mojibake_text
+getcontext().prec = 50
 
-# Linear unit registry: dimension -> {canonical_unit: factor_to_dimension_base}
-# All factors are exact Decimal values relative to each dimension's canonical SI/base unit.
-LINEAR_UNITS: Dict[str, Dict[str, Decimal]] = {
-    "mass": {
-        "pg": Decimal("1e-12"),
-        "ng": Decimal("1e-9"),
-        "μg": Decimal("1e-6"),
-        "mg": Decimal("1e-3"),
-        "g": Decimal("1"),
-        "kg": Decimal("1e3"),
-        "t": Decimal("1e6"),
-    },
-    "volume": {
-        "pL": Decimal("1e-12"),
-        "nL": Decimal("1e-9"),
-        "μL": Decimal("1e-6"),
-        "mL": Decimal("1e-3"),
-        "cL": Decimal("1e-2"),
-        "dL": Decimal("1e-1"),
-        "L": Decimal("1"),
-        "m^3": Decimal("1e3"),
-        "cm^3": Decimal("1e-3"),
-        "mm^3": Decimal("1e-6"),
-    },
-    "length": {
-        "pm": Decimal("1e-12"),
-        "Å": Decimal("1e-10"),
-        "nm": Decimal("1e-9"),
-        "μm": Decimal("1e-6"),
-        "mm": Decimal("1e-3"),
-        "cm": Decimal("1e-2"),
-        "dm": Decimal("1e-1"),
-        "m": Decimal("1"),
-        "km": Decimal("1e3"),
-    },
-    "area": {
-        "mm^2": Decimal("1e-6"),
-        "cm^2": Decimal("1e-4"),
-        "m^2": Decimal("1"),
-        "ha": Decimal("1e4"),
-        "km^2": Decimal("1e6"),
-    },
-    "time": {
-        "ns": Decimal("1e-9"),
-        "μs": Decimal("1e-6"),
-        "ms": Decimal("1e-3"),
-        "s": Decimal("1"),
-        "min": Decimal("60"),
-        "h": Decimal("3600"),
-        "d": Decimal("86400"),
-        "wk": Decimal("604800"),
-    },
-    "pressure": {
-        "Pa": Decimal("1"),
-        "hPa": Decimal("1e2"),
-        "kPa": Decimal("1e3"),
-        "MPa": Decimal("1e6"),
-        "GPa": Decimal("1e9"),
-        "mbar": Decimal("1e2"),
-        "bar": Decimal("1e5"),
-        "atm": Decimal("101325"),
-        "Torr": Decimal("101325") / Decimal("760"),
-        "mmHg": Decimal("133.322387415"),
-        "psi": Decimal("6894.757293168"),
-    },
-    "energy": {
-        "mJ": Decimal("1e-3"),
-        "J": Decimal("1"),
-        "kJ": Decimal("1e3"),
-        "MJ": Decimal("1e6"),
-        "cal": Decimal("4.184"),
-        "kcal": Decimal("4184"),
-        "Wh": Decimal("3600"),
-        "kWh": Decimal("3600000"),
-        "eV": Decimal("1.602176634e-19"),
-        "keV": Decimal("1.602176634e-16"),
-        "MeV": Decimal("1.602176634e-13"),
-    },
-    "power": {
-        "μW": Decimal("1e-6"),
-        "mW": Decimal("1e-3"),
-        "W": Decimal("1"),
-        "kW": Decimal("1e3"),
-        "MW": Decimal("1e6"),
-    },
-    "frequency": {
-        "Hz": Decimal("1"),
-        "kHz": Decimal("1e3"),
-        "MHz": Decimal("1e6"),
-        "GHz": Decimal("1e9"),
-    },
-    # Mass concentration base unit: g/L
-    # Note: 1 mg/L == 1 μg/mL == 1e-3 g/L; 1 μg/L == 1 ng/mL == 1e-6 g/L.
-    "mass_concentration": {
-        "fg/mL": Decimal("1e-12"),
-        "pg/L": Decimal("1e-12"),
-        "pg/mL": Decimal("1e-9"),
-        "ng/L": Decimal("1e-9"),
-        "ng/dL": Decimal("1e-8"),
-        "ng/mL": Decimal("1e-6"),
-        "μg/L": Decimal("1e-6"),
-        "μg/dL": Decimal("1e-5"),
-        "μg/mL": Decimal("1e-3"),
-        "mg/L": Decimal("1e-3"),
-        "mg/dL": Decimal("1e-2"),
-        "g/L": Decimal("1"),
-        "mg/mL": Decimal("1"),
-        "kg/m^3": Decimal("1"),
-        "g/dL": Decimal("10"),
-        "g/mL": Decimal("1000"),
-    },
-    # Molar concentration base unit: mol/L (M)
-    "molar_concentration": {
-        "fM": Decimal("1e-15"),
-        "fmol/L": Decimal("1e-15"),
-        "pM": Decimal("1e-12"),
-        "pmol/L": Decimal("1e-12"),
-        "nM": Decimal("1e-9"),
-        "nmol/L": Decimal("1e-9"),
-        "μM": Decimal("1e-6"),
-        "μmol/L": Decimal("1e-6"),
-        "mM": Decimal("1e-3"),
-        "mmol/L": Decimal("1e-3"),
-        "μmol/mL": Decimal("1e-3"),
-        "M": Decimal("1"),
-        "mol/L": Decimal("1"),
-        "mmol/mL": Decimal("1"),
-    },
-    # Mass fraction base unit: g/g
-    "mass_fraction": {
-        "ng/kg": Decimal("1e-12"),
-        "pg/g": Decimal("1e-12"),
-        "μg/kg": Decimal("1e-9"),
-        "ng/g": Decimal("1e-9"),
-        "mg/kg": Decimal("1e-6"),
-        "μg/g": Decimal("1e-6"),
-        "g/kg": Decimal("1e-3"),
-        "mg/g": Decimal("1e-3"),
-        "wt%": Decimal("1e-2"),
-        "g/100g": Decimal("1e-2"),
-        "g/g": Decimal("1"),
-    },
-    # Dimensionless proportion base unit: fraction (1)
-    "dimensionless_ratio": {
-        "ppb_ratio": Decimal("1e-9"),
-        "ppm_ratio": Decimal("1e-6"),
-        "bps": Decimal("1e-4"),
-        "‰": Decimal("1e-3"),
-        "%": Decimal("1e-2"),
-        "fraction": Decimal("1"),
-        "ratio": Decimal("1"),
-    },
-    # Dose / body-mass normalized concentration base unit: g/kg_bw
-    "dose_mass_per_mass": {
-        "μg/kg_bw": Decimal("1e-6"),
-        "mg/kg_bw": Decimal("1e-3"),
-        "g/kg_bw": Decimal("1"),
-    },
-    # Amount of substance base unit: mol
-    "amount": {
-        "pmol": Decimal("1e-12"),
-        "nmol": Decimal("1e-9"),
-        "μmol": Decimal("1e-6"),
-        "mmol": Decimal("1e-3"),
-        "mol": Decimal("1"),
-    },
-    # Electric current base unit: A
-    "electric_current": {
-        "pA": Decimal("1e-12"),
-        "nA": Decimal("1e-9"),
-        "μA": Decimal("1e-6"),
-        "mA": Decimal("1e-3"),
-        "A": Decimal("1"),
-        "kA": Decimal("1e3"),
-    },
-    # Electric potential / voltage base unit: V
-    "voltage": {
-        "μV": Decimal("1e-6"),
-        "mV": Decimal("1e-3"),
-        "V": Decimal("1"),
-        "kV": Decimal("1e3"),
-    },
-    # Electrochemical current density base unit: A/m^2
-    # Exact SI factors: 1 mA/cm^2 = 1e-3 A / 1e-4 m^2 = 10 A/m^2; 1 A/cm^2 = 1e4 A/m^2.
-    "current_density": {
-        "nA/cm^2": Decimal("1e-5"),
-        "μA/cm^2": Decimal("1e-2"),
-        "mA/m^2": Decimal("1e-3"),
-        "A/m^2": Decimal("1"),
-        "mA/cm^2": Decimal("10"),
-        "A/dm^2": Decimal("100"),
-        "kA/m^2": Decimal("1e3"),
-        "A/cm^2": Decimal("1e4"),
-    },
-    # Gravimetric current density / specific current base unit: A/g
-    "gravimetric_current": {
-        "mA/g": Decimal("1e-3"),
-        "A/kg": Decimal("1e-3"),
-        "A/g": Decimal("1"),
-        "mA/mg": Decimal("1"),
-    },
+# Case-sensitive canonical aliases (NEVER lowercase SI prefix letters: M != m, G != g, K != k, P != p!)
+_EXACT_ALIASES: Dict[str, str] = {
+    "M": "mol/L", "mM": "mmol/L", "uM": "umol/L", "nM": "nmol/L", "pM": "pmol/L",
+    "MW": "MW", "kW": "kW", "W": "W", "mW": "mW", "uW": "uW", "GW": "GW",
+    "MPa": "MPa", "GPa": "GPa", "kPa": "kPa", "Pa": "Pa", "mPa": "mPa",
+    "MJ": "MJ", "GJ": "GJ", "kJ": "kJ", "J": "J", "mJ": "mJ", "uJ": "uJ",
+    "GHz": "GHz", "MHz": "MHz", "kHz": "kHz", "Hz": "Hz", "mHz": "mHz",
+    "MV": "MV", "kV": "kV", "V": "V", "mV": "mV", "uV": "uV",
+    "kA": "kA", "A": "A", "mA": "mA", "uA": "uA", "nA": "nA", "pA": "pA",
+    "mm": "mm", "cm": "cm", "m": "m", "km": "km", "um": "um", "nm": "nm", "pm": "pm",
+    "s": "s", "ms": "ms", "us": "us", "ns": "ns",
+    "K": "K", "C": "degC", "F": "degF", "degC": "degC", "degF": "degF",
+    "kg/m3": "kg/m^3", "kg m-3": "kg/m^3", "kg·m-3": "kg/m^3", "kg*m-3": "kg/m^3",
+    "mA/cm2": "mA/cm^2", "mA·cm-2": "mA/cm^2", "mA*cm-2": "mA/cm^2",
+    "uA/cm2": "uA/cm^2", "uA·cm-2": "uA/cm^2",
+    "A/cm2": "A/cm^2", "A/m2": "A/m^2", "mA/m2": "mA/m^2",
+    "mm2": "mm^2", "cm2": "cm^2", "m2": "m^2", "m3": "m^3",
 }
 
-TEMPERATURE_UNITS = {"°C", "K", "°F"}
-
-# Case-insensitive / spelling alias map -> canonical unit string
-UNIT_ALIASES: Dict[str, str] = {
-    # Mass
-    "ug": "μg",
-    "mcg": "μg",
-    "microgram": "μg",
-    "micrograms": "μg",
-    "milligram": "mg",
-    "milligrams": "mg",
-    "gram": "g",
-    "grams": "g",
-    "kilogram": "kg",
-    "kilograms": "kg",
-    "nanogram": "ng",
-    "picogram": "pg",
-    "tonne": "t",
-    "tonnes": "t",
-    # Volume
-    "ul": "μL",
-    "μl": "μL",
-    "microliter": "μL",
-    "microlitre": "μL",
-    "ml": "mL",
-    "milliliter": "mL",
-    "millilitre": "mL",
-    "dl": "dL",
-    "cl": "cL",
-    "nl": "nL",
-    "pl": "pL",
-    "l": "L",
-    "liter": "L",
-    "litre": "L",
-    "liters": "L",
-    "litres": "L",
-    "cc": "cm^3",
-    "cm3": "cm^3",
-    "m3": "m^3",
-    "mm3": "mm^3",
-    # Length
-    "um": "μm",
-    "micron": "μm",
-    "microns": "μm",
-    "micrometer": "μm",
-    "micrometre": "μm",
-    "angstrom": "Å",
-    "angstroms": "Å",
-    "a0": "Å",
-    # Area
-    "mm2": "mm^2",
-    "cm2": "cm^2",
-    "m2": "m^2",
-    "km2": "km^2",
-    # Time
-    "sec": "s",
-    "secs": "s",
-    "second": "s",
-    "seconds": "s",
-    "mins": "min",
-    "minute": "min",
-    "minutes": "min",
-    "hr": "h",
-    "hrs": "h",
-    "hour": "h",
-    "hours": "h",
-    "day": "d",
-    "days": "d",
-    "week": "wk",
-    "weeks": "wk",
-    "us": "μs",
-    # Temperature
-    "c": "°C",
-    "°c": "°C",
-    "℃": "°C",
-    "degc": "°C",
-    "deg c": "°C",
-    "celsius": "°C",
-    "k": "K",
-    "kelvin": "K",
-    "f": "°F",
-    "°f": "°F",
-    "℉": "°F",
-    "degf": "°F",
-    "deg f": "°F",
-    "fahrenheit": "°F",
-    # Pressure
-    "pa": "Pa",
-    "hpa": "hPa",
-    "kpa": "kPa",
-    "mpa": "MPa",
-    "gpa": "GPa",
-    "torr": "Torr",
-    "mmhg": "mmHg",
-    # Energy / Power / Freq
-    "j": "J",
-    "kj": "kJ",
-    "mj": "MJ",
-    "wh": "Wh",
-    "kwh": "kWh",
-    "ev": "eV",
-    "kev": "keV",
-    "mev": "MeV",
-    "uw": "μW",
-    "mw": "mW",
-    "w": "W",
-    "kw": "kW",
-    "hz": "Hz",
-    "khz": "kHz",
-    "mhz": "MHz",
-    "ghz": "GHz",
-    # Mass concentration
-    "mg/l": "mg/L",
-    "mg l^-1": "mg/L",
-    "mg*l^-1": "mg/L",
-    "mg/dm^3": "mg/L",
-    "ug/ml": "μg/mL",
-    "μg/ml": "μg/mL",
-    "mcg/ml": "μg/mL",
-    "ug ml^-1": "μg/mL",
-    "μg ml^-1": "μg/mL",
-    "ug/l": "μg/L",
-    "μg/l": "μg/L",
-    "mcg/l": "μg/L",
-    "ug l^-1": "μg/L",
-    "μg l^-1": "μg/L",
-    "ng/ml": "ng/mL",
-    "ng ml^-1": "ng/mL",
-    "ng/l": "ng/L",
-    "ng l^-1": "ng/L",
-    "pg/ml": "pg/mL",
-    "pg/l": "pg/L",
-    "fg/ml": "fg/mL",
-    "mg/ml": "mg/mL",
-    "mg ml^-1": "mg/mL",
-    "g/l": "g/L",
-    "g l^-1": "g/L",
-    "g/ml": "g/mL",
-    "mg/dl": "mg/dL",
-    "g/dl": "g/dL",
-    "ug/dl": "μg/dL",
-    "μg/dl": "μg/dL",
-    "ng/dl": "ng/dL",
-    "kg/m3": "kg/m^3",
-    "kg/m^3": "kg/m^3",
-    "kg m^-3": "kg/m^3",
-    # Molar concentration
-    "mol/l": "mol/L",
-    "mol l^-1": "mol/L",
-    "mmol/l": "mmol/L",
-    "mmol l^-1": "mmol/L",
-    "umol/l": "μmol/L",
-    "μmol/l": "μmol/L",
-    "umol l^-1": "μmol/L",
-    "μmol l^-1": "μmol/L",
-    "nmol/l": "nmol/L",
-    "nmol l^-1": "nmol/L",
-    "pmol/l": "pmol/L",
-    "fmol/l": "fmol/L",
-    "um": "μm",  # note: lowercase um defaults to length unless context/case says uM!
-    "mm": "mm",
-    "umol/ml": "μmol/mL",
-    "μmol/ml": "μmol/mL",
-    "mmol/ml": "mmol/mL",
-    # Mass fraction
-    "ug/g": "μg/g",
-    "μg/g": "μg/g",
-    "ug/kg": "μg/kg",
-    "μg/kg": "μg/kg",
-    "mg/kg": "mg/kg",
-    "mg kg^-1": "mg/kg",
-    "mg/g": "mg/g",
-    "mg g^-1": "mg/g",
-    "g/kg": "g/kg",
-    "ng/g": "ng/g",
-    "ng/kg": "ng/kg",
-    "pg/g": "pg/g",
-    "wt %": "wt%",
-    "% w/w": "wt%",
-    "%(w/w)": "wt%",
-    "w/w%": "wt%",
-    "ppm (w/w)": "mg/kg",
-    "ppm w/w": "mg/kg",
-    "ppm_ww": "mg/kg",
-    "ppb (w/w)": "μg/kg",
-    "ppb w/w": "μg/kg",
-    "ppb_ww": "μg/kg",
-    "ppm (w/v)": "mg/L",
-    "ppm w/v": "mg/L",
-    "ppm_wv": "mg/L",
-    "ppb (w/v)": "μg/L",
-    "ppb w/v": "μg/L",
-    "ppb_wv": "μg/L",
-    # Ratios
-    "pct": "%",
-    "percent": "%",
-    "percentage": "%",
-    "permille": "‰",
-    "per mille": "‰",
-    "proportion": "fraction",
-    "unitless": "fraction",
-    "dimensionless": "fraction",
-    # Amount
-    "umol": "μmol",
-    # Electrochemical / Current density & electrical units
-    "ma/cm2": "mA/cm^2",
-    "ma/cm^2": "mA/cm^2",
-    "ma cm-2": "mA/cm^2",
-    "ma cm^-2": "mA/cm^2",
-    "ma*cm^-2": "mA/cm^2",
-    "a/m2": "A/m^2",
-    "a/m^2": "A/m^2",
-    "a m-2": "A/m^2",
-    "a m^-2": "A/m^2",
-    "a*m^-2": "A/m^2",
-    "ua/cm2": "μA/cm^2",
-    "μa/cm2": "μA/cm^2",
-    "ua/cm^2": "μA/cm^2",
-    "μa/cm^2": "μA/cm^2",
-    "ua cm-2": "μA/cm^2",
-    "μa cm-2": "μA/cm^2",
-    "ua cm^-2": "μA/cm^2",
-    "μa cm^-2": "μA/cm^2",
-    "na/cm2": "nA/cm^2",
-    "na/cm^2": "nA/cm^2",
-    "a/cm2": "A/cm^2",
-    "a/cm^2": "A/cm^2",
-    "a cm-2": "A/cm^2",
-    "a cm^-2": "A/cm^2",
-    "ma/m2": "mA/m^2",
-    "ma/m^2": "mA/m^2",
-    "ma m-2": "mA/m^2",
-    "ma m^-2": "mA/m^2",
-    "ka/m2": "kA/m^2",
-    "ka/m^2": "kA/m^2",
-    "a/dm2": "A/dm^2",
-    "a/dm^2": "A/dm^2",
-    "ma/g": "mA/g",
-    "ma g^-1": "mA/g",
-    "ma g-1": "mA/g",
-    "a/g": "A/g",
-    "a g^-1": "A/g",
-    "a g-1": "A/g",
-    "ma/mg": "mA/mg",
-    "a/kg": "A/kg",
-    "uv": "μV",
-    "μv": "μV",
-    "mv": "mV",
-    "kv": "kV",
+# Strictly non-SI-prefixed word aliases (safe to match case-insensitively with zero prefix collision)
+_SAFE_WORD_ALIASES: Dict[str, str] = {
+    "celsius": "degC", "degc": "degC", "fahrenheit": "degF", "degf": "degF", "kelvin": "K",
+    "bar": "bar", "mbar": "mbar", "atm": "atm", "mmhg": "mmHg", "psi": "psi",
+    "cal": "cal", "kcal": "kcal", "ev": "eV", "kwh": "kWh",
+    "ppb": "ppb", "ppm": "ppm", "%": "%", "pct": "%", "percent": "%", "1": "1",
+    "sec": "s", "secs": "s", "second": "s", "seconds": "s",
+    "min": "min", "mins": "min", "minute": "min", "minutes": "min",
+    "hr": "h", "hrs": "h", "hour": "h", "hours": "h",
+    "day": "d", "days": "d", "wk": "wk", "week": "wk", "weeks": "wk",
+    "yr": "yr", "year": "yr", "years": "yr",
+    "mcg": "ug", "mcg/l": "ug/L", "mcg/dl": "ug/dL", "mcg/ml": "ug/mL", "mcg/kg": "ug/kg",
 }
 
-# Case-sensitive aliases that must NOT be lowercased before checking (e.g. mM vs mm, uM vs um, MW vs mW, M vs m).
-CASE_SENSITIVE_ALIASES: Dict[str, str] = {
-    "M": "M",
-    "mM": "mM",
-    "uM": "μM",
-    "μM": "μM",
-    "µM": "μM",
-    "nM": "nM",
-    "pM": "pM",
-    "fM": "fM",
-    "MW": "MW",
-    "mW": "mW",
-    "uW": "μW",
-    "μW": "μW",
-    "m": "m",
-    "mm": "mm",
-    "um": "μm",
-    "μm": "μm",
-    "µm": "μm",
-    "nm": "nm",
-    "pm": "pm",
-    "mJ": "mJ",
-    "MJ": "MJ",
-    "mHz": "mHz",
-    "MHz": "MHz",
-    "mPa": "mPa",
-    "MPa": "MPa",
-    "L": "L",
-    "mL": "mL",
-    "uL": "μL",
-    "μL": "μL",
-    "µL": "μL",
-    "dL": "dL",
-    "cL": "cL",
-    "nL": "nL",
-    "pL": "pL",
-    "K": "K",
-    "s": "s",
-    "ms": "ms",
-    "us": "μs",
-    "μs": "μs",
-    "ns": "ns",
-    "A": "A",
-    "mA": "mA",
-    "uA": "μA",
-    "μA": "μA",
-    "µA": "μA",
-    "nA": "nA",
-    "pA": "pA",
-    "kA": "kA",
-    "V": "V",
-    "mV": "mV",
-    "uV": "μV",
-    "μV": "μV",
-    "µV": "μV",
-    "kV": "kV",
+# (dimension, linear_factor_to_SI_base)
+_LINEAR_UNITS: Dict[str, Tuple[str, Decimal]] = {
+    # mass -> g
+    "pg": ("mass", Decimal("1e-12")), "ng": ("mass", Decimal("1e-9")), "ug": ("mass", Decimal("1e-6")),
+    "mg": ("mass", Decimal("1e-3")), "g": ("mass", Decimal("1")), "kg": ("mass", Decimal("1e3")),
+    "t": ("mass", Decimal("1e6")),
+    # volume -> L
+    "nL": ("volume", Decimal("1e-9")), "uL": ("volume", Decimal("1e-6")), "mL": ("volume", Decimal("1e-3")),
+    "cL": ("volume", Decimal("1e-2")), "dL": ("volume", Decimal("1e-1")), "L": ("volume", Decimal("1")),
+    "kL": ("volume", Decimal("1e3")), "m^3": ("volume", Decimal("1e3")),
+    # length -> m
+    "pm": ("length", Decimal("1e-12")), "nm": ("length", Decimal("1e-9")), "um": ("length", Decimal("1e-6")),
+    "mm": ("length", Decimal("1e-3")), "cm": ("length", Decimal("1e-2")), "m": ("length", Decimal("1")),
+    "km": ("length", Decimal("1e3")),
+    # area -> m^2
+    "mm^2": ("area", Decimal("1e-6")), "cm^2": ("area", Decimal("1e-4")), "m^2": ("area", Decimal("1")),
+    # time -> s
+    "ns": ("time", Decimal("1e-9")), "us": ("time", Decimal("1e-6")), "ms": ("time", Decimal("1e-3")),
+    "s": ("time", Decimal("1")), "min": ("time", Decimal("60")), "h": ("time", Decimal("3600")),
+    "d": ("time", Decimal("86400")), "wk": ("time", Decimal("604800")), "yr": ("time", Decimal("31557600")),
+    # pressure -> Pa
+    "mPa": ("pressure", Decimal("1e-3")), "Pa": ("pressure", Decimal("1")), "kPa": ("pressure", Decimal("1e3")),
+    "MPa": ("pressure", Decimal("1e6")), "GPa": ("pressure", Decimal("1e9")), "bar": ("pressure", Decimal("1e5")),
+    "mbar": ("pressure", Decimal("1e2")), "atm": ("pressure", Decimal("101325")),
+    "mmHg": ("pressure", Decimal("133.32236842105263")), "psi": ("pressure", Decimal("6894.757293168361")),
+    # energy -> J
+    "uJ": ("energy", Decimal("1e-6")), "mJ": ("energy", Decimal("1e-3")), "J": ("energy", Decimal("1")),
+    "kJ": ("energy", Decimal("1e3")), "MJ": ("energy", Decimal("1e6")), "GJ": ("energy", Decimal("1e9")),
+    "cal": ("energy", Decimal("4.184")), "kcal": ("energy", Decimal("4184")),
+    "eV": ("energy", Decimal("1.602176634e-19")), "kWh": ("energy", Decimal("3.6e6")),
+    # power -> W
+    "uW": ("power", Decimal("1e-6")), "mW": ("power", Decimal("1e-3")), "W": ("power", Decimal("1")),
+    "kW": ("power", Decimal("1e3")), "MW": ("power", Decimal("1e6")), "GW": ("power", Decimal("1e9")),
+    # frequency -> Hz
+    "mHz": ("frequency", Decimal("1e-3")), "Hz": ("frequency", Decimal("1")), "kHz": ("frequency", Decimal("1e3")),
+    "MHz": ("frequency", Decimal("1e6")), "GHz": ("frequency", Decimal("1e9")),
+    # mass_conc -> g/L (strict case-sensitive prefixes: Mg/L = 1e6 g/L != mg/L = 1e-3 g/L!)
+    "pg/L": ("mass_conc", Decimal("1e-12")), "pg/mL": ("mass_conc", Decimal("1e-9")),
+    "ng/L": ("mass_conc", Decimal("1e-9")), "ng/dL": ("mass_conc", Decimal("1e-8")), "ng/mL": ("mass_conc", Decimal("1e-6")),
+    "ug/L": ("mass_conc", Decimal("1e-6")), "ug/dL": ("mass_conc", Decimal("1e-5")), "ug/mL": ("mass_conc", Decimal("1e-3")),
+    "mg/L": ("mass_conc", Decimal("1e-3")), "mg/dL": ("mass_conc", Decimal("1e-2")), "mg/mL": ("mass_conc", Decimal("1")),
+    "g/L": ("mass_conc", Decimal("1")), "g/dL": ("mass_conc", Decimal("10")), "g/mL": ("mass_conc", Decimal("1e3")),
+    "kg/L": ("mass_conc", Decimal("1e3")), "kg/m^3": ("mass_conc", Decimal("1")),
+    # molar_conc -> mol/L
+    "pmol/L": ("molar_conc", Decimal("1e-12")), "nmol/L": ("molar_conc", Decimal("1e-9")),
+    "umol/L": ("molar_conc", Decimal("1e-6")), "mmol/L": ("molar_conc", Decimal("1e-3")), "mol/L": ("molar_conc", Decimal("1")),
+    # electric current -> A
+    "pA": ("current", Decimal("1e-12")), "nA": ("current", Decimal("1e-9")), "uA": ("current", Decimal("1e-6")),
+    "mA": ("current", Decimal("1e-3")), "A": ("current", Decimal("1")), "kA": ("current", Decimal("1e3")),
+    # current_density -> A/m^2
+    "uA/cm^2": ("current_density", Decimal("1e-2")), "mA/cm^2": ("current_density", Decimal("10")), "A/cm^2": ("current_density", Decimal("1e4")),
+    "mA/m^2": ("current_density", Decimal("1e-3")), "A/m^2": ("current_density", Decimal("1")),
+    # voltage -> V
+    "uV": ("voltage", Decimal("1e-6")), "mV": ("voltage", Decimal("1e-3")), "V": ("voltage", Decimal("1")),
+    "kV": ("voltage", Decimal("1e3")), "MV": ("voltage", Decimal("1e6")),
+    # mass_fraction -> 1
+    "ppb": ("mass_fraction", Decimal("1e-9")), "ug/kg": ("mass_fraction", Decimal("1e-9")),
+    "ppm": ("mass_fraction", Decimal("1e-6")), "mg/kg": ("mass_fraction", Decimal("1e-6")), "ug/g": ("mass_fraction", Decimal("1e-6")),
+    "mg/g": ("mass_fraction", Decimal("1e-3")), "g/kg": ("mass_fraction", Decimal("1e-3")),
+    "%": ("ratio", Decimal("1e-2")), "1": ("ratio", Decimal("1")),
 }
+_TEMP_UNITS = {"degC", "K", "degF"}
 
-# Build reverse lookup: canonical_unit -> (dimension, factor)
-_UNIT_TO_DIM: Dict[str, Tuple[str, Decimal]] = {}
-for _dim, _table in LINEAR_UNITS.items():
-    for _u, _fac in _table.items():
-        _UNIT_TO_DIM[_u] = (_dim, _fac)
+_DENOM_LITER_RE = re.compile(r"/([muncd]?)l$")
 
-_SUPERSCRIPT_MAP = str.maketrans(
-    {
-        "⁰": "^0",
-        "¹": "^1",
-        "²": "^2",
-        "³": "^3",
-        "⁴": "^4",
-        "⁵": "^5",
-        "⁶": "^6",
-        "⁷": "^7",
-        "⁸": "^8",
-        "⁹": "^9",
-        "⁻": "^-",
+
+def format_decimal(val: Decimal, max_decimals: Optional[int] = None) -> str:
+    """Lossless decimal formatting without calling .normalize() (preserves >50-digit integers X25)."""
+    if max_decimals is not None:
+        q = Decimal(10) ** (-int(max_decimals))
+        val = val.quantize(q)
+    if val == 0:
+        return "0"
+    s = format(val, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+def quantize_checked(val: Decimal, max_decimals: Optional[int]) -> Dict[str, Any]:
+    """Uniform quantization helper across all numeric/censor branches detecting non-zero -> 0 loss (X06/X07)."""
+    exact_str = format_decimal(val, None)
+    display_str = format_decimal(val, max_decimals)
+    rtz_loss = (val != 0) and (Decimal(display_str) == 0)
+    return {"exact_str": exact_str, "display_str": display_str, "rounding_to_zero_loss": rtz_loss}
+
+
+def canonicalize_unit(raw: Optional[str]) -> Dict[str, Any]:
+    """Canonicalize unit tokens while strictly preserving SI prefix case (Mg/L != mg/L, mPa != MPa)."""
+    if not raw or not str(raw).strip():
+        return {"canonical": None, "dimension": None, "known": False}
+    s = re.sub(r"\s+", " ", str(raw).strip())
+    # Controlled glyph/superscript normalizations only (never lowercase SI prefix letters!)
+    s = (
+        s.replace("µ", "u")
+        .replace("μ", "u")
+        .replace("℃", "degC")
+        .replace("°C", "degC")
+        .replace("℉", "degF")
+        .replace("°F", "degF")
+        .replace("²", "^2")
+        .replace("³", "^3")
+        .replace("⁻²", "^-2")
+        .replace("⁻³", "^-3")
+        .replace("⁻¹", "^-1")
+    )
+    # Normalize lowercase liter symbol ONLY in controlled positions (/l, /ml, /dl, /ul, /nl, /cl, standalone l/ml/dl/ul/nl/cl)
+    if s in ("l", "ml", "dl", "ul", "nl", "cl"):
+        s = s[:-1] + "L"
+    else:
+        s = _DENOM_LITER_RE.sub(lambda m: f"/{m.group(1)}L", s)
+
+    if s in _EXACT_ALIASES:
+        canon = _EXACT_ALIASES[s]
+    elif s in _LINEAR_UNITS or s in _TEMP_UNITS:
+        canon = s
+    else:
+        low = s.lower()
+        nosp = low.replace(" ", "")
+        canon = _SAFE_WORD_ALIASES.get(low) or _SAFE_WORD_ALIASES.get(nosp) or s
+
+    if canon in _LINEAR_UNITS:
+        return {"canonical": canon, "dimension": _LINEAR_UNITS[canon][0], "known": True}
+    if canon in _TEMP_UNITS:
+        return {"canonical": canon, "dimension": "temperature", "known": True}
+    return {"canonical": canon, "dimension": None, "known": False}
+
+
+def is_recognized_unit(raw: Optional[str], custom_factors: Optional[List[Dict[str, Any]]] = None, extra_allowed: Optional[List[str]] = None) -> bool:
+    """Return True only when `raw` is a known physical unit or explicitly declared in custom_factors/extra_allowed."""
+    if not raw or not str(raw).strip():
+        return False
+    info = canonicalize_unit(raw)
+    if info["known"]:
+        return True
+    canon = info["canonical"]
+    for cf in custom_factors or []:
+        if canonicalize_unit(str(cf.get("from", "")))["canonical"] == canon or canonicalize_unit(str(cf.get("to", "")))["canonical"] == canon:
+            return True
+    for ex in extra_allowed or []:
+        if ex and canonicalize_unit(str(ex))["canonical"] == canon:
+            return True
+    return False
+
+
+def _temp_to_k(v: Decimal, u: str) -> Decimal:
+    if u == "K":
+        return v
+    if u == "degC":
+        return v + Decimal("273.15")
+    return (v - Decimal("32")) * Decimal("5") / Decimal("9") + Decimal("273.15")
+
+
+def _k_to_temp(v: Decimal, u: str) -> Decimal:
+    if u == "K":
+        return v
+    if u == "degC":
+        return v - Decimal("273.15")
+    return (v - Decimal("273.15")) * Decimal("9") / Decimal("5") + Decimal("32")
+
+
+def _finish_conv(
+    value: Decimal,
+    out_exact: Decimal,
+    back_fn,
+    *,
+    status: str,
+    fu: str,
+    tu: str,
+    formula: str,
+    max_decimals: Optional[int],
+    slope_sign: int = 1,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    qinfo = quantize_checked(out_exact, max_decimals)
+    exact_str = qinfo["exact_str"]
+    deliv_str = qinfo["display_str"]
+    deliv_dec = Decimal(deliv_str)
+    rtz_loss = qinfo["rounding_to_zero_loss"]
+    exact_err = abs(back_fn(out_exact) - value)
+    deliv_err = abs(back_fn(deliv_dec) - value)
+    exact_tol = max(Decimal("1e-9"), abs(value) * Decimal("1e-9"))
+    if max_decimals is not None:
+        half_ulp = (Decimal(10) ** (-int(max_decimals))) * Decimal("0.5")
+        ulp_span = max(
+            abs(back_fn(deliv_dec + half_ulp) - back_fn(deliv_dec)),
+            abs(back_fn(deliv_dec - half_ulp) - back_fn(deliv_dec)),
+        )
+        deliv_tol = max(exact_tol, ulp_span * Decimal("1.000001") + Decimal("1e-9"))
+    else:
+        deliv_tol = exact_tol
+    rt_ok = (exact_err <= exact_tol) and (deliv_err <= deliv_tol) and (not rtz_loss)
+    res: Dict[str, Any] = {
+        "ok": True,
+        "status": status,
+        "from_unit": fu,
+        "to_unit": tu,
+        "converted_decimal": out_exact,
+        "exact_str": exact_str,
+        "converted_str": deliv_str,
+        "formula": formula,
+        "slope_sign": slope_sign,
+        "rounding_to_zero_loss": rtz_loss,
+        "exact_round_trip_abs_err": float(exact_err),
+        "round_trip_abs_err": float(deliv_err),
+        "round_trip_ok": rt_ok,
     }
-)
+    if extra:
+        res.update(extra)
+    return res
 
 
-def _normalize_superscripts(s: str) -> str:
-    # Convert sequences like L⁻¹ or m⁻³ -> L^-1, m^-3 cleanly.
-    s = s.replace("⁻¹", "^-1").replace("⁻²", "^-2").replace("⁻³", "^-3")
-    s = s.replace("²", "^2").replace("³", "^3").replace("¹", "^1")
-    return s
-
-
-def canonicalize_unit(raw_unit: Optional[str]) -> Dict[str, Any]:
-    """Canonicalize unit spelling, Unicode micro/degree symbols, mojibake, and spacing."""
-    if raw_unit is None:
-        return {"raw": "", "canonical": "", "changed": False, "reason": "empty"}
-    raw_str = str(raw_unit)
-    if not raw_str.strip():
-        return {"raw": raw_str, "canonical": "", "changed": raw_str != "", "reason": "empty"}
-
-    reasons: List[str] = []
-    s = raw_str.strip()
-    if s != raw_str:
-        reasons.append("trimmed_whitespace")
-
-    s_fixed, reps = repair_mojibake_text(s)
-    if reps:
-        s = s_fixed
-        reasons.append("repaired_mojibake")
-
-    # Normalize full-width characters and zero-width chars while preserving Greek mu & degree.
-    s = s.replace("\u200b", "").replace("\ufeff", "").replace("\u00a0", " ")
-    # Convert full-width ASCII digits/letters/slashes/percents only.
-    s_chars: List[str] = []
-    for ch in s:
-        if 0xFF01 <= ord(ch) <= 0xFF5E:
-            s_chars.append(chr(ord(ch) - 0xFEE0))
-            if "fullwidth_normalized" not in reasons:
-                reasons.append("fullwidth_normalized")
-        else:
-            s_chars.append(ch)
-    s = "".join(s_chars)
-
-    # Normalize micro sign (U+00B5) -> Greek small letter mu (U+03BC).
-    if "\u00b5" in s:
-        s = s.replace("\u00b5", "\u03bc")
-        reasons.append("micro_sign_to_greek_mu")
-
-    # Normalize degree Celsius/Fahrenheit single-codepoint symbols.
-    if "℃" in s:
-        s = s.replace("℃", "°C")
-        reasons.append("celsius_symbol_normalized")
-    if "℉" in s:
-        s = s.replace("℉", "°F")
-        reasons.append("fahrenheit_symbol_normalized")
-
-    # Strip surrounding brackets/parentheses like "[mg/L]" or "(mg/L)".
-    if len(s) >= 2 and ((s[0] == "(" and s[-1] == ")") or (s[0] == "[" and s[-1] == "]")):
-        s = s[1:-1].strip()
-        reasons.append("stripped_unit_brackets")
-
-    s = _normalize_superscripts(s)
-    s = s.replace("·", " ").replace("⋅", " ").replace("•", " ")
-    s = re.sub(r"\s+per\s+", "/", s, flags=re.IGNORECASE)
-    s = re.sub(r"\s*/\s*", "/", s)
-    s = re.sub(r"\s+", " ", s).strip()
-
-    # Exact case-sensitive match first (critical for mM vs mm, uM vs um, MW vs mW).
-    if s in CASE_SENSITIVE_ALIASES:
-        canon = CASE_SENSITIVE_ALIASES[s]
-        if canon != raw_str.strip():
-            reasons.append("case_sensitive_alias")
-        return {"raw": raw_str, "canonical": canon, "changed": canon != raw_str, "reason": "+".join(reasons) or "unchanged"}
-
-    if s in _UNIT_TO_DIM or s in TEMPERATURE_UNITS:
-        return {"raw": raw_str, "canonical": s, "changed": s != raw_str, "reason": "+".join(reasons) or "unchanged"}
-
-    # Check case-insensitive alias table.
-    low = s.lower()
-    if low in UNIT_ALIASES:
-        canon = UNIT_ALIASES[low]
-        if canon != s:
-            reasons.append("alias_normalized")
-        return {"raw": raw_str, "canonical": canon, "changed": canon != raw_str, "reason": "+".join(reasons) or "unchanged"}
-
-    # Handle "mg L^-1", "mA cm^-2", "mA cm-2", "kg m^-3" generic negative-exponent patterns.
-    m_neg = re.match(r"^([A-Za-zμ%]+)\s+([A-Za-zμ]+)\^?-([123])$", s)
-    if m_neg:
-        exp = m_neg.group(3)
-        rewritten = f"{m_neg.group(1)}/{m_neg.group(2)}" if exp == "1" else f"{m_neg.group(1)}/{m_neg.group(2)}^{exp}"
-        sub = canonicalize_unit(rewritten)
-        if sub["canonical"] in _UNIT_TO_DIM:
-            reasons.append("negative_exponent_to_slash")
-            return {
-                "raw": raw_str,
-                "canonical": sub["canonical"],
-                "changed": True,
-                "reason": "+".join(reasons),
-            }
-
-    # Unknown unit: preserve normalized spelling honestly without guessing.
-    return {
-        "raw": raw_str,
-        "canonical": s,
-        "changed": s != raw_str,
-        "reason": "+".join(reasons) if reasons else "unrecognized_preserved",
-    }
-
-
-def get_unit_dimension(unit_str: str) -> Optional[str]:
-    canon = canonicalize_unit(unit_str)["canonical"]
-    if canon in TEMPERATURE_UNITS:
-        return "temperature"
-    if canon in _UNIT_TO_DIM:
-        return _UNIT_TO_DIM[canon][0]
-    return None
-
-
-def format_decimal_clean(val: Decimal, max_decimals: Optional[int] = None) -> str:
-    """Format Decimal without floating-point artifacts or unnecessary trailing zeros."""
-    with localcontext() as ctx:
-        ctx.prec = 28
-        d = val
-        if max_decimals is not None:
-            q = Decimal(10) ** (-int(max_decimals))
-            d = d.quantize(q)
-        if d == 0:
-            return "0"
-        # Use fixed-point formatting for normal magnitudes, scientific for extreme magnitudes.
-        abs_d = abs(d)
-        if Decimal("1e-6") <= abs_d < Decimal("1e12"):
-            s = format(d.normalize(), "f")
-            if "." in s:
-                s = s.rstrip("0").rstrip(".")
-            return "0" if s in ("-0", "") else s
-        s = format(d.normalize(), "E")
-        return s
-
-
-def _convert_temperature(val: Decimal, src: str, dst: str) -> Tuple[Decimal, Decimal, str]:
-    """Return (converted, round_trip_back, formula_str) for temperature units."""
-    with localcontext() as ctx:
-        ctx.prec = 28
-        # Step 1: src -> °C
-        if src == "°C":
-            c_val = val
-        elif src == "K":
-            c_val = val - Decimal("273.15")
-        elif src == "°F":
-            c_val = (val - Decimal("32")) * Decimal("5") / Decimal("9")
-        else:
-            raise ValueError(f"Unsupported temperature unit: {src}")
-
-        # Step 2: °C -> dst
-        if dst == "°C":
-            out = c_val
-        elif dst == "K":
-            out = c_val + Decimal("273.15")
-        elif dst == "°F":
-            out = c_val * Decimal("9") / Decimal("5") + Decimal("32")
-        else:
-            raise ValueError(f"Unsupported temperature unit: {dst}")
-
-        # Inverse: dst -> °C -> src
-        if dst == "°C":
-            c_back = out
-        elif dst == "K":
-            c_back = out - Decimal("273.15")
-        else:
-            c_back = (out - Decimal("32")) * Decimal("5") / Decimal("9")
-
-        if src == "°C":
-            back = c_back
-        elif src == "K":
-            back = c_back + Decimal("273.15")
-        else:
-            back = c_back * Decimal("9") / Decimal("5") + Decimal("32")
-
-        formula = f"affine_temperature({src} -> {dst})"
-        return out, back, formula
-
-
-def convert_value(
+def convert_decimal(
     value: Decimal,
     from_unit: str,
     to_unit: str,
     *,
-    custom_factors: Optional[List[Dict[str, Any]]] = None,
     molecular_weight_g_mol: Optional[Any] = None,
+    custom_factors: Optional[List[Dict[str, Any]]] = None,
     max_decimals: Optional[int] = None,
+    is_interval_width: bool = False,
 ) -> Dict[str, Any]:
-    """Convert a Decimal value from `from_unit` to `to_unit` with round-trip verification.
+    """Convert `value` with exact 50-digit Decimal arithmetic and ULP-aware round-trip verification.
 
-    Never guesses molecular weight or incompatible dimensions; returns explicit failure status.
+    When `is_interval_width=True` (SD, SE, uncertainty ± half-widths, or temperature differences ΔT),
+    affine offsets (+273.15, +32, custom `offset`) are NEVER applied; only the positive linear scale
+    factor |slope| is used (e.g. ±2.0 K -> ±2.0 degC, ±9 degF -> ±5 degC).
     """
-    src_info = canonicalize_unit(from_unit)
-    dst_info = canonicalize_unit(to_unit)
-    src = src_info["canonical"]
-    dst = dst_info["canonical"]
+    f_info = canonicalize_unit(from_unit)
+    t_info = canonicalize_unit(to_unit)
+    fu, tu = f_info["canonical"], t_info["canonical"]
+    width_extra = {"is_interval_width": True} if is_interval_width else None
 
-    if not src or not dst:
-        return {
-            "ok": False,
-            "status": "missing_unit",
-            "from_unit_raw": from_unit,
-            "from_unit": src,
-            "to_unit": dst,
-            "converted_decimal": None,
-            "converted_str": None,
-            "formula": None,
-            "round_trip_ok": False,
-            "reason": "Source or target unit is empty.",
-        }
-
-    if src == dst:
-        return {
-            "ok": True,
-            "status": "identity",
-            "from_unit_raw": from_unit,
-            "from_unit": src,
-            "to_unit": dst,
-            "converted_decimal": value,
-            "converted_str": format_decimal_clean(value, max_decimals=max_decimals),
-            "factor": "1",
-            "formula": f"{src} -> {dst} (identity)",
-            "round_trip_ok": True,
-            "round_trip_abs_err": "0",
-            "unit_spelling_normalized": src_info["changed"],
-        }
-
-    with localcontext() as ctx:
-        ctx.prec = 28
-
-        # 1. Explicit custom conversion factors from workorder/rules take priority.
-        if custom_factors:
-            for rule in custom_factors:
-                r_from = canonicalize_unit(str(rule.get("from", "")))["canonical"]
-                r_to = canonicalize_unit(str(rule.get("to", "")))["canonical"]
-                if r_from == src and r_to == dst:
-                    factor = Decimal(str(rule["factor"]))
-                    offset = Decimal(str(rule.get("offset", "0")))
-                    if factor == 0:
-                        return {
-                            "ok": False,
-                            "status": "invalid_custom_factor",
-                            "from_unit_raw": from_unit,
-                            "from_unit": src,
-                            "to_unit": dst,
-                            "converted_decimal": None,
-                            "converted_str": None,
-                            "formula": None,
-                            "round_trip_ok": False,
-                            "reason": "Custom conversion factor cannot be zero.",
-                        }
-                    out = value * factor + offset
-                    back = (out - offset) / factor
-                    err = abs(back - value)
-                    tol = max(Decimal("1e-18"), abs(value) * Decimal("1e-15"))
-                    return {
-                        "ok": True,
-                        "status": "converted_custom",
-                        "from_unit_raw": from_unit,
-                        "from_unit": src,
-                        "to_unit": dst,
-                        "converted_decimal": out,
-                        "converted_str": format_decimal_clean(out, max_decimals=max_decimals),
-                        "factor": format_decimal_clean(factor),
-                        "formula": f"x * {format_decimal_clean(factor)} + {format_decimal_clean(offset)} (custom)",
-                        "round_trip_ok": err <= tol,
-                        "round_trip_abs_err": format_decimal_clean(err),
-                        "unit_spelling_normalized": src_info["changed"],
-                    }
-
-        # 2. Affine temperature conversions.
-        if src in TEMPERATURE_UNITS and dst in TEMPERATURE_UNITS:
-            out, back, formula = _convert_temperature(value, src, dst)
-            err = abs(back - value)
-            tol = max(Decimal("1e-18"), abs(value) * Decimal("1e-15"))
-            return {
-                "ok": True,
-                "status": "converted_affine",
-                "from_unit_raw": from_unit,
-                "from_unit": src,
-                "to_unit": dst,
-                "converted_decimal": out,
-                "converted_str": format_decimal_clean(out, max_decimals=max_decimals),
-                "factor": None,
-                "formula": formula,
-                "round_trip_ok": err <= tol,
-                "round_trip_abs_err": format_decimal_clean(err),
-                "unit_spelling_normalized": src_info["changed"],
-            }
-
-        # 3. Medium-aware handling for bare ppm / ppb / ppt (aqueous mg/L vs solid mg/kg vs ratio).
-        if src.lower() in ("ppm", "ppb", "ppt"):
-            dst_entry_p = _UNIT_TO_DIM.get(dst)
-            if dst_entry_p:
-                dst_dim_p, dst_fac_p = dst_entry_p
-                scale_map = {"ppm": Decimal("1e-6"), "ppb": Decimal("1e-9"), "ppt": Decimal("1e-12")}
-                p_fac = scale_map[src.lower()]
-                if dst_dim_p in ("mass_fraction", "dimensionless_ratio"):
-                    factor = p_fac / dst_fac_p
-                    out = value * factor
-                    back = out / factor
-                    err = abs(back - value)
-                    tol = max(Decimal("1e-18"), abs(value) * Decimal("1e-15"))
-                    return {
-                        "ok": True,
-                        "status": "converted_linear" if factor != Decimal("1") else "equivalent_unit",
-                        "from_unit_raw": from_unit,
-                        "from_unit": src.lower(),
-                        "to_unit": dst,
-                        "dimension": dst_dim_p,
-                        "converted_decimal": out,
-                        "converted_str": format_decimal_clean(out, max_decimals=max_decimals),
-                        "factor": format_decimal_clean(factor),
-                        "formula": f"x * {format_decimal_clean(factor)} ({src.lower()} -> {dst}, {dst_dim_p})",
-                        "round_trip_ok": err <= tol,
-                        "round_trip_abs_err": format_decimal_clean(err),
-                        "unit_spelling_normalized": src_info["changed"],
-                    }
-                if dst_dim_p == "mass_concentration":
+    # Check custom factors first (strict relative/exact conflict guard for SI linear units)
+    for cf in custom_factors or []:
+        c_from = canonicalize_unit(str(cf.get("from", "")))["canonical"]
+        c_to = canonicalize_unit(str(cf.get("to", "")))["canonical"]
+        if c_from == fu and c_to == tu and fu is not None and tu is not None:
+            fac = Decimal(str(cf["factor"]))
+            off = Decimal(str(cf.get("offset", 0)))
+            if fac == 0:
+                return {"ok": False, "status": "zero_conversion_factor", "from_unit": fu, "to_unit": tu}
+            if f_info["known"] and t_info["known"] and f_info["dimension"] == t_info["dimension"] and f_info["dimension"] != "temperature" and not cf.get("override_builtin", False):
+                si_ratio = _LINEAR_UNITS[fu][1] / _LINEAR_UNITS[tu][1]
+                if off != 0 or abs(fac - si_ratio) > Decimal("1e-9"):
                     return {
                         "ok": False,
-                        "status": "ambiguous_unit_medium",
-                        "from_unit_raw": from_unit,
-                        "from_unit": src.lower(),
-                        "to_unit": dst,
-                        "converted_decimal": None,
-                        "converted_str": None,
-                        "formula": None,
-                        "round_trip_ok": False,
-                        "reason": (
-                            f"Bare '{src.lower()}' is medium-dependent: aqueous mass_concentration assumes density 1 kg/L "
-                            f"(1 ppm = 1 mg/L, 1 ppb = 1 μg/L), whereas solid mass_fraction means 1 ppm = 1 mg/kg. "
-                            f"Confirm via explicit custom_unit_factors in workorder or specify 'ppm (w/v)' / 'ppm (w/w)'."
-                        ),
+                        "status": "custom_factor_conflicts_si",
+                        "from_unit": fu,
+                        "to_unit": tu,
+                        "detail": f"Custom factor ({format_decimal(fac)}) conflicts with SI ratio {format_decimal(si_ratio)} for {fu}->{tu}; set override_builtin=true if intentional.",
                     }
+            if is_interval_width:
+                slope = abs(fac)
+                out_v = value * slope
+                return _finish_conv(
+                    value,
+                    out_v,
+                    lambda y: y / slope,
+                    status="converted_custom_width",
+                    fu=fu,
+                    tu=tu,
+                    formula=f"x * {format_decimal(slope)} (interval width)",
+                    max_decimals=max_decimals,
+                    slope_sign=1,
+                    extra={"is_interval_width": True},
+                )
+            out_v = value * fac + off
+            return _finish_conv(
+                value,
+                out_v,
+                lambda y: (y - off) / fac,
+                status="converted_custom",
+                fu=fu,
+                tu=tu,
+                formula=f"x * {format_decimal(fac)} + {format_decimal(off)}",
+                max_decimals=max_decimals,
+                slope_sign=-1 if fac < 0 else 1,
+            )
 
-        # 4. Linear same-dimension conversions.
-        src_entry = _UNIT_TO_DIM.get(src)
-        dst_entry = _UNIT_TO_DIM.get(dst)
+    if fu == tu and fu is not None:
+        if not f_info["known"]:
+            ext = {"verified_unit": False, "detail": f"Unit {fu!r} matches literally but is unrecognized in SI table."}
+            if is_interval_width:
+                ext["is_interval_width"] = True
+            return _finish_conv(
+                value,
+                value,
+                lambda y: y,
+                status="identity_unverified_unit",
+                fu=fu,
+                tu=tu,
+                formula="identity_unverified",
+                max_decimals=max_decimals,
+                extra=ext,
+            )
+        ext = {"verified_unit": True}
+        if is_interval_width:
+            ext["is_interval_width"] = True
+        return _finish_conv(
+            value,
+            value,
+            lambda y: y,
+            status="identity",
+            fu=fu,
+            tu=tu,
+            formula="identity",
+            max_decimals=max_decimals,
+            extra=ext,
+        )
 
-        if src_entry and dst_entry:
-            src_dim, src_fac = src_entry
-            dst_dim, dst_fac = dst_entry
-
-            if src_dim == dst_dim:
-                factor = src_fac / dst_fac
-                out = value * factor
-                back = out / factor
-                err = abs(back - value)
-                tol = max(Decimal("1e-18"), abs(value) * Decimal("1e-15"))
-                return {
-                    "ok": True,
-                    "status": "converted_linear" if factor != Decimal("1") else "equivalent_unit",
-                    "from_unit_raw": from_unit,
-                    "from_unit": src,
-                    "to_unit": dst,
-                    "dimension": src_dim,
-                    "converted_decimal": out,
-                    "converted_str": format_decimal_clean(out, max_decimals=max_decimals),
-                    "factor": format_decimal_clean(factor),
-                    "formula": f"x * {format_decimal_clean(factor)} ({src} -> {dst})",
-                    "round_trip_ok": err <= tol,
-                    "round_trip_abs_err": format_decimal_clean(err),
-                    "unit_spelling_normalized": src_info["changed"],
-                }
-
-            # 4. Molar <-> Mass concentration ONLY when molecular weight (g/mol) is explicitly given.
-            if {src_dim, dst_dim} == {"molar_concentration", "mass_concentration"}:
-                if molecular_weight_g_mol is None or str(molecular_weight_g_mol).strip() == "":
-                    return {
-                        "ok": False,
-                        "status": "requires_molecular_weight",
-                        "from_unit_raw": from_unit,
-                        "from_unit": src,
-                        "to_unit": dst,
-                        "converted_decimal": None,
-                        "converted_str": None,
-                        "formula": None,
-                        "round_trip_ok": False,
-                        "reason": f"Converting {src} ({src_dim}) to {dst} ({dst_dim}) requires explicit molecular_weight_g_mol in dictionary/rules.",
-                    }
-                try:
-                    mw = Decimal(str(molecular_weight_g_mol))
-                    if mw <= 0:
-                        raise InvalidOperation("MW must be positive")
-                except InvalidOperation:
-                    return {
-                        "ok": False,
-                        "status": "invalid_molecular_weight",
-                        "from_unit_raw": from_unit,
-                        "from_unit": src,
-                        "to_unit": dst,
-                        "converted_decimal": None,
-                        "converted_str": None,
-                        "formula": None,
-                        "round_trip_ok": False,
-                        "reason": f"Invalid molecular_weight_g_mol: {molecular_weight_g_mol}",
-                    }
-                if src_dim == "molar_concentration":
-                    # value (src) -> mol/L -> g/L -> dst
-                    factor = (src_fac * mw) / dst_fac
-                    formula = f"x * ({format_decimal_clean(src_fac)} * MW[{format_decimal_clean(mw)}] / {format_decimal_clean(dst_fac)})"
-                else:
-                    # value (src) -> g/L -> mol/L -> dst
-                    factor = src_fac / (mw * dst_fac)
-                    formula = f"x * ({format_decimal_clean(src_fac)} / (MW[{format_decimal_clean(mw)}] * {format_decimal_clean(dst_fac)}))"
-                out = value * factor
-                back = out / factor
-                err = abs(back - value)
-                tol = max(Decimal("1e-18"), abs(value) * Decimal("1e-15"))
-                return {
-                    "ok": True,
-                    "status": "converted_mw",
-                    "from_unit_raw": from_unit,
-                    "from_unit": src,
-                    "to_unit": dst,
-                    "dimension": f"{src_dim}->{dst_dim}",
-                    "converted_decimal": out,
-                    "converted_str": format_decimal_clean(out, max_decimals=max_decimals),
-                    "factor": format_decimal_clean(factor),
-                    "formula": formula,
-                    "round_trip_ok": err <= tol,
-                    "round_trip_abs_err": format_decimal_clean(err),
-                    "unit_spelling_normalized": src_info["changed"],
-                }
-
-            return {
-                "ok": False,
-                "status": "dimension_mismatch",
-                "from_unit_raw": from_unit,
-                "from_unit": src,
-                "to_unit": dst,
-                "converted_decimal": None,
-                "converted_str": None,
-                "formula": None,
-                "round_trip_ok": False,
-                "reason": f"Incompatible unit dimensions: {src} ({src_dim}) vs {dst} ({dst_dim}).",
-            }
-
-        unknowns = []
-        if not src_entry and src not in TEMPERATURE_UNITS:
-            unknowns.append(f"source='{src}'")
-        if not dst_entry and dst not in TEMPERATURE_UNITS:
-            unknowns.append(f"target='{dst}'")
+    if not f_info["known"] or not t_info["known"]:
         return {
             "ok": False,
             "status": "unknown_unit",
-            "from_unit_raw": from_unit,
-            "from_unit": src,
-            "to_unit": dst,
-            "converted_decimal": None,
-            "converted_str": None,
-            "formula": None,
-            "round_trip_ok": False,
-            "reason": f"Unrecognized unit(s) without custom conversion factor: {', '.join(unknowns)}.",
+            "from_unit": fu,
+            "to_unit": tu,
+            "detail": f"Unrecognized unit in conversion {from_unit!r} -> {to_unit!r}; provide custom_unit_factors.",
         }
+
+    fd, td = f_info["dimension"], t_info["dimension"]
+
+    if fd == "temperature" and td == "temperature":
+        if is_interval_width:
+            if fu in ("K", "degC") and tu in ("K", "degC"):
+                out_v = value
+                back_fn = lambda y: y
+                formula = f"interval_width({fu} -> {tu}: x * 1)"
+            elif fu == "degF":
+                out_v = value * Decimal(5) / Decimal(9)
+                back_fn = lambda y: y * Decimal(9) / Decimal(5)
+                formula = f"interval_width({fu} -> {tu}: x * 5/9)"
+            else:
+                out_v = value * Decimal(9) / Decimal(5)
+                back_fn = lambda y: y * Decimal(5) / Decimal(9)
+                formula = f"interval_width({fu} -> {tu}: x * 9/5)"
+            return _finish_conv(
+                value,
+                out_v,
+                back_fn,
+                status="converted_affine_width",
+                fu=fu,
+                tu=tu,
+                formula=formula,
+                max_decimals=max_decimals,
+                extra={"is_interval_width": True},
+            )
+        out_v = _k_to_temp(_temp_to_k(value, fu), tu)
+        return _finish_conv(
+            value,
+            out_v,
+            lambda y: _k_to_temp(_temp_to_k(y, tu), fu),
+            status="converted_affine",
+            fu=fu,
+            tu=tu,
+            formula=f"affine({fu} -> {tu})",
+            max_decimals=max_decimals,
+        )
+
+    if (fu == "ppm" and td == "mass_conc") or (tu == "ppm" and fd == "mass_conc"):
+        return {
+            "ok": False,
+            "status": "ambiguous_unit_medium",
+            "from_unit": fu,
+            "to_unit": tu,
+            "detail": "ppm is mass fraction (mg/kg); converting to volumetric mass_conc requires explicit matrix density/custom factor.",
+        }
+
+    if {fd, td} == {"mass_conc", "molar_conc"}:
+        if molecular_weight_g_mol is None:
+            return {
+                "ok": False,
+                "status": "requires_molecular_weight",
+                "from_unit": fu,
+                "to_unit": tu,
+                "detail": f"Cannot convert {fu} <-> {tu} without explicit molecular_weight_g_mol.",
+            }
+        mw = Decimal(str(molecular_weight_g_mol))
+        if mw <= 0:
+            return {"ok": False, "status": "invalid_molecular_weight", "from_unit": fu, "to_unit": tu, "detail": "molecular_weight_g_mol must be > 0."}
+        f_fac = _LINEAR_UNITS[fu][1]
+        t_fac = _LINEAR_UNITS[tu][1]
+        if fd == "mass_conc":
+            out_v = (value * f_fac / mw) / t_fac
+            back_fn = lambda y: (y * t_fac * mw) / f_fac
+            formula = f"(x * {format_decimal(f_fac)} / MW({format_decimal(mw)})) / {format_decimal(t_fac)}"
+        else:
+            out_v = (value * f_fac * mw) / t_fac
+            back_fn = lambda y: (y * t_fac / mw) / f_fac
+            formula = f"(x * {format_decimal(f_fac)} * MW({format_decimal(mw)})) / {format_decimal(t_fac)}"
+        return _finish_conv(value, out_v, back_fn, status="converted_mw", fu=fu, tu=tu, formula=formula, max_decimals=max_decimals, extra=width_extra)
+
+    if fd == td and fd is not None:
+        f_fac = _LINEAR_UNITS[fu][1]
+        t_fac = _LINEAR_UNITS[tu][1]
+        ratio = f_fac / t_fac
+        out_v = value * ratio
+        return _finish_conv(
+            value,
+            out_v,
+            lambda y: y / ratio,
+            status="converted_linear",
+            fu=fu,
+            tu=tu,
+            formula=f"x * {format_decimal(ratio)}",
+            max_decimals=max_decimals,
+            extra=width_extra,
+        )
+
+    return {
+        "ok": False,
+        "status": "dimension_mismatch",
+        "from_unit": fu,
+        "to_unit": tu,
+        "detail": f"Incompatible physical dimensions: {fu} ({fd}) -> {tu} ({td}).",
+    }

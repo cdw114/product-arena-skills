@@ -1,25 +1,41 @@
 {
-  "case_id": "EXAMPLE-SYNTHETIC-001",
-  "title": "Illustrative Minimal Example (Not a Formal Benchmark Case)",
+  "case_id": "synthetic_aggregate_example",
   "output_contract": {
-    "required_fields": [
+    "type": "object",
+    "additionalProperties": false,
+    "expected_files": [
+      "cleaned_data.csv",
+      "quality_report.md",
+      "result.json"
+    ],
+    "required": [
       "case_id",
       "status",
+      "row_reconciliation",
       "cleaned_table",
       "quality_report",
-      "cleaning_rules",
-      "change_log",
-      "reconciliation_verification",
-      "sources",
-      "uncertainty"
+      "change_records",
+      "uncertainty",
+      "artifacts"
     ],
-    "required_files": [
-      "cleaned_data.csv",
-      "quality_report.json",
-      "quality_report.md",
-      "cleaning_rules.json",
-      "change_log.jsonl",
-      "result.json"
-    ]
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"type": "string", "enum": ["completed", "partial", "failed"]},
+      "row_reconciliation": {
+        "type": "object",
+        "required": ["raw_data_rows", "cleaned_rows", "exact_duplicate_removed", "conflict_isolated_rows"],
+        "properties": {
+          "raw_data_rows": {"type": "integer"},
+          "cleaned_rows": {"type": "integer"},
+          "exact_duplicate_removed": {"type": "integer"},
+          "conflict_isolated_rows": {"type": "integer"}
+        }
+      },
+      "cleaned_table": {"type": "string"},
+      "quality_report": {"type": "string"},
+      "change_records": {"type": "array"},
+      "uncertainty": {"type": "array"},
+      "artifacts": {"type": "array", "minItems": 3}
+    }
   }
 }

@@ -1,0 +1,48 @@
+{
+  "case_id": "synthetic_aggregate_example",
+  "basis": "Illustrative synthetic published aggregate table workorder: preserve true 0, separate ND/<LOD/-999/#N/A, harmonize biomarker_conc to mg/L, split egfr_mean_sd, deduplicate unit-equivalent PK matches, isolate PK conflicts.",
+  "output_filename": "cleaned_data.csv",
+  "guardrails": {
+    "data_granularity": "published_aggregate_table",
+    "allow_imputation": false,
+    "allow_population_inference": false
+  },
+  "sources": {
+    "main": {
+      "file": "raw_published_table.csv",
+      "auto_strip_preamble_footer": true
+    }
+  },
+  "stack": ["main"],
+  "sentinels": [-999],
+  "columns": {
+    "study_id": {"type": "id", "meaning": "3-digit study ID with leading zeros preserved"},
+    "batch": {"type": "string", "meaning": "Analytical batch identifier"},
+    "arm": {"type": "string", "meaning": "Exposure arm"},
+    "biomarker_conc": {
+      "type": "number",
+      "meaning": "Reported arm biomarker concentration",
+      "unit_column": "unit",
+      "target_unit": "mg/L",
+      "min": 0,
+      "on_qc_fail": "null_and_flag",
+      "strip_footnote_markers": true
+    },
+    "unit": {"type": "string", "meaning": "Concentration unit"},
+    "temp_c": {"type": "number", "meaning": "Storage freezer temperature (negative normal)", "target_unit": "degC"},
+    "egfr_mean_sd": {"type": "string", "meaning": "Published composite eGFR mean ± SD"}
+  },
+  "composite_splits": [
+    {
+      "source_column": "egfr_mean_sd",
+      "pattern": "mean_plus_minus_sd",
+      "target_columns": ["egfr_mean", "egfr_sd"],
+      "keep_source": true
+    }
+  ],
+  "deduplication": {
+    "mode": "collapse",
+    "primary_key": ["study_id", "batch", "arm"],
+    "on_conflict": "flag_and_isolate"
+  }
+}
