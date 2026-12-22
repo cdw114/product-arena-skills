@@ -1,75 +1,62 @@
-# 作品提交说明：`scientific-multistep-analysis`（科研多步骤数据分析 Skill）
+# 参赛作品说明：`scientific-multistep-analysis`（科研多步骤数据分析） · v6.6.1
 
-## 一、好任务：解决什么真实问题，为什么值得做
-
-真实科研工作中的数据分析极少是一道“干净的单文件编程题”，而是一条环环相扣的多步骤编排链：**多源表与多表 SQLite 数据库导入/关联 → 字段字典与单位对齐 → 缺失/重复/异常/混合类型清洗 → 假设门控统计检验与稳健回归建模 → 可视化图表选型 → 组会/论文级报告回填**。
-
-基础通用 Agent 在这条链条上存在五类高频失效，导致科研人员不得不自己重做一遍：
-1. **源版本、多表关联与存储类型盲区**：仅凭文件名或经验假定字段名与经典数据版本，忽略真实快照与 SQLite 数据库间的行数/单元格差异（如 Iris bezdek 与 Fisher 修订变体），漏检 SQLite `REAL` 列中混入的 `TEXT` 存储类异常（如 `<0.05`），或未通过外键安全只读 `JOIN` 补齐维度表即草率分析。
-2. **静默丢数据与不可审计清洗**：随手调用 `dropna()` / `drop_duplicates()`，未区分“真实重复实验观测”与“入库重复记录”，也未留存原始哈希、规则优先级与逐步行数变化；或在未手写清洗规则时因单个 `<0.001` 检出限字符串把整列数值误当分类文本丢弃。
-3. **跳过前提的统计误用与单轴脆弱性**：未检验样本量、正态性与方差齐性即直接套用 Student `t` 或经典 ANOVA，缺少与主检验匹配的事后检验（Dunn / Games-Howell / Tukey）、效应量置信区间、异方差稳健标准误（HC3）、标准化回归系数，以及“清洗前后 / 剔除离群值 / 去重后结论是否稳健”的多轴敏感性矩阵。
-4. **图表失真与口径脱节**：用截断纵轴柱状图掩盖连续分布、缺失分组样本量 `n` 或误差线定义、单位换算后轴标签仍残留旧单位、缺少回归校准与残差诊断图，甚至画图数据与文字表格口径不一致。
-5. **报告数字漂移与异常崩溃**：手抄终端数字导致正文、表格、图表和最终 `result.json` 互相矛盾；遇到空表、GBK/Latin-1 编码、混合类型、常量零方差列、除零或 SQL 语法/只读冲突时脚本中断且难以定位恢复。
-
-因此，把「数据导入—清洗—统计—可视化—报告回填」沉淀为一个**规则显式、证据留痕、可独立重跑且具备阻断式一致性核验**的 Agent Skill，对提升 AI 科研数据分析的可信度与可复核性具有直接价值。
+入口：[SKILL.md](SKILL.md) · 使用说明：[README.md](README.md) · 评审速查：[EVALUATION_NOTES.md](EVALUATION_NOTES.md) · 本地基准：[eval/LOCAL_VALIDATION.md](eval/LOCAL_VALIDATION.md)
 
 ---
 
-## 二、好作品：核心架构、使用方法与适用边界
+## 一、好任务
 
-本 Skill（`name: scientific-multistep-analysis`）将完整科研多步骤分析拆解为 **6 个检查点驱动的确定性阶段（Stage 0–Stage 5）**，全部脚本仅依赖 **Python 3.9+ 标准库（含内置 `sqlite3`，零联网调用）**，并在容器预装 `scipy` / `matplotlib` 时自动启用 Shapiro-Wilk 精确检验与 300 DPI PNG + 矢量 SVG 双格式输出：
+科研数据分析很少是单次脚本计算，而是「多源导入与跨表对账 → 清洗与分母留痕 → 假设校验与敏感性分析 → 同源可视化 → 报告数字回填与可复跑核验」五段串联。实际工作流中反复出现五类会扭曲结论的问题：
 
-| 阶段 | 脚本 | 核心职责与关键产物 |
-|---|---|---|
-| 一键编排 | `scripts/run_pipeline.py` | **单命令零配置端到端入口**（`--case /input/case.json --work /app/work --out /app/output`）：自动探测全部表格（CSV/TSV/JSON/JSONL/纯标准库 `.xlsx` 多 Sheet）、多表 SQLite 数据库、`/input/material.json`、`/input/artifacts/*` 工单与字段字典；内置 **Stage 1.5 只读多表 SQLite 自动关联探索与提升**（依据外键或共享唯一键安全执行 `LEFT JOIN`，防扇出膨胀）及 **零配置智能数值转换推断**（自动清洗字典声明数值列与 `<0.001` 等混合类型列并检出孤立哨兵值）；支持 **`< 1 KB` 增量补丁 `--rules-patch` / `--plan-patch`（或 `"merge_with_defaults": true`）深度合并**防 16K Token 截断，以及 `--sql-spec` / `--extra-fields` 二次精修。 |
-| Stage 0 | `scripts/stage0_discover.py` | 递归扫描 `/input`（涵盖 `/input/case.json` 列表型/字典型/JSON Schema/`allowed_top_level_keys`/`additionalProperties: false`/`status_enum` 全部 Harbor 契约变体、`/input/task.md`、`/input/material.json`、`/input/artifacts/*.json` 工单、嵌套表格/字典/SQLite Schema 与 `environment/resources.yaml`）；输出 `stage0_manifest.json` 并初始化诚实的早期草稿 `/app/output/result.json`。 |
-| Stage 1 | `scripts/stage1_profile.py` | 编码级联（`utf-8-sig -> utf-8 -> gb18030 -> latin-1`）与分隔符嗅探导入（原生支持 CSV/TSV/JSON/JSONL/SQLite/纯标准库 `.xlsx` 多 Sheet）；新增 **SQLite 逐列 `typeof()` 存储类审计**（检出声明为 `REAL`/`INTEGER` 却含 `TEXT` 单元格的 `SQLITE_TYPE_AFFINITY_ANOMALY`）；字段字典模糊对齐、单位识别、重复组与异常值摸底；自动执行**支持字段字典别名对齐的跨源（如 CSV 快照 vs SQLite 表）行数、多重集与逐行差异比对**。 |
-| Stage 2 | `scripts/stage2_clean.py` | 严格按 `2.1 字段映射与单位换算 → 2.2 缺失词标准化与类型转换 → 2.3 缺失处置 → 2.4 重复处置 → 2.5 物理范围与统计异常（IQR/MAD/Z）→ 2.6 派生列（含除零保护）` 优先级执行；输出 `cleaned_data.csv`、`cleaned_data_audited.csv`（保留 `_raw_row_idx` 行级血缘）、`stage2_cleaning_audit.json`（含最终生效物理单位表 `column_units`），并提供**双层只读保护的 SQLite 查询审计器**（`?mode=ro` + 词法拦截写操作）。 |
-| Stage 3 | `scripts/stage3_stats.py` | **假设门控统计与稳健建模引擎**：读取 `task.md` 提示优先分析核心语义分组列与目标指标（自动跳过自增主键并降权外键编码列）；先查分组 `n`、零方差、正态性与 Brown-Forsythe 方差齐性，再自动路由 Student `t` / Welch `t` / Mann-Whitney `U` 或 ANOVA / Welch ANOVA / Kruskal-Wallis，并匹配 **Dunn / Games-Howell / Tukey 事后检验**（Holm & BH-FDR 校正）与效应量 95% 置信区间（Hedges' `g` 95% CI、`r_rb`、`omega^2`、`epsilon^2`）；多变量 OLS 回归自动剔除零方差常量列防奇异矩阵，同时输出 **经典 SE 与 HC3 异方差稳健三明治 SE / t / p / 95% CI**、标准化系数 `standardized_beta`、VIF 与 Cook's `D`；构建 **3 轴敏感性稳健矩阵**（主清洗表 vs 原始未清洗表 vs IQR-1.5× 剔除离群表 vs 精确/非主键测量重复去重表）并输出唯一真相源 `metrics_ledger.json`。 |
-| Stage 4 | `scripts/stage4_visualize.py` | **同源防失真可视化引擎**：直接绑定 Stage 2 锁定数据集与 `metrics_ledger.json`，自动读取 `stage2_cleaning_audit.json` 将单位换算后的目标物理单位同步至轴标签与标题（如 `eta_mv [converted: V]`），智能分配 4 槽位覆盖四类差异化科研图表（分组箱线+散点+均值菱形、双变量散点+OLS 拟合线、对称色盲友好 Spearman 相关热图、**双联 OLS 校准与残差诊断图 `Observed vs Predicted` + `Residuals vs Fitted`**），内置 Unicode 上下标 MathTeX 清洗与可写 `MPLCONFIGDIR` 兜底，输出 300 DPI PNG + 矢量 SVG（无 `matplotlib` 时诚实回退纯标准库矢量 SVG）及 `figure_manifest.json`。 |
-| Stage 5 | `scripts/stage5_report_audit.py` | **确定性报告回填、证据归集与零漂移审计闸门**：基于 `{{M:<metric_id>}}` 占位符从 `metrics_ledger.json` 自动回填 `analysis_report.md`（含 OLS 经典/HC3/VIF 系数表、3 轴敏感性矩阵表、`task.md`/工单问题追踪及**材料缺失/无法判断/运行失败三分法局限性披露**，契约要求 `report.md` 时自动镜像）；自动归集全套审计证据至 `/app/output/`；完整映射官方根字段词表（`editable_source`/`export_artifact`/`content_map`/`compliance_checks`/`exceptions` 合法空列表 `[]` 合规/`primary_result`/`missing_materials`/`cannot_determine`/`execution_failures` 等）并对未知领域定制键执行基于真实指标账本的语义投影兜底（输出 `auto_synthesized_keys`）；独立校验未解析占位符、跨阶段一致性、零凭据泄露与严格契约（阻断时返回退出码 `2`）；生成**支持任意异地目录（如 `cd /tmp`）无参零漂移复跑**的 `reproduce_analysis.py` 与最终 `/app/output/result.json`。 |
-| Preflight & 评分表 | `scripts/package_audit.py` + `references/rubric_selfcheck_16.md` | 提交包自检器（真实 `yaml.safe_load()` + 纯标库无引号 `: ` 硬拦截、纯 UTF-8 无 BOM LF、≤50 文件/≤500 KB/≤2 MB、零二进制/软链/凭据/`__pycache__`），配套可直接复用的 **16 项科研多步骤数据分析自检评分表与方法学/失败恢复反例库**（`references/rubric_selfcheck_16.md`）。 |
+1. **镜像漂移与静默膨胀**：CSV 快照与 SQLite 副本行数相同但局部数值不同（如删失改写或版本修订），或关联表右键不唯一导致静默扩充样本。
+2. **主键与特殊值口径混用**：把编号列（`mix_id`、`sample_id`、无名索引列）纳入均值标准差；将 `<0.05` / `<0.001`、`ND`、哨兵码 `-999` 与真值 `0` 混算；清洗后各列有效分母变化缺乏逐列记录。
+3. **假设校验失配与边界报错**：未检查分布与方差齐性就使用参数检验，或在 `n < 6`、完全分离（`U = 0`）、零方差/退化 IQR、常量 OLS 预测列上产生 `NaN`；单一极值反转主效应方向时缺少行级定位。
+4. **图表、正文与清洗表脱节**：报告数字手写回抄、图表样本量与统计口径不一致，缺少独立于统计库的复算链路。
+5. **修改参数或中途失败被迫从头重跑**：改报告备注、图题或修复清洗配置报错后无法复用已通过校验的上游阶段产物。
 
-### 调用方式与最小示例
-- **Harbor 评测调用（三步黄金路径）**：平台挂载至 `/skills/weekly-skill` 后，通过 `PY="$(command -v python3 || command -v python)"` 兼容精简 Linux 容器，先以单命令 `"$PY" -B /skills/weekly-skill/scripts/run_pipeline.py --case /input/case.json --work /app/work --out /app/output` 产出全套检查点与合规交付物；第 2 步逐条勾稽 `/input/task.md`、`material.json` 及 `artifacts/*` 工单，用 **`< 1 KB` 增量补丁 `--rules-patch` / `--plan-patch` / `--sql-spec` / `--extra-fields`**（避免重写超长配置触发 16,384 Token 截断）精准补齐；第 3 步在外部目录执行 `(cd /tmp && "$PY" -B /app/output/reproduce_analysis.py --execute)` 验证零漂移。
-- **独立复跑与最小示例**：仓库内置明确标注为“合成示意示例、非正式案例结果”的 `examples/minimal_demo/`（19 行催化收率合成数据、字段字典、清洗规则与示意说明），按 `examples/minimal_demo/README.md` 即可零依赖一键跑通完整流程。
-
-### 适用边界与不适用情况
-- **适用**：中小规模科研结构化表格（CSV/TSV/JSON/JSONL/多 Sheet `.xlsx`）及单表/多表 SQLite 数据库的清洗、只读 SQL 关联与审计、假设门控统计检验、稳健线性回归、科学绘图与可复核报告生成。
-- **边界与限制**：不直接处理分布式超大规模集群计算（Spark/ClickHouse），不包含贝叶斯 MCMC/混合效应模型（需在 Stage 3 通过容器科学计算脚本扩展并将自定义指标合入 `metrics_ledger.json`），也不替代非结构化 PDF/图像 OCR 提取（应先使用容器工具解析为结构化表再进入 Stage 1）。
+**适用边界**：面向结构化表格（`CSV`/`TSV`/`JSON`/`JSONL`/`XLSX`/`XLS`）与只读 `SQLite` 的五阶段分析闭环，并允许在 `/app/work/` 补充轻量确定性适配脚本以覆盖特殊透视、专项模型或额外附件；不覆盖分布式集群（Spark/Dask）、无要求贝叶斯 MCMC、数据库写运维及原始 PDF/图像 OCR。
 
 ---
 
-## 三、好效果：本地多场景实测与零漂移机制验证
+## 二、好作品
 
-> **诚实声明**：官方固定案例及基础 Agent / 加载 Skill Agent 的正式对照分数由 Harbor 平台统一运行并记录。以下全部为作者在**本地合成场景与模拟数据集形态**下进行的双环境（全栈 `scipy + statsmodels + matplotlib` 虚拟环境 + 纯标准库 Windows Python 3.14.6）独立功能、数值精度与边界鲁棒性实测（绝非官方评测分数，且不含任何预制正式答案）。
+若题目要求比较分组调整前后的估计，给回归配置添加 `adjust_for`，即可在相同观测上拟合两组模型，报告总体与组内相关。可以用 `analysis.questions` 关联问题与所需统计结果。缺少指定证据时会标记未完成。复核器从残差与原始响应重算整体 F 统计量，对简单线性回归另算 HC3 标准误。模型设定与文字结论仍需根据题意核对。
 
-### 1. 本地全量与深度升级实测结果（双环境复验通过）
+作品由 3 个精简核心脚本及配套文档、模板、最小演示、6 组本地消融脚本与 26 项模块化单元测试组成：
 
-| 验证场景（均为本地合成或模拟形态数据） | 考察核心能力 | 关键实测结果 | 结论 |
-|---|---|---|---|
-| **数值精度单元测试**（9 项解析恒等式） | 纯标准库不完全 Beta/Gamma 分布、精确 2×2 Fisher、Holm/BH-FDR、OLS 正规方程 | Student `t`、`F`、`chi^2`、`t_crit` 误差 `< 1e-5`；Fisher `[[3,1],[1,3]] = 17/35` 误差 `< 1e-9`；多变量 OLS 系数与 `R^2=1.0` 精确复原 | **PASS (9/9)** |
-| **场景 1：最小合成催化示例**（19 行，含字段别名、重复行、缺失与物理越界 `145%`） | 字典模糊对齐、规则优先级清洗、重命名列敏感性对照、小样本非参数路由、报告回填与一键重跑 | 19→17 行精准审计；因 `CatC n=5<6` 自动路由 `kruskal_wallis`（`p=0.001264`）；生成 4 张同源图；**71 个 `{{M:...}}` 指标零漂移回填**；`reproduce_analysis.py --execute` 全量重跑 `replay_passed=True` | **PASS** |
-| **场景 2：Harbor 契约 + SQLite/CSV 跨源差异模拟**（150 行 3 组，2 处源版本差异 + 1 条 `DELETE` 越权 SQL） | Stage 0 `output_contract` 绑定、跨源逐行 Diff、只读 SQL 拦截、异方差自动路由与 SQLite 重跑 | 精准定位 **2 行跨源版本差异**；`DELETE` 被 `SQL_READONLY_VIOLATION` 拦截而只读 `SELECT` 正常导出；自动检出异方差并路由 **`welch_anova`**；Stage 5 契约审计通过；`reproduce_analysis.py --execute` 重跑 0 误差 | **PASS** |
-| **场景 3：500 行材料回归与除零压测**（含 12 条重复观测、单位 `g→kg`、共线性预测因子、3 行零分母） | 重复观测保留留痕、除零保护、多变量 OLS + VIF + Cook's D 诊断 | 完整保留 500 行并标记 12 重复；精准捕获 **3 行 `DIVIDE_BY_ZERO`**（不崩溃）；OLS `R^2=0.849136` 并自动触发 **`multicollinearity_warning (VIF > 10)`** | **PASS** |
-| **场景 4：7 类对抗与边界异常套件** | 空表、GB18030 中文编码回退、零方差常量列、混合类型（千分位+`<0.01`）、缺失列、伪造占位符 | 全部结构化记录异常码；向报告注入不存在的 `{{M:fake.nonexistent.metric}}` 时 Stage 5 **以退出码 `2` 阻断放行**并在审计 JSON 写入 `audit_passed: false, exit_code: 2` | **PASS (7/7)** |
-| **场景 5：独立盲测回归套件**（GB18030 中文列重命名 + 派生列 + 含零方差常量的 OLS + `additionalProperties: false`） | 字段重命名后敏感性反向映射、未映射派生列显式告警、OLS 自动剔除常量列、严格契约裁剪与 `--execute` 重跑 | 3 项重命名列敏感性对照成功匹配原始中文列；派生列显式触发 `SENSITIVITY_COLUMN_UNMAPPED`；OLS 自动剔除 `const_flag` 后正常拟合（`R^2=0.907623`）并记录 `ZERO_VARIANCE_COLUMN`；`reproduce_analysis.py --execute` `replay_passed=True` | **PASS** |
-| **场景 6：双环境全栈电催化多源压测复验**（240 行 CSV+SQLite + 字段字典别名 + 单位换算 `mV→V` + 退化单组/空表） | 字典别名跨源差异定位、`scipy` vs `stdlib_exact` 数值一致性、单位换算图表标签同步、无手动 `MPLCONFIGDIR` 零告警出图 | 8/8 字典别名列对齐并精准检出 **3 行跨源数值差异**；全栈 `scipy` 与纯标准库 **108/108 项指标完全一致**（偏差 `> 1e-4` 数为 `0`）；Stage 4 300 DPI PNG 正确标注 `eta_mv [converted: V]`（含 OLS 诊断图 `predictors` 单位）且 `stderr` 为空 | **PASS** |
-| **场景 7：Harbor 就绪专项双环境验证**（YAML 强解析 + `required_keys`/`expected_files`/`additionalProperties: false` + 一键 `run_pipeline.py` + 多 Sheet `.xlsx`） | `yaml.safe_load()` 与无引号 `: ` 负对照拦截、严苛契约裁剪与别名自动回填、纯标准库多 Sheet `.xlsx` 与包导入 | 双环境全 4/4 PASS：`SKILL.md` 通过真实 `yaml.safe_load()`，无引号 `: ` 负对照被双环境硬拦截；严苛契约精确输出 `{"answers","case_id","status"}` + 自动镜像 `report.md`；纯标准库直读多 Sheet `.xlsx` 零报错 | **PASS** |
-| **场景 8（冠军级深度压测 A/B/C 三联套件）**：模拟 Concrete-1030 多表 SQLite 外键库 / Iris-150 bezdek 跨源差异 + `<0.001` 检出限 / Wine-178 异方差品种 + 严苛契约与篡改阻断 | SQLite `typeof()` 审计、多表外键自动只读 `LEFT JOIN`、Dunn/Games-Howell 事后检验、纯手写 HC3 SE 精度对标 `statsmodels`、3 轴敏感性稳健矩阵、双联 OLS 诊断图、`task.md` 引导、零配置 `<0.001` 清洗、篡改 `RC=2` 阻断 | **Suite A（Concrete 1030 形态）**：检出 `SQLITE_TYPE_AFFINITY_ANOMALY`（2 格 `<0.05`）、自动执行并提升 `auto_join_mix_measurements_mix_batches`（1030 行）、语义优先分析 `compressive_strength ~ curing_regime`（Kruskal-Wallis + Dunn）、8 变量 OLS `R^2=0.736837` 且 **纯 Python HC3 SE 与 `statsmodels.OLS.fit(cov_type="HC3")` 最大相对误差仅 `1.8e-6`**、3 轴敏感性矩阵检出 5 离群行与 25 非主键测量重复行并判定 `robust`、产出 4 类差异化图（含双联 OLS 诊断 PNG 目检零重叠/零乱码）且 `reproduce_analysis.py --execute` `mismatches=0`；**Suite B（Iris 150 形态）**：零配置自动清洗 `<0.001` 并保留 `Petal_Width (cm)` 进统计、检出 3 行 bezdek vs Fisher 跨源差异；**Suite C（Wine 178 形态）**：捕获 2 项 `task.md` 问题、严苛契约仅输出 5 规定键、篡改模板被 `RC=2` 阻断 | **PASS (3/3 双环境)** |
-| **场景 9（官方 Wenyon 契约与上线前终极加固套件）**：列表型 `output_contract` + 嵌套 `/input/material.json` & `/input/artifacts/*` + `<1 KB` `--rules-patch`/`--plan-patch` + 异地 `cd /tmp` 独立复跑 + 三分法异常 | 官方根字段词表与未知定制键投影、合法空列表 `exceptions: []`、`additionalProperties: false` 多余键拦截、`--rules-patch`/`--plan-patch` 深度合并、相对路径启动后异地外部目录零参重跑、`missing_materials`/`cannot_determine`/`execution_failures` 三分法 | 双环境全绿：官方列表型 10 键 `output_contract` 与嵌套工单/SQLite/字典全自动通过（`audit_passed=true`、`exceptions=[]`、`auto_synthesized_keys` 精准投影真实指标）；292 B `--rules-patch`（支持字典/列表双写法单位换算与派生列）+ 150 B `--plan-patch` 深度合并智能默认项不洗白原列；相对路径执行后在外部临时目录（`cwd=Temp`）无参运行 `reproduce_analysis.py --execute` 实现 `replay_passed=True, mismatches=0`；故障注入场景精准分流 `MISSING_COLUMN` 至 `missing_materials`、`SQL_READONLY_VIOLATION` 至 `execution_failures` 且严格契约精确输出 5 键 | **PASS (4/4 双环境)** |
+| 模块 | 职责说明 |
+|---|---|
+| `SKILL.md` / `README.md` / `EVALUATION_NOTES.md` / `LICENSE.txt` | 精简执行入口（第 2 轮即可零配置跑通完整 5 阶段基线；需要定制时使用 `--spec "$WORK/run1/effective_spec.json" --reuse "$WORK/run1"` + `--patch` / `--extra-fields` / `--binding` / `report.extra_files`）、评审速查与 MIT 许可 |
+| `scripts/io_contract.py` | 纯标准库多编码检测（UTF-8、UTF-16 LE/BE、GB18030、Shift-JIS、Big5、CP1252）、脏表头归一化、纯标准库 + `openpyxl`（`.xlsx`）与可选 `xlrd`（`.xls`）读取、只读 SQLite `typeof()` 与复合外键审计（隔离损坏视图）、行级 `compare_rows()` 跨源差异定位、50 位精确 `Decimal` 单位换算（覆盖点值与删失限值 `<LOD`/`>ULQ` 区间宽度安全）、10 类值分类与零值哨兵保护、主键 ID 排除、严格 `output_contract` 构建与校验（支持 `additionalProperties: false` 与 `required_keys`，严禁为未绑定必填字段捏造占位值） |
+| `scripts/run_analysis.py` | 5 阶段内容寻址检查点引擎（`ingest → clean → analyze → visualize → report`）：**每完成一阶段即落盘 `state.json`**，含发布/校验阶段在内的任意故障均记为 `failed_phase` 并清除残留 `result.json`，修复后 `--reuse` 复用上游阶段；合并 `field_dictionary.json` 列级别名与哨兵规则；复合外键安全且零膨胀的只读 SQLite `LEFT JOIN`；步骤级 `exclusion_ledger.json` 与字段级 `denominator_provenance.json`；双轨假设检验（Shapiro-Wilk + Brown-Forsythe、Holm & BH-FDR、`pairwise_welch_t`/`pairwise_mann_whitney_u` 诚实事后标注、精确 `U=0`/零方差/缺 `scipy` 守卫、多元 OLS + HC3 + VIF + Cook's D 高影响点自动复拟合 + 分类参照组 + 1:1 混杂分组识别）；三轴敏感性与单行/多行异常驱动归因；逐图输出同源 `figures/<id>.data.json` + 300-DPI PNG + 确定性 SVG（含 Matplotlib `< 3.9` 兼容与中文字体回退）；`{{M:...}}` 单源回填（含 `report.extra_files` 复跑附件）、精简 `review` 摘要与便携 `reproduce_analysis.py` |
+| `scripts/verify_replay.py` | 不依赖 `numpy`/`scipy` 的纯标准库独立复核器：核查 5 阶段哈希链、输入 SHA-256 与发布产物逐字节一致性、行守恒与完整分母键覆盖、双精度（`rel_tol=1e-9, abs_tol=1e-10`）独立重算各列与分组统计量、逐图核对 `*.data.json` 与 `cleaned_data.csv`（含 OLS 拟合点与原始行号）、校验 `{{M:...}}` 零漂移与 `result.json` 契约合规（区分 `core_passed` 与 `delivery_ready`），并支持 `--other-out` 对核心产物、`result.json`、`*.data.json` 与 `.svg` 做逐字节复跑比对 |
+| `assets/` / `references/` / `examples/` / `eval/` / `tests/` | 配置与报告模板、两份精炼参考手册、一键最小示例 `examples/smoke_run.py`、6 组本地消融脚本 `eval/run_local_checks.py` 与 26 项 `unittest` 单元测试（含两项依赖科学计算库的检验） |
 
-### 2. 本地模拟对比：朴素单脚本基线 vs `scientific-multistep-analysis`（本地合成验证）
+---
 
-| 科研数据分析高危失分点（本地合成压测场景） | 朴素基线脚本（无 Skill 常规写法） | `scientific-multistep-analysis` Skill |
+## 三、好效果
+
+> **范围说明**：正式隐藏案例的对照运行与评测分数由平台统一产生。以下结果全部由包内 `eval/run_local_checks.py`、`examples/smoke_run.py` 与 `unittest`（完整环境 26 项通过，纯标准库环境 24 项通过，2 项依赖科学计算库的检验跳过）在本地合成样本上实际执行获得，用于验证流程正确性、检查点复用与失败恢复，不代表正式评测成绩。
+
+### 1. 六组本地合成消融与失败恢复实测（`eval/run_local_checks.py`）
+
+| 场景 | 本地实跑结果 | 验证目标 |
 |---|---|---|
-| 多表 SQLite 外键库 + `REAL` 列混入 `<0.05`（Suite A） | 往往只读单主表、忽略维度表与存储类异常，或遇到 `<0.05` 时 `float()` 直接抛 `ValueError` | Stage 1 `typeof()` 告警 `SQLITE_TYPE_AFFINITY_ANOMALY`；Stage 1.5 自动只读 `LEFT JOIN` 提升；零配置安全转换并记录 2 处 `TYPE_COERCION_ERROR` |
-| 含 `<0.001` 检出限的数值列且未手写清洗规则（Suite B） | 整列退化为 `object`/字符串被跳过统计分析 | 零配置智能推断自动识别字典数值列与混合数值列，转空留痕后完整纳入组间检验与相关分析 |
-| 异方差数据 + 多变量 OLS 回归（Suite A / C） | 默认经典 ANOVA / 仅报经典 OLS SE，忽略异方差、VIF 共线性与高影响点 | 自动路由 Welch ANOVA + Games-Howell 或 Kruskal-Wallis + Dunn；OLS 同时报经典 SE 与 **HC3 稳健 SE**（与 `statsmodels` 相对误差 `1.8e-6`）、`standardized_beta`、VIF 与 Cook's `D` |
-| 清洗/离群值/重复观测对结论的影响（Suite A / B / C） | 只跑单一最终表，无法回答“去离群值或去重后结论是否翻转” | 自动构建 **3 轴敏感性稳健矩阵**（含主键背后测量重复识别），输出机器可读 `overall_robustness_verdict` |
-| 图文数字漂移与严苛 JSON 契约（Suite C） | 模型手抄终端数字易产生口径偏差，且易漏掉 `required_keys`/`report.md` 或违规写入多余字段 | `metrics_ledger.json` + `{{M:...}}` 强制回填，伪造指标以 `RC=2` 阻断；精确裁剪 `additionalProperties: false` 并提供 `--execute` 一键零误差重放 |
+| **1. 朴素 `DictReader` + `float()`** | 表前说明破坏表头；跳过后 `-999` 使 `biomarker_conc` 均值漂移至 **`-58.8625`**（净均值 **`3.8133`**），并误算 `sample_id` 均值 `9.5`；无自动核验门禁（`not_executed_under_gate`） | 验证表前剥离、哨兵隔离与主键排除的必要性 |
+| **2. 行数对比 vs 行级 `compare_rows()`** | `row_count_match = true`（`4 == 4`），行级对账对齐 `Petal_Width (cm)` ↔ `petal_width`，检出 `exact_multiset_match = false` 并定位差异行 **`[2, 3]`** | 防止 CSV 与 SQLite 镜像行数相同但局部值漂移被漏检 |
+| **3. 异常行方向反转定位** | 含极值时均值差 **`+59.3625`**，去离群后反转为 **`-2.1214`**，标出 `direction_flipped_detected = true`、`verdict = direction_reversed` 及单行驱动定位 **`[16]`** | 不静默删行，逐行检验并定位真正反转结论方向的原始记录 |
+| **4. 边界守卫（`U=0`、空 IQR、脏表头）** | 归一化无名首列与尾空列并排除 ID；`n < 6` 路由至 Mann-Whitney `U=0`（`rank_biserial_r = -1.0`）；常量列 `primary_test = "constant_no_variance"` 且 `iqr_degenerate = true`；**`6/6`** 通过 | 验证小样本完全分离、零方差列与脏表头的稳定性 |
+| **5. 完整 5 阶段与独立复跑** | 净均值 **`3.8133`**、排除 `sample_id`、0 次未授权插补、双精度独立复算 **`6/6`** 通过；`/tmp` 跨目录复现返回 **`passed: true, delivery_ready: true, mismatches: 0`**（含 `result.json`、`*.data.json` 与 `.svg`） | 验证端到端算术可复算性、同源图源与逐字节复现 |
+| **6. 中途失败回退与恢复** | Stage 2 因错误主键列名报错终止：`state.json` 记为 `status = "failed"`、`failed_phase = "clean"`，保留 Stage 1（`ingest`），阻止残留 `result.json`；修正配置后 `--reuse` 跑出 **`HRRRR`**，与冷跑逐字节一致（`diffs: []`） | 验证真实中途失败留痕与上游检查点安全恢复 |
 
-### 3. 核心增益机理总结
-- **消除静默口径漂移**：通过 `metrics_ledger.json` + `{{M:...}}` 确定性回填与 Stage 5 闸门，把“模型手写数字与代码计算脱节”这一高频失分点转化为可机检的零容忍约束。
-- **降低多轮试错与预算消耗**：`run_pipeline.py` 单命令串联 Stage 0–5 并内置多表只读 SQLite 自动关联与智能类型转换，大幅减少 Agent 反复手写样板代码的轮次，稳健贴合 Harbor 64 次请求 / 900 秒预算。
-- **兼顾深度统计严谨性与零依赖可移植性**：纯 Python 标准库即可完整执行 Dunn / Games-Howell / Tukey、HC3 三明治方差估计、3 轴敏感性矩阵、多 Sheet `.xlsx` 与双联 OLS 诊断图，并在科学栈容器内与 `scipy`/`statsmodels` 保持 `108/108` 指标一致与 `1.8e-6` HC3 精度。
+### 2. 五阶段内容寻址检查点复用实测（`examples/minimal_demo`，18 行）
+
+| 场景 | 阶段动作 (`ingest/clean/analyze/visualize/report`) | 重算步数 | 本地耗时 | 一致性校验 |
+|---|---|---:|---:|---|
+| 首次冷跑 | `RRRRR` | 5 / 5 | `990.7 ms` | `6/6` 基线通过 |
+| 无改动复跑 | `HHHHH` | 0 / 5 | `370.8 ms`（`2.7×`） | 逐字节全等（`0` diffs，含 `result.json`、`.data.json` 与 `.svg`） |
+| 仅改报告备注 | `HHHHR` | 1 / 5 | `413.3 ms`（`2.4×`） | `6/6` 通过 |
+| 仅改图标题前缀 | `HHHRR` | 2 / 5 | `1003.4 ms` | `6/6` 通过 |
+| 修改分析目标列 | `HHRRR` | 3 / 5 | `1038.9 ms` | `6/6` 通过 |
+| 修改清洗去重策略 | `HRRRR` | 4 / 5 | `1025.3 ms` | `6/6` 通过 |
+| Stage 2 失败后修复复用 | `HRRRR` | 4 / 5（复用 Stage 1） | 实测通过 | 与冷跑逐字节全等（`0` diffs） |

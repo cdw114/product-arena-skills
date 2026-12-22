@@ -1,116 +1,77 @@
 ---
 name: scientific-multistep-analysis
-description: "Orchestrate end-to-end, auditable multi-step scientific data analysis across tabular files (CSV/TSV/JSON/JSONL/XLSX) and read-only multi-table SQLite databases, covering schema/unit/dictionary alignment, typeof() storage auditing, automatic read-only SQLite JOINs, cross-source parity checks, rule-precedence cleaning with row-level lineage, assumption-gated statistical testing (parametric/nonparametric routing, Tukey/Games-Howell/Dunn Holm & BH-FDR post-hoc, effect sizes with 95% CI, OLS with HC3 robust SE and standardized betas, 3-way sensitivity robustness matrix), same-source publication plotting, deterministic metrics-ledger report back-fill, one-click replay verification, and Harbor output_contract compliance. Use for any multi-step scientific tabular or SQLite data cleaning, statistical analysis, visualization, and reproducible reporting task."
+description: Analyze scientific tables and read-only SQLite data when cleaning, group comparisons, regression, visualization and a reproducible report need to agree. Use for cross-source audits, censored observations, sensitivity checks and structured result contracts.
 ---
 
-# Scientific Multi-Step Data Analysis (`scientific-multistep-analysis`)
+# Scientific multi-step analysis · 6.6.1
 
-You orchestrate a verifiable multi-stage scientific data analysis pipeline where **every cleaned row traces back to its raw input, every SQLite table is audited for `typeof()` anomalies and safely joined read-only, every statistical test is justified by explicit assumption checks with 3-way sensitivity verification, every chart binds to the exact analyzed dataset and post-conversion physical units, and every number in prose/tables/JSON is back-filled deterministically from one canonical `metrics_ledger.json`**.
+## Workflow · aim for 6–10 tool calls
 
-All scripts in `scripts/` run on **Python 3.9+ standard library only** (`sqlite3` and pure-stdlib multi-sheet `.xlsx` reader included, zero network calls) and automatically accelerate with `scipy` (Shapiro-Wilk, exact distributions) and `matplotlib` (300 DPI PNG + vector SVG, automatic writable `MPLCONFIGDIR` fallback, CJK + MathTeX symbol protection) whenever installed.
+1. **Turn 1 — Read inputs only**: Inspect `case.json`, `task.md`, dictionaries and the input file list together. Do **not** pre-inspect data rows with ad-hoc Python, import `statsmodels`, or read/grep/sed engine source files before running the CLI.
+2. **Turn 2 — Run the analysis CLI immediately**: Always execute `run_analysis.py` as the primary engine (with a small `--patch` upfront if the task names specific models, `group_comparisons: []`, or `primary_input`). It handles multi-encoding CSV/TSV/XLSX, read-only SQLite `LEFT JOIN`, cross-source mirror parity (`parity_checks`), exact duplicate & censored (`<LOD`) audits, group comparisons, correlations, HC3 OLS, multi-axis sensitivity, figures, `report.md` (when expected), and a portable `reproduce_analysis.py` in one shot. Never bypass the CLI to hand-roll an analysis or overwrite `reproduce_analysis.py`.
+3. **Turns 3–6 — Extract exact values & refine once**: Read the full-precision output JSONs in one batch, build `$WORK/extra.json` and `$WORK/patch.json` programmatically using `os.environ["OUTPUT_DIR"]` / `os.environ["WORK_DIR"]`, and run one `--reuse` refinement.
+4. **Final turn — Verify replay & stop**: Run one external replay from `/tmp`. Once `delivery_ready` is true and replay reports `mismatches: 0`, **stop using tools** and return findings, limits and output paths.
 
----
+## Start with the questions
 
-## Six Non-Negotiable Iron Rules
-
-1. **Read Actual Files First — Never Assume From Labels**: Inspect `/input/case.json`, `task.md` (`/input/task.md` & `./task.md`), `/input/material.json`, `/input/artifacts/*` (workorders/specs/nested tables), data dictionaries, attribution notes, raw tables, and SQLite `sqlite_master`/`PRAGMA table_info`/`typeof()` before forming hypotheses. Never assume row counts, column names, or dataset variants (e.g., bezdek vs Fisher) from memory.
-2. **Never Mutate Raw Inputs or Drop Data Silently**: Open SQLite strictly read-only (`?mode=ro`), never modify `/input/*`, and never silently drop rows. Every rename, unit conversion, coercion, imputation, duplicate resolution, or outlier rule goes through auditable `rules.json` with logged row deltas and `_raw_row_idx` lineage.
-3. **Check Assumptions & Verify 3-Way Robustness**: Verify subgroup `n`, zero variance, normality (Shapiro-Wilk / Jarque-Bera), and Brown-Forsythe variance homogeneity before selecting Student `t`/Welch `t`/Mann-Whitney `U` or One-Way ANOVA/Welch ANOVA/Kruskal-Wallis (+ Tukey/Games-Howell/Dunn Holm & BH-FDR post-hoc, effect sizes & 95% CI, OLS with classic + HC3 robust SE + standardized betas + VIF + Cook's D). Report the **3-way sensitivity matrix** (Cleaned vs Raw vs IQR-outlier-filtered vs Deduplicated).
-4. **Single Source of Truth for Charts & Report Numbers**: Bind every figure to Stage 2's locked `cleaned_data.csv` and render every report number via `{{M:<metric_id>}}` from `metrics_ledger.json`, verified by Stage 5's zero-drift gatekeeper.
-5. **Honest Severity Separation ("外松内严") & Tripartite Limitations**: Non-fatal disclosures (encoding fallbacks, font fallbacks, benign sensitivity notes, auxiliary empty tables) belong in `warnings` and `uncertainty` without downgrading a complete deliverable's `status`. Real failures (missing required inputs/artifacts, SQL errors, blocking drift/contract violations) MUST remain visible in `exceptions` and downgrade `status` honestly. Stage 5 explicitly separates all limitations into **`missing_materials`**, **`cannot_determine`**, and **`execution_failures`** in both `analysis_report.md` Section 5 and `result.json`.
-6. **Three-Step Golden Path Under Harbor Budgets (64 Requests / 900 s / 16,384 Output Tokens)**: Run `run_pipeline.py` immediately for a full verified baseline, refine with **compact `< 1 KB` incremental patches (`--rules-patch` / `--plan-patch` / `--extra-fields`)** so you never hit 16K token truncation, and verify portable reproducibility via `reproduce_analysis.py --execute`.
-
----
-
-## Three-Step Golden Path
-
-Locate `SKILL_DIR` dynamically (defaults to `/skills/weekly-skill` under Harbor, or this `SKILL.md`'s parent directory locally) and prefer `python3 -B` (never bare `python`, and always `-B` so zero `__pycache__` files are written inside the Skill directory):
+Identify the primary source, unit of observation, group, and models from `task.md` and `case.json`. Preserve original inputs, censored bounds and replicates unless instructed otherwise. Keep sensitivity cohorts separate.
 
 ```bash
-PY="$(command -v python3 || command -v python)"
-SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
-[ -f "$SKILL_DIR/scripts/run_pipeline.py" ] || SKILL_DIR="$(pwd)"
-mkdir -p /app/work /app/output
+INP="${INPUT_DIR:-/input}"; WORK="${WORK_DIR:-/app/work}"
+OUT="${OUTPUT_DIR:-/app/output}"; S="${SKILL_DIR:-/skills/weekly-skill}"
+mkdir -p "$WORK" "$OUT"
+python3 -B "$S/scripts/run_analysis.py" run --case "$INP/case.json" --work "$WORK/run1" --out "$OUT"
 ```
 
-### Step 1 — One-Command Full 5-Stage Baseline (`run_pipeline.py`)
+## Configure models & read full-precision outputs
 
-Run immediately after reading `/input/case.json`, `/input/task.md`, `/input/material.json`, and `/input/artifacts/*`:
+Automatic choices are suggestions; compare every requested outcome, covariate, and group against the CLI `review` digest and `analysis_failures`. A pooled trend may reflect group differences; for before/after adjustment on identical rows, set `adjust_for` on the regression rather than adding the group to base `features`.
 
-```bash
-"$PY" -B "$SKILL_DIR/scripts/run_pipeline.py" \
-  --case /input/case.json \
-  --work /app/work \
-  --out /app/output
-```
-
-In a single turn, this automatically executes Stages 0–5:
-- **Stage 0**: Parses all Harbor `output_contract` variants (official list-form `["case_id","status","editable_source","export_artifact","content_map","compliance_checks","exceptions",...]`, JSON Schema `required`/`required_keys`/`required_fields`/`expected_files`/`required_artifacts`/`additionalProperties: false`/`allowed_top_level_keys`), recursively inventories `/input` (including `/input/material.json`, `/input/artifacts/*.json` workorders, nested CSV/TSV/JSON/JSONL/XLSX/SQLite + dictionaries), and extracts `task.md`/workorder questions & column hints.
-- **Stage 1**: Profiles every table/sheet, runs SQLite `typeof()` storage-class auditing, and executes **dictionary-alias-aligned cross-source parity checks** (e.g., CSV snapshot vs SQLite table).
-- **Stage 1.5 & Stage 2**: Automatically discovers safe read-only multi-table SQLite `LEFT JOIN`s (declared FKs or shared unique lookup keys, zero silent fan-out); infers smart non-destructive cleaning rules from dictionary numeric types and `mixed_numeric_text` / extreme sentinel diagnostics (`<0.001`, `87.9*`, `-999`), preserving `_raw_row_idx` lineage.
-- **Stage 3**: Runs assumption-gated group tests (+ Tukey/Games-Howell/Dunn Holm & BH-FDR + 95% CI), pairwise Pearson/Spearman correlations, multiple OLS (**classic + HC3 robust SE + standardized betas + VIF + Cook's D**, auto-excluding constant predictors), categorical Chi-square/Fisher tests, and the **3-way sensitivity robustness matrix** (`metrics_ledger.json`).
-- **Stage 4**: Generates up to 4 same-source publication figures (group box+jitter, scatter+OLS, Spearman heatmap, **2-panel OLS Observed-vs-Predicted & Residuals diagnostic**) with converted physical units on axis labels (300 DPI PNG + SVG when `matplotlib` is installed, crisp vector SVG fallback otherwise).
-- **Stage 5**: Back-fills `/app/output/analysis_report.md` (and mirrors `report.md` when required), bundles all verified evidence (`cleaned_data.csv`, `cleaned_data_audited.csv`, `stage1–3` JSONs, `metrics_ledger.json`, `figure_manifest.json`, `sql_results/*.csv`) into `/app/output/`, generates executable `/app/output/reproduce_analysis.py`, auto-populates official & common Harbor contract root fields (`editable_source`, `export_artifact`, `content_map`, `compliance_checks`, `exceptions` where empty `[]` is valid when clean, `primary_result`, `answers`, `statistics`, `key_metrics`, `changes`, `figures`, `tables`, plus semantic projection from `metrics_ledger.json` for domain-specific custom keys printed as `auto_synthesized_keys`), and runs the zero-drift contract gate (`stage5_audit_report.json`).
-
-### Step 2 — Mandatory Item-by-Item Cross-Check & Compact `< 1 KB` Incremental Patches (Anti-16K Truncation)
-
-With 64 requests / 900 s available, **always audit the Step 1 baseline item-by-item against `/input/task.md`, `/input/material.json`, and `/input/artifacts/*`** before finalizing. **IMPORTANT (16,384-token response ceiling)**: NEVER rewrite full multi-hundred-line `rules.json` or `analysis_plan.json` files. Instead, write **compact 10–25 line (`< 1 KB`) incremental patch JSONs** and pass `--rules-patch` / `--plan-patch` (or set `"merge_with_defaults": true` inside `--rules` / `--plan`) so untouched smart defaults are preserved automatically:
-
-1. **Custom Cleaning / Units / Sentinels / Derived Columns**: Need 1–2 column unit conversions, sentinel values, deduplication mode, or derived formulas? → Write `< 1 KB` `/app/work/rules_patch.json` and pass `--rules-patch` (merges key-by-key onto smart inferred defaults!).
-2. **Bespoke Read-Only SQL Queries**: Does the task request specific multi-table SQLite `JOIN`s, `GROUP BY` summaries, or cross-table checks beyond the auto-discovered JOIN? → Write `/app/work/sql_queries.json` and pass `--sql-spec`.
-3. **Specific Statistical Tests or Predictors**: Need 1–2 extra regressions, covariate subsets, or group tests while keeping all default checks? → Write `< 1 KB` `/app/work/plan_patch.json` and pass `--plan-patch` (prepends your custom analyses and merges non-duplicate defaults!).
-4. **Custom `output_contract` Keys / `auto_synthesized_keys`**: Check whether Stage 5 printed `auto_synthesized_keys=[...]` or whether `task.md`/`case.json` defines an exact sub-schema for any required key → Write compact `/app/work/extra_contract_fields.json` using strictly verified numbers from `/app/output/metrics_ledger.json` and pass `--extra-fields`.
-
-If **any** item above needs case-specific refinement, write only the changed keys (`< 1 KB`, e.g. `rules_patch.json` / `plan_patch.json`) and re-run `run_pipeline.py`:
+Example `--patch` (omit `adjust_for` for a single model; set `"group_comparisons": []` to disable auto group tests; use `clean.columns: {"batch": {"type": "category"}}` for numeric group codes):
 
 ```json
-// Compact rules_patch.json example (< 1 KB; merges onto smart defaults):
-{
-  "unit_conversions": {"eta_mv": {"from_unit": "mV", "to_unit": "V", "factor": 0.001}},
-  "missing_tokens": ["-999"],
-  "duplicate_policy": {"action": "keep_flag"},
-  "derived_columns": [{"name": "w_c_ratio", "op": "ratio", "left": "water", "right": "cement"}]
-}
-// Compact plan_patch.json example (< 1 KB; prepends custom tests & keeps defaults):
-{
-  "group_comparisons": [{"group_col": "curing_regime", "value_col": "compressive_strength"}],
-  "regressions": [{"target": "compressive_strength", "features": ["cement", "water", "age_days"]}]
-}
+{"analysis":{"group_comparisons":[{"group_col":"arm","value_col":"response"}],"regressions":[{"target":"response","features":["dose","age"],"adjust_for":"arm"}],"correlations":[["dose","response"]],"questions":{"Q1":["/group_comparisons/0/n_total"],"Q2":["/regressions/0/r2","/regressions/1/r2","/within_groups/0/within_r"]}}}
 ```
+
+For HC3, each residual is divided by `1 - h_ii` before squaring (not `n/(n-p)`). Two-sided t tests use the fitted model's actual residual degrees of freedom (`n - p - 1`). `statsmodels` is not required; the engine and built-in verifier compute and check exact OLS, HC3 SE, and F tests directly.
+
+### Output JSON cheat sheet (use full precision; CLI `review` rounds for display)
+
+- `ingest_catalog.json`: `join_audit` (`base_rows`, `joined_rows`, `unmatched_left_rows`), `parity_checks[*]` (`differing_row_indices` 1-based ascending, `positional_row_diffs`, `exact_multiset_match`).
+- `cleaning_audit.json` & `denominator_provenance.json`: `duplicate_groups`, `duplicate_excess_rows`, `censor_records`; per-column `n_valid`, `n_censored`, `n_sentinel`, `n_missing`.
+- `stats_results.json`: `descriptives[col]` (`n_valid`, `mean`, `sd`, `median`, `iqr`); lists `group_comparisons`, `correlations` (`pearson_r`, `spearman_rho`, `pearson_p`, `spearman_p`), `within_groups` (`pooled_r`, `within_r`), `regressions`, and `sensitivity` (`dedup_detail.overall_mean`, `lod_half_detail.overall_mean`, `no_outlier_detail.overall_mean`, `driving_outlier_raw_rows`).
+- In `regressions[*]`: `n`, `r2`, `adj_r2`, `f_stat`, `p_value` (overall F test), `max_cooks_d_raw_row`, `high_influence_refit`, and `terms` (list keyed by `term`, with `estimate`, `se_classic`, `p_classic`, `se_hc3`, `p_hc3`).
+
+Build `$WORK/extra.json` and `$WORK/patch.json` programmatically from these files (never hardcode `/d/...` paths or write helper files into `$OUTPUT_DIR`):
+
+```python
+import json, os
+from pathlib import Path
+out = Path(os.environ.get("OUTPUT_DIR", "/app/output"))
+work = Path(os.environ.get("WORK_DIR", "/app/work"))
+stats = json.loads((out / "stats_results.json").read_bytes())
+cat = json.loads((out / "ingest_catalog.json").read_bytes())
+def term(model, name):
+    return next(t for t in model["terms"] if t["term"] == name)
+```
+
+## Refine once & verify replay
+
+- `--extra-fields` accepts editable top-level fields (`answers`, `uncertainty`, `summary`, etc.) matching the contract's exact types, nesting, and array lengths. Machine-computed keys (`primary_result`, `statistics`, `cleaning_summary`, `change_records`, `changes`, `exclusion_ledger`, `sensitivity`, `figures`, `tables`, `artifacts`, `provenance`, `compliance_checks`) are protected and auto-verified; for renaming or a closed projection use `--binding` per the [configuration guide](references/analysis_guide.md).
+- In `--patch`, use `report.note` for concise answers and limitations, `visual.titles` to map `figure_manifest.json` `figures[*].id` to custom titles, and `report.extra_files` for custom attachments (e.g. `{"notes/brief.md": "..."}`). Do not target reserved pipeline files (`reproduce_analysis.py`, `result.json`, `analysis_report.md`) in `report.extra_files`, and do not write literal `{{M:...}}` syntax in prose unless referencing an exact key in `metrics_ledger.json`.
+- Reuse prior work in one pass (always keep `--spec "$WORK/run1/effective_spec.json"` with `--reuse "$WORK/run1"`):
 
 ```bash
-"$PY" -B "$SKILL_DIR/scripts/run_pipeline.py" \
-  --case /input/case.json \
-  --work /app/work \
-  --out /app/output \
-  --primary-input /input/<data_or_db::table> \
-  --rules-patch /app/work/rules_patch.json \
-  --plan-patch /app/work/plan_patch.json \
-  --sql-spec /app/work/sql_queries.json \
-  --extra-fields /app/work/extra_contract_fields.json
+python3 -B "$S/scripts/run_analysis.py" run --case "$INP/case.json" --out "$OUT" \
+  --work "$WORK/run2" --reuse "$WORK/run1" --spec "$WORK/run1/effective_spec.json" \
+  --patch "$WORK/patch.json" --extra-fields "$WORK/extra.json"
 ```
 
-*(Omit any optional flag not needed; use `--rules`/`--plan` for full replacement or add `"merge_with_defaults": true` inside them; pass `--template /app/work/report_template.md` for custom `{{M:...}}` narrative layouts. You can also invoke `stage0_discover.py` through `stage5_report_audit.py` individually for fine-grained debugging.)*
-
-### Step 3 — Verify Zero-Drift Gate & Portable External-Directory Replay
-
-Confirm `/app/output/stage5_audit_report.json` shows `"audit_passed": true, "exit_code": 0` (blocking failures exit `2` with `"audit_passed": false`), and verify exact end-to-end replay from an external directory (e.g., `/tmp`):
+Verify from another directory once:
 
 ```bash
-(cd /tmp && "$PY" -B /app/output/reproduce_analysis.py --execute)
+OUT="${OUTPUT_DIR:-/app/output}"
+(cd /tmp && python3 -B "$OUT/reproduce_analysis.py" --execute)
 ```
 
-Confirm `replay_passed=True` with `mismatches=0`.
-
----
-
-## Reference Documentation & Boundaries
-
-- **Harbor Runtime Contract & Checkpoints**: `references/workflow_contract.md`
-- **Alignment, Cleaning Precedence & Read-Only SQL**: `references/cleaning_and_alignment.md`
-- **Statistical Decision Tree, HC3 OLS & 3-Way Sensitivity**: `references/statistical_decision_tree.md`
-- **Visualization Anti-Distortion & `{{M:...}}` Back-Fill**: `references/visualization_and_backfill.md`
-- **Exception Taxonomy & Failure Recovery**: `references/failure_recovery_playbook.md`
-- **16-Item Self-Check Rubric & Method Anti-Patterns**: `references/rubric_selfcheck_16.md`
-- **Minimal Runnable Example (Synthetic Only)**: `examples/minimal_demo/README.md`
-- **Out of Scope**: Distributed big-data engines (Spark/DuckDB clusters), Bayesian MCMC/mixed-effects models unless extended via custom script in `/app/work/` merged into `metrics_ledger.json`, and raw unstructured PDF/image OCR extraction.
+Once `delivery_ready` is true and replay returns `mismatches: 0`, stop calling tools and present the findings, limitations, and output paths. See [statistical rules](references/stats_and_cleaning_rules.md) for assumptions and special cases.

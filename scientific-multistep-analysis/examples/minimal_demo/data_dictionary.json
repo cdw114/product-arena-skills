@@ -1,0 +1,10 @@
+{
+  "global_sentinels": [-999],
+  "columns": {
+    "sample_id": {"type": "id", "description": "Specimen ID with leading zeros; excluded from numeric stats."},
+    "group": {"type": "category", "description": "Treatment arm (Ctrl, Low, High)."},
+    "dose_mg": {"type": "number", "description": "Administered dose in mg (true zero 0 for Ctrl)."},
+    "biomarker_conc": {"type": "number", "description": "Biomarker concentration (mg/L); <0.05 censored, ND non-detect, -999 sentinel."},
+    "response_score": {"type": "number", "description": "Primary continuous outcome score."}
+  }
+}

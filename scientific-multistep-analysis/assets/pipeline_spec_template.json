@@ -1,0 +1,42 @@
+{
+  "primary_input": null,
+  "ingest": {
+    "drop_unmatched": false
+  },
+  "sql_queries": [],
+  "clean": {
+    "sentinels": [-999],
+    "allow_zero_as_sentinel": false,
+    "rename_columns": {},
+    "columns": {
+      "sample_id": {"type": "id"},
+      "conc_mg_l": {
+        "type": "number",
+        "source_unit": "ug/L",
+        "target_unit": "mg/L",
+        "scale_mode": "point"
+      }
+    },
+    "unit_conversions": {},
+    "derived_columns": [],
+    "duplicate_policy": {
+      "action": "keep_flag",
+      "primary_key": [],
+      "isolate_conflicts": true
+    }
+  },
+  "analysis": {
+    "target_columns": [],
+    "group_comparisons": [],
+    "regressions": []
+  },
+  "visual": {
+    "disable_matplotlib": false
+  },
+  "report": {
+    "title": null,
+    "note": "",
+    "missing_materials": [],
+    "cannot_determine": []
+  }
+}

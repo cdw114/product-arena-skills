@@ -1,0 +1,21 @@
+Table S1: Illustrative Synthetic Cohort Assay (Non-Benchmark)
+sample_id,group,dose_mg,biomarker_conc,response_score
+001,Ctrl,0,0,10.2
+002,Ctrl,0,1.2,10.8
+003,Ctrl,0,1.5,11.1
+004,Ctrl,0,1.8,10.5
+005,Ctrl,0,1.4,10.9
+006,Ctrl,0,<0.05,11.0
+007,Low,10,3.1,14.2
+008,Low,10,3.4,14.8
+009,Low,10,3.2,14.5
+010,Low,10,3.6,15.1
+011,Low,10,ND,14.6
+012,Low,10,3.4,14.8
+013,High,25,6.5,21.4
+014,High,25,7.1,22.0
+015,High,25,6.8,21.7
+016,High,25,-999,22.3
+017,High,25,7.3,22.5
+018,High,25,6.9,21.9
+Note: Synthetic demo table only.

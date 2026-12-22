@@ -1,0 +1,26 @@
+{
+  "case_id": "synthetic_demo_cohort_v6",
+  "output_contract": {
+    "type": "object",
+    "required": [
+      "case_id",
+      "status",
+      "summary",
+      "primary_result",
+      "statistics",
+      "exclusion_ledger",
+      "sensitivity",
+      "artifacts"
+    ],
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"type": "string", "enum": ["completed", "partial", "failed"]},
+      "summary": {"type": "string"},
+      "primary_result": {"type": "object"},
+      "statistics": {"type": "object"},
+      "exclusion_ledger": {"type": "object"},
+      "sensitivity": {"type": "array"},
+      "artifacts": {"type": "array"}
+    }
+  }
+}
