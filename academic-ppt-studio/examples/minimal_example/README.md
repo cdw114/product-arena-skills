@@ -1,22 +1,35 @@
-# Illustrative Minimal Example (Synthetic — Not a Formal Benchmark Case)
+# Minimal Runnable Example (Illustrative Only)
 
-All values in this directory (`sample_paper.md`, `case.json`, `deck_spec.example.json`, `edit_patch.example.json`) are synthetic illustrative fixtures showing the Track A generation and Track B surgical edit interfaces.
+> **IMPORTANT**: Everything in this directory is a **synthetic minimal example** solely for illustrating the CLI interface, JSON schemas, and generation/editing/rollback/audit workflow. It is NOT a formal evaluation case or prepared test answer.
 
-## Run Locally
+## End-to-End Example Commands
+
 ```bash
-# Track A — Generate from spec
-python3 -B ../../scripts/studio_probe.py . /tmp/ppt_demo_work --out /tmp/ppt_demo_out
-python3 -B ../../scripts/studio_deck.py build deck_spec.example.json /tmp/ppt_demo_work/rev001 --case case.json
-python3 -B ../../scripts/studio_deck.py finalize case.json /tmp/ppt_demo_work/rev001 --render --deliver /tmp/ppt_demo_out
-python3 -B ../../scripts/studio_verify.py case.json /tmp/ppt_demo_out
+S=/skills/weekly-skill
+WORK=/tmp/academic-ppt-demo
+mkdir -p "$WORK"
 
-# Track B — Surgical in-place edit preserving untouched slides & slideMasters byte-for-byte
-python3 -B ../../scripts/studio_edit.py quick-edit \
-  --source /tmp/ppt_demo_out/presentation.pptx \
-  --patch edit_patch.example.json \
-  --input . --work /tmp/ppt_demo_work --out /tmp/ppt_demo_out_edited
-python3 -B ../../scripts/studio_verify.py case.json /tmp/ppt_demo_out_edited --template /tmp/ppt_demo_out/presentation.pptx
+# 1. Build initial 3-slide revision (rev001) from synthetic paper excerpt
+python3 "$S/scripts/ppt_studio.py" build \
+  --spec "$S/examples/minimal_example/deck_spec.example.json" \
+  --out "$WORK/rev001" --work-root "$WORK" --rev rev001 \
+  --summary "Illustrative initial build"
 
-# Executable end-to-end selfcheck (Track A + Track B + Rollback)
-python3 -B ../../scripts/selfcheck.py /tmp/ppt_studio_selfcheck
+# 2. Surgically edit Slide 2 (leave Slides 1 & 3 and master byte-identical)
+python3 "$S/scripts/ppt_studio.py" edit \
+  --source "$WORK/rev001/deck.pptx" \
+  --patch "$S/examples/minimal_example/edit_patch.example.json" \
+  --out "$WORK/rev002" --work-root "$WORK" --rev rev002 --parent rev001 \
+  --summary "Illustrative surgical edit on Slide 2"
+
+# 3. Render PDF/PNG previews (if LibreOffice/Poppler installed) & run audit
+python3 "$S/scripts/ppt_studio.py" render --rev-dir "$WORK/rev002" --work-root "$WORK" --rev rev002
+python3 "$S/scripts/ppt_studio.py" audit  --rev-dir "$WORK/rev002" --sources "$S/examples/minimal_example" --work-root "$WORK" --rev rev002
+
+# 4. Inspect blast-radius diff & optionally test non-destructive rollback
+cat "$WORK/rev002/diff_from_prev.json"
+python3 "$S/scripts/ppt_studio.py" rollback --work-root "$WORK" --to rev001 --as-rev rev003 --reason "Illustrative rollback test"
+
+# 5. Promote chosen revision to output directory
+python3 "$S/scripts/ppt_studio.py" promote --work-root "$WORK" --rev rev002 --out "$WORK/output"
 ```

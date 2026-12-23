@@ -15,7 +15,6 @@ import re
 import shutil
 import struct
 import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -816,7 +815,7 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
             # Fallback title detection for layouts without <p:ph type="title"/> or ctrTitle
             if not title_text and shapes:
                 canvas_h_pt = result["canvas_pt"][1]
-                excluded_names = {"footer", "slide claim", "pilltext", "pillbg", "takeaway", "takeawaytext"}
+                excluded_names = {"footer", "slide claim"}
                 named_title = next(
                     (
                         sh for sh in shapes
@@ -1336,42 +1335,6 @@ def resolve_table_palette(
         "body_text": body_text,
         "border_hex": border_hex,
     }
-
-
-def ensure_writable_mplconfigdir() -> str:
-    """Ensure MPLCONFIGDIR points to a writable directory before importing matplotlib (avoids sandbox stderr noise)."""
-    def _is_writable_dir(d: Path) -> bool:
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-            probe = d / ".mpl_write_probe"
-            probe.write_bytes(b"")
-            probe.unlink(missing_ok=True)
-            return True
-        except Exception:
-            return False
-
-    cur = os.environ.get("MPLCONFIGDIR")
-    if cur and _is_writable_dir(Path(cur)):
-        return str(Path(cur))
-
-    # Test matplotlib's default config dir first; if unwritable (e.g., restricted Windows/Linux sandbox), redirect to tempdir
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA")
-        default_dir = (Path(local_app) / "matplotlib") if local_app else (Path.home() / ".matplotlib")
-    else:
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        default_dir = (Path(xdg) / "matplotlib") if xdg else (Path.home() / ".config" / "matplotlib")
-
-    if not cur and _is_writable_dir(default_dir):
-        return str(default_dir)
-
-    fallback = Path(tempfile.gettempdir()) / "academic_ppt_studio_mpl"
-    try:
-        fallback.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        fallback = Path(tempfile.mkdtemp(prefix="academic_ppt_studio_mpl_"))
-    os.environ["MPLCONFIGDIR"] = str(fallback)
-    return str(fallback)
 
 
 def import_pymupdf() -> Any:
