@@ -1,0 +1,5 @@
+# Pure Python 3.9+ stdlib core (no hard external dependencies required).
+# Optional packages for high-DPI PDF figure cropping, data chart redrawing, and PNG inspection:
+pymupdf>=1.24.0
+Pillow>=10.0.0
+matplotlib>=3.8.0

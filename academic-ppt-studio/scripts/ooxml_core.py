@@ -816,7 +816,7 @@ def inspect_pptx(pptx_path: str | Path) -> Dict[str, Any]:
             # Fallback title detection for layouts without <p:ph type="title"/> or ctrTitle
             if not title_text and shapes:
                 canvas_h_pt = result["canvas_pt"][1]
-                excluded_names = {"footer", "slide claim"}
+                excluded_names = {"footer", "slide claim", "pilltext", "pillbg", "takeaway", "takeawaytext"}
                 named_title = next(
                     (
                         sh for sh in shapes

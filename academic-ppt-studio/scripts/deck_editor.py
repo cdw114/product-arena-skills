@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from deck_builder import (
+from editor_helpers import (
     _add_picture_shape,
     _add_table_shape,
     _add_text_shape,
@@ -100,19 +100,30 @@ def _find_target_shape(
             ph = sp.find(f"{qn('p', 'nvSpPr')}/{qn('p', 'nvPr')}/{qn('p', 'ph')}")
             if ph is not None and ph.attrib.get("type", "body") in ph_types:
                 return sp
-    # Heuristic fallback: pick first non-title text shape for body, or top-most text shape for title
+    # Heuristic fallback: pick largest-font top-region title shape (skipping small kicker pills) or first non-title body shape
     if "title" in ph_types or "ctrTitle" in ph_types:
         best = None
-        best_y = 1e9
+        best_key = (0.0, 1e9)
         for sp in shapes:
-            if sp.find(qn("p", "txBody")) is None:
+            tx = sp.find(qn("p", "txBody"))
+            if tx is None:
+                continue
+            cnv = sp.find(f"{qn('p', 'nvSpPr')}/{qn('p', 'cNvPr')}")
+            sname_l = (cnv.attrib.get("name", "") if cnv is not None else "").strip().lower()
+            if sname_l in ("pilltext", "pillbg", "footer", "slidenum", "takeaway", "takeawaytext") or sname_l.startswith("caption"):
                 continue
             box = extract_xfrm_pt(sp)
             y = box[1] if box else 0.0
-            if y < best_y:
-                best_y = y
+            if y > 220.0:
+                continue
+            f_sizes = extract_font_sizes_pt(tx)
+            max_fs = max(f_sizes) if f_sizes else 18.0
+            cand_key = (-max_fs, y)
+            if best is None or cand_key < best_key:
+                best_key = cand_key
                 best = sp
-        return best
+        if best is not None:
+            return best
     if "body" in ph_types or "obj" in ph_types:
         for sp in shapes:
             ph = sp.find(f"{qn('p', 'nvSpPr')}/{qn('p', 'nvPr')}/{qn('p', 'ph')}")
@@ -774,7 +785,11 @@ def edit_deck(
                     slide_visual_replacements.setdefault(spath, []).append((pic_idx, vis_upd))
                     log_entry["details"].append(f"slide {t_idx}: swapped image -> {mp} ({dims})")
 
-        elif action == "insert_visual":
+        elif action in ("insert_visual", "insert_image", "insert_table", "insert_chart"):
+            if action == "insert_table" and not op.get("table") and op.get("rows"):
+                op = dict(op, table=op["rows"])
+            elif action == "insert_image" and not op.get("file") and op.get("image_path"):
+                op = dict(op, file=op["image_path"])
             targets = _resolve_target_indices(op)
             for t_idx in targets:
                 if t_idx < 1 or t_idx > len(slide_order):
@@ -980,8 +995,10 @@ def edit_deck(
                     )
                     log_entry["details"].append(f"slide {t_idx}: attached new notes {npath}")
 
-        elif action == "add_slide":
-            spec_s = op.get("slide_spec") or {}
+        elif action in ("add_slide", "insert_slide"):
+            spec_s = op.get("slide_spec") or op.get("spec") or {
+                k: v for k, v in op.items() if k not in ("op", "action", "insert_at", "reason")
+            }
             pos = int(op.get("insert_at", len(slide_order) + 1))
             pos = max(1, min(len(slide_order) + 1, pos))
             layout = _choose_layout(before_info["layouts"], spec_s, pos)
@@ -1038,7 +1055,7 @@ def edit_deck(
             structural_changed = True
             log_entry["details"].append(f"inserted {new_spath} at position {pos} using layout '{layout['name']}'")
 
-        elif action == "delete_slides":
+        elif action in ("delete_slides", "delete_slide"):
             del_indices = sorted(set(_resolve_target_indices(op)), reverse=True)
             for d_idx in del_indices:
                 if d_idx < 1 or d_idx > len(slide_order):
@@ -1196,7 +1213,10 @@ def edit_deck(
                 if str(op.get("op") or op.get("action") or "").lower() == "replace_text":
                     f_str = str(op.get("find") or "")
                     r_str = str(op.get("replace") or "")
-                    if f_str and (f_str in token or token in f_str) and f_str != r_str:
+                    if f_str and f_str != r_str and (
+                        (token in f_str and token not in r_str)
+                        or (f_str in token and token not in r_str)
+                    ):
                         term_violations.append(
                             {
                                 "token": token,
