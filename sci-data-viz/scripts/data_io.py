@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Deterministic, auditable data I/O, SQLite read-only auditor, unit converter, and cleaning engine.
-
-Works with pure Python stdlib (csv, json, sqlite3, decimal, zipfile) and seamlessly interoperates
-with pandas/numpy/openpyxl when installed. Never silently drops, imputes, or mutates data.
-"""
+"""General data I/O, encoding/censoring/SI-unit primitives, read-only SQLite loader, and directory profiler."""
 
 from __future__ import annotations
 
+import argparse
 import csv
 import datetime as _dt
 import hashlib
+import importlib.util
 import json
 import math
+import platform
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
@@ -19,167 +18,69 @@ import zipfile
 from collections import Counter
 from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 getcontext().prec = 50
 
 SENTINEL_MISSING = {
-    "",
-    "na",
-    "n/a",
-    "nan",
-    "null",
-    "none",
-    "nil",
-    "?",
-    "-",
-    "--",
-    ".",
-    "missing",
-    "nd",
-    "n.d.",
-    "bdl",
-    "lod",
-    "<lod",
-    "<loq",
-    "未知",
-    "缺失",
-    "无",
+    "", "na", "n/a", "nan", "null", "none", "nil", "?", "-", "--", ".", "missing",
+    "nd", "n.d.", "bdl", "lod", "<lod", "<loq", "未知", "缺失", "无",
 }
-
-NUMERIC_SENTINELS = {-999.0, -9999.0, 9999.0, 99999.0}
-
 CENSORED_RE = re.compile(
     r"^\s*(<=|>=|<|>|≤|≥)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*([A-Za-z%/°℃μµ\^\-\.\u00B2\u00B3\u2070-\u2079]+))?\s*$"
 )
-CENSORED_TAG_RE = re.compile(r"^\s*(?:<\s*(?:lod|loq|dl|mdl)|>\s*(?:uloq|ulod)|bdl|nd|n\.d\.)\s*(?:\(([^)]+)\))?\s*$", re.IGNORECASE)
-
+CENSORED_TAG_RE = re.compile(r"^\s*(?:<\s*(?:lod|loq|dl|mdl)|>\s*(?:uloq|ulod)|bdl|nd|n\.d\.)\s*(?:\(([^)]+)\))?\s*$", re.I)
 UNIT_PATTERNS = [
-    re.compile(r"\(([^()]{1,42})\)\s*$"),
-    re.compile(r"\[([^\[\]]{1,42})\]\s*$"),
-    re.compile(r"（([^（）]{1,42})）\s*$"),
-    re.compile(r"【([^【】]{1,42})】\s*$"),
-    re.compile(r",\s*([A-Za-z%/°℃μµ0-9\^\-\.\s]{1,28})\s*$"),
+    re.compile(r"\(([^()]{1,36})\)\s*$"),
+    re.compile(r"\[([^\[\]]{1,36})\]\s*$"),
+    re.compile(r"（([^（）]{1,36})）\s*$"),
+    re.compile(r"【([^【】]{1,36})】\s*$"),
 ]
-
 DATE_FORMATS = (
-    "%Y-%m-%d",
-    "%Y/%m/%d",
-    "%Y-%m-%d %H:%M:%S",
-    "%Y/%m/%d %H:%M:%S",
-    "%Y-%m-%dT%H:%M:%S",
-    "%Y-%m-%dT%H:%M:%SZ",
-    "%Y-%m",
-    "%Y/%m",
-    "%d-%m-%Y",
-    "%m/%d/%Y",
+    "%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m", "%Y/%m", "%d-%m-%Y", "%m/%d/%Y",
 )
-
-# Canonical case-sensitive SI unit scale factors (dimension -> {unit_key: Decimal factor to base})
 _UNIT_ALIASES: Dict[str, str] = {
-    "µg/l": "ug/L",
-    "μg/l": "ug/L",
-    "ug/l": "ug/L",
-    "mcg/l": "ug/L",
-    "ng/l": "ng/L",
-    "mg/l": "mg/L",
-    "g/l": "g/L",
-    "mg/dl": "mg/dL",
-    "mg/ml": "mg/mL",
-    "ug/ml": "ug/mL",
-    "µg/ml": "ug/mL",
-    "μg/ml": "ug/mL",
-    "kg in a m^3 mixture": "kg/m³",
-    "kg/m^3": "kg/m³",
-    "kg/m3": "kg/m³",
-    "kg·m⁻³": "kg/m³",
-    "mpa, megapascals": "MPa",
-    "megapascals": "MPa",
-    "kpa": "kPa",
-    "pa": "Pa",
-    "gpa": "GPa",
-    "bar": "bar",
-    "ug/g": "ug/g",
-    "µg/g": "ug/g",
-    "μg/g": "ug/g",
-    "mg/kg": "mg/kg",
-    "g/kg": "g/kg",
-    "ug/kg": "ug/kg",
-    "µg/kg": "ug/kg",
-    "μg/kg": "ug/kg",
-    "mmol/l": "mmol/L",
-    "umol/l": "umol/L",
-    "µmol/l": "umol/L",
-    "μmol/l": "umol/L",
-    "mol/l": "mol/L",
-    "nmol/l": "nmol/L",
-    "℃": "°C",
-    "degc": "°C",
-    "°c": "°C",
-    "degf": "°F",
-    "°f": "°F",
+    "µg/l": "ug/L", "μg/l": "ug/L", "ug/l": "ug/L", "mcg/l": "ug/L", "ng/l": "ng/L",
+    "mg/l": "mg/L", "g/l": "g/L", "mg/dl": "mg/dL", "mg/ml": "mg/mL",
+    "ug/ml": "ug/mL", "µg/ml": "ug/mL", "μg/ml": "ug/mL",
+    "kg/m^3": "kg/m³", "kg/m3": "kg/m³", "kg·m⁻³": "kg/m³",
+    "kpa": "kPa", "pa": "Pa", "mpa": "MPa", "gpa": "GPa", "bar": "bar",
+    "ug/g": "ug/g", "µg/g": "ug/g", "μg/g": "ug/g", "mg/kg": "mg/kg", "g/kg": "g/kg",
+    "ug/kg": "ug/kg", "µg/kg": "ug/kg", "μg/kg": "ug/kg",
+    "mmol/l": "mmol/L", "umol/l": "umol/L", "µmol/l": "umol/L", "μmol/l": "umol/L",
+    "mol/l": "mol/L", "nmol/l": "nmol/L",
+    "℃": "°C", "degc": "°C", "°c": "°C", "degf": "°F", "°f": "°F",
 }
-
 _UNIT_DIMENSIONS: Dict[str, Tuple[str, Decimal]] = {
-    # Mass concentration (base = mg/L)
-    "ng/L": ("mass_conc", Decimal("1e-6")),
-    "ug/L": ("mass_conc", Decimal("1e-3")),
-    "mg/L": ("mass_conc", Decimal("1")),
-    "mg/dL": ("mass_conc", Decimal("10")),
-    "g/L": ("mass_conc", Decimal("1000")),
-    "mg/mL": ("mass_conc", Decimal("1000")),
-    "ug/mL": ("mass_conc", Decimal("1")),
-    # Molar concentration (base = mmol/L)
-    "nmol/L": ("molar_conc", Decimal("1e-6")),
-    "umol/L": ("molar_conc", Decimal("1e-3")),
-    "mmol/L": ("molar_conc", Decimal("1")),
-    "mol/L": ("molar_conc", Decimal("1000")),
-    # Mass fraction (base = mg/kg == ppm mass)
-    "ug/kg": ("mass_frac", Decimal("1e-3")),
-    "mg/kg": ("mass_frac", Decimal("1")),
-    "ug/g": ("mass_frac", Decimal("1")),
-    "g/kg": ("mass_frac", Decimal("1000")),
-    # Mass (base = mg)
-    "ng": ("mass", Decimal("1e-6")),
-    "ug": ("mass", Decimal("1e-3")),
-    "µg": ("mass", Decimal("1e-3")),
-    "μg": ("mass", Decimal("1e-3")),
-    "mg": ("mass", Decimal("1")),
-    "g": ("mass", Decimal("1000")),
-    "kg": ("mass", Decimal("1000000")),
-    # Length (base = mm)
-    "nm": ("length", Decimal("1e-6")),
-    "um": ("length", Decimal("1e-3")),
-    "µm": ("length", Decimal("1e-3")),
-    "μm": ("length", Decimal("1e-3")),
-    "mm": ("length", Decimal("1")),
-    "cm": ("length", Decimal("10")),
-    "m": ("length", Decimal("1000")),
-    # Pressure (case-sensitive! mPa != MPa, base = Pa)
-    "mPa": ("pressure", Decimal("1e-3")),
-    "Pa": ("pressure", Decimal("1")),
-    "kPa": ("pressure", Decimal("1000")),
-    "MPa": ("pressure", Decimal("1000000")),
-    "GPa": ("pressure", Decimal("1000000000")),
-    "bar": ("pressure", Decimal("100000")),
-    # Time (base = s)
-    "ms": ("time", Decimal("1e-3")),
-    "s": ("time", Decimal("1")),
-    "sec": ("time", Decimal("1")),
-    "min": ("time", Decimal("60")),
-    "h": ("time", Decimal("3600")),
-    "hr": ("time", Decimal("3600")),
-    "day": ("time", Decimal("86400")),
-    "d": ("time", Decimal("86400")),
+    "ng/L": ("mass_conc", Decimal("1e-6")), "ug/L": ("mass_conc", Decimal("1e-3")),
+    "mg/L": ("mass_conc", Decimal("1")), "mg/dL": ("mass_conc", Decimal("10")),
+    "g/L": ("mass_conc", Decimal("1000")), "mg/mL": ("mass_conc", Decimal("1000")), "ug/mL": ("mass_conc", Decimal("1")),
+    "nmol/L": ("molar_conc", Decimal("1e-6")), "umol/L": ("molar_conc", Decimal("1e-3")),
+    "mmol/L": ("molar_conc", Decimal("1")), "mol/L": ("molar_conc", Decimal("1000")),
+    "ug/kg": ("mass_frac", Decimal("1e-3")), "mg/kg": ("mass_frac", Decimal("1")),
+    "ug/g": ("mass_frac", Decimal("1")), "g/kg": ("mass_frac", Decimal("1000")),
+    "ng": ("mass", Decimal("1e-6")), "ug": ("mass", Decimal("1e-3")), "µg": ("mass", Decimal("1e-3")),
+    "μg": ("mass", Decimal("1e-3")), "mg": ("mass", Decimal("1")), "g": ("mass", Decimal("1000")), "kg": ("mass", Decimal("1000000")),
+    "nm": ("length", Decimal("1e-6")), "um": ("length", Decimal("1e-3")), "µm": ("length", Decimal("1e-3")),
+    "μm": ("length", Decimal("1e-3")), "mm": ("length", Decimal("1")), "cm": ("length", Decimal("10")), "m": ("length", Decimal("1000")),
+    "mPa": ("pressure", Decimal("1e-3")), "Pa": ("pressure", Decimal("1")), "kPa": ("pressure", Decimal("1000")),
+    "MPa": ("pressure", Decimal("1000000")), "GPa": ("pressure", Decimal("1000000000")), "bar": ("pressure", Decimal("100000")),
+    "ms": ("time", Decimal("1e-3")), "s": ("time", Decimal("1")), "sec": ("time", Decimal("1")),
+    "min": ("time", Decimal("60")), "h": ("time", Decimal("3600")), "hr": ("time", Decimal("3600")),
+    "day": ("time", Decimal("86400")), "d": ("time", Decimal("86400")),
 }
+DATA_EXTENSIONS = {".csv", ".tsv", ".json", ".jsonl", ".db", ".sqlite", ".sqlite3", ".xlsx", ".xls"}
+CJK_FONT_CANDIDATES = (
+    "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Source Han Sans CN",
+    "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Microsoft YaHei", "SimHei",
+    "PingFang SC", "Hiragino Sans GB", "Droid Sans Fallback", "AR PL UMing CN",
+)
 
 
 def sanitize_json(obj: Any) -> Any:
-    """Recursively replace NaN/Infinity floats with None so JSON serialization is strictly RFC 8259 valid."""
     if isinstance(obj, float):
-        if math.isnan(obj) or math.isinf(obj):
-            return None
-        return obj
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
     if isinstance(obj, Decimal):
         f = float(obj)
         return None if (math.isnan(f) or math.isinf(f)) else f
@@ -194,13 +95,26 @@ def dumps_strict_json(obj: Any, *, indent: int = 2) -> str:
     return json.dumps(sanitize_json(obj), ensure_ascii=False, indent=indent, allow_nan=False)
 
 
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = path.with_suffix(path.suffix + ".tmp")
+    try:
+        tmp_p.write_text(content, encoding="utf-8")
+        tmp_p.replace(path)
+    except OSError:
+        path.write_text(content, encoding="utf-8")
+        try:
+            tmp_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def normalize_unit_token(unit: Optional[str]) -> Optional[str]:
     if unit is None:
         return None
     u = str(unit).strip()
     if not u:
         return None
-    # Preserve case-sensitive pressure tokens first (mPa vs MPa)
     if u in ("mPa", "MPa", "kPa", "GPa", "Pa"):
         return u
     u_mu = u.replace("μ", "u").replace("µ", "u")
@@ -208,16 +122,11 @@ def normalize_unit_token(unit: Optional[str]) -> Optional[str]:
         return u
     if u_mu in _UNIT_DIMENSIONS:
         return u_mu
-    low = u.lower()
-    if low in _UNIT_ALIASES:
-        return _UNIT_ALIASES[low]
-    return u
+    return _UNIT_ALIASES.get(u.lower(), u)
 
 
 def convert_unit_value(val: float | str | Decimal, from_unit: str, to_unit: str) -> Tuple[Optional[float], Optional[str]]:
-    """50-digit Decimal exact unit conversion; returns (converted_float, error_or_None)."""
-    fu = normalize_unit_token(from_unit)
-    tu = normalize_unit_token(to_unit)
+    fu, tu = normalize_unit_token(from_unit), normalize_unit_token(to_unit)
     if not fu or not tu:
         return None, f"Missing unit for conversion ({from_unit} -> {to_unit})."
     try:
@@ -226,30 +135,16 @@ def convert_unit_value(val: float | str | Decimal, from_unit: str, to_unit: str)
         return None, f"Non-decimal numeric value: {val!r}"
     if fu == tu:
         return float(d), None
-    # Affine temperatures
     if fu in ("°C", "K", "°F") and tu in ("°C", "K", "°F"):
-        if fu == "°C":
-            c = d
-        elif fu == "K":
-            c = d - Decimal("273.15")
-        else:
-            c = (d - Decimal("32")) * Decimal("5") / Decimal("9")
-        if tu == "°C":
-            res = c
-        elif tu == "K":
-            res = c + Decimal("273.15")
-        else:
-            res = c * Decimal("9") / Decimal("5") + Decimal("32")
+        c = d if fu == "°C" else (d - Decimal("273.15") if fu == "K" else (d - Decimal("32")) * Decimal("5") / Decimal("9"))
+        res = c if tu == "°C" else (c + Decimal("273.15") if tu == "K" else c * Decimal("9") / Decimal("5") + Decimal("32"))
         return float(res), None
-
-    f_info = _UNIT_DIMENSIONS.get(fu)
-    t_info = _UNIT_DIMENSIONS.get(tu)
-    if not f_info or not t_info:
+    fi, ti = _UNIT_DIMENSIONS.get(fu), _UNIT_DIMENSIONS.get(tu)
+    if not fi or not ti:
         return None, f"Unsupported unit conversion: '{from_unit}' -> '{to_unit}'."
-    if f_info[0] != t_info[0]:
-        return None, f"Incompatible unit dimensions: '{from_unit}' ({f_info[0]}) vs '{to_unit}' ({t_info[0]})."
-    res = d * f_info[1] / t_info[1]
-    return float(res), None
+    if fi[0] != ti[0]:
+        return None, f"Incompatible unit dimensions: '{from_unit}' ({fi[0]}) vs '{to_unit}' ({ti[0]})."
+    return float(d * fi[1] / ti[1]), None
 
 
 def sha256_file(path: Path) -> str:
@@ -261,36 +156,18 @@ def sha256_file(path: Path) -> str:
 
 
 def extract_unit_from_name(col_name: str) -> Tuple[str, Optional[str]]:
-    """Return (clean_base_name, normalized_unit_or_None) from a column header.
-
-    Handles double-parenthesis scientific headers such as:
-      - 'Cement (component 1)(kg in a m^3 mixture)' -> ('Cement', 'kg/m³')
-      - 'Concrete compressive strength(MPa, megapascals)' -> ('Concrete compressive strength', 'MPa')
-      - 'CO₂通量 (mmol·m⁻²·h⁻¹)' -> ('CO₂通量', 'mmol·m⁻²·h⁻¹')
-    """
     s = str(col_name).strip()
-    unit_found: Optional[str] = None
-    base = s
     for pat in UNIT_PATTERNS:
         m = pat.search(s)
         if m:
-            candidate = m.group(1).strip()
-            low_cand = candidate.lower()
-            is_known_long_unit = (
-                low_cand in _UNIT_ALIASES
-                or any(tok in low_cand for tok in ("kg", "mpa", "kpa", "g/l", "mg/l", "mol", "m^3", "m³", "day", "hour", "ppm", "%"))
-            )
-            if candidate and (len(candidate.split()) <= 4 or is_known_long_unit):
+            cand = m.group(1).strip()
+            if cand and len(cand.split()) <= 4:
                 base = s[: m.start()].strip(" _-,")
-                unit_found = normalize_unit_token(candidate) or candidate
-                break
-    # Strip trailing parenthetical component index annotations like '(component 1)' from display base name
-    base_clean = re.sub(r"\s*\(component\s*\d+\)\s*$", "", base, flags=re.IGNORECASE).strip(" _-,")
-    return (base_clean or base or s), unit_found
+                return (base or s), (normalize_unit_token(cand) or cand)
+    return s, None
 
 
 def detect_encoding(path: Path) -> str:
-    """Detect text encoding including BOM-less UTF-16 LE/BE, UTF-8/BOM, GB18030, Shift-JIS, Big5, CP1252."""
     raw = path.read_bytes()
     if not raw:
         return "utf-8"
@@ -300,8 +177,6 @@ def detect_encoding(path: Path) -> str:
         return "utf-16-le"
     if raw.startswith(b"\xfe\xff"):
         return "utf-16-be"
-
-    # BOM-less UTF-16 heuristic via even/odd NUL byte cadence
     sample = raw[:4096]
     if len(sample) >= 8 and (len(sample) % 2 == 0 or len(raw) % 2 == 0):
         even_nul = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
@@ -309,29 +184,22 @@ def detect_encoding(path: Path) -> str:
         half = max(1, len(sample) // 2)
         if odd_nul / half > 0.25 and even_nul / half < 0.05:
             try:
-                dec = raw.decode("utf-16-le")
-                if "\x00" not in dec:
+                if "\x00" not in raw.decode("utf-16-le"):
                     return "utf-16-le"
             except UnicodeDecodeError:
                 pass
         if even_nul / half > 0.25 and odd_nul / half < 0.05:
             try:
-                dec = raw.decode("utf-16-be")
-                if "\x00" not in dec:
+                if "\x00" not in raw.decode("utf-16-be"):
                     return "utf-16-be"
             except UnicodeDecodeError:
                 pass
-
     try:
-        dec = raw.decode("utf-8")
-        if "\x00" not in dec:
+        if "\x00" not in raw.decode("utf-8"):
             return "utf-8"
     except UnicodeDecodeError:
         pass
-
-    # Score CJK and Western legacy encodings by valid decode & script naturalness
-    best_enc = "latin-1"
-    best_score = -1e9
+    best_enc, best_sc = "latin-1", -1e9
     for enc in ("gb18030", "shift_jis", "big5", "cp1252"):
         try:
             txt = raw.decode(enc)
@@ -340,89 +208,66 @@ def detect_encoding(path: Path) -> str:
         if "\x00" in txt or "\ufffd" in txt:
             continue
         cjk = sum(1 for ch in txt if 0x4E00 <= ord(ch) <= 0x9FFF)
-        kana = sum(1 for ch in txt if (0x3040 <= ord(ch) <= 0x30FF))
-        latin_ext = sum(1 for ch in txt if 0x00A0 <= ord(ch) <= 0x00FF)
+        cjk_p = sum(1 for ch in txt if (0x3000 <= ord(ch) <= 0x303F) or (0xFF01 <= ord(ch) <= 0xFF60))
+        kana = sum(1 for ch in txt if 0x3040 <= ord(ch) <= 0x30FF)
+        lat = sum(1 for ch in txt if 0x00A0 <= ord(ch) <= 0x00FF)
+        wsym = sum(1 for ch in txt if ch in "°µ±²³×÷€£¥§©®")
         ctrl = sum(1 for ch in txt if ord(ch) < 32 and ch not in ("\n", "\r", "\t"))
         if enc == "shift_jis":
-            sc = kana * 4.0 + cjk * 1.2 - ctrl * 50.0
-        elif enc == "gb18030":
-            sc = cjk * 2.5 - ctrl * 50.0
-        elif enc == "big5":
-            sc = cjk * 2.2 - ctrl * 50.0
+            sc = kana * 4.0 + (cjk + cjk_p) * 1.4 - ctrl * 50.0
+        elif enc in ("gb18030", "big5"):
+            mult = 3.8 if (cjk + cjk_p) >= 3 else 1.0
+            sc = (cjk + cjk_p) * (mult if enc == "gb18030" else mult * 0.92) - ctrl * 50.0
         else:
-            sc = latin_ext * 1.5 - ctrl * 50.0
-        if sc > best_score:
-            best_score = sc
-            best_enc = enc
+            sc = lat * 0.8 + wsym * 2.2 - ctrl * 50.0
+        if sc > best_sc:
+            best_sc, best_enc = sc, enc
     return best_enc
 
 
 def is_missing_token(val: Any) -> bool:
-    if val is None:
+    if val is None or (isinstance(val, float) and math.isnan(val)):
         return True
-    if isinstance(val, float) and math.isnan(val):
-        return True
-    if isinstance(val, str):
-        return val.strip().lower() in SENTINEL_MISSING
-    return False
+    return val.strip().lower() in SENTINEL_MISSING if isinstance(val, str) else False
 
 
 def parse_censored_token(val: Any) -> Optional[Dict[str, Any]]:
-    """Detect left/right censored scientific readings such as '<0.05', '<LOD', '>1200' without imputing 0."""
-    if not isinstance(val, str):
+    if not isinstance(val, str) or not val.strip():
         return None
     s = val.strip()
-    if not s:
-        return None
     m = CENSORED_RE.match(s)
     if m:
         op, num_s, unit_s = m.group(1), m.group(2), m.group(3)
-        direction = "left" if op in ("<", "<=", "≤") else "right"
         try:
-            bound = float(num_s)
+            bnd = float(num_s)
         except ValueError:
-            bound = None
-        return {
-            "raw": s,
-            "operator": op,
-            "direction": direction,
-            "bound": bound,
-            "unit": normalize_unit_token(unit_s) if unit_s else None,
-        }
+            bnd = None
+        return {"raw": s, "operator": op, "direction": "left" if op in ("<", "<=", "≤") else "right", "bound": bnd, "unit": normalize_unit_token(unit_s) if unit_s else None}
     m2 = CENSORED_TAG_RE.match(s)
     if m2:
-        direction = "right" if s.lstrip().startswith(">") else "left"
-        bound = None
+        d = "right" if s.lstrip().startswith(">") else "left"
+        bnd = None
         if m2.group(1):
             try:
-                bound = float(re.sub(r"[^0-9eE.+\-]", "", m2.group(1)))
+                bnd = float(re.sub(r"[^0-9eE.+\-]", "", m2.group(1)))
             except ValueError:
-                bound = None
-        return {"raw": s, "operator": "<" if direction == "left" else ">", "direction": direction, "bound": bound, "unit": None}
+                bnd = None
+        return {"raw": s, "operator": "<" if d == "left" else ">", "direction": d, "bound": bnd, "unit": None}
     return None
 
 
 def try_parse_float(val: Any) -> Tuple[Optional[float], bool]:
-    """Return (float_value, parsed_ok). Strips thousand commas and whitespace; rejects censored tokens."""
-    if is_missing_token(val):
-        return None, False
-    if isinstance(val, bool):
+    if is_missing_token(val) or isinstance(val, bool):
         return None, False
     if isinstance(val, (int, float)):
         f = float(val)
-        return (None, False) if math.isnan(f) or math.isinf(f) else (f, True)
+        return (None, False) if (math.isnan(f) or math.isinf(f)) else (f, True)
     s = str(val).strip()
-    if not s:
+    if not s or parse_censored_token(s) is not None:
         return None, False
-    if parse_censored_token(s) is not None:
-        return None, False
-    # Support Lancet/scientific middle-dot decimal (e.g. '1·59') and Unicode minus
-    s_clean = s.replace("\u2212", "-").replace("·", ".").replace(",", "")
     try:
-        f = float(s_clean)
-        if math.isnan(f) or math.isinf(f):
-            return None, False
-        return f, True
+        f = float(s.replace("\u2212", "-").replace("·", ".").replace(",", ""))
+        return (None, False) if (math.isnan(f) or math.isinf(f)) else (f, True)
     except ValueError:
         return None, False
 
@@ -435,9 +280,7 @@ def try_parse_datetime(val: Any) -> Optional[_dt.datetime]:
     if isinstance(val, _dt.date):
         return _dt.datetime(val.year, val.month, val.day)
     s = str(val).strip()
-    if not s or len(s) < 6:
-        return None
-    if re.fullmatch(r"[+-]?\d+(\.\d+)?", s):
+    if len(s) < 6 or re.fullmatch(r"[+-]?\d+(\.\d+)?", s):
         return None
     try:
         return _dt.datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
@@ -453,28 +296,21 @@ def try_parse_datetime(val: Any) -> Optional[_dt.datetime]:
 
 def _is_preamble_line(line: str) -> bool:
     s = line.strip()
-    if not s:
-        return True
-    if s.startswith(("#", "//", "/*", "※")):
-        return True
-    return False
+    return (not s) or s.startswith(("#", "//", "/*", "※"))
 
 
 def _is_footer_row(row: Sequence[str], expected_cols: int) -> bool:
-    """Detect single-cell explanatory footer/note lines at bottom of scientific CSVs without dropping valid data."""
     non_empty = [c.strip() for c in row if str(c).strip() != ""]
     if not non_empty:
         return True
     first = non_empty[0]
-    first_low = first.lower()
+    low = first.lower()
     if expected_cols >= 2 and len(non_empty) == 1:
         if first.startswith(("#", "注", "备注", "说明", "来源", "合计", "总计", "*")):
             return True
-        if any(first_low.startswith(p) for p in ("note:", "notes:", "source:", "footnote", "remark", "total:", "summary:")):
+        if any(low.startswith(p) for p in ("note:", "notes:", "source:", "footnote", "remark", "total:", "summary:")):
             return True
-    if first.startswith(("备注：", "备注:", "注：", "注:", "说明：", "说明:")):
-        return True
-    return False
+    return first.startswith(("备注：", "备注:", "注：", "注:", "说明：", "说明:"))
 
 
 def _detect_delimiter(sample_lines: Sequence[str], suffix: str) -> str:
@@ -483,137 +319,103 @@ def _detect_delimiter(sample_lines: Sequence[str], suffix: str) -> str:
     lines = [ln for ln in sample_lines if ln.strip() and not _is_preamble_line(ln)][:12]
     if not lines:
         return ","
-    candidates = [",", "\t", ";", "|"]
     scores: Dict[str, float] = {}
-    for d in candidates:
-        counts = [ln.count(d) for ln in lines]
-        if counts[0] > 0 and min(counts) == max(counts):
-            scores[d] = counts[0] * 10.0
-        elif counts[0] > 0:
-            consistent = sum(1 for c in counts if c == counts[0])
-            scores[d] = consistent * 2.0 + sum(counts) * 0.2
-    if not scores:
-        return ","
-    return max(scores, key=lambda k: scores[k])
-
-
-def _col_letters_to_idx(ref: str) -> int:
-    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
-    idx = 0
-    for ch in letters:
-        idx = idx * 26 + (ord(ch) - ord("A") + 1)
-    return max(0, idx - 1)
-
-
-def _normalize_xlsx_target(target: str) -> str:
-    t = str(target).strip().replace("\\", "/")
-    if t.startswith("/"):
-        t = t.lstrip("/")
-    while t.startswith("./"):
-        t = t[2:]
-    if not t.startswith("xl/"):
-        t = "xl/" + t
-    return t
+    for d in (",", "\t", ";", "|"):
+        cnts = [ln.count(d) for ln in lines]
+        if cnts[0] > 0:
+            scores[d] = cnts[0] * 10.0 if min(cnts) == max(cnts) else sum(1 for c in cnts if c == cnts[0]) * 2.0 + sum(cnts) * 0.2
+    return max(scores, key=lambda k: scores[k]) if scores else ","
 
 
 def _read_xlsx_stdlib_all_sheets(path: Path) -> Dict[str, List[List[Any]]]:
-    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-    ns_pkg_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns_m = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns_pr = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+    def _col_idx(ref: str) -> int:
+        idx = 0
+        for ch in "".join(c for c in ref if c.isalpha()).upper():
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+        return max(0, idx - 1)
 
     with zipfile.ZipFile(path, "r") as zf:
-        names_in_zip = set(zf.namelist())
-        shared_strings: List[str] = []
-        if "xl/sharedStrings.xml" in names_in_zip:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            for si in ss_root.findall(f"{{{ns_main}}}si"):
-                shared_strings.append("".join(t.text or "" for t in si.iter(f"{{{ns_main}}}t")))
-
+        znames = set(zf.namelist())
+        sst: List[str] = []
+        if "xl/sharedStrings.xml" in znames:
+            for si in ET.fromstring(zf.read("xl/sharedStrings.xml")).findall(f"{{{ns_m}}}si"):
+                sst.append("".join(t.text or "" for t in si.iter(f"{{{ns_m}}}t")))
         rel_map: Dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in names_in_zip:
-            rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-            for rel in rel_root.findall(f"{{{ns_pkg_rel}}}Relationship"):
-                rid = rel.attrib.get("Id", "")
-                tgt = rel.attrib.get("Target", "")
+        if "xl/_rels/workbook.xml.rels" in znames:
+            for rel in ET.fromstring(zf.read("xl/_rels/workbook.xml.rels")).findall(f"{{{ns_pr}}}Relationship"):
+                rid, tgt = rel.attrib.get("Id", ""), rel.attrib.get("Target", "").strip().replace("\\", "/").lstrip("/")
+                while tgt.startswith("./"):
+                    tgt = tgt[2:]
                 if rid and tgt:
-                    rel_map[rid] = _normalize_xlsx_target(tgt)
-
-        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-        sheet_entries: List[Tuple[str, str]] = []
-        low_map = {z.lower(): z for z in names_in_zip}
-        for sh in wb_root.findall(f".//{{{ns_main}}}sheet"):
-            sname = sh.attrib.get("name", "Sheet")
-            rid = sh.attrib.get(f"{{{ns_rel}}}id", "")
-            member = rel_map.get(rid)
-            if member and member in names_in_zip:
-                sheet_entries.append((sname, member))
-            elif member and member.lower() in low_map:
-                sheet_entries.append((sname, low_map[member.lower()]))
-
-        sheets_data: Dict[str, List[List[Any]]] = {}
-        for sname, member in sheet_entries:
-            s_root = ET.fromstring(zf.read(member))
+                    rel_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+        low_map = {z.lower(): z for z in znames}
+        out: Dict[str, List[List[Any]]] = {}
+        for sh in ET.fromstring(zf.read("xl/workbook.xml")).findall(f".//{{{ns_m}}}sheet"):
+            sname, rid = sh.attrib.get("name", "Sheet"), sh.attrib.get(f"{{{ns_r}}}id", "")
+            mem = rel_map.get(rid)
+            mem = mem if (mem in znames) else (low_map.get(mem.lower()) if mem else None)
+            if not mem:
+                continue
             grid: List[List[Any]] = []
-            for row_el in s_root.findall(f".//{{{ns_main}}}sheetData/{{{ns_main}}}row"):
-                row_cells: Dict[int, Any] = {}
+            for row_el in ET.fromstring(zf.read(mem)).findall(f".//{{{ns_m}}}sheetData/{{{ns_m}}}row"):
+                rcells: Dict[int, Any] = {}
                 max_c = -1
-                for c_el in row_el.findall(f"{{{ns_main}}}c"):
+                for c_el in row_el.findall(f"{{{ns_m}}}c"):
                     ref = c_el.attrib.get("r", "")
-                    c_idx = _col_letters_to_idx(ref) if ref else (max_c + 1)
-                    max_c = max(max_c, c_idx)
-                    ctype = c_el.attrib.get("t", "")
-                    val: Any = None
-                    if ctype == "s":
-                        v_el = c_el.find(f"{{{ns_main}}}v")
-                        if v_el is not None and v_el.text is not None:
-                            si_idx = int(v_el.text)
-                            val = shared_strings[si_idx] if 0 <= si_idx < len(shared_strings) else ""
-                    elif ctype == "inlineStr":
-                        val = "".join(t.text or "" for t in c_el.iter(f"{{{ns_main}}}t"))
-                    elif ctype == "b":
-                        v_el = c_el.find(f"{{{ns_main}}}v")
-                        val = (v_el.text == "1") if (v_el is not None) else None
-                    elif ctype == "str":
-                        v_el = c_el.find(f"{{{ns_main}}}v")
+                    ci = _col_idx(ref) if ref else (max_c + 1)
+                    max_c = max(max_c, ci)
+                    ct = c_el.attrib.get("t", "")
+                    v_el = c_el.find(f"{{{ns_m}}}v")
+                    if ct == "s" and v_el is not None and v_el.text is not None:
+                        si_i = int(v_el.text)
+                        val: Any = sst[si_i] if 0 <= si_i < len(sst) else ""
+                    elif ct == "inlineStr":
+                        val = "".join(t.text or "" for t in c_el.iter(f"{{{ns_m}}}t"))
+                    elif ct == "b":
+                        val = (v_el.text == "1") if v_el is not None else None
+                    elif ct == "str":
                         val = v_el.text if v_el is not None else ""
+                    elif v_el is not None and v_el.text is not None:
+                        rt = v_el.text.strip()
+                        fv, ok = try_parse_float(rt)
+                        val = fv if ok else rt
                     else:
-                        v_el = c_el.find(f"{{{ns_main}}}v")
-                        if v_el is not None and v_el.text is not None:
-                            raw_txt = v_el.text.strip()
-                            f_val, ok_f = try_parse_float(raw_txt)
-                            val = f_val if ok_f else raw_txt
-                    row_cells[c_idx] = val
+                        val = None
+                    rcells[ci] = val
                 if max_c >= 0:
-                    row_list = [row_cells.get(i) for i in range(max_c + 1)]
-                    if any(v is not None and str(v).strip() != "" for v in row_list):
-                        grid.append(row_list)
-            sheets_data[sname] = grid
-        return sheets_data
+                    rl = [rcells.get(i) for i in range(max_c + 1)]
+                    if any(v is not None and str(v).strip() != "" for v in rl):
+                        grid.append(rl)
+            out[sname] = grid
+        return out
 
 
 def _grid_to_columns_rows(grid: Sequence[Sequence[Any]]) -> Tuple[List[str], List[Dict[str, Any]], List[str]]:
-    warnings: List[str] = []
     if not grid:
         return [], [], ["Worksheet is empty."]
-    raw_header = [str(c).strip() if c is not None else "" for c in grid[0]]
-    seen_cols: Counter[str] = Counter()
+    warns: List[str] = []
+    seen: Counter[str] = Counter()
     cols: List[str] = []
-    for idx, c in enumerate(raw_header):
-        name = c if c else f"unnamed_col_{idx}"
-        seen_cols[name] += 1
-        if seen_cols[name] > 1:
-            new_name = f"{name}__dup{seen_cols[name]}"
-            warnings.append(f"Duplicate Excel header '{name}' renamed to '{new_name}'.")
-            cols.append(new_name)
+    for idx, c in enumerate(grid[0]):
+        name = (str(c).strip() if c is not None else "") or f"unnamed_col_{idx}"
+        seen[name] += 1
+        if seen[name] > 1:
+            nn = f"{name}__dup{seen[name]}"
+            warns.append(f"Duplicate Excel header '{name}' renamed to '{nn}'.")
+            cols.append(nn)
         else:
             cols.append(name)
-    rows: List[Dict[str, Any]] = []
+    rows = []
     for r in grid[1:]:
-        padded = list(r) + [None] * max(0, len(cols) - len(r))
-        rec = {cols[i]: (None if is_missing_token(padded[i]) else padded[i]) for i in range(len(cols))}
+        pad = list(r) + [None] * max(0, len(cols) - len(r))
+        rec = {cols[i]: (None if is_missing_token(pad[i]) else pad[i]) for i in range(len(cols))}
         if any(v is not None for v in rec.values()):
             rows.append(rec)
-    return cols, rows, warnings
+    return cols, rows, warns
 
 
 def _read_xlsx_all_sheets(path: Path) -> Tuple[Dict[str, Tuple[List[str], List[Dict[str, Any]], List[str]]], str]:
@@ -623,60 +425,38 @@ def _read_xlsx_all_sheets(path: Path) -> Tuple[Dict[str, Tuple[List[str], List[D
 
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
-                out: Dict[str, Tuple[List[str], List[Dict[str, Any]], List[str]]] = {}
-                for sname in wb.sheetnames:
-                    ws = wb[sname]
-                    grid = [
-                        list(r)
-                        for r in ws.iter_rows(values_only=True)
-                        if any(v is not None and str(v).strip() != "" for v in r)
-                    ]
-                    out[sname] = _grid_to_columns_rows(grid)
+                out = {
+                    s: _grid_to_columns_rows([list(r) for r in wb[s].iter_rows(values_only=True) if any(v is not None and str(v).strip() != "" for v in r)])
+                    for s in wb.sheetnames
+                }
                 return out, "openpyxl"
             finally:
                 wb.close()
         except Exception:
-            grids = _read_xlsx_stdlib_all_sheets(path)
-            return {sname: _grid_to_columns_rows(grid) for sname, grid in grids.items()}, "stdlib_xlsx_xml"
+            return {s: _grid_to_columns_rows(g) for s, g in _read_xlsx_stdlib_all_sheets(path).items()}, "stdlib_xlsx_xml"
+    import pandas as pd  # type: ignore
 
-    try:
-        import pandas as pd  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError("Reading legacy .xls files requires pandas/xlrd, which is not installed.") from exc
     xl = pd.ExcelFile(path)
-    out_xls: Dict[str, Tuple[List[str], List[Dict[str, Any]], List[str]]] = {}
-    for sname in xl.sheet_names:
-        df = xl.parse(sname)
-        cols = [str(c).strip() for c in df.columns]
-        rows = [
-            {str(k).strip(): (None if is_missing_token(v) else v) for k, v in rec.items()}
-            for rec in df.to_dict(orient="records")
-        ]
-        out_xls[sname] = (cols, rows, [])
-    return out_xls, "pandas"
+    out_p: Dict[str, Tuple[List[str], List[Dict[str, Any]], List[str]]] = {}
+    for s in xl.sheet_names:
+        df = xl.parse(s)
+        out_p[s] = (
+            [str(c).strip() for c in df.columns],
+            [{str(k).strip(): (None if is_missing_token(v) else v) for k, v in rec.items()} for rec in df.to_dict(orient="records")],
+            [],
+        )
+    return out_p, "pandas"
 
 
 def inspect_xlsx_sheets(path: str | Path) -> Dict[str, Any]:
     p = Path(path)
-    sheets_map, backend = _read_xlsx_all_sheets(p)
-    sheets_info = []
-    for sname, (cols, rows, warns) in sheets_map.items():
-        sheets_info.append(
-            {
-                "sheet": sname,
-                "row_count": len(rows),
-                "col_count": len(cols),
-                "columns": cols,
-                "warnings": warns,
-                "sample_rows": rows[:3],
-            }
-        )
+    smap, backend = _read_xlsx_all_sheets(p)
     return {
         "path": str(p),
         "sha256": sha256_file(p),
         "backend": backend,
-        "sheet_names": list(sheets_map.keys()),
-        "sheets": sheets_info,
+        "sheet_names": list(smap.keys()),
+        "sheets": [{"sheet": s, "row_count": len(r), "col_count": len(c), "columns": c, "warnings": w, "sample_rows": r[:3]} for s, (c, r, w) in smap.items()],
     }
 
 
@@ -688,444 +468,177 @@ def load_tabular(
     sql: Optional[str] = None,
     sheet: Optional[str | int] = 0,
 ) -> Dict[str, Any]:
-    """Load CSV/TSV/JSON/JSONL/SQLite/XLSX into a uniform auditable table dict."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Data source not found: {p}")
-
     ext = (fmt or p.suffix.lstrip(".")).lower()
     digest = sha256_file(p)
     warnings: List[str] = []
 
     if ext in ("db", "sqlite", "sqlite3"):
-        uri = f"file:{p.resolve().as_posix()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = sqlite3.connect(f"file:{p.resolve().as_posix()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             cur = conn.cursor()
             if sql:
-                query = sql.strip()
-                first_tok = query.lstrip("( ").split()[0].upper() if query else ""
-                if first_tok not in ("SELECT", "WITH", "PRAGMA", "EXPLAIN"):
-                    raise ValueError(f"Refused non-read-only SQL statement starting with '{first_tok}'.")
-                cur.execute(query)
+                q = sql.strip()
+                ftok = q.lstrip("( ").split()[0].upper() if q else ""
+                if ftok not in ("SELECT", "WITH", "PRAGMA", "EXPLAIN"):
+                    raise ValueError(f"Refused non-read-only SQL statement starting with '{ftok}'.")
+                cur.execute(q)
                 fetched = cur.fetchall()
                 cols = [d[0] for d in cur.description] if cur.description else []
                 rows = [dict(zip(cols, tuple(r))) for r in fetched]
-                return {
-                    "path": str(p),
-                    "sha256": digest,
-                    "format": "sqlite",
-                    "encoding": "sqlite-utf8",
-                    "delimiter": None,
-                    "table": table,
-                    "sql": query,
-                    "columns": cols,
-                    "rows": rows,
-                    "n_rows": len(rows),
-                    "warnings": warnings,
-                }
-            cur.execute(
-                "SELECT type, name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name"
-            )
-            objects = cur.fetchall()
+                return {"path": str(p), "sha256": digest, "format": "sqlite", "encoding": "sqlite-utf8", "delimiter": None, "table": table, "sql": q, "columns": cols, "rows": rows, "n_rows": len(rows), "warnings": warnings}
+            cur.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name")
             valid_tables: List[Tuple[str, int]] = []
-            for obj_t, obj_n in objects:
+            for ot, on in cur.fetchall():
                 try:
-                    cur.execute(f'SELECT COUNT(*) FROM "{obj_n}"')
-                    cnt = int(cur.fetchone()[0])
-                    valid_tables.append((obj_n, cnt))
+                    cur.execute(f'SELECT COUNT(*) FROM "{on}"')
+                    valid_tables.append((on, int(cur.fetchone()[0])))
                 except sqlite3.Error as exc:
-                    warnings.append(f"Isolated broken SQLite {obj_t} '{obj_n}': {exc}")
+                    warnings.append(f"Isolated broken SQLite {ot} '{on}': {exc}")
             if not valid_tables:
                 raise ValueError(f"SQLite database has no readable user tables: {p}")
-            valid_names = [t[0] for t in valid_tables]
+            vnames = [t[0] for t in valid_tables]
             if table:
-                if table not in valid_names:
-                    raise ValueError(f"Table '{table}' not readable in {p}. Readable: {valid_names}")
+                if table not in vnames:
+                    raise ValueError(f"Table '{table}' not readable in {p}. Readable: {vnames}")
                 chosen = table
             else:
-                # Pick largest non-metadata table by default
-                non_meta = [t for t in valid_tables if not any(k in t[0].lower() for k in ("metadata", "dict", "schema"))]
-                pool = non_meta or valid_tables
-                chosen = max(pool, key=lambda x: x[1])[0]
+                chosen = max(valid_tables, key=lambda x: x[1])[0]
                 if len(valid_tables) > 1:
-                    warnings.append(f"Multiple SQLite tables present {valid_names}; loaded '{chosen}'.")
-            query = f'SELECT * FROM "{chosen}"'
-            cur.execute(query)
+                    warnings.append(f"Multiple SQLite tables present {vnames}; loaded '{chosen}'.")
+            q = f'SELECT * FROM "{chosen}"'
+            cur.execute(q)
             fetched = cur.fetchall()
             cols = [d[0] for d in cur.description] if cur.description else []
             rows = [dict(zip(cols, tuple(r))) for r in fetched]
-            return {
-                "path": str(p),
-                "sha256": digest,
-                "format": "sqlite",
-                "encoding": "sqlite-utf8",
-                "delimiter": None,
-                "table": chosen,
-                "sql": query,
-                "columns": cols,
-                "rows": rows,
-                "n_rows": len(rows),
-                "warnings": warnings,
-            }
+            return {"path": str(p), "sha256": digest, "format": "sqlite", "encoding": "sqlite-utf8", "delimiter": None, "table": chosen, "sql": q, "columns": cols, "rows": rows, "n_rows": len(rows), "warnings": warnings}
         finally:
             conn.close()
 
     if ext in ("csv", "tsv", "txt"):
         enc = detect_encoding(p)
-        text = p.read_text(encoding=enc, errors="replace")
-        # Strip leading BOM char if present after utf-16 decode
-        if text.startswith("\ufeff"):
-            text = text[1:]
+        text = p.read_text(encoding=enc, errors="replace").lstrip("\ufeff")
         raw_text_lines = text.splitlines()
-        preamble_lines: List[str] = []
-        body_start = 0
-        while body_start < len(raw_text_lines) and _is_preamble_line(raw_text_lines[body_start]):
-            if raw_text_lines[body_start].strip():
-                preamble_lines.append(raw_text_lines[body_start].strip())
-            body_start += 1
-        active_lines = raw_text_lines[body_start:]
-        if preamble_lines:
-            warnings.append(f"Stripped {len(preamble_lines)} preamble comment/note line(s) before CSV header.")
-
-        delim = _detect_delimiter(active_lines, p.suffix)
-        reader = csv.reader(active_lines, delimiter=delim)
-        raw_lines = [r for r in reader if any(cell.strip() != "" for cell in r)]
+        preamble: List[str] = []
+        b0 = 0
+        while b0 < len(raw_text_lines) and _is_preamble_line(raw_text_lines[b0]):
+            if raw_text_lines[b0].strip():
+                preamble.append(raw_text_lines[b0].strip())
+            b0 += 1
+        active = raw_text_lines[b0:]
+        if preamble:
+            warnings.append(f"Stripped {len(preamble)} preamble comment/note line(s) before CSV header.")
+        delim = _detect_delimiter(active, p.suffix)
+        raw_lines = [r for r in csv.reader(active, delimiter=delim) if any(c.strip() != "" for c in r)]
         if not raw_lines:
-            return {
-                "path": str(p),
-                "sha256": digest,
-                "format": ext,
-                "encoding": enc,
-                "delimiter": delim,
-                "table": None,
-                "sql": None,
-                "columns": [],
-                "rows": [],
-                "n_rows": 0,
-                "stripped_preamble_lines": preamble_lines,
-                "stripped_footer_lines": [],
-                "warnings": warnings + ["File is empty."],
-            }
-        raw_header = [c.strip() for c in raw_lines[0]]
-        seen_cols: Counter[str] = Counter()
-        cols: List[str] = []
-        for idx, c in enumerate(raw_header):
-            name = c if c else f"unnamed_col_{idx}"
-            seen_cols[name] += 1
-            if seen_cols[name] > 1:
-                new_name = f"{name}__dup{seen_cols[name]}"
-                warnings.append(f"Duplicate header '{name}' renamed to '{new_name}'.")
-                cols.append(new_name)
-            else:
-                cols.append(name)
-
-        data_lines = list(raw_lines[1:])
-        footer_lines: List[str] = []
-        while data_lines and _is_footer_row(data_lines[-1], len(cols)):
-            footer_lines.insert(0, delim.join(data_lines.pop()).strip())
-        if footer_lines:
-            warnings.append(f"Stripped {len(footer_lines)} trailing footer/note line(s) after data rows.")
-
-        rows = []
-        ragged = 0
-        for row in data_lines:
+            return {"path": str(p), "sha256": digest, "format": ext, "encoding": enc, "delimiter": delim, "table": None, "sql": None, "columns": [], "rows": [], "n_rows": 0, "stripped_preamble_lines": preamble, "stripped_footer_lines": [], "warnings": warnings + ["File is empty."]}
+        seen: Counter[str] = Counter()
+        cols = []
+        for idx, c in enumerate(raw_lines[0]):
+            name = c.strip() or f"unnamed_col_{idx}"
+            seen[name] += 1
+            cols.append(f"{name}__dup{seen[name]}" if seen[name] > 1 else name)
+        dlines = list(raw_lines[1:])
+        footers: List[str] = []
+        while dlines and _is_footer_row(dlines[-1], len(cols)):
+            footers.insert(0, delim.join(dlines.pop()).strip())
+        if footers:
+            warnings.append(f"Stripped {len(footers)} trailing footer/note line(s) after data rows.")
+        rows, ragged = [], 0
+        for row in dlines:
             if len(row) != len(cols):
                 ragged += 1
-            padded = list(row) + [""] * max(0, len(cols) - len(row))
-            rows.append({cols[i]: padded[i].strip() for i in range(len(cols))})
+            pad = list(row) + [""] * max(0, len(cols) - len(row))
+            rows.append({cols[i]: pad[i].strip() for i in range(len(cols))})
         if ragged:
             warnings.append(f"{ragged} row(s) had column count mismatch relative to header ({len(cols)} cols).")
-        return {
-            "path": str(p),
-            "sha256": digest,
-            "format": ext,
-            "encoding": enc,
-            "delimiter": delim,
-            "table": None,
-            "sql": None,
-            "columns": cols,
-            "rows": rows,
-            "n_rows": len(rows),
-            "stripped_preamble_lines": preamble_lines,
-            "stripped_footer_lines": footer_lines,
-            "warnings": warnings,
-        }
+        return {"path": str(p), "sha256": digest, "format": ext, "encoding": enc, "delimiter": delim, "table": None, "sql": None, "columns": cols, "rows": rows, "n_rows": len(rows), "stripped_preamble_lines": preamble, "stripped_footer_lines": footers, "warnings": warnings}
 
-    if ext == "json":
+    if ext in ("json", "jsonl"):
         enc = detect_encoding(p)
-        obj = json.loads(p.read_text(encoding=enc))
-        if isinstance(obj, list):
-            records = obj
-        elif isinstance(obj, dict):
-            for k in ("data", "records", "rows", "items", "observations"):
-                if isinstance(obj.get(k), list):
-                    records = obj[k]
-                    break
-            else:
-                records = [obj]
+        if ext == "jsonl":
+            records = [json.loads(ln) for ln in p.read_text(encoding=enc).splitlines() if ln.strip()]
         else:
-            raise ValueError(f"Unsupported JSON top-level type: {type(obj).__name__}")
+            obj = json.loads(p.read_text(encoding=enc))
+            if isinstance(obj, list):
+                records = obj
+            elif isinstance(obj, dict):
+                records = next((obj[k] for k in ("data", "records", "rows", "items", "observations") if isinstance(obj.get(k), list)), [obj])
+            else:
+                raise ValueError(f"Unsupported JSON top-level type: {type(obj).__name__}")
         cols = []
         for rec in records:
             if isinstance(rec, dict):
                 for k in rec.keys():
-                    if k not in cols:
+                    if str(k) not in cols:
                         cols.append(str(k))
         rows = [{c: (rec.get(c) if isinstance(rec, dict) else None) for c in cols} for rec in records]
-        return {
-            "path": str(p),
-            "sha256": digest,
-            "format": "json",
-            "encoding": enc,
-            "delimiter": None,
-            "table": None,
-            "sql": None,
-            "columns": cols,
-            "rows": rows,
-            "n_rows": len(rows),
-            "warnings": warnings,
-        }
-
-    if ext == "jsonl":
-        enc = detect_encoding(p)
-        records = [json.loads(line) for line in p.read_text(encoding=enc).splitlines() if line.strip()]
-        cols = []
-        for rec in records:
-            if isinstance(rec, dict):
-                for k in rec.keys():
-                    if k not in cols:
-                        cols.append(str(k))
-        rows = [{c: (rec.get(c) if isinstance(rec, dict) else None) for c in cols} for rec in records]
-        return {
-            "path": str(p),
-            "sha256": digest,
-            "format": "jsonl",
-            "encoding": enc,
-            "delimiter": None,
-            "table": None,
-            "sql": None,
-            "columns": cols,
-            "rows": rows,
-            "n_rows": len(rows),
-            "warnings": warnings,
-        }
+        return {"path": str(p), "sha256": digest, "format": ext, "encoding": enc, "delimiter": None, "table": None, "sql": None, "columns": cols, "rows": rows, "n_rows": len(rows), "warnings": warnings}
 
     if ext in ("xlsx", "xls"):
-        sheets_map, backend = _read_xlsx_all_sheets(p)
-        sheet_names = list(sheets_map.keys())
-        if not sheet_names:
+        smap, backend = _read_xlsx_all_sheets(p)
+        snames = list(smap.keys())
+        if not snames:
             raise ValueError(f"Excel workbook has no worksheets: {p}")
-
-        chosen_sheet: str
-        if table is not None and str(table).strip() != "":
-            t_req = str(table).strip()
-            if t_req in sheets_map:
-                chosen_sheet = t_req
-            elif t_req.isdigit() and 0 <= int(t_req) < len(sheet_names):
-                chosen_sheet = sheet_names[int(t_req)]
-            else:
-                raise ValueError(f"Worksheet '{t_req}' not found in {p}. Available sheets: {sheet_names}")
-        elif isinstance(sheet, str) and sheet in sheets_map:
-            chosen_sheet = sheet
-        elif isinstance(sheet, int) and 0 <= sheet < len(sheet_names):
-            chosen_sheet = sheet_names[sheet]
-            if sheet == 0 and len(sheet_names) > 1:
-                first_n = len(sheets_map[chosen_sheet][1])
-                largest_sheet = max(sheet_names, key=lambda s: (len(sheets_map[s][1]), len(sheets_map[s][0])))
-                largest_n = len(sheets_map[largest_sheet][1])
-                if first_n < 5 and largest_n >= 5 and largest_sheet != chosen_sheet:
-                    warnings.append(
-                        f"Multiple Excel sheets present {sheet_names}; Sheet 0 '{chosen_sheet}' has only {first_n} row(s), "
-                        f"so selected largest data sheet '{largest_sheet}' ({largest_n} rows)."
-                    )
-                    chosen_sheet = largest_sheet
-                else:
-                    warnings.append(f"Multiple Excel sheets present {sheet_names}; loaded '{chosen_sheet}'.")
+        if table is not None and str(table).strip():
+            tr = str(table).strip()
+            chosen = tr if tr in smap else (snames[int(tr)] if tr.isdigit() and 0 <= int(tr) < len(snames) else "")
+            if not chosen:
+                raise ValueError(f"Worksheet '{tr}' not found in {p}. Available: {snames}")
+        elif isinstance(sheet, str) and sheet in smap:
+            chosen = sheet
+        elif isinstance(sheet, int) and 0 <= sheet < len(snames):
+            chosen = snames[sheet]
+            if sheet == 0 and len(snames) > 1:
+                ls = max(snames, key=lambda s: (len(smap[s][1]), len(smap[s][0])))
+                if len(smap[chosen][1]) < 5 and len(smap[ls][1]) >= 5:
+                    chosen = ls
         else:
-            chosen_sheet = sheet_names[0]
-
-        cols, rows, sh_warns = sheets_map[chosen_sheet]
-        warnings.extend(sh_warns)
-        return {
-            "path": str(p),
-            "sha256": digest,
-            "format": ext,
-            "encoding": f"excel-{backend}",
-            "delimiter": None,
-            "table": chosen_sheet,
-            "available_sheets": sheet_names,
-            "sql": None,
-            "columns": cols,
-            "rows": rows,
-            "n_rows": len(rows),
-            "warnings": warnings,
-        }
+            chosen = snames[0]
+        cols, rows, sw = smap[chosen]
+        return {"path": str(p), "sha256": digest, "format": ext, "encoding": f"excel-{backend}", "delimiter": None, "table": chosen, "available_sheets": snames, "sql": None, "columns": cols, "rows": rows, "n_rows": len(rows), "warnings": warnings + sw}
 
     raise ValueError(f"Unsupported data format '{ext}' for {p}")
 
 
 def inspect_sqlite_schema(path: str | Path) -> Dict[str, Any]:
-    """Read-only full schema + broken-view isolation + typeof() storage-class audit of a SQLite database."""
     p = Path(path)
-    uri = f"file:{p.resolve().as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(f"file:{p.resolve().as_posix()}?mode=ro", uri=True)
     try:
         cur = conn.cursor()
-        cur.execute(
-            "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name"
-        )
-        objects = cur.fetchall()
-        tables_info: List[Dict[str, Any]] = []
-        broken_views: List[Dict[str, Any]] = []
-        for obj_type, name, create_sql in objects:
+        cur.execute("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name")
+        tables_info, broken_views = [], []
+        for otype, name, csql in cur.fetchall():
             try:
                 cur.execute(f'PRAGMA table_info("{name}")')
-                cols = [
-                    {
-                        "cid": r[0],
-                        "name": r[1],
-                        "declared_type": r[2],
-                        "notnull": bool(r[3]),
-                        "default": r[4],
-                        "pk": bool(r[5]),
-                    }
-                    for r in cur.fetchall()
-                ]
+                cols = [{"cid": r[0], "name": r[1], "declared_type": r[2], "notnull": bool(r[3]), "default": r[4], "pk": bool(r[5])} for r in cur.fetchall()]
                 cur.execute(f'PRAGMA foreign_key_list("{name}")')
                 fks = [{"table": r[2], "from": r[3], "to": r[4]} for r in cur.fetchall()]
                 cur.execute(f'SELECT COUNT(*) FROM "{name}"')
-                row_count = int(cur.fetchone()[0])
+                rcnt = int(cur.fetchone()[0])
                 cur.execute(f'SELECT * FROM "{name}" LIMIT 3')
-                col_names = [d[0] for d in cur.description] if cur.description else []
-                sample_rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
-
-                # Dynamic SQLite typeof() storage-class audit on declared numeric columns
-                typeof_anomalies: List[Dict[str, Any]] = []
-                for col_def in cols:
-                    decl = str(col_def.get("declared_type") or "").upper()
-                    if any(tok in decl for tok in ("REAL", "INT", "NUM", "FLOA", "DOUB", "DEC")):
-                        cname = col_def["name"]
-                        cur.execute(f'SELECT typeof("{cname}"), COUNT(*) FROM "{name}" GROUP BY typeof("{cname}")')
-                        type_dist = {str(r[0]): int(r[1]) for r in cur.fetchall()}
-                        if type_dist.get("text", 0) > 0:
-                            cur.execute(
-                                f'SELECT rowid, "{cname}" FROM "{name}" WHERE typeof("{cname}") = \'text\' LIMIT 10'
-                            )
-                            samples = [{"rowid": int(r[0]), "value": r[1]} for r in cur.fetchall()]
-                            typeof_anomalies.append(
-                                {
-                                    "table": name,
-                                    "column": cname,
-                                    "declared_type": decl,
-                                    "typeof_counts": type_dist,
-                                    "text_count": type_dist["text"],
-                                    "samples": samples,
-                                    "detail": f"SQLite numeric column '{name}.{cname}' ({decl}) contains {type_dist['text']} TEXT cell(s): {[s['value'] for s in samples[:5]]}.",
-                                }
-                            )
-
-                tables_info.append(
-                    {
-                        "type": obj_type,
-                        "name": name,
-                        "row_count": row_count,
-                        "columns": cols,
-                        "foreign_keys": fks,
-                        "create_sql": create_sql,
-                        "sample_rows": sample_rows,
-                        "typeof_anomalies": typeof_anomalies,
-                    }
-                )
+                cnames = [d[0] for d in cur.description] if cur.description else []
+                srows = [dict(zip(cnames, r)) for r in cur.fetchall()]
+                tanoms = []
+                for cd in cols:
+                    decl = str(cd.get("declared_type") or "").upper()
+                    if any(t in decl for t in ("REAL", "INT", "NUM", "FLOA", "DOUB", "DEC")):
+                        cn = cd["name"]
+                        cur.execute(f'SELECT typeof("{cn}"), COUNT(*) FROM "{name}" GROUP BY typeof("{cn}")')
+                        tdist = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+                        if tdist.get("text", 0) > 0:
+                            cur.execute(f'SELECT rowid, "{cn}" FROM "{name}" WHERE typeof("{cn}") = \'text\' LIMIT 10')
+                            samps = [{"rowid": int(r[0]), "value": r[1]} for r in cur.fetchall()]
+                            tanoms.append({"table": name, "column": cn, "declared_type": decl, "typeof_counts": tdist, "text_count": tdist["text"], "samples": samps})
+                tables_info.append({"type": otype, "name": name, "row_count": rcnt, "columns": cols, "foreign_keys": fks, "create_sql": csql, "sample_rows": srows, "typeof_anomalies": tanoms})
             except sqlite3.Error as exc:
-                broken_views.append(
-                    {
-                        "type": obj_type,
-                        "name": name,
-                        "error": str(exc),
-                        "detail": f"Isolated broken SQLite {obj_type} '{name}' without aborting database inspection: {exc}",
-                    }
-                )
-        return {
-            "path": str(p),
-            "sha256": sha256_file(p),
-            "tables": tables_info,
-            "broken_views": broken_views,
-        }
+                broken_views.append({"type": otype, "name": name, "error": str(exc)})
+        return {"path": str(p), "sha256": sha256_file(p), "tables": tables_info, "broken_views": broken_views}
     finally:
         conn.close()
-
-
-def _cell_equal(a: Any, b: Any, tol: float = 1e-6) -> bool:
-    if is_missing_token(a) and is_missing_token(b):
-        return True
-    fa, oka = try_parse_float(a)
-    fb, okb = try_parse_float(b)
-    if oka and okb and fa is not None and fb is not None:
-        return abs(fa - fb) <= max(tol, tol * max(abs(fa), abs(fb)))
-    return str(a).strip() == str(b).strip()
-
-
-def reconcile_tabular_vs_sqlite(
-    primary_cols: Sequence[str],
-    primary_rows: Sequence[Dict[str, Any]],
-    sqlite_path: Path,
-    sqlite_table: str,
-) -> Dict[str, Any]:
-    """Perform cell-by-cell content reconciliation between a tabular snapshot and a SQLite table."""
-    loaded_db = load_tabular(sqlite_path, fmt="sqlite", table=sqlite_table)
-    db_cols = loaded_db["columns"]
-    db_rows = loaded_db["rows"]
-    shared_cols = [c for c in primary_cols if c in db_cols]
-    row_count_match = len(primary_rows) == len(db_rows)
-    if not shared_cols:
-        return {
-            "table": sqlite_table,
-            "comparable": False,
-            "primary_rows": len(primary_rows),
-            "sqlite_rows": len(db_rows),
-            "row_count_match": row_count_match,
-            "shared_columns": [],
-            "equal": False,
-            "differing_row_count": 0,
-            "differing_row_indices_1based": [],
-            "sample_diffs": [],
-        }
-
-    min_n = min(len(primary_rows), len(db_rows))
-    diff_rows: List[int] = []
-    sample_diffs: List[Dict[str, Any]] = []
-    for idx in range(min_n):
-        pr = primary_rows[idx]
-        dr = db_rows[idx]
-        row_diffs: Dict[str, Dict[str, Any]] = {}
-        for col in shared_cols:
-            if not _cell_equal(pr.get(col), dr.get(col)):
-                row_diffs[col] = {"primary": pr.get(col), "sqlite": dr.get(col)}
-        if row_diffs:
-            r1 = idx + 1
-            diff_rows.append(r1)
-            if len(sample_diffs) < 12:
-                sample_diffs.append({"row_1based": r1, "diffs": row_diffs})
-
-    if len(primary_rows) != len(db_rows):
-        for idx in range(min_n, max(len(primary_rows), len(db_rows))):
-            diff_rows.append(idx + 1)
-
-    equal = row_count_match and len(diff_rows) == 0 and len(shared_cols) == len(primary_cols)
-    return {
-        "table": sqlite_table,
-        "comparable": True,
-        "primary_rows": len(primary_rows),
-        "sqlite_rows": len(db_rows),
-        "row_count_match": row_count_match,
-        "shared_columns": shared_cols,
-        "equal": equal,
-        "differing_row_count": len(diff_rows),
-        "differing_row_indices_1based": diff_rows[:100],
-        "sample_diffs": sample_diffs,
-    }
 
 
 def _quantile_sorted(vals: Sequence[float], q: float) -> float:
@@ -1135,126 +648,34 @@ def _quantile_sorted(vals: Sequence[float], q: float) -> float:
     if n == 1:
         return vals[0]
     pos = q * (n - 1)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
-    if lo == hi:
-        return vals[lo]
-    return vals[lo] + (pos - lo) * (vals[hi] - vals[lo])
+    lo, hi = int(math.floor(pos)), int(math.ceil(pos))
+    return vals[lo] if lo == hi else vals[lo] + (pos - lo) * (vals[hi] - vals[lo])
 
 
 def _is_id_column_name(col_name: str) -> bool:
-    low = col_name.lower().strip()
-    if low in ("id", "row_id", "index", "sample_id", "record_id", "run_id", "specimen_id", "subject_id", "patient_id", "编号", "样本编号", "序号"):
-        return True
-    if low.endswith("_id") and not any(tok in low for tok in ("acid", "lipid", "solid", "fluid", "valid")):
-        return True
-    return False
-
-
-def _is_unit_column(col_name: str, non_missing: Sequence[Any]) -> bool:
-    low = col_name.lower().strip()
-    if not non_missing:
-        return False
-    name_hint = any(tok in low for tok in ("unit", "单位", "uom"))
-    normed = [normalize_unit_token(str(v)) for v in non_missing]
-    recognized = sum(1 for u in normed if u in _UNIT_DIMENSIONS or u in ("°C", "K", "°F", "%", "ppm", "ppb", "kg/m³"))
-    ratio = recognized / max(1, len(non_missing))
-    return (name_hint and ratio >= 0.5) or (ratio >= 0.9 and len(set(normed)) <= 8)
-
-
-def detect_adjacent_unit_pairs(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Detect (measurement_col, unit_col) pairs where values use mixed convertible SI units."""
-    pairs: List[Dict[str, Any]] = []
-    for idx, ucol in enumerate(columns):
-        raw_u = [r.get(ucol) for r in rows if not is_missing_token(r.get(ucol))]
-        if not _is_unit_column(ucol, raw_u):
-            continue
-        norm_counts = Counter(normalize_unit_token(str(v)) for v in raw_u)
-        valid_u = [u for u in norm_counts if u in _UNIT_DIMENSIONS or u in ("°C", "K", "°F")]
-        if len(valid_u) < 2:
-            continue
-        # Verify convertible same dimension
-        dims = {_UNIT_DIMENSIONS[u][0] if u in _UNIT_DIMENSIONS else "temp" for u in valid_u}
-        if len(dims) != 1:
-            continue
-        # Match preceding numeric column
-        if idx > 0:
-            mcol = columns[idx - 1]
-            m_vals = [try_parse_float(r.get(mcol))[1] for r in rows if not is_missing_token(r.get(mcol))]
-            if m_vals and (sum(m_vals) / len(m_vals)) >= 0.6:
-                target_unit = norm_counts.most_common(1)[0][0]
-                pairs.append(
-                    {
-                        "value_column": mcol,
-                        "unit_column": ucol,
-                        "detected_units": dict(norm_counts),
-                        "suggested_target_unit": target_unit,
-                        "dimension": next(iter(dims)),
-                    }
-                )
-    return pairs
+    return col_name.lower().strip() in (
+        "id", "row_id", "index", "sample_id", "record_id", "run_id",
+        "specimen_id", "subject_id", "patient_id", "编号", "样本编号", "序号",
+    )
 
 
 def profile_table(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compute exact column types, missingness, censoring, duplicates, outliers, skewness, units, and anomalies."""
     n_rows = len(rows)
-    col_profiles: List[Dict[str, Any]] = []
-    anomalies: List[Dict[str, Any]] = []
-
-    # Exact duplicate row detection
-    row_sigs: Dict[Tuple[Any, ...], List[int]] = {}
-    for idx, r in enumerate(rows):
+    col_profiles = []
+    row_sigs: Dict[Tuple[Any, ...], int] = {}
+    for r in rows:
         sig = tuple("" if is_missing_token(r.get(c)) else str(r.get(c)).strip() for c in columns)
-        row_sigs.setdefault(sig, []).append(idx)
-    dup_groups = [idxs for idxs in row_sigs.values() if len(idxs) > 1]
-    exact_dup_excess = sum(len(g) - 1 for g in dup_groups)
-    if exact_dup_excess > 0:
-        anomalies.append(
-            {
-                "type": "exact_duplicates",
-                "severity": "warn",
-                "count": exact_dup_excess,
-                "duplicate_groups": len(dup_groups),
-                "sample_row_indices": [g[:5] for g in dup_groups[:10]],
-                "detail": f"Detected {exact_dup_excess} exact duplicate row(s) across {len(dup_groups)} group(s). Retain raw rows and report deduplicated sensitivity.",
-            }
-        )
+        row_sigs[sig] = row_sigs.get(sig, 0) + 1
+    exact_dups = sum(cnt - 1 for cnt in row_sigs.values() if cnt > 1)
 
-    unit_pairs = detect_adjacent_unit_pairs(columns, rows)
-    unit_col_names = {p["unit_column"] for p in unit_pairs}
-    for up in unit_pairs:
-        anomalies.append(
-            {
-                "type": "mixed_units_column",
-                "severity": "high",
-                "column": up["value_column"],
-                "unit_column": up["unit_column"],
-                "detected_units": up["detected_units"],
-                "suggested_target_unit": up["suggested_target_unit"],
-                "detail": (
-                    f"Column '{up['value_column']}' uses mixed units in '{up['unit_column']}': {up['detected_units']}. "
-                    f"Unify to '{up['suggested_target_unit']}' via cleaning_rules.unify_units before statistics/plotting."
-                ),
-            }
-        )
-
-    numeric_cols: List[str] = []
-    categorical_cols: List[str] = []
-    datetime_cols: List[str] = []
-    id_cols: List[str] = []
-    high_missing_cols: List[str] = []
-
+    numeric_cols, categorical_cols, datetime_cols, id_cols, high_missing_cols = [], [], [], [], []
     for c in columns:
         raw_vals = [r.get(c) for r in rows]
         missing_count = sum(1 for v in raw_vals if is_missing_token(v))
         non_missing = [v for v in raw_vals if not is_missing_token(v)]
         n_valid = len(non_missing)
         base_name, unit = extract_unit_from_name(c)
-
-        # Parse attempts + censored tracking
-        num_vals: List[float] = []
-        censored_entries: List[Dict[str, Any]] = []
-        non_num_tokens: List[str] = []
+        num_vals, censored_entries = [], []
         for idx_r, v in enumerate(raw_vals):
             if is_missing_token(v):
                 continue
@@ -1265,567 +686,426 @@ def profile_table(columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> Dic
             f, ok = try_parse_float(v)
             if ok and f is not None:
                 num_vals.append(f)
-            else:
-                non_num_tokens.append(str(v).strip())
-
         dt_vals = [d for v in non_missing if (d := try_parse_datetime(v)) is not None]
-        denom_non_cens = max(1, n_valid - len(censored_entries))
-        num_ratio = len(num_vals) / denom_non_cens if (n_valid - len(censored_entries)) > 0 else 0.0
-        is_numeric_col = (
-            (len(num_vals) > 0 and num_ratio >= 0.85)
-            or (len(num_vals) >= 3 and (num_ratio >= 0.70 or (unit is not None and num_ratio >= 0.60)))
-        )
-
-        # Classify column semantic type
+        denom = max(1, n_valid - len(censored_entries))
+        num_ratio = len(num_vals) / denom if (n_valid - len(censored_entries)) > 0 else 0.0
+        is_num = (len(num_vals) > 0 and num_ratio >= 0.85) or (len(num_vals) >= 3 and (num_ratio >= 0.70 or (unit is not None and num_ratio >= 0.60)))
         missing_rate = missing_count / n_rows if n_rows else 0.0
         n_distinct = len(set(str(v).strip() for v in non_missing))
-        col_type = "empty"
+
         if n_valid == 0:
             col_type = "empty"
-            anomalies.append(
-                {
-                    "type": "all_missing_column",
-                    "column": c,
-                    "severity": "warn",
-                    "detail": f"Column '{c}' has 100% missing values ({n_rows}/{n_rows}).",
-                }
-            )
-        elif _is_id_column_name(c) or (c not in unit_col_names and n_distinct == n_rows and n_rows >= 8 and not is_numeric_col and len(dt_vals) == 0):
+        elif _is_id_column_name(c) or (n_distinct == n_rows and n_rows >= 8 and not is_num and not dt_vals):
             col_type = "identifier"
             id_cols.append(c)
-        elif c in unit_col_names or _is_unit_column(c, non_missing):
-            col_type = "unit_metadata"
         elif len(dt_vals) / n_valid >= 0.85:
             col_type = "datetime"
             datetime_cols.append(c)
-        elif is_numeric_col:
-            distinct_nums = sorted(set(num_vals))
-            is_all_int = all(abs(x - round(x)) < 1e-9 for x in num_vals)
-            name_low = c.lower()
-            is_group_code_name = any(
-                tok in name_low
-                for tok in ("class", "label", "group", "type", "species", "category", "grade", "cultivar", "batch", "批号", "组别", "分组", "处理", "regime", "arm", "cohort")
-            )
-            if is_all_int and unit is None and is_group_code_name and 2 <= len(distinct_nums) <= 7:
-                col_type = "categorical_coded"
-                categorical_cols.append(c)
-            else:
-                col_type = "continuous"
-                numeric_cols.append(c)
-            if censored_entries:
-                anomalies.append(
-                    {
-                        "type": "censored_values",
-                        "column": c,
-                        "severity": "warn",
-                        "count": len(censored_entries),
-                        "samples": censored_entries[:10],
-                        "detail": f"Numeric column '{c}' contains {len(censored_entries)} censored reading(s) (e.g., {[x['raw'] for x in censored_entries[:5]]}); retained separately without zero-imputation.",
-                    }
-                )
-            if non_num_tokens:
-                anomalies.append(
-                    {
-                        "type": "mixed_types_or_coercion",
-                        "column": c,
-                        "severity": "warn",
-                        "count": len(non_num_tokens),
-                        "sample_tokens": list(dict.fromkeys(non_num_tokens))[:10],
-                        "detail": f"Numeric column '{c}' contains {len(non_num_tokens)} non-numeric token(s): {list(dict.fromkeys(non_num_tokens))[:5]}.",
-                    }
-                )
+        elif is_num:
+            col_type = "continuous"
+            numeric_cols.append(c)
         else:
             col_type = "categorical"
             categorical_cols.append(c)
 
         if missing_rate > 0.50 and col_type == "continuous":
             high_missing_cols.append(c)
-            anomalies.append(
-                {
-                    "type": "high_missing_excluded_from_inference",
-                    "column": c,
-                    "severity": "high",
-                    "count": missing_count,
-                    "rate": round(missing_rate, 6),
-                    "detail": f"Column '{c}' has {100.0 * missing_rate:.1f}% missing ({missing_count}/{n_rows} > 50%); excluded from inferential tests and not imputed.",
-                }
-            )
-        elif missing_count > 0:
-            anomalies.append(
-                {
-                    "type": "missing_values",
-                    "column": c,
-                    "severity": "warn" if missing_rate < 0.3 else "high",
-                    "count": missing_count,
-                    "rate": round(missing_rate, 6),
-                    "detail": f"Column '{c}' has {missing_count}/{n_rows} ({100.0 * missing_rate:.1f}%) missing values.",
-                }
-            )
 
-        profile: Dict[str, Any] = {
-            "name": c,
-            "base_name": base_name,
-            "detected_unit": unit,
-            "inferred_type": col_type,
-            "n_total": n_rows,
-            "n_valid": n_valid,
-            "n_numeric_valid": len(num_vals),
-            "n_censored": len(censored_entries),
-            "n_missing": missing_count,
-            "missing_rate": round(missing_rate, 6),
-            "n_distinct": n_distinct,
+        prof: Dict[str, Any] = {
+            "name": c, "base_name": base_name, "detected_unit": unit, "inferred_type": col_type,
+            "n_total": n_rows, "n_valid": n_valid, "n_numeric_valid": len(num_vals), "n_censored": len(censored_entries),
+            "n_missing": missing_count, "missing_rate": round(missing_rate, 6), "n_distinct": n_distinct,
             "high_missing_blocked": c in high_missing_cols,
         }
         if censored_entries:
-            profile["censored_samples"] = censored_entries[:10]
-
+            prof["censored_samples"] = censored_entries[:10]
         if col_type == "continuous" and num_vals:
-            s_vals = sorted(num_vals)
-            n_num = len(s_vals)
-            mean_v = sum(s_vals) / n_num
-            var_v = sum((x - mean_v) ** 2 for x in s_vals) / (n_num - 1) if n_num > 1 else 0.0
-            sd_v = math.sqrt(max(0.0, var_v))
-            q25 = _quantile_sorted(s_vals, 0.25)
-            med = _quantile_sorted(s_vals, 0.50)
-            q75 = _quantile_sorted(s_vals, 0.75)
-            iqr = q75 - q25
-            lo_fence = q25 - 1.5 * iqr
-            hi_fence = q75 + 1.5 * iqr
-            iqr_outliers = [x for x in s_vals if x < lo_fence or x > hi_fence] if iqr > 0 else []
-            abs_devs = sorted(abs(x - med) for x in s_vals)
-            mad = _quantile_sorted(abs_devs, 0.50)
-            mad_outliers = [x for x in s_vals if abs(0.6745 * (x - med) / mad) > 3.5] if mad > 0 else []
-            skew = (
-                (sum(((x - mean_v) / sd_v) ** 3 for x in s_vals) * n_num / ((n_num - 1) * (n_num - 2)))
-                if (n_num > 2 and sd_v > 0)
-                else 0.0
-            )
-            pos_vals = [x for x in s_vals if x > 0]
-            orders_mag = (
-                math.log10(max(pos_vals) / min(pos_vals))
-                if (pos_vals and min(pos_vals) > 0 and max(pos_vals) > min(pos_vals))
-                else 0.0
-            )
-            sentinels_found = [x for x in s_vals if x in NUMERIC_SENTINELS]
-            is_constant = (n_num >= 1 and (s_vals[0] == s_vals[-1] or sd_v == 0.0))
-            profile.update(
-                {
-                    "min": round(s_vals[0], 6),
-                    "q25": round(q25, 6),
-                    "median": round(med, 6),
-                    "q75": round(q75, 6),
-                    "max": round(s_vals[-1], 6),
-                    "mean": round(mean_v, 6),
-                    "sd": round(sd_v, 6),
-                    "iqr": round(iqr, 6),
-                    "skewness": round(skew, 4),
-                    "orders_of_magnitude_positive": round(orders_mag, 3),
-                    "iqr_outlier_count": len(iqr_outliers),
-                    "mad_outlier_count": len(mad_outliers),
-                    "has_negative": any(x < 0 for x in s_vals),
-                    "has_zero": any(x == 0 for x in s_vals),
-                    "is_constant": is_constant,
-                }
-            )
-            if is_constant:
-                anomalies.append(
-                    {
-                        "type": "zero_variance_constant",
-                        "column": c,
-                        "severity": "warn",
-                        "constant_value": round(s_vals[0], 6),
-                        "detail": f"Numeric column '{c}' has zero variance (all {n_num} values equal {s_vals[0]:g}); excluded from automatic plotting.",
-                    }
-                )
-            if iqr_outliers:
-                anomalies.append(
-                    {
-                        "type": "outliers",
-                        "column": c,
-                        "severity": "info",
-                        "iqr_1_5x_count": len(iqr_outliers),
-                        "mad_3_5_count": len(mad_outliers),
-                        "iqr_fences": [round(lo_fence, 6), round(hi_fence, 6)],
-                        "detail": f"Column '{c}' has {len(iqr_outliers)} IQR (1.5x) outlier(s); retain raw rows and report sensitivity.",
-                    }
-                )
-            if sentinels_found:
-                anomalies.append(
-                    {
-                        "type": "potential_numeric_sentinel",
-                        "column": c,
-                        "severity": "warn",
-                        "count": len(sentinels_found),
-                        "values": sorted(set(sentinels_found)),
-                        "detail": f"Column '{c}' contains potential sentinel code(s) {sorted(set(sentinels_found))}; replace via replace_sentinels_with_null if confirmed.",
-                    }
-                )
-        elif col_type in ("categorical", "categorical_coded"):
-            counts = Counter(str(v).strip() for v in non_missing)
-            profile["top_categories"] = [{"value": k, "count": cnt} for k, cnt in counts.most_common(12)]
-            min_grp = min(counts.values()) if counts else 0
-            if min_grp < 5 and len(counts) <= 20:
-                anomalies.append(
-                    {
-                        "type": "small_sample",
-                        "column": c,
-                        "severity": "warn",
-                        "min_group_n": min_grp,
-                        "detail": f"Categorical column '{c}' has small group n={min_grp} (< 5); show individual observations and emphasize descriptive caution.",
-                    }
-                )
-            if len(counts) > 7 and len(counts) < n_valid:
-                anomalies.append(
-                    {
-                        "type": "high_cardinality",
-                        "column": c,
-                        "severity": "info",
-                        "n_categories": len(counts),
-                        "detail": f"Column '{c}' has {len(counts)} categories (> 7 hue limit); use horizontal sorted lollipop/dot-plot or single-color position encoding.",
-                    }
-                )
+            sv = sorted(num_vals)
+            nn = len(sv)
+            mv = sum(sv) / nn
+            sdv = math.sqrt(max(0.0, sum((x - mv) ** 2 for x in sv) / (nn - 1))) if nn > 1 else 0.0
+            q25, med, q75 = _quantile_sorted(sv, 0.25), _quantile_sorted(sv, 0.50), _quantile_sorted(sv, 0.75)
+            is_const = nn >= 1 and (sv[0] == sv[-1] or sdv == 0.0)
+            prof.update({
+                "min": round(sv[0], 6), "q25": round(q25, 6), "median": round(med, 6), "q75": round(q75, 6), "max": round(sv[-1], 6),
+                "mean": round(mv, 6), "sd": round(sdv, 6), "iqr": round(q75 - q25, 6), "is_constant": is_const,
+            })
+        elif col_type == "categorical":
+            cnts = Counter(str(v).strip() for v in non_missing)
+            prof["top_categories"] = [{"value": k, "count": cnt} for k, cnt in cnts.most_common(12)]
         elif col_type == "datetime" and dt_vals:
-            dt_sorted = sorted(dt_vals)
-            gaps_sec = [
-                (dt_sorted[i + 1] - dt_sorted[i]).total_seconds()
-                for i in range(len(dt_sorted) - 1)
-                if dt_sorted[i + 1] > dt_sorted[i]
-            ]
-            irregular = False
-            max_gap_days = 0.0
-            gap_intervals: List[Dict[str, Any]] = []
-            if len(gaps_sec) >= 2:
-                med_gap = _quantile_sorted(sorted(gaps_sec), 0.5)
-                if med_gap > 0:
-                    for i in range(len(dt_sorted) - 1):
-                        gsec = (dt_sorted[i + 1] - dt_sorted[i]).total_seconds()
-                        if gsec > 1.8 * med_gap:
-                            irregular = True
-                            max_gap_days = max(max_gap_days, gsec / 86400.0)
-                            gap_intervals.append(
-                                {
-                                    "start": dt_sorted[i].isoformat()[:10],
-                                    "end": dt_sorted[i + 1].isoformat()[:10],
-                                    "gap_days": round(gsec / 86400.0, 2),
-                                }
-                            )
-            profile["min_date"] = dt_sorted[0].isoformat()
-            profile["max_date"] = dt_sorted[-1].isoformat()
-            profile["irregular_intervals_detected"] = irregular
-            profile["gap_intervals"] = gap_intervals[:10]
-            if irregular:
-                anomalies.append(
-                    {
-                        "type": "irregular_time_gaps",
-                        "column": c,
-                        "severity": "warn",
-                        "max_gap_days": round(max_gap_days, 2),
-                        "gap_intervals": gap_intervals[:5],
-                        "detail": f"Datetime column '{c}' has irregular sampling gap(s) (up to {max_gap_days:.1f} days); break lines across gaps without interpolating.",
-                    }
-                )
-
-        col_profiles.append(profile)
-
-    table_shape_hint = "wide_multivariate" if len(numeric_cols) >= 4 else "tidy_or_long"
+            dts = sorted(dt_vals)
+            prof.update({"min_date": dts[0].isoformat(), "max_date": dts[-1].isoformat()})
+        col_profiles.append(prof)
 
     return {
-        "n_rows": n_rows,
-        "n_cols": len(columns),
-        "columns": col_profiles,
-        "numeric_columns": numeric_cols,
-        "categorical_columns": categorical_cols,
-        "datetime_columns": datetime_cols,
-        "id_columns": id_cols,
-        "high_missing_columns": high_missing_cols,
-        "adjacent_unit_pairs": unit_pairs,
-        "exact_duplicate_rows": exact_dup_excess,
-        "table_shape_hint": table_shape_hint,
-        "anomalies": anomalies,
+        "n_rows": n_rows, "n_cols": len(columns), "columns": col_profiles,
+        "numeric_columns": numeric_cols, "categorical_columns": categorical_cols, "datetime_columns": datetime_cols,
+        "id_columns": id_cols, "high_missing_columns": high_missing_cols, "exact_duplicate_rows": exact_dups,
     }
 
 
-def apply_cleaning_rules(
-    columns: Sequence[str],
-    rows: Sequence[Dict[str, Any]],
-    rules: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Apply explicit, deterministic cleaning rules (including 50-digit Decimal SI unit unification) and emit full change_log."""
+def apply_cleaning_rules(columns: Sequence[str], rows: Sequence[Dict[str, Any]], rules: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     rules = rules or {}
-    change_log: List[Dict[str, Any]] = []
-    cur_cols = list(columns)
-    cur_rows = [dict(r) for r in rows]
+    change_log, unit_conversions = [], []
+    cur_cols, cur_rows = list(columns), [dict(r) for r in rows]
     n_raw = len(cur_rows)
-    unit_conversions: List[Dict[str, Any]] = []
 
-    # 1. Rename columns if explicitly requested
-    rename_map = rules.get("rename_columns") or {}
-    if rename_map:
-        cur_cols = [rename_map.get(c, c) for c in cur_cols]
-        cur_rows = [{rename_map.get(k, k): v for k, v in r.items()} for r in cur_rows]
-        change_log.append(
-            {
-                "step": "rename_columns",
-                "rule": rename_map,
-                "rows_before": len(cur_rows),
-                "rows_after": len(cur_rows),
-            }
-        )
+    rmap = rules.get("rename_columns") or {}
+    if rmap:
+        cur_cols = [rmap.get(c, c) for c in cur_cols]
+        cur_rows = [{rmap.get(k, k): v for k, v in r.items()} for r in cur_rows]
+        change_log.append({"step": "rename_columns", "rule": rmap, "rows_before": len(cur_rows), "rows_after": len(cur_rows)})
 
-    # 1b. Explicit sentinel-to-null replacement (opt-in only; fully logged)
-    sentinel_spec = rules.get("replace_sentinels_with_null")
-    if sentinel_spec:
-        if isinstance(sentinel_spec, list):
-            col_sentinel_map = {c: sentinel_spec for c in cur_cols}
-        elif isinstance(sentinel_spec, dict):
-            col_sentinel_map = {k: (v if isinstance(v, list) else [v]) for k, v in sentinel_spec.items() if k in cur_cols}
-        else:
-            col_sentinel_map = {}
-
-        for col, tokens in col_sentinel_map.items():
-            str_tokens = {str(t).strip().lower() for t in tokens}
-            num_tokens = set()
-            for t in tokens:
-                ft, ok_t = try_parse_float(t)
-                if ok_t and ft is not None:
-                    num_tokens.add(ft)
-            replaced_entries = []
+    sspec = rules.get("replace_sentinels_with_null")
+    if sspec:
+        csmap = {c: sspec for c in cur_cols} if isinstance(sspec, list) else ({k: (v if isinstance(v, list) else [v]) for k, v in sspec.items() if k in cur_cols} if isinstance(sspec, dict) else {})
+        for col, toks in csmap.items():
+            stoks = {str(t).strip().lower() for t in toks}
+            ntoks = {ft for t in toks if (res := try_parse_float(t))[1] and (ft := res[0]) is not None}
+            rep = []
             for idx, r in enumerate(cur_rows):
-                raw_v = r.get(col)
-                if is_missing_token(raw_v):
+                rv = r.get(col)
+                if is_missing_token(rv):
                     continue
-                matched = str(raw_v).strip().lower() in str_tokens
-                if not matched and num_tokens:
-                    fv, ok_v = try_parse_float(raw_v)
-                    if ok_v and fv is not None and any(abs(fv - nt) <= 1e-9 for nt in num_tokens):
-                        matched = True
-                if matched:
-                    replaced_entries.append({"row_1based": idx + 1, "raw_value": str(raw_v)})
+                hit = str(rv).strip().lower() in stoks or (bool(ntoks) and (res := try_parse_float(rv))[1] and res[0] is not None and any(abs(res[0] - nt) <= 1e-9 for nt in ntoks))
+                if hit:
+                    rep.append({"row_1based": idx + 1, "raw_value": str(rv)})
                     r[col] = None
-            if replaced_entries:
-                change_log.append(
-                    {
-                        "step": "replace_sentinels_with_null",
-                        "column": col,
-                        "sentinels": tokens,
-                        "cells_replaced_with_null": len(replaced_entries),
-                        "sample_replaced": replaced_entries[:10],
-                        "rows_before": len(cur_rows),
-                        "rows_after": len(cur_rows),
-                    }
-                )
+            if rep:
+                change_log.append({"step": "replace_sentinels_with_null", "column": col, "sentinels": toks, "cells_replaced_with_null": len(rep), "sample_replaced": rep[:10], "rows_before": len(cur_rows), "rows_after": len(cur_rows)})
 
-    # 1c. Exact 50-digit Decimal SI unit unification (value_col + adjacent unit_col -> target_unit)
-    unify_spec = rules.get("unify_units") or []
-    if isinstance(unify_spec, dict):
-        unify_spec = [
-            {"value_column": k, **(v if isinstance(v, dict) else {"target_unit": str(v)})}
-            for k, v in unify_spec.items()
-        ]
-    for item in unify_spec:
+    uspec = rules.get("unify_units") or []
+    if isinstance(uspec, dict):
+        uspec = [{"value_column": k, **(v if isinstance(v, dict) else {"target_unit": str(v)})} for k, v in uspec.items()]
+    for item in uspec:
         if not isinstance(item, dict):
             continue
-        vcol = item.get("value_column")
-        ucol = item.get("unit_column")
-        target_u = normalize_unit_token(item.get("target_unit"))
-        if not vcol or vcol not in cur_cols or not target_u:
+        vcol, ucol, tu = item.get("value_column"), item.get("unit_column"), normalize_unit_token(item.get("target_unit"))
+        if not vcol or vcol not in cur_cols or not tu:
             continue
-        converted_cnt = 0
-        failed_cnt = 0
-        samples: List[Dict[str, Any]] = []
+        conv_c, fail_c, samps = 0, 0, []
         for idx, r in enumerate(cur_rows):
-            raw_v = r.get(vcol)
-            if is_missing_token(raw_v) or parse_censored_token(raw_v) is not None:
+            rv = r.get(vcol)
+            if is_missing_token(rv) or parse_censored_token(rv) is not None:
                 continue
-            src_u = r.get(ucol) if (ucol and ucol in cur_cols) else item.get("from_unit")
-            if not src_u:
+            su = r.get(ucol) if (ucol and ucol in cur_cols) else item.get("from_unit")
+            fv, ok = try_parse_float(rv)
+            if not su or not ok or fv is None:
                 continue
-            fv, ok_v = try_parse_float(raw_v)
-            if not ok_v or fv is None:
+            cv, err = convert_unit_value(str(rv).strip(), str(su), tu)
+            if err or cv is None:
+                fail_c += 1
                 continue
-            conv, err = convert_unit_value(str(raw_v).strip(), str(src_u), target_u)
-            if err or conv is None:
-                failed_cnt += 1
-                continue
-            if normalize_unit_token(str(src_u)) != target_u:
-                converted_cnt += 1
-                if len(samples) < 10:
-                    samples.append({"row_1based": idx + 1, "from": f"{raw_v} {src_u}", "to": f"{conv:g} {target_u}"})
-            r[vcol] = round(conv, 10)
+            if normalize_unit_token(str(su)) != tu:
+                conv_c += 1
+                if len(samps) < 10:
+                    samps.append({"row_1based": idx + 1, "from": f"{rv} {su}", "to": f"{cv:g} {tu}"})
+            r[vcol] = round(cv, 10)
             if ucol and ucol in cur_cols:
-                r[ucol] = target_u
-        entry = {
-            "step": "unify_units",
-            "value_column": vcol,
-            "unit_column": ucol,
-            "target_unit": target_u,
-            "cells_converted": converted_cnt,
-            "cells_failed": failed_cnt,
-            "sample_conversions": samples,
-            "rows_before": len(cur_rows),
-            "rows_after": len(cur_rows),
-        }
-        change_log.append(entry)
-        unit_conversions.append(entry)
+                r[ucol] = tu
+        ent = {"step": "unify_units", "value_column": vcol, "unit_column": ucol, "target_unit": tu, "cells_converted": conv_c, "cells_failed": fail_c, "sample_conversions": samps, "rows_before": len(cur_rows), "rows_after": len(cur_rows)}
+        change_log.append(ent)
+        unit_conversions.append(ent)
 
-    # 2. Numeric coercion (explicitly logs every coerced/invalid cell, never imputes censored tokens to 0)
-    coerce_cols = rules.get("coerce_numeric_cols") or []
-    for col in coerce_cols:
+    for col in (rules.get("coerce_numeric_cols") or []):
         if col not in cur_cols:
             continue
-        invalid_entries = []
+        inv = []
         for idx, r in enumerate(cur_rows):
-            raw_v = r.get(col)
-            if is_missing_token(raw_v):
+            rv = r.get(col)
+            if is_missing_token(rv):
                 r[col] = None
-                continue
-            if parse_censored_token(raw_v) is not None:
-                continue
-            f, ok = try_parse_float(raw_v)
-            if ok:
-                r[col] = f
-            else:
-                invalid_entries.append({"row_1based": idx + 1, "raw_value": str(raw_v)})
-                r[col] = None
-        change_log.append(
-            {
-                "step": "coerce_numeric",
-                "column": col,
-                "invalid_coerced_to_null": len(invalid_entries),
-                "sample_invalid": invalid_entries[:10],
-                "rows_before": len(cur_rows),
-                "rows_after": len(cur_rows),
-            }
-        )
+            elif parse_censored_token(rv) is None:
+                f, ok = try_parse_float(rv)
+                if ok:
+                    r[col] = f
+                else:
+                    inv.append({"row_1based": idx + 1, "raw_value": str(rv)})
+                    r[col] = None
+        change_log.append({"step": "coerce_numeric", "column": col, "invalid_coerced_to_null": len(inv), "sample_invalid": inv[:10], "rows_before": len(cur_rows), "rows_after": len(cur_rows)})
 
-    # 3. Exact deduplication (opt-in only!)
     if rules.get("drop_exact_duplicates", False):
-        before = len(cur_rows)
-        seen = set()
-        deduped = []
-        dropped_indices = []
+        before, seen, dedup, dropped = len(cur_rows), set(), [], []
         for idx, r in enumerate(cur_rows):
             sig = tuple("" if is_missing_token(r.get(c)) else str(r.get(c)).strip() for c in cur_cols)
             if sig in seen:
-                dropped_indices.append(idx + 1)
+                dropped.append(idx + 1)
             else:
                 seen.add(sig)
-                deduped.append(r)
-        cur_rows = deduped
-        change_log.append(
-            {
-                "step": "drop_exact_duplicates",
-                "rows_before": before,
-                "rows_after": len(cur_rows),
-                "rows_removed": before - len(cur_rows),
-                "sample_removed_rows_1based": dropped_indices[:20],
-            }
-        )
+                dedup.append(r)
+        cur_rows = dedup
+        change_log.append({"step": "drop_exact_duplicates", "rows_before": before, "rows_after": len(cur_rows), "rows_removed": before - len(cur_rows), "sample_removed_rows_1based": dropped[:20]})
 
-    # 4. Equality / membership filters
-    for col, target in (rules.get("filter_equals") or {}).items():
-        if col not in cur_cols:
-            continue
-        before = len(cur_rows)
-        cur_rows = [r for r in cur_rows if str(r.get(col)).strip() == str(target).strip()]
-        change_log.append(
-            {
-                "step": "filter_equals",
-                "column": col,
-                "value": target,
-                "rows_before": before,
-                "rows_after": len(cur_rows),
-                "rows_removed": before - len(cur_rows),
-            }
-        )
+    for col, tgt in (rules.get("filter_equals") or {}).items():
+        if col in cur_cols:
+            before = len(cur_rows)
+            cur_rows = [r for r in cur_rows if str(r.get(col)).strip() == str(tgt).strip()]
+            change_log.append({"step": "filter_equals", "column": col, "value": tgt, "rows_before": before, "rows_after": len(cur_rows), "rows_removed": before - len(cur_rows)})
 
     for col, allowed in (rules.get("filter_in") or {}).items():
-        if col not in cur_cols:
-            continue
-        allowed_set = {str(x).strip() for x in allowed}
-        before = len(cur_rows)
-        cur_rows = [r for r in cur_rows if str(r.get(col)).strip() in allowed_set]
-        change_log.append(
-            {
-                "step": "filter_in",
-                "column": col,
-                "allowed": list(allowed),
-                "rows_before": before,
-                "rows_after": len(cur_rows),
-                "rows_removed": before - len(cur_rows),
-            }
-        )
+        if col in cur_cols:
+            aset, before = {str(x).strip() for x in allowed}, len(cur_rows)
+            cur_rows = [r for r in cur_rows if str(r.get(col)).strip() in aset]
+            change_log.append({"step": "filter_in", "column": col, "allowed": list(allowed), "rows_before": before, "rows_after": len(cur_rows), "rows_removed": before - len(cur_rows)})
 
-    # 5. Drop rows missing required analysis columns
-    drop_missing_cols = [c for c in (rules.get("drop_missing_cols") or []) if c in cur_cols]
-    if drop_missing_cols:
-        before = len(cur_rows)
-        kept = []
-        dropped_missing = []
+    dmc = [c for c in (rules.get("drop_missing_cols") or []) if c in cur_cols]
+    if dmc:
+        before, kept, dm = len(cur_rows), [], []
         for idx, r in enumerate(cur_rows):
-            if any(is_missing_token(r.get(c)) for c in drop_missing_cols):
-                dropped_missing.append(idx + 1)
+            if any(is_missing_token(r.get(c)) for c in dmc):
+                dm.append(idx + 1)
             else:
                 kept.append(r)
         cur_rows = kept
-        change_log.append(
-            {
-                "step": "drop_missing_required_columns",
-                "columns": drop_missing_cols,
-                "rows_before": before,
-                "rows_after": len(cur_rows),
-                "rows_removed": before - len(cur_rows),
-                "sample_removed_rows_1based": dropped_missing[:20],
-            }
-        )
+        change_log.append({"step": "drop_missing_required_columns", "columns": dmc, "rows_before": before, "rows_after": len(cur_rows), "rows_removed": before - len(cur_rows), "sample_removed_rows_1based": dm[:20]})
 
-    # 6. Optional explicit IQR outlier exclusion (never default!)
-    for col in (rules.get("exclude_iqr_outliers_cols") or []):
-        if col not in cur_cols:
-            continue
-        vals = sorted(f for r in cur_rows if (res := try_parse_float(r.get(col)))[1] and (f := res[0]) is not None)
-        if len(vals) < 4:
-            continue
-        q25 = _quantile_sorted(vals, 0.25)
-        q75 = _quantile_sorted(vals, 0.75)
-        iqr = q75 - q25
-        if iqr <= 0:
-            continue
-        lo, hi = q25 - 1.5 * iqr, q75 + 1.5 * iqr
-        before = len(cur_rows)
-        kept = []
-        for r in cur_rows:
-            f, ok = try_parse_float(r.get(col))
-            if not ok or f is None or (lo <= f <= hi):
-                kept.append(r)
-        cur_rows = kept
-        change_log.append(
-            {
-                "step": "exclude_iqr_outliers",
-                "column": col,
-                "fences": [round(lo, 6), round(hi, 6)],
-                "rows_before": before,
-                "rows_after": len(cur_rows),
-                "rows_removed": before - len(cur_rows),
-            }
-        )
-
-    return {
-        "columns": cur_cols,
-        "rows": cur_rows,
-        "n_raw": n_raw,
-        "n_clean": len(cur_rows),
-        "rules_applied": rules,
-        "unit_conversions": unit_conversions,
-        "change_log": change_log,
-    }
+    return {"columns": cur_cols, "rows": cur_rows, "n_raw": n_raw, "n_clean": len(cur_rows), "rules_applied": rules, "unit_conversions": unit_conversions, "change_log": change_log}
 
 
 def write_csv(path: str | Path, columns: Sequence[str], rows: Sequence[Dict[str, Any]]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(columns))
-        writer.writeheader()
+        w = csv.DictWriter(f, fieldnames=list(columns))
+        w.writeheader()
         for r in rows:
-            writer.writerow({c: ("" if r.get(c) is None else r.get(c)) for c in columns})
+            w.writerow({c: ("" if r.get(c) is None else r.get(c)) for c in columns})
+
+
+def probe_environment() -> Dict[str, Any]:
+    pkgs: Dict[str, Optional[str]] = {}
+    for mod in ("numpy", "pandas", "scipy", "matplotlib", "PIL", "openpyxl", "sqlite3"):
+        if importlib.util.find_spec(mod) is None:
+            pkgs[mod] = None
+        else:
+            try:
+                m = __import__(mod)
+                pkgs[mod] = getattr(m, "__version__", getattr(m, "sqlite_version", "installed"))
+            except Exception as exc:
+                pkgs[mod] = f"import_error: {exc}"
+    cjk_fonts, latin_fonts = [], []
+    if pkgs.get("matplotlib"):
+        try:
+            from matplotlib import font_manager  # type: ignore
+
+            avail = {f.name for f in font_manager.fontManager.ttflist}
+            cjk_fonts = [n for n in CJK_FONT_CANDIDATES if n in avail] or sorted(n for n in avail if any(t in n.lower() for t in ("cjk", "han", "hei", "song", "yahei", "wqy", "noto sans sc")))[:10]
+            latin_fonts = [n for n in ("Arial", "Helvetica", "Liberation Sans", "DejaVu Sans", "Calibri") if n in avail]
+        except Exception:
+            pass
+    return {"python_version": platform.python_version(), "platform": platform.platform(), "packages": pkgs, "available_cjk_fonts": cjk_fonts, "available_latin_fonts": latin_fonts}
+
+
+def extract_output_contract(case_obj: Dict[str, Any]) -> Dict[str, Any]:
+    raw = case_obj.get("output_contract")
+    req, allowed, exp_files, add_props = [], [], [], True
+    if isinstance(raw, dict):
+        if raw.get("additionalProperties") is False or raw.get("additional_properties") is False or raw.get("strict") is True:
+            add_props = False
+        for key in ("required_fields", "required_keys", "required", "fields", "json_fields"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                req.extend(it if isinstance(it, str) else str(it["name"]) for it in val if isinstance(it, str) or (isinstance(it, dict) and "name" in it))
+            elif isinstance(val, dict):
+                req.extend(str(k) for k in val.keys())
+        if isinstance(raw.get("properties"), dict):
+            for k in raw["properties"].keys():
+                if str(k) not in allowed:
+                    allowed.append(str(k))
+            if not req:
+                req.extend(str(k) for k in raw["properties"].keys())
+        for key in ("expected_files", "files", "artifacts", "deliverables"):
+            if isinstance(raw.get(key), list):
+                exp_files.extend(it if isinstance(it, str) else json.dumps(it, ensure_ascii=False) for it in raw[key])
+        meta_k = {"required_fields", "required_keys", "required", "fields", "json_fields", "properties", "schema", "additionalProperties", "additional_properties", "strict", "status_enum", "expected_files", "files", "artifacts", "deliverables", "type", "title", "description"}
+        if not req and not any(k in raw for k in ("required_fields", "required_keys", "fields", "properties", "schema")):
+            req = [str(k) for k in raw.keys() if k not in meta_k]
+    elif isinstance(raw, list):
+        req.extend(it if isinstance(it, str) else str(it["name"]) for it in raw if isinstance(it, str) or (isinstance(it, dict) and "name" in it))
+    if "case_id" not in req:
+        req.insert(0, "case_id")
+    req_dedup = list(dict.fromkeys(req))
+    for k in req_dedup:
+        if k not in allowed:
+            allowed.append(k)
+    return {"raw_contract": raw, "required_result_json_fields": req_dedup, "allowed_result_json_fields": allowed, "additional_properties": add_props, "expected_files": exp_files}
+
+
+def _is_metadata_context_json(fpath: Path, input_dir: Path) -> bool:
+    nl = fpath.name.lower()
+    rp = [p.lower() for p in fpath.relative_to(input_dir).parts] if str(fpath).startswith(str(input_dir)) else [nl]
+    if nl in ("case.json", "material.json", "metadata.json", "contract.json", "output_contract.json", "output-contract.json"):
+        return True
+    if any(t in nl for t in ("workorder", "work_order", "work-order", "contract", "manifest", "schema", "dictionary", "data_dict", "rules")):
+        return True
+    return "artifacts" in rp and fpath.suffix.lower() == ".json"
+
+
+def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None) -> Dict[str, Any]:
+    if not input_dir.exists():
+        raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
+    case_p, task_p, mat_p = input_dir / "case.json", input_dir / "task.md", input_dir / "material.json"
+    case_obj = json.loads(case_p.read_text(encoding=detect_encoding(case_p))) if case_p.exists() else {}
+    task_text = task_p.read_text(encoding=detect_encoding(task_p)) if task_p.exists() else ""
+    mat_obj = None
+    if mat_p.exists():
+        try:
+            pm = json.loads(mat_p.read_text(encoding=detect_encoding(mat_p)))
+            mat_obj = pm if isinstance(pm, dict) else None
+        except Exception:
+            pass
+    all_files = sorted(p for p in input_dir.rglob("*") if p.is_file())
+    for ep in (extra_paths or []):
+        if ep.is_file() and ep not in all_files:
+            all_files.append(ep)
+
+    inv, tab_profs, sqlite_dbs, wo_arts, warns = [], [], [], [], []
+    for fpath in all_files:
+        rel = str(fpath.relative_to(input_dir)) if str(fpath).startswith(str(input_dir)) else str(fpath)
+        inv.append({"path": str(fpath), "relative_path": rel, "size_bytes": fpath.stat().st_size, "sha256": sha256_file(fpath), "suffix": fpath.suffix.lower()})
+        if case_p.exists() and fpath.resolve() == case_p.resolve():
+            continue
+        ext = fpath.suffix.lower()
+        if ext == ".json" and _is_metadata_context_json(fpath, input_dir):
+            try:
+                pmeta = json.loads(fpath.read_text(encoding=detect_encoding(fpath)))
+                exp_meta = any(t in fpath.name.lower() for t in ("case.json", "material.json", "workorder", "work_order", "work-order", "contract", "manifest", "schema", "dictionary", "data_dict", "rules", "metadata"))
+                if not (isinstance(pmeta, list) and len(pmeta) >= 2 and isinstance(pmeta[0], dict) and not exp_meta):
+                    if fpath.name.lower() == "material.json" and isinstance(pmeta, dict) and mat_obj is None:
+                        mat_obj = pmeta
+                    wo_arts.append({"relative_path": rel, "path": str(fpath), "kind": "material_json" if fpath.name.lower() == "material.json" else "json_artifact", "content": pmeta})
+                    continue
+            except Exception as exc:
+                warns.append(f"Failed to parse metadata JSON {rel}: {exc}")
+                continue
+        if ext in (".md", ".txt") and (not task_p.exists() or fpath.resolve() != task_p.resolve()):
+            if "artifacts" in rel.lower() or any(t in fpath.name.lower() for t in ("contract", "workorder", "readme", "dict", "spec", "note", "task")):
+                try:
+                    wo_arts.append({"relative_path": rel, "path": str(fpath), "kind": "markdown_artifact", "excerpt": fpath.read_text(encoding=detect_encoding(fpath))[:4000]})
+                except Exception:
+                    pass
+            continue
+        if ext in (".db", ".sqlite", ".sqlite3"):
+            try:
+                sch = inspect_sqlite_schema(fpath)
+                tprofs, tanoms = [], []
+                for tbl in sch["tables"]:
+                    ld = load_tabular(fpath, fmt="sqlite", table=tbl["name"])
+                    pr = profile_table(ld["columns"], ld["rows"])
+                    ta = tbl.get("typeof_anomalies") or []
+                    tanoms.extend(ta)
+                    tprofs.append({"table": tbl["name"], "row_count": tbl["row_count"], "declared_columns": tbl["columns"], "foreign_keys": tbl["foreign_keys"], "typeof_anomalies": ta, "sample_rows": ld["rows"][:12 if len(ld["rows"]) <= 30 else 3], "profile": pr})
+                bvs = sch.get("broken_views") or []
+                sqlite_dbs.append({"path": str(fpath), "relative_path": rel, "sha256": sch["sha256"], "tables": tprofs, "broken_views": bvs, "typeof_anomalies": tanoms})
+            except Exception as exc:
+                warns.append(f"Failed to inspect SQLite database {fpath}: {exc}")
+        elif ext in (".xlsx", ".xls"):
+            try:
+                wbi = inspect_xlsx_sheets(fpath)
+                for sh in wbi["sheets"]:
+                    sn = sh["sheet"]
+                    ld = load_tabular(fpath, fmt=ext.lstrip("."), table=sn)
+                    pr = profile_table(ld["columns"], ld["rows"])
+                    tab_profs.append({"path": str(fpath), "relative_path": f"{rel}::{sn}", "sha256": ld["sha256"], "format": ld["format"], "encoding": ld["encoding"], "delimiter": None, "table": sn, "warnings": ld["warnings"], "sample_rows": ld["rows"][:12 if len(ld["rows"]) <= 30 else 3], "profile": pr})
+            except Exception as exc:
+                warns.append(f"Failed to inspect Excel workbook {fpath}: {exc}")
+        elif ext in DATA_EXTENSIONS:
+            try:
+                ld = load_tabular(fpath)
+                if ext == ".json" and ld["n_rows"] <= 1:
+                    try:
+                        rj = json.loads(fpath.read_text(encoding=ld["encoding"] or "utf-8"))
+                        if isinstance(rj, dict):
+                            wo_arts.append({"relative_path": rel, "path": str(fpath), "kind": "json_metadata", "content": rj})
+                            continue
+                    except Exception:
+                        pass
+                tab_profs.append({"path": str(fpath), "relative_path": rel, "sha256": ld["sha256"], "format": ld["format"], "encoding": ld["encoding"], "delimiter": ld["delimiter"], "stripped_preamble_count": len(ld.get("stripped_preamble_lines") or []), "stripped_footer_count": len(ld.get("stripped_footer_lines") or []), "warnings": ld["warnings"], "sample_rows": ld["rows"][:12 if len(ld["rows"]) <= 30 else 3], "profile": profile_table(ld["columns"], ld["rows"])})
+            except Exception as exc:
+                warns.append(f"Failed to profile data file {fpath}: {exc}")
+
+    merged_case = dict(case_obj)
+    if not merged_case.get("output_contract"):
+        if isinstance(mat_obj, dict) and mat_obj.get("output_contract"):
+            merged_case["output_contract"] = mat_obj["output_contract"]
+        else:
+            for art in wo_arts:
+                if isinstance(art.get("content"), dict) and art["content"].get("output_contract"):
+                    merged_case["output_contract"] = art["content"]["output_contract"]
+                    break
+    case_id = str(merged_case.get("case_id") or merged_case.get("id") or (mat_obj.get("case_id") if isinstance(mat_obj, dict) else None) or input_dir.name)
+    cblob = f"{task_text}\n{json.dumps(case_obj, ensure_ascii=False)}\n{json.dumps(mat_obj or {}, ensure_ascii=False)}"
+    lang = "zh" if sum(1 for ch in cblob if "\u4e00" <= ch <= "\u9fff") >= 12 else "en"
+    env_info = probe_environment()
+    if lang == "zh" and not env_info["available_cjk_fonts"]:
+        warns.append("Case text contains Chinese, but no CJK font was detected in Matplotlib fontManager.")
+    return {
+        "schema_version": "3.2.0", "case_id": case_id, "detected_language": lang, "input_dir": str(input_dir),
+        "case_json": case_obj, "material_json": mat_obj, "workorder_artifacts": wo_arts, "task_md_excerpt": task_text[:6000],
+        "output_contract": extract_output_contract(merged_case), "file_inventory": inv,
+        "tabular_datasets": tab_profs, "sqlite_databases": sqlite_dbs, "environment": env_info, "inspection_warnings": warns,
+    }
+
+
+def filter_panel_rows(rows: List[Dict[str, Any]], panel_filter: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not panel_filter or not isinstance(panel_filter, dict):
+        return rows
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        keep = True
+        for col, cond in panel_filter.items():
+            rv = r.get(col)
+            rs = "" if is_missing_token(rv) else str(rv).strip()
+            if isinstance(cond, list):
+                if rs not in {str(x).strip() for x in cond}:
+                    keep = False
+                    break
+            elif isinstance(cond, dict):
+                if "in" in cond and isinstance(cond["in"], list) and rs not in {str(x).strip() for x in cond["in"]}:
+                    keep = False
+                    break
+                if "neq" in cond and rs == str(cond["neq"]).strip():
+                    keep = False
+                    break
+                if any(k in cond for k in ("min", "max", "gt", "lt")):
+                    fv, ok = try_parse_float(rv)
+                    if not ok or fv is None:
+                        keep = False
+                        break
+                    if cond.get("min") is not None and fv < float(cond["min"]):
+                        keep = False
+                        break
+                    if cond.get("max") is not None and fv > float(cond["max"]):
+                        keep = False
+                        break
+                    if cond.get("gt") is not None and fv <= float(cond["gt"]):
+                        keep = False
+                        break
+                    if cond.get("lt") is not None and fv >= float(cond["lt"]):
+                        keep = False
+                        break
+            else:
+                if rs != str(cond).strip():
+                    keep = False
+                    break
+        if keep:
+            out.append(r)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Inspect case input directory, data files, SQLite schemas, and environment.")
+    ap.add_argument("--input-dir", default="/input")
+    ap.add_argument("--out", default="/app/work/case_profile.json")
+    ap.add_argument("--extra-file", action="append", default=[])
+    args = ap.parse_args()
+    prof = inspect_directory(Path(args.input_dir), [Path(p) for p in args.extra_file])
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(dumps_strict_json(prof), encoding="utf-8")
+    print(dumps_strict_json({"case_id": prof["case_id"], "language": prof["detected_language"], "n_tabular": len(prof["tabular_datasets"]), "n_sqlite": len(prof["sqlite_databases"]), "saved_profile": str(out_p)}))
+
+
+if __name__ == "__main__":
+    main()

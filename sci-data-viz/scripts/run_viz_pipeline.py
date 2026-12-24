@@ -1,43 +1,45 @@
 #!/usr/bin/env python3
-"""One-command end-to-end verifiable scientific data visualization pipeline (v2.0.0).
+"""Orthogonal scientific visualization probe & plan-driven pipeline orchestrator (v3.2.0).
 
-Orchestrates all 6 sci-data-viz stages deterministically from /input -> /app/work -> /app/output:
-  1. inspect_case: reads actual CSV/TSV/JSON/Excel/SQLite files (incl. BOM-less UTF-16 & GB18030),
-     strips preamble/footer notes, detects mixed units/sentinels/censoring, audits SQLite broken views
-     and typeof() storage anomalies, extracts output_contract and runtime fonts.
-  2. recommend_viz: drafts multi-panel publication figure_spec.json with anti-pattern rejections,
-     exact Decimal SI unit unification, >50% missing & constant-column exclusion, and CVD-safe encoding.
-  3. analyze_and_query: auditable cleaning + cell-by-cell SQLite mirror reconciliation + assumption-checked
-     stats + deduplication & IQR outlier sensitivity + early honest partial checkpoint.
-  4. render_figure: >=300 DPI PNG + TrueType PDF + editable SVG + manifest + localized caption +
-     portable reproduce_figure.py (--verify / --out-dir).
-  5. verify_figure: independent raw-data fidelity (0.0 error), blank-canvas/DPI/PDF/CVD/glyph/layout audit
-     (+ 1 automatic layout reflow pass if clipping/overlap is detected).
-  6. build_result: atomically emits compact, strict-JSON, schema-validated /app/output/result.json
-     and prints a concise review summary with delivery_ready + next_action.
+Workflow:
+  1. `probe`: Inspect `/input` files, tabular/SQLite schemas, column distributions, missing/censored counts,
+     companion lookup table previews, and output_contract requirements (zero default plots, zero auto-screening).
+  2. `render`: Execute an explicit `viz_plan.json` (opt-in cleaning rules, SQL joins, per-panel filters,
+     requested statistical tests & fit modes), verify <= 1e-4 numerical fidelity, emit `reproduce_figure.py`,
+     and validate `result.json`.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
-import re
-import shutil
+import math
 import sys
+import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from analyze_and_query import run_analysis  # noqa: E402
 from build_result import build_result  # noqa: E402
-from data_io import dumps_strict_json, load_tabular, reconcile_tabular_vs_sqlite  # noqa: E402
-from inspect_case import inspect_directory  # noqa: E402
-from pub_style import load_journal_spec  # noqa: E402
-from recommend_viz import _pick_primary_dataset, recommend_for_profile  # noqa: E402
-from render_figure import apply_spec_patch, render_from_spec  # noqa: E402
+from data_io import (  # noqa: E402
+    apply_cleaning_rules,
+    atomic_write_text,
+    dumps_strict_json,
+    extract_unit_from_name,
+    inspect_directory,
+    load_tabular,
+    profile_table,
+    sanitize_json,
+)
+from pub_style import load_journal_spec, load_viz_specs  # noqa: E402
+from render_figure import apply_spec_patch, emit_multi_repro_script, render_from_spec  # noqa: E402
+from stats_engine import run_targeted_analysis  # noqa: E402
 from verify_figure import verify_manifest  # noqa: E402
 
 RESERVED_OUTPUT_FILES = {
@@ -48,254 +50,220 @@ RESERVED_OUTPUT_FILES = {
     "cleaned_data.csv",
 }
 
+STANDARD_AUTO_CONTRACT_KEYS = {
+    "case_id", "status", "generated_at_utc", "sources", "figures",
+    "analysis_results", "reproducibility", "verification", "uncertainty",
+    "change_log", "missing_materials", "cannot_determine", "execution_failures",
+    "compliance_checks", "export_artifact", "editable_source",
+    "figure_delivery", "extra_deliverables",
+}
 
-def _infer_task_hints(
-    profile: Dict[str, Any],
-    ds_profile: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Extract journal, table, variable, and sentinel hints from task.md/case.json/material.json/artifacts."""
-    material_obj = profile.get("material_json") or {}
-    workorders = profile.get("workorder_artifacts") or []
-    task_text = (
-        str(profile.get("task_md_excerpt") or "")
-        + "\n"
-        + json.dumps(profile.get("case_json") or {}, ensure_ascii=False)
-        + "\n"
-        + json.dumps(material_obj, ensure_ascii=False)
-        + "\n"
-        + json.dumps(workorders, ensure_ascii=False)[:6000]
-    )
-    low = task_text.lower()
-
-    structured_blobs: List[Dict[str, Any]] = []
-    if isinstance(profile.get("case_json"), dict):
-        structured_blobs.append(profile["case_json"])
-    if isinstance(material_obj, dict) and material_obj:
-        structured_blobs.append(material_obj)
-    for art in workorders:
-        if isinstance(art.get("content"), dict):
-            structured_blobs.append(art["content"])
-
-    def _first_str_hint(keys: Tuple[str, ...]) -> Optional[str]:
-        for blob in structured_blobs:
-            for k in keys:
-                val = blob.get(k)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-        return None
-
-    # 1. Journal preset hints
-    journal = _first_str_hint(("journal", "journal_preset", "style_preset")) or "auto"
-    if journal == "auto":
-        preset_patterns = [
-            ("nature_single", r"\bnature\b.{0,24}\bsingle"),
-            ("nature_double", r"\bnature\b.{0,24}\b(double|full|two)"),
-            ("science_single", r"\bscience\b.{0,24}\bsingle"),
-            ("science_double", r"\bscience\b.{0,24}\b(double|full|two)"),
-            ("cell_double", r"\bcell\b.{0,24}\b(double|full)"),
-            ("ieee_single", r"\bieee\b.{0,24}\bsingle"),
-            ("ieee_double", r"\bieee\b.{0,24}\b(double|full|two)"),
-            ("acs_single", r"\bacs\b.{0,24}\bsingle"),
-        ]
-        for preset_name, pat in preset_patterns:
-            if re.search(pat, low):
-                journal = preset_name
-                break
-
-    # 2. Match explicitly mentioned table / sheet ONLY when structured metadata specifies it OR when no standalone CSV exists
-    explicit_table = _first_str_hint(("table", "table_name", "sheet", "sheet_name"))
-    mentioned_table = explicit_table
-    has_standalone_csv = any(
-        td.get("format") in ("csv", "tsv", "json", "jsonl") for td in profile.get("tabular_datasets", [])
-    )
-    if not mentioned_table and not has_standalone_csv:
-        candidate_tables: List[str] = []
-        for wb in profile.get("excel_workbooks", []):
-            for sh in wb.get("sheets", []):
-                candidate_tables.append(sh["sheet"])
-        for db in profile.get("sqlite_databases", []):
-            for t in db.get("tables", []):
-                candidate_tables.append(t["table"])
-        for tname in sorted(candidate_tables, key=len, reverse=True):
-            if tname and len(tname) >= 3 and tname.lower() in low:
-                mentioned_table = tname
-                break
-
-    # 3. Match mentioned numeric/categorical column names
-    num_cols = list(ds_profile.get("numeric_columns", []))
-    cat_cols = list(ds_profile.get("categorical_columns", []))
-    high_missing = set(ds_profile.get("high_missing_columns", []))
-    all_cols = num_cols + cat_cols
-    all_cols_by_low = {c.lower(): c for c in all_cols}
-
-    def _resolve_col_hint(keys: Tuple[str, ...]) -> Optional[str]:
-        raw_v = _first_str_hint(keys)
-        if not raw_v:
-            return None
-        if raw_v in all_cols:
-            return raw_v
-        if raw_v.lower() in all_cols_by_low:
-            return all_cols_by_low[raw_v.lower()]
-        for c in all_cols:
-            if raw_v.lower() in c.lower():
-                return c
-        return None
-
-    mentioned_num = []
-    for c in num_cols:
-        if c in high_missing:
-            continue
-        base = c.split("(")[0].split("[")[0].strip()
-        for tok in (c.lower(), base.lower()):
-            if len(tok) >= 3 and tok in low:
-                pos = low.find(tok)
-                mentioned_num.append((pos, c))
-                break
-    mentioned_num.sort()
-
-    mentioned_cat = []
-    for c in cat_cols:
-        base = c.split("(")[0].split("[")[0].strip()
-        for tok in (c.lower(), base.lower()):
-            if len(tok) >= 3 and tok in low:
-                pos = low.find(tok)
-                mentioned_cat.append((pos, c))
-                break
-    mentioned_cat.sort()
-
-    target_y = _resolve_col_hint(("target", "target_column", "target_y", "y_col", "response_column"))
-    if not target_y:
-        for c in num_cols:
-            if c in high_missing:
-                continue
-            cl = c.lower()
-            if any(kw in cl for kw in ("strength", "target", "response", "yield", "efficiency", "score", "rate", "flux", "通量", "去除率", "效率", "强度")):
-                target_y = c
-                break
-    hinted_x = _resolve_col_hint(("x_col", "primary_x", "predictor_column"))
-    hinted_hue = _resolve_col_hint(("hue", "hue_col", "group_by", "group_col", "grouping_column"))
-
-    return {
-        "journal": journal,
-        "mentioned_table": mentioned_table,
-        "mentioned_numeric_cols": [c for _, c in mentioned_num],
-        "mentioned_categorical_cols": [c for _, c in mentioned_cat],
-        "inferred_target_y": target_y,
-        "inferred_x": hinted_x,
-        "inferred_hue": hinted_hue,
-        "task_text": task_text,
-    }
+CHART_TYPE_ALIASES = {
+    "group_comparison": "group_comparison",
+    "boxplot": "group_comparison",
+    "box_strip": "group_comparison",
+    "scatter_regression": "scatter_regression",
+    "scatter": "scatter_regression",
+    "distribution": "distribution",
+    "histogram": "distribution",
+    "hist_kde_rug": "distribution",
+    "ecdf": "distribution",
+    "correlation_heatmap": "correlation_heatmap",
+    "heatmap": "correlation_heatmap",
+    "corr_heatmap": "correlation_heatmap",
+    "pca_biplot": "pca_biplot",
+    "pca": "pca_biplot",
+    "profile_standardized": "profile_standardized",
+    "zscore_profile": "profile_standardized",
+    "standardized_profile": "profile_standardized",
+    "time_series": "time_series",
+    "line": "time_series",
+    "trend": "time_series",
+    "ranked_dot": "ranked_dot",
+    "lollipop": "lollipop",
+    "bar_zero": "bar_zero",
+    "bar": "bar_zero",
+    "residual_diagnostic": "residual_diagnostic",
+    "residuals": "residual_diagnostic",
+}
 
 
-def _detect_auto_sentinels(ds_profile: Dict[str, Any], task_text: str) -> Dict[str, List[Any]]:
-    """Auto-enable sentinel replacement ONLY when confirmed in task text OR extreme negative sentinel in positive series."""
-    sentinel_map: Dict[str, List[Any]] = {}
-    col_by_name = {c["name"]: c for c in ds_profile.get("columns", [])}
-    for anom in ds_profile.get("anomalies", []):
-        if anom.get("type") != "potential_numeric_sentinel":
-            continue
-        col = anom.get("column")
-        vals = anom.get("values") or []
-        if not col or not vals:
-            continue
-        cm = col_by_name.get(col) or {}
-        q25 = cm.get("q25")
-        iqr = cm.get("iqr") or 1.0
-        confirmed: List[Any] = []
-        for v in vals:
-            v_str = str(int(v)) if abs(float(v) - round(float(v))) < 1e-9 else str(v)
-            in_task = v_str in task_text
-            extreme_neg = (
-                float(v) <= -999.0
-                and q25 is not None
-                and float(q25) >= 0.0
-                and (float(q25) - float(v)) > 10.0 * max(1.0, float(iqr))
-            )
-            if in_task or extreme_neg:
-                confirmed.append(v)
-        if confirmed:
-            sentinel_map[col] = confirmed
-    return sentinel_map
-
-
-def _cross_check_auxiliary_sqlite(
-    profile: Dict[str, Any],
-    primary_ds: Dict[str, Any],
-) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
-    """Run read-only cell-by-cell reconciliation, broken-view audit, and typeof() audit on auxiliary SQLite DBs."""
-    sql_checks: List[Dict[str, Any]] = []
-    notes: List[str] = []
-    audit_summary: Dict[str, Any] = {
-        "databases_checked": [],
-        "broken_views": [],
-        "typeof_anomalies": [],
-        "cell_reconciliations": [],
-    }
-    primary_path = str(Path(primary_ds["path"]).resolve())
-
-    try:
-        prim_loaded = load_tabular(
-            primary_ds["path"],
-            fmt=primary_ds.get("format"),
-            table=primary_ds.get("table"),
-        )
-        prim_cols = prim_loaded["columns"]
-        prim_rows = prim_loaded["rows"]
-    except Exception:
-        prim_cols, prim_rows = [], []
-
+def _enumerate_datasets(profile: Dict[str, Any]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for td in profile.get("tabular_datasets", []):
+        items.append({
+            "source_key": td["relative_path"],
+            "path": td["path"],
+            "relative_path": td["relative_path"],
+            "format": td["format"],
+            "table": td.get("table"),
+            "encoding": td.get("encoding"),
+            "sha256": td["sha256"],
+            "stripped_preamble": td.get("stripped_preamble_count", 0),
+            "stripped_footer": td.get("stripped_footer_count", 0),
+            "sample_rows": td.get("sample_rows") or [],
+            "profile": td["profile"],
+        })
     for db in profile.get("sqlite_databases", []):
-        db_path = Path(db["path"])
-        audit_summary["databases_checked"].append(db["relative_path"])
-        for bv in db.get("broken_views") or []:
-            audit_summary["broken_views"].append({"database": db["relative_path"], **bv})
-            notes.append(f"SQLite broken view isolated in '{db['relative_path']}': {bv.get('name')} ({bv.get('error')}).")
-        for ta in db.get("typeof_anomalies") or []:
-            audit_summary["typeof_anomalies"].append({"database": db["relative_path"], **ta})
-            notes.append(f"SQLite typeof() anomaly in '{db['relative_path']}::{ta.get('table')}.{ta.get('column')}': {ta.get('text_count')} TEXT cell(s) {ta.get('samples')[:3]}.")
-
-        if str(db_path.resolve()) == primary_path:
-            continue
-
         for t in db.get("tables", []):
-            tname = t["table"]
-            try:
-                rec = reconcile_tabular_vs_sqlite(prim_cols, prim_rows, db_path, tname)
-                sql_checks.append(
-                    {
-                        "database": db["relative_path"],
-                        "table": tname,
-                        "sql": f'SELECT * FROM "{tname}"',
-                        "status": "ok",
-                        "rows_returned": rec["sqlite_rows"],
-                        "row_count_match": rec["row_count_match"],
-                        "comparable": rec["comparable"],
-                        "equal": rec["equal"],
-                        "differing_row_count": rec["differing_row_count"],
-                        "differing_row_indices_1based": rec["differing_row_indices_1based"],
-                    }
-                )
-                if rec["comparable"]:
-                    audit_summary["cell_reconciliations"].append({"database": db["relative_path"], **rec})
-                    if rec["differing_row_count"] > 0:
-                        notes.append(
-                            f"CSV-vs-SQLite cell-level mismatch in '{db['relative_path']}::{tname}': "
-                            f"{rec['differing_row_count']} differing row(s) at 1-based indices {rec['differing_row_indices_1based'][:20]} "
-                            f"(row counts primary={rec['primary_rows']} vs sqlite={rec['sqlite_rows']})."
-                        )
-            except Exception as exc:
-                sql_checks.append({"database": db["relative_path"], "table": tname, "status": "error", "error": str(exc)})
-                notes.append(f"Auxiliary SQLite reconciliation failed for {db['relative_path']}::{tname}: {exc}")
-
-    return sql_checks, notes, audit_summary
+            items.append({
+                "source_key": f"{db['relative_path']}::{t['table']}",
+                "path": db["path"],
+                "relative_path": db["relative_path"],
+                "format": "sqlite",
+                "table": t["table"],
+                "encoding": "sqlite-utf8",
+                "sha256": db["sha256"],
+                "stripped_preamble": 0,
+                "stripped_footer": 0,
+                "foreign_keys": t.get("foreign_keys") or [],
+                "sample_rows": t.get("sample_rows") or [],
+                "profile": t["profile"],
+            })
+    return items
 
 
-def _write_extra_deliverables(out_dir: Path, extra_files: Optional[Dict[str, str]]) -> List[str]:
-    """Safely write extra deliverable files requested by output_contract (blocks path traversal & reserved names)."""
+def _extract_custom_contract_requirements(contract: Dict[str, Any]) -> Dict[str, Any]:
+    raw = contract.get("raw_contract")
+    custom_fields: Dict[str, Any] = {}
+    if isinstance(raw, dict) and isinstance(raw.get("properties"), dict):
+        req_set = set(raw.get("required") or [])
+        for k, sub in raw["properties"].items():
+            if k not in STANDARD_AUTO_CONTRACT_KEYS and isinstance(sub, dict):
+                custom_fields[k] = {
+                    "required": k in req_set,
+                    "type": sub.get("type"),
+                    "enum": sub.get("enum"),
+                    "minItems": sub.get("minItems"),
+                    "properties": list(sub["properties"].keys()) if isinstance(sub.get("properties"), dict) else None,
+                    "additionalProperties": sub.get("additionalProperties"),
+                }
+    else:
+        for rk in (contract.get("required_result_json_fields") or []):
+            if rk not in STANDARD_AUTO_CONTRACT_KEYS:
+                custom_fields[rk] = {"required": True, "type": "any"}
+    return custom_fields
+
+
+# ---------------- Subcommand 1: PROBE (Pure Factual Metadata) ----------------
+
+def probe_case(input_dir: Path, work_dir: Path) -> Dict[str, Any]:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    profile = inspect_directory(input_dir)
+    (work_dir / "case_profile.json").write_text(dumps_strict_json(profile), encoding="utf-8")
+
+    datasets = _enumerate_datasets(profile)
+    ds_summaries: List[Dict[str, Any]] = []
+    for ds in datasets:
+        pr = ds["profile"]
+        n_rows, n_cols = int(pr["n_rows"]), int(pr["n_cols"])
+        is_lookup = (n_rows <= 30 and n_cols <= 12)
+        cols_compact = []
+        for cm in pr.get("columns", []):
+            c_entry: Dict[str, Any] = {
+                "name": cm["name"],
+                "unit": cm.get("detected_unit"),
+                "type": cm.get("inferred_type"),
+                "n_valid": cm.get("n_valid", 0),
+                "n_distinct": cm.get("n_distinct", 0),
+            }
+            if cm.get("n_missing", 0) > 0:
+                c_entry["n_missing"] = cm["n_missing"]
+            if cm.get("n_censored", 0) > 0:
+                c_entry["n_censored"] = cm["n_censored"]
+                cs = cm.get("censored_samples") or []
+                if cs:
+                    c_entry["censored_example"] = cs[0].get("raw")
+            if cm.get("high_missing_blocked"):
+                c_entry["high_missing_blocked"] = True
+            if cm.get("is_constant"):
+                c_entry["is_constant"] = True
+            if cm.get("inferred_type") == "continuous":
+                for k in ("min", "median", "max", "mean", "sd"):
+                    if cm.get(k) is not None:
+                        c_entry[k] = round(float(cm[k]), 3)
+            elif cm.get("top_categories") and int(cm.get("n_distinct", 99)) <= 12:
+                c_entry["categories"] = {x["value"]: x["count"] for x in cm["top_categories"]}
+            elif cm.get("inferred_type") == "datetime":
+                c_entry["min_date"] = cm.get("min_date")
+                c_entry["max_date"] = cm.get("max_date")
+            cols_compact.append(c_entry)
+
+        ds_summaries.append({
+            "source_key": ds["source_key"],
+            "relative_path": ds["relative_path"],
+            "format": ds["format"],
+            "table": ds.get("table"),
+            "encoding": ds.get("encoding"),
+            "n_rows": n_rows,
+            "n_cols": n_cols,
+            "exact_duplicate_rows": pr.get("exact_duplicate_rows", 0),
+            "stripped_preamble": ds.get("stripped_preamble", 0),
+            "stripped_footer": ds.get("stripped_footer", 0),
+            "foreign_keys": ds.get("foreign_keys") or [],
+            "high_missing_columns": pr.get("high_missing_columns") or [],
+            "id_columns": pr.get("id_columns") or [],
+            "columns": cols_compact,
+            "is_small_lookup_or_metadata_table": is_lookup,
+            "preview_rows": (ds.get("sample_rows") or [])[: (8 if is_lookup else 2)],
+        })
+
+    sqlite_notes = []
+    for db in profile.get("sqlite_databases", []):
+        if db.get("broken_views") or db.get("typeof_anomalies"):
+            sqlite_notes.append({
+                "database": db["relative_path"],
+                "broken_views": db.get("broken_views") or [],
+                "typeof_anomalies": [
+                    {"table": x.get("table"), "column": x.get("column"), "text_count": x.get("text_count"), "samples": (x.get("samples") or [])[:3]}
+                    for x in (db.get("typeof_anomalies") or [])
+                ],
+            })
+
+    structured_reqs: List[Any] = []
+    for blob in [profile.get("case_json"), profile.get("material_json")] + [a.get("content") for a in (profile.get("workorder_artifacts") or []) if isinstance(a.get("content"), dict)]:
+        if isinstance(blob, dict):
+            for rk in ("figure_requests", "figures", "questions", "research_questions"):
+                if blob.get(rk):
+                    structured_reqs.append({rk: blob[rk]})
+
+    contract = profile.get("output_contract") or {}
+    custom_req = _extract_custom_contract_requirements(contract)
+    vspecs = load_viz_specs()
+
+    digest = {
+        "mode": "probe",
+        "case_id": profile["case_id"],
+        "detected_language": profile["detected_language"],
+        "structured_requests": structured_reqs,
+        "workorder_excerpts": [
+            {"file": a.get("relative_path"), "kind": a.get("kind"), "excerpt": a.get("excerpt") or a.get("content")}
+            for a in (profile.get("workorder_artifacts") or [])
+        ][:4],
+        "output_contract": {
+            "required_fields": contract.get("required_result_json_fields") or ["case_id"],
+            "strict_additional_properties_false": bool(contract.get("additional_properties") is False or (isinstance(contract.get("raw_contract"), dict) and contract["raw_contract"].get("additionalProperties") is False)),
+            "expected_files": contract.get("expected_files") or [],
+            "custom_fields_requiring_extra_fields": custom_req,
+        },
+        "datasets": ds_summaries,
+        "sqlite_schema_notes": sqlite_notes,
+        "supported_chart_types": sorted(set(CHART_TYPE_ALIASES.values())),
+        "supported_journal_presets": list(vspecs["presets"].keys()),
+        "inspection_warnings": profile.get("inspection_warnings") or [],
+    }
+    (work_dir / "probe_digest.json").write_text(dumps_strict_json(digest), encoding="utf-8")
+    return digest
+
+
+# ---------------- Subcommand 2: Strict Plan Validation & Execution ----------------
+
+def _write_extra_deliverables(out_dir: Path, extra_files: Optional[Dict[str, str]], *, work_dir: Optional[Path] = None) -> List[str]:
     written: List[str] = []
     if not extra_files or not isinstance(extra_files, dict):
         return written
     out_resolved = out_dir.resolve()
+    work_resolved = work_dir.resolve() if work_dir else None
     for rel_name, content in extra_files.items():
         clean_name = str(rel_name).strip().replace("\\", "/")
         if not clean_name or clean_name.startswith("/") or ".." in Path(clean_name).parts:
@@ -305,71 +273,415 @@ def _write_extra_deliverables(out_dir: Path, extra_files: Optional[Dict[str, str
         target = (out_resolved / clean_name).resolve()
         if not str(target).startswith(str(out_resolved)):
             raise ValueError(f"Refused path escaping output directory: {rel_name!r}")
+        text_val = str(content)
+        if "\n" not in text_val and len(text_val.strip()) <= 260 and work_resolved is not None:
+            s_cand = text_val.strip()
+            for cand_p in (Path(s_cand), work_resolved / s_cand, work_resolved / Path(s_cand).name):
+                try:
+                    rp = cand_p.resolve()
+                    if rp.is_file() and str(rp).startswith(str(work_resolved)):
+                        text_val = rp.read_text(encoding="utf-8")
+                        break
+                except OSError:
+                    pass
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(content), encoding="utf-8")
+        target.write_text(text_val, encoding="utf-8")
         written.append(clean_name)
     return written
 
 
-def _compact_stdout_metrics(analysis_bundle: Dict[str, Any]) -> Dict[str, Any]:
-    """Build concise key_metrics preview for stdout so the agent never needs to read large JSON blobs."""
-    out: Dict[str, Any] = {}
-    desc = analysis_bundle.get("descriptives") or {}
-    if desc:
-        out["descriptives_head"] = {
-            col: {k: d.get(k) for k in ("n", "mean", "median", "sd", "iqr", "inferential_blocked") if k in d}
-            for col, d in list(desc.items())[:6]
-        }
-    biv = analysis_bundle.get("bivariate_regression")
-    if isinstance(biv, dict) and "pearson_r" in biv:
-        out["bivariate"] = {
-            "x": biv.get("x"),
-            "y": biv.get("y"),
-            "n": biv.get("n"),
-            "pearson_r": biv.get("pearson_r"),
-            "spearman_rho": biv.get("spearman_rho"),
-            "ols_r2": (biv.get("ols") or {}).get("r_squared"),
-            "log10_x_r2": (biv.get("log10_x_ols") or {}).get("r_squared"),
-        }
-    gcs = analysis_bundle.get("group_comparisons") or {}
-    if gcs:
-        first_col = next(iter(gcs.keys()))
-        gc = gcs[first_col]
-        omni = gc.get("omnibus") or {}
-        out["primary_group_comparison"] = {
-            "column": first_col,
-            "test": omni.get("primary_test"),
-            "statistic": omni.get("statistic"),
-            "df1": omni.get("df1"),
-            "df2": omni.get("df2"),
-            "p_value": omni.get("p_value"),
-            "effect_size": omni.get("effect_size"),
-            "small_sample_warning": (gc.get("assumptions") or {}).get("small_sample_warning"),
-            "group_means": {g: d.get("mean") for g, d in (gc.get("descriptives") or {}).items()},
-            "group_medians": {g: d.get("median") for g, d in (gc.get("descriptives") or {}).items()},
-        }
-    if analysis_bundle.get("sensitivity"):
-        out["sensitivity"] = analysis_bundle["sensitivity"]
-    if analysis_bundle.get("pca_summary"):
-        out["pca_explained_variance"] = analysis_bundle["pca_summary"].get("explained_variance_ratio")
+def _normalize_antipatterns(raw_list: Any) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    if not isinstance(raw_list, list):
+        return out
+    for item in raw_list:
+        if isinstance(item, dict) and item.get("chart_type"):
+            out.append({
+                "chart_type": str(item["chart_type"]).strip(),
+                "reason": str(item.get("reason") or "").strip(),
+                "use_instead": str(item.get("use_instead") or item.get("alternative") or "").strip(),
+            })
+        elif isinstance(item, str) and item.strip():
+            parts = item.split(":", 1)
+            out.append({
+                "chart_type": parts[0].strip(),
+                "reason": parts[1].strip() if len(parts) > 1 else "Rejected for this scientific task",
+                "use_instead": "",
+            })
     return out
 
 
-def run_pipeline(
+def _resolve_figure_datasource(
+    profile: Dict[str, Any],
+    datasets: List[Dict[str, Any]],
+    fig_ds_cfg: Dict[str, Any],
+    plan_ds_cfg: Dict[str, Any],
+    fig_id: str,
+) -> Dict[str, Any]:
+    merged_cfg = dict(plan_ds_cfg or {})
+    merged_cfg.update({k: v for k, v in (fig_ds_cfg or {}).items() if v is not None})
+
+    req_path = merged_cfg.get("path") or merged_cfg.get("file") or merged_cfg.get("source")
+    req_table = merged_cfg.get("table") or merged_cfg.get("sheet")
+    req_sql = merged_cfg.get("sql")
+
+    if not datasets and not profile.get("sqlite_databases"):
+        raise ValueError("No tabular datasets or SQLite databases exist under input_dir.")
+
+    if req_sql and not req_path:
+        dbs = profile.get("sqlite_databases", [])
+        if len(dbs) == 1:
+            db = dbs[0]
+            t0 = db["tables"][0] if db.get("tables") else {"table": None, "profile": {"columns": []}}
+            return {"path": db["path"], "format": "sqlite", "table": req_table, "sql": str(req_sql), "profile": t0["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+        if len(dbs) > 1 and req_table:
+            for db in dbs:
+                for t in db.get("tables", []):
+                    if t["table"] == req_table:
+                        return {"path": db["path"], "format": "sqlite", "table": req_table, "sql": str(req_sql), "profile": t["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+        if dbs:
+            db = dbs[0]
+            t0 = db["tables"][0] if db.get("tables") else {"table": None, "profile": {"columns": []}}
+            return {"path": db["path"], "format": "sqlite", "table": req_table, "sql": str(req_sql), "profile": t0["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+
+    if req_path:
+        rp_str = str(req_path).strip().replace("\\", "/")
+        rp_name = Path(rp_str).name.lower()
+        matches = [
+            d for d in datasets
+            if d["path"] == str(req_path)
+            or d["relative_path"].lower() == rp_str.lower()
+            or d["source_key"].lower() == rp_str.lower()
+            or Path(d["path"]).name.lower() == rp_name
+        ]
+        if req_table and len(matches) > 1:
+            t_matches = [d for d in matches if str(d.get("table") or "").lower() == str(req_table).lower()]
+            if t_matches:
+                matches = t_matches
+        if matches:
+            chosen = max(matches, key=lambda d: d["profile"]["n_rows"]) if (len(matches) > 1 and not req_table) else matches[0]
+            eff_tbl = req_table if req_sql else (req_table or chosen.get("table"))
+            return {"path": chosen["path"], "format": chosen["format"], "table": eff_tbl, "sql": str(req_sql) if req_sql else None, "profile": chosen["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+        cand_p = Path(str(req_path))
+        if not cand_p.is_absolute():
+            cand_p = Path(profile["input_dir"]) / str(req_path)
+        if cand_p.exists():
+            fmt = "sqlite" if cand_p.suffix.lower() in (".db", ".sqlite", ".sqlite3") else cand_p.suffix.lstrip(".").lower()
+            return {"path": str(cand_p), "format": fmt, "table": req_table, "sql": str(req_sql) if req_sql else None, "profile": {"columns": []}, "cleaning_override": merged_cfg.get("cleaning_rules")}
+        raise ValueError(f"Figure '{fig_id}': data_source path {req_path!r} not found. Available sources: {[d['source_key'] for d in datasets]}")
+
+    if req_table:
+        t_matches = [d for d in datasets if str(d.get("table") or "").lower() == str(req_table).lower()]
+        if t_matches:
+            chosen = max(t_matches, key=lambda d: d["profile"]["n_rows"])
+            return {"path": chosen["path"], "format": chosen["format"], "table": chosen.get("table"), "sql": str(req_sql) if req_sql else None, "profile": chosen["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+        raise ValueError(f"Figure '{fig_id}': table/sheet {req_table!r} not found. Available sources: {[d['source_key'] for d in datasets]}")
+
+    non_sqlite = [d for d in datasets if d["format"] != "sqlite"]
+    if len(non_sqlite) == 1:
+        chosen = non_sqlite[0]
+        return {"path": chosen["path"], "format": chosen["format"], "table": chosen.get("table"), "sql": None, "profile": chosen["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+    if len(datasets) == 1:
+        chosen = datasets[0]
+        return {"path": chosen["path"], "format": chosen["format"], "table": chosen.get("table"), "sql": None, "profile": chosen["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+    substantial = [d for d in (non_sqlite or datasets) if d["profile"]["n_rows"] > 30]
+    if len(substantial) == 1:
+        chosen = substantial[0]
+        return {"path": chosen["path"], "format": chosen["format"], "table": chosen.get("table"), "sql": None, "profile": chosen["profile"], "cleaning_override": merged_cfg.get("cleaning_rules")}
+    raise ValueError(f"Figure '{fig_id}': multiple datasets/tables exist ({[d['source_key'] for d in datasets]}); specify data_source.path, data_source.table, or data_source.sql explicitly.")
+
+
+def _resolve_column_strict(raw_col: Any, actual_cols: Sequence[str], *, fig_id: str, panel_id: str, role: str) -> str:
+    if raw_col is None or str(raw_col).strip() == "":
+        raise ValueError(f"Figure '{fig_id}' panel '{panel_id}': missing required '{role}' column binding. Available columns: {list(actual_cols)}.")
+    target = str(raw_col).strip()
+    if target in actual_cols:
+        return target
+    ci_matches = [c for c in actual_cols if c.lower() == target.lower()]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    target_base = extract_unit_from_name(target)[0].strip().lower()
+    base_matches = [c for c in actual_cols if extract_unit_from_name(c)[0].strip().lower() == target_base]
+    if len(base_matches) == 1:
+        return base_matches[0]
+    raise ValueError(f"Figure '{fig_id}' panel '{panel_id}': '{role}' column {target!r} did not match any unique column in {list(actual_cols)}.")
+
+
+def _compile_figure_spec(
+    raw_fig: Dict[str, Any],
+    *,
+    fig_index: int,
+    profile: Dict[str, Any],
+    datasets: List[Dict[str, Any]],
+    plan_ds_cfg: Dict[str, Any],
+    plan_cleaning: Dict[str, Any],
+    plan_questions: List[str],
+    default_lang: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    vspecs = load_viz_specs()
+    journal_specs = vspecs["presets"]
+    max_hues = int(vspecs.get("encoding_guardrails", {}).get("max_categorical_hues", 7))
+
+    fig_id = str(raw_fig.get("figure_id") or f"fig{fig_index + 1}").strip()
+    title = str(raw_fig.get("title") or "").strip()
+    if not title:
+        raise ValueError(f"Figure '{fig_id}' is missing an explicit scientific 'title' in viz_plan.json.")
+
+    raw_panels = raw_fig.get("panels")
+    if not isinstance(raw_panels, list) or len(raw_panels) == 0:
+        raise ValueError(f"Figure '{fig_id}' must declare a non-empty 'panels' list in viz_plan.json.")
+
+    resolved_ds = _resolve_figure_datasource(profile, datasets, raw_fig.get("data_source") or {}, plan_ds_cfg, fig_id)
+
+    # Pure opt-in cleaning rules ONLY (never silently mutate sentinels or units unless declared in viz_plan.json)
+    eff_rules: Dict[str, Any] = {"drop_exact_duplicates": False}
+    for custom_r in (plan_cleaning, raw_fig.get("cleaning_rules"), resolved_ds.get("cleaning_override")):
+        if isinstance(custom_r, dict):
+            for rk, rv in custom_r.items():
+                eff_rules[rk] = copy.deepcopy(rv)
+
+    loaded = load_tabular(resolved_ds["path"], fmt=resolved_ds["format"], table=resolved_ds.get("table"), sql=resolved_ds.get("sql"))
+    cleaned = apply_cleaning_rules(loaded["columns"], loaded["rows"], eff_rules)
+    live_prof = profile_table(cleaned["columns"], cleaned["rows"])
+    actual_cols = cleaned["columns"]
+    col_meta_map = {c["name"]: c for c in live_prof.get("columns", [])}
+    unified_unit_map = {u["value_column"]: u["target_unit"] for u in (eff_rules.get("unify_units") or []) if isinstance(u, dict) and u.get("value_column") and u.get("target_unit")}
+    id_set = set(live_prof.get("id_columns") or [])
+    high_miss_set = set(live_prof.get("high_missing_columns") or [])
+
+    def _eff_unit(cname: str) -> Optional[str]:
+        return unified_unit_map[cname] if cname in unified_unit_map else (col_meta_map.get(cname) or {}).get("detected_unit")
+
+    compiled_panels: List[Dict[str, Any]] = []
+    for pidx, rp in enumerate(raw_panels):
+        if not isinstance(rp, dict):
+            raise ValueError(f"Figure '{fig_id}' panel index {pidx} must be an object.")
+        pid = str(rp.get("panel_id") or chr(ord("A") + pidx)).strip()
+        raw_ct = str(rp.get("chart_type") or "").strip().lower()
+        if raw_ct not in CHART_TYPE_ALIASES:
+            raise ValueError(f"Figure '{fig_id}' panel '{pid}': unsupported chart_type {raw_ct!r}. Supported: {sorted(set(CHART_TYPE_ALIASES.values()))}")
+        ctype = CHART_TYPE_ALIASES[raw_ct]
+        p_out: Dict[str, Any] = {"panel_id": pid, "chart_type": ctype}
+        if raw_ct == "ecdf" and "variant" not in rp:
+            p_out["variant"] = "ecdf"
+
+        if isinstance(rp.get("filter"), dict) and rp["filter"]:
+            p_out["filter"] = {_resolve_column_strict(fk, actual_cols, fig_id=fig_id, panel_id=pid, role="filter"): fv for fk, fv in rp["filter"].items()}
+
+        hue_resolved: Optional[str] = None
+        if rp.get("hue") is not None and str(rp.get("hue")).strip() != "":
+            hue_resolved = _resolve_column_strict(rp["hue"], actual_cols, fig_id=fig_id, panel_id=pid, role="hue")
+            p_out["hue"] = hue_resolved
+            h_nd = int((col_meta_map.get(hue_resolved) or {}).get("n_distinct", 1))
+            if h_nd > max_hues and not p_out.get("filter"):
+                raise ValueError(
+                    f"Figure '{fig_id}' panel '{pid}': hue column '{hue_resolved}' has {h_nd} categories (> {max_hues} CVD-safe colors). "
+                    f"Add a panel filter, split panels, or use ranked_dot / bar_zero / group_comparison."
+                )
+
+        eff_groups = int((col_meta_map.get(hue_resolved) or {}).get("n_distinct", 1)) if hue_resolved else 1
+        if ctype != "correlation_heatmap":
+            p_out["palette"] = rp.get("palette") or ("high_contrast_3" if (hue_resolved and eff_groups <= 3) else "okabe_ito")
+
+        if ctype in ("group_comparison", "scatter_regression", "time_series", "residual_diagnostic"):
+            rx = _resolve_column_strict(rp.get("x"), actual_cols, fig_id=fig_id, panel_id=pid, role="x")
+            ry = _resolve_column_strict(rp.get("y"), actual_cols, fig_id=fig_id, panel_id=pid, role="y")
+            p_out["x"], p_out["y"] = rx, ry
+            p_out["x_label"] = rp.get("x_label") or (col_meta_map.get(rx) or {}).get("base_name") or rx
+            p_out["y_label"] = rp.get("y_label") or (col_meta_map.get(ry) or {}).get("base_name") or ry
+            if ctype != "group_comparison":
+                p_out["x_unit"] = rp["x_unit"] if "x_unit" in rp else _eff_unit(rx)
+            p_out["y_unit"] = rp["y_unit"] if "y_unit" in rp else _eff_unit(ry)
+            if ctype == "scatter_regression":
+                p_out["x_scale"] = "log" if str(rp.get("x_scale", "linear")).lower() == "log" else "linear"
+                for opt_k in ("fit_mode", "show_regression", "variant"):
+                    if opt_k in rp:
+                        p_out[opt_k] = rp[opt_k]
+            if ctype in ("group_comparison", "scatter_regression", "time_series"):
+                p_out["y_scale"] = "log" if str(rp.get("y_scale", "linear")).lower() == "log" else "linear"
+            if ctype == "group_comparison":
+                p_out["error_bar_type"] = rp.get("error_bar_type", "auto")
+                p_out["stat_test"] = rp.get("stat_test", "auto")
+                p_out["show_significance"] = bool(rp.get("show_significance", True))
+                if rp.get("order"):
+                    p_out["order"] = rp["order"]
+            if ctype == "time_series":
+                p_out["gap_break"] = bool(rp.get("gap_break", True))
+
+        elif ctype == "distribution":
+            rx = _resolve_column_strict(rp.get("x"), actual_cols, fig_id=fig_id, panel_id=pid, role="x")
+            p_out["x"] = rx
+            p_out["x_label"] = rp.get("x_label") or (col_meta_map.get(rx) or {}).get("base_name") or rx
+            p_out["x_unit"] = rp["x_unit"] if "x_unit" in rp else _eff_unit(rx)
+            p_out["variant"] = rp.get("variant", p_out.get("variant", "hist_kde_rug"))
+
+        elif ctype in ("ranked_dot", "lollipop", "bar_zero"):
+            rx = _resolve_column_strict(rp.get("x"), actual_cols, fig_id=fig_id, panel_id=pid, role="x")
+            p_out["x"] = rx
+            p_out["x_label"] = rp.get("x_label") or (col_meta_map.get(rx) or {}).get("base_name") or rx
+            if rp.get("y") is not None and str(rp.get("y")).strip() != "":
+                ry = _resolve_column_strict(rp["y"], actual_cols, fig_id=fig_id, panel_id=pid, role="y")
+                p_out["y"] = ry
+                p_out["y_label"] = rp.get("y_label") or (col_meta_map.get(ry) or {}).get("base_name") or ry
+                p_out["y_unit"] = rp["y_unit"] if "y_unit" in rp else _eff_unit(ry)
+            p_out["include_zero_baseline"] = True
+            p_out["top_k"] = int(rp.get("top_k", 15))
+
+        elif ctype in ("correlation_heatmap", "pca_biplot", "profile_standardized"):
+            raw_feats = rp.get("features")
+            if raw_feats == "*" or raw_feats == ["*"]:
+                cand_feats = [
+                    c for c in live_prof.get("numeric_columns", [])
+                    if c not in id_set and c != hue_resolved
+                ]
+            elif isinstance(raw_feats, list) and len(raw_feats) >= 2:
+                cand_feats = [_resolve_column_strict(fc, actual_cols, fig_id=fig_id, panel_id=pid, role="features") for fc in raw_feats]
+            else:
+                raise ValueError(f"Figure '{fig_id}' panel '{pid}' ({ctype}): specify 'features' list (>= 2 columns) or '*'. Available: {live_prof.get('numeric_columns', [])}")
+            valid_feats = []
+            for fc in cand_feats:
+                cm = col_meta_map.get(fc) or {}
+                if not cm.get("is_constant") and cm.get("sd") != 0 and int(cm.get("n_distinct", 2)) > 1 and fc not in high_miss_set and fc not in valid_feats:
+                    valid_feats.append(fc)
+            if len(valid_feats) < 2:
+                raise ValueError(f"Figure '{fig_id}' panel '{pid}' ({ctype}): fewer than 2 valid non-constant features remain ({valid_feats}).")
+            p_out["features"] = valid_feats
+            if ctype == "correlation_heatmap":
+                p_out["method"] = rp.get("method", "spearman")
+                p_out["cmap"] = rp.get("cmap", "RdBu_r")
+            elif ctype == "pca_biplot":
+                p_out["top_loadings"] = int(rp.get("top_loadings", min(6, len(valid_feats))))
+
+        for extra_k in ("title", "hline", "vline"):
+            if rp.get(extra_k) is not None:
+                p_out[extra_k] = rp[extra_k]
+        compiled_panels.append(p_out)
+
+    n_panels = len(compiled_panels)
+    req_journal = str(raw_fig.get("journal_preset") or raw_fig.get("journal") or "auto").strip()
+    journal_preset = (("nature_single" if n_panels == 1 else "nature_double") if req_journal == "auto" else (req_journal if req_journal in journal_specs else "nature_double"))
+    j_spec = journal_specs[journal_preset]
+
+    raw_layout = raw_fig.get("layout") if isinstance(raw_fig.get("layout"), dict) else {}
+    if raw_layout.get("nrows") and raw_layout.get("ncols"):
+        nrows, ncols = int(raw_layout["nrows"]), int(raw_layout["ncols"])
+    elif n_panels <= 3:
+        nrows, ncols = 1, n_panels
+    elif n_panels == 4:
+        nrows, ncols = 2, 2
+    else:
+        nrows, ncols = math.ceil(n_panels / 3), 3
+
+    default_h = (
+        j_spec["default_height_mm"]
+        if (nrows == 1 and ncols == 1)
+        else round(j_spec["width_mm"] * (0.48 if (nrows == 1 and ncols == 2) else (0.40 if (nrows == 1 and ncols >= 3) else 0.43 * nrows)), 1)
+    )
+    width_mm = float(raw_fig.get("width_mm") or j_spec["width_mm"])
+    height_mm = min(float(raw_fig.get("height_mm") or default_h), float(j_spec["max_height_mm"]))
+    eff_lang = str(raw_fig.get("language") or default_lang)
+    raw_ctx = raw_fig.get("caption_context") if isinstance(raw_fig.get("caption_context"), dict) else {}
+    rq_text = str(raw_fig.get("caption") or raw_ctx.get("research_question") or (plan_questions[min(fig_index, len(plan_questions) - 1)] if plan_questions else "")).strip()
+
+    spec = {
+        "figure_id": fig_id,
+        "title": title,
+        "caption": raw_fig.get("caption"),
+        "language": eff_lang,
+        "journal_preset": journal_preset,
+        "width_mm": width_mm,
+        "height_mm": height_mm,
+        "dpi": max(300, int(raw_fig.get("dpi") or j_spec["dpi"])),
+        "data_source": {
+            "path": resolved_ds["path"],
+            "format": resolved_ds["format"],
+            "table": resolved_ds.get("table"),
+            "sql": resolved_ds.get("sql"),
+            "cleaning_rules": eff_rules,
+        },
+        "layout": {"nrows": nrows, "ncols": ncols, "panel_labels": [p["panel_id"] for p in compiled_panels]},
+        "panels": compiled_panels,
+        "caption_context": {"research_question": rq_text},
+    }
+    return spec, {"path": resolved_ds["path"], "format": resolved_ds["format"], "table": resolved_ds.get("table"), "sql": resolved_ds.get("sql"), "cleaning_rules": eff_rules, "profile": live_prof}
+
+
+def _aggregate_verifications(verifications: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if len(verifications) == 1:
+        single = dict(verifications[0])
+        single["figures"] = verifications
+        return single
+    tot_c = sum(int((v.get("summary") or {}).get("total_checks", 0)) for v in verifications)
+    tot_p = sum(int((v.get("summary") or {}).get("passed", 0)) for v in verifications)
+    tot_w = sum(int((v.get("summary") or {}).get("warnings", 0)) for v in verifications)
+    tot_f = sum(int((v.get("summary") or {}).get("failed", 0)) for v in verifications)
+    tot_hf = sum(int((v.get("summary") or {}).get("hard_failed", 0)) for v in verifications)
+    tot_sf = sum(int((v.get("summary") or {}).get("soft_failed", 0)) for v in verifications)
+    max_err = max((float((v.get("summary") or {}).get("max_numerical_relative_error") or 0.0) for v in verifications), default=0.0)
+    overall = "fail" if tot_f > 0 else ("warn" if tot_w > 0 else "pass")
+    return {
+        "schema_version": "3.2.0",
+        "figure_id": [v.get("figure_id") for v in verifications],
+        "overall_status": overall,
+        "summary": {"total_checks": tot_c, "passed": tot_p, "warnings": tot_w, "failed": tot_f, "hard_failed": tot_hf, "soft_failed": tot_sf, "max_numerical_relative_error": max_err},
+        "defects": [{"figure_id": v.get("figure_id"), **d} for v in verifications for d in (v.get("defects") or [])],
+        "checks": [{"figure_id": v.get("figure_id"), **c} for v in verifications for c in (v.get("checks") or [])],
+        "figures": verifications,
+    }
+
+
+def _collect_panel_metrics_for_stdout(manifests: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for m in manifests:
+        fid = m.get("figure_id")
+        for p in m.get("panels") or []:
+            pid, ct, st = p.get("panel_id"), p.get("chart_type"), p.get("plotted_stats") or {}
+            entry: Dict[str, Any] = {"figure_id": fid, "panel_id": pid, "chart_type": ct}
+            if ct == "group_comparison":
+                omni = st.get("omnibus") or {}
+                assump = st.get("assumptions") or {}
+                entry.update({
+                    "x": p.get("x"), "y": p.get("y"), "primary_test": omni.get("primary_test"),
+                    "statistic": omni.get("statistic"), "df1": omni.get("df1"), "df2": omni.get("df2"),
+                    "p_value": omni.get("p_value"), "effect_size": omni.get("effect_size"),
+                    "levene_p": (assump.get("variance_homogeneity") or {}).get("p_value"),
+                    "one_way_anova": omni.get("one_way_anova"), "welch_anova": omni.get("welch_anova"),
+                    "kruskal_wallis": omni.get("kruskal_wallis"),
+                    "pairwise_holm": [
+                        {"pair": f"{pw.get('group_a')} vs {pw.get('group_b')}", "p_holm": pw.get("p_adjusted_holm"), "effect_size": pw.get("effect_size")}
+                        for pw in (st.get("pairwise") or [])
+                    ][:10],
+                    "groups": {g: {"n": d.get("n"), "mean": d.get("mean"), "sd": d.get("sd"), "ci95_low": d.get("ci95_low"), "ci95_high": d.get("ci95_high"), "median": d.get("median"), "iqr": d.get("iqr")} for g, d in (st.get("descriptives") or {}).items()},
+                })
+            elif ct == "scatter_regression":
+                entry.update({
+                    "x": p.get("x"), "y": p.get("y"), "hue": p.get("hue"), "n": st.get("n"),
+                    "fit_mode": st.get("fit_mode"), "pooled_pearson_r": st.get("pearson_r"), "pooled_pearson_p": st.get("pearson_p"),
+                    "pooled_spearman_rho": st.get("spearman_rho"), "pooled_ols": st.get("ols"),
+                })
+                if st.get("log10_x_ols") and p.get("x_scale") == "log":
+                    entry["log10_x_ols"] = st["log10_x_ols"]
+                if isinstance(st.get("per_group_stats"), dict):
+                    entry["per_group"] = {
+                        g: {"n": gs.get("n"), "pearson_r": gs.get("pearson_r"), "pearson_p": gs.get("pearson_p"), "slope": (gs.get("ols") or {}).get("slope"), "intercept": (gs.get("ols") or {}).get("intercept"), "r_squared": (gs.get("ols") or {}).get("r_squared")}
+                        for g, gs in st["per_group_stats"].items()
+                    }
+            elif ct == "pca_biplot":
+                entry.update({"n_samples": st.get("n_samples"), "explained_variance_ratio": st.get("explained_variance_ratio")})
+            elif ct == "time_series":
+                entry.update({"x": p.get("x"), "y": p.get("y"), "n": st.get("n"), "mann_kendall": st.get("mann_kendall"), "mann_kendall_by_group": st.get("mann_kendall_by_group"), "summary": st.get("summary")})
+            else:
+                entry["n"] = st.get("n") or st.get("n_complete_rows") or st.get("n_categories")
+            items.append(entry)
+    return items
+
+
+def render_plan(
     input_dir: Path,
     out_dir: Path,
     work_dir: Path,
     *,
-    table: Optional[str] = None,
-    sql: Optional[str] = None,
-    goal: str = "auto",
-    x_col: Optional[str] = None,
-    y_col: Optional[str] = None,
-    hue_col: Optional[str] = None,
-    journal: str = "auto",
-    language: Optional[str] = None,
-    figure_id: str = "fig1_main",
-    cleaning_rules: Optional[Dict[str, Any]] = None,
+    plan: Dict[str, Any] | Path,
     spec_patch: Optional[Dict[str, Any]] = None,
     extra_fields: Optional[Dict[str, Any]] = None,
     extra_files: Optional[Dict[str, str]] = None,
@@ -378,114 +690,144 @@ def run_pipeline(
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Allow extra_files inside spec_patch as convenience shortcut
+    plan_obj: Dict[str, Any] = json.loads(plan.read_text(encoding="utf-8")) if isinstance(plan, Path) else copy.deepcopy(plan)
+    if not isinstance(plan_obj, dict):
+        raise ValueError("viz_plan.json root must be a JSON object.")
+
+    profile_cache = work_dir / "case_profile.json"
+    if profile_cache.exists():
+        profile = json.loads(profile_cache.read_text(encoding="utf-8"))
+    else:
+        profile = inspect_directory(input_dir)
+        profile_cache.write_text(dumps_strict_json(profile), encoding="utf-8")
+
     merged_extra_files: Dict[str, str] = {}
+    if isinstance(plan_obj.get("extra_files"), dict):
+        merged_extra_files.update(plan_obj["extra_files"])
     if isinstance(spec_patch, dict) and isinstance(spec_patch.get("extra_files"), dict):
         merged_extra_files.update(spec_patch["extra_files"])
         spec_patch = {k: v for k, v in spec_patch.items() if k != "extra_files"}
     if isinstance(extra_files, dict):
         merged_extra_files.update(extra_files)
-    written_extra_files = _write_extra_deliverables(out_dir, merged_extra_files)
+    written_extra_files = _write_extra_deliverables(out_dir, merged_extra_files, work_dir=work_dir)
 
-    # Step 1: Inspect actual input directory
-    profile = inspect_directory(input_dir)
-    profile_path = work_dir / "case_profile.json"
-    profile_path.write_text(dumps_strict_json(profile), encoding="utf-8")
+    merged_extra_fields: Dict[str, Any] = {}
+    for top_k in ("summary", "key_findings"):
+        if plan_obj.get(top_k) is not None:
+            merged_extra_fields[top_k] = copy.deepcopy(plan_obj[top_k])
+    if isinstance(plan_obj.get("extra_fields"), dict):
+        merged_extra_fields.update(copy.deepcopy(plan_obj["extra_fields"]))
+    if isinstance(extra_fields, dict):
+        merged_extra_fields.update(extra_fields)
 
-    # Select primary dataset (prefer standalone CSV/TSV unless --table or structured metadata overrides)
-    prelim_hints = _infer_task_hints(profile, {"numeric_columns": [], "categorical_columns": []})
-    chosen_table = table or prelim_hints.get("mentioned_table")
-    ds = _pick_primary_dataset(profile, dataset_index=0, table_name=chosen_table)
+    raw_figs = plan_obj.get("figures")
+    if raw_figs is None and plan_obj.get("title") and isinstance(plan_obj.get("panels"), list):
+        raw_figs = [plan_obj]
+    if not isinstance(raw_figs, list) or len(raw_figs) == 0:
+        raise ValueError("viz_plan.json must contain a non-empty 'figures' list (each declaring an explicit 'title' and 'panels').")
 
-    hints = _infer_task_hints(profile, ds["profile"])
-    eff_lang = language or profile.get("detected_language", "en")
-    eff_journal = journal if journal != "auto" else hints["journal"]
-    eff_x = x_col or hints.get("inferred_x")
-    eff_y = y_col or hints.get("inferred_target_y")
-    eff_hue = hue_col or hints.get("inferred_hue")
+    raw_questions = plan_obj.get("research_questions") or ([plan_obj["research_question"]] if isinstance(plan_obj.get("research_question"), str) else [])
+    research_questions = [str(q).strip() for q in raw_questions if str(q).strip()]
+    rejected_antipatterns = _normalize_antipatterns(plan_obj.get("rejected_antipatterns") or [])
+    default_lang = str(plan_obj.get("language") or profile.get("detected_language") or "en")
+    datasets = _enumerate_datasets(profile)
 
-    # Step 2: Recommend chart selection & multi-panel figure_spec
-    viz_plan = recommend_for_profile(
-        ds,
-        goal=goal,
-        x_col=eff_x,
-        y_col=eff_y,
-        hue_col=eff_hue,
-        journal=eff_journal,
-        language=eff_lang,
-        figure_id=figure_id,
-    )
+    compiled_specs: List[Dict[str, Any]] = []
+    resolved_sources: List[Dict[str, Any]] = []
+    try:
+        for fidx, rf in enumerate(raw_figs):
+            if not isinstance(rf, dict):
+                raise ValueError(f"viz_plan.json figures[{fidx}] must be a JSON object.")
+            fspec, rsrc = _compile_figure_spec(
+                rf, fig_index=fidx, profile=profile, datasets=datasets,
+                plan_ds_cfg=plan_obj.get("data_source") or {}, plan_cleaning=plan_obj.get("cleaning_rules") or {},
+                plan_questions=research_questions, default_lang=default_lang,
+            )
+            compiled_specs.append(fspec)
+            resolved_sources.append(rsrc)
+    except Exception as exc:
+        has_sql = any(isinstance(rf, dict) and ((rf.get("data_source") or {}).get("sql") or (plan_obj.get("data_source") or {}).get("sql")) for rf in raw_figs)
+        if has_sql and any(t in str(exc).lower() for t in ("sql", "no such table", "no such column", "syntax error")):
+            failed_bundle = {"status": "query_failed", "error": str(exc), "sql_log": [{"status": "error", "error": str(exc)}], "cleaning": {"n_raw": 0, "n_clean": 0, "change_log": []}}
+            final_failed = build_result(
+                case_profile=profile, viz_plan={"research_questions": research_questions, "rejected_antipatterns": rejected_antipatterns, "figures_resolved": []},
+                analysis_bundle=failed_bundle, mode="final", extra_fields=merged_extra_fields, out_dir=out_dir, extra_deliverables_written=written_extra_files,
+            )
+            atomic_write_text(out_dir / "result.json", dumps_strict_json(final_failed))
+            return {"status": final_failed["status"], "case_id": final_failed["case_id"], "delivery_ready": False, "error": str(exc), "result_path": str(out_dir / "result.json")}
+        raise
 
-    # Auto-enable confirmed sentinel replacement (e.g., -999 explicitly described in task.md or >10x IQR jump)
-    auto_sentinels = _detect_auto_sentinels(ds["profile"], hints.get("task_text", ""))
-    base_rules = dict(viz_plan["figure_spec_draft"]["data_source"].get("cleaning_rules") or {})
-    if auto_sentinels and "replace_sentinels_with_null" not in base_rules:
-        base_rules["replace_sentinels_with_null"] = auto_sentinels
-    if cleaning_rules:
-        base_rules.update(cleaning_rules)
-    viz_plan["figure_spec_draft"]["data_source"]["cleaning_rules"] = base_rules
-    if sql:
-        viz_plan["figure_spec_draft"]["data_source"]["sql"] = sql
-
-    spec = viz_plan["figure_spec_draft"]
     if spec_patch:
-        spec = apply_spec_patch(spec, spec_patch)
-        viz_plan["figure_spec_draft"] = spec
-        viz_plan["spec_patch_applied"] = spec_patch
+        target_fid = spec_patch.get("figure_id") if isinstance(spec_patch, dict) else None
+        patched_any = False
+        for idx, sp in enumerate(compiled_specs):
+            if target_fid and sp.get("figure_id") == target_fid:
+                compiled_specs[idx] = apply_spec_patch(sp, spec_patch)
+                patched_any = True
+        if not patched_any:
+            compiled_specs[0] = apply_spec_patch(compiled_specs[0], spec_patch)
 
-    viz_plan_path = work_dir / "viz_plan.json"
-    viz_plan_path.write_text(dumps_strict_json(viz_plan), encoding="utf-8")
-    spec_path = work_dir / "figure_spec.json"
-    spec_path.write_text(dumps_strict_json(spec), encoding="utf-8")
+    viz_plan_record = {
+        "schema_version": "3.2.0",
+        "planning_mode": "explicit_case_tailored_plan",
+        "research_questions": research_questions,
+        "rejected_antipatterns": rejected_antipatterns,
+        "figures_resolved": compiled_specs,
+    }
+    (work_dir / "viz_plan_resolved.json").write_text(dumps_strict_json(viz_plan_record), encoding="utf-8")
 
-    # Sync effective data_source / cleaning_rules / sql after spec_patch
-    eff_ds_cfg = spec.get("data_source") or {}
-    eff_rules = eff_ds_cfg.get("cleaning_rules") or base_rules
-    eff_sql = eff_ds_cfg.get("sql") if eff_ds_cfg.get("sql") is not None else sql
-    eff_table = eff_ds_cfg.get("table") or eff_ds_cfg.get("sheet") or ds.get("table")
+    # Collect ONLY planned columns & comparisons for targeted summary_stats.json
+    prim_src = resolved_sources[0]
+    target_cols: List[str] = []
+    group_pairs: List[Tuple[str, str, str]] = []
+    scatter_pairs: List[Tuple[str, str]] = []
+    for sp in compiled_specs:
+        if sp["data_source"]["path"] != prim_src["path"] or sp["data_source"].get("table") != prim_src.get("table") or sp["data_source"].get("sql") != prim_src.get("sql"):
+            continue
+        for p in sp.get("panels") or []:
+            ct = p.get("chart_type")
+            for ck in ("x", "y"):
+                if p.get(ck) and p[ck] not in target_cols:
+                    target_cols.append(p[ck])
+            for fc in (p.get("features") or []):
+                if fc not in target_cols:
+                    target_cols.append(fc)
+            if ct == "group_comparison" and p.get("x") and p.get("y"):
+                gp = (p["x"], p["y"], str(p.get("stat_test", "auto")))
+                if gp not in group_pairs:
+                    group_pairs.append(gp)
+            elif ct == "scatter_regression" and p.get("x") and p.get("y"):
+                spair = (p["x"], p["y"])
+                if spair not in scatter_pairs:
+                    scatter_pairs.append(spair)
 
-    panels = spec.get("panels") or []
-    ana_group = eff_hue
-    ana_x = eff_x
-    ana_y = eff_y
-    ana_time = None
-    for p in panels:
-        ct = p.get("chart_type")
-        if ct == "group_comparison" and not ana_group:
-            ana_group = p.get("x")
-        if ct in ("pca_biplot", "profile_standardized", "scatter_regression", "time_series") and not ana_group and p.get("hue"):
-            ana_group = p.get("hue")
-        if ct == "scatter_regression" and not (ana_x and ana_y):
-            ana_x = ana_x or p.get("x")
-            ana_y = ana_y or p.get("y")
-        if ct == "time_series" and not ana_time:
-            ana_time = p.get("x")
-
-    # Step 3: Auditable cleaning, SQL execution & statistical bundle
-    cleaned_csv_path = out_dir / "cleaned_data.csv"
-    analysis_bundle = run_analysis(
-        eff_ds_cfg.get("path") or ds["path"],
-        fmt=eff_ds_cfg.get("format") or ds.get("format"),
-        table=eff_table,
-        sql=eff_sql,
-        cleaning_rules=eff_rules,
-        group_col=ana_group,
-        x_col=ana_x,
-        y_col=ana_y,
-        time_col=ana_time,
-        cleaned_csv_out=cleaned_csv_path,
+    analysis_bundle = run_targeted_analysis(
+        prim_src["path"], fmt=prim_src["format"], table=prim_src.get("table"), sql=prim_src.get("sql"),
+        cleaning_rules=prim_src["cleaning_rules"], target_cols=target_cols or None,
+        group_pairs=group_pairs, scatter_pairs=scatter_pairs, cleaned_csv_out=out_dir / "cleaned_data.csv",
     )
+    (work_dir / "analysis_bundle.json").write_text(dumps_strict_json(analysis_bundle), encoding="utf-8")
 
-    # Full cell-by-cell reconciliation + broken-view / typeof() audit on auxiliary SQLite DBs
-    aux_sql, aux_notes, sqlite_audit = _cross_check_auxiliary_sqlite(profile, ds)
-    if aux_sql:
-        analysis_bundle.setdefault("sql_log", []).extend(aux_sql)
-    analysis_bundle["sqlite_audit"] = sqlite_audit
+    # Render figures -> emit unified reproduce_figure.py -> verify manifests
+    manifests: List[Dict[str, Any]] = [render_from_spec(sp, out_dir, emit_repro=False) for sp in compiled_specs]
+    emit_multi_repro_script(out_dir / "reproduce_figure.py", compiled_specs, SCRIPT_DIR)
+    verifications: List[Dict[str, Any]] = []
+    retried_any = False
+    for idx, (sp, man) in enumerate(zip(compiled_specs, manifests)):
+        ver = verify_manifest(Path(man["exported_files"]["manifest"]))
+        if auto_retry_layout and any(d["check"] in ("layout_overlap_clipping", "png_export_spec") and d["severity"] == "warn" for d in ver.get("defects", [])):
+            jspec = load_journal_spec(sp.get("journal_preset", "nature_double"))
+            new_h = min(float(jspec["max_height_mm"]), round(float(sp.get("height_mm", jspec["default_height_mm"])) * 1.16, 1))
+            if new_h > float(sp.get("height_mm", 0)):
+                sp["height_mm"] = new_h
+                manifests[idx] = render_from_spec(sp, out_dir, emit_repro=False)
+                retried_any = True
+                ver = verify_manifest(Path(manifests[idx]["exported_files"]["manifest"]))
+        verifications.append(ver)
+    if retried_any:
+        emit_multi_repro_script(out_dir / "reproduce_figure.py", compiled_specs, SCRIPT_DIR)
 
-    analysis_path = work_dir / "analysis_bundle.json"
-    analysis_path.write_text(dumps_strict_json(analysis_bundle), encoding="utf-8")
-
-    # Save full summary_stats.json in /app/output for lossless numerical verification
+    panel_metrics = _collect_panel_metrics_for_stdout(manifests)
     summary_stats = {
         "case_id": profile["case_id"],
         "source": analysis_bundle["source"],
@@ -494,202 +836,81 @@ def run_pipeline(
         "unit_conversions": analysis_bundle["cleaning"].get("unit_conversions", []),
         "high_missing_columns": analysis_bundle.get("high_missing_columns", []),
         "censored_summary": analysis_bundle.get("censored_summary", {}),
-        "sqlite_audit": sqlite_audit,
         "descriptives": analysis_bundle["descriptives"],
-        "sensitivity": analysis_bundle["sensitivity"],
-        "group_comparisons": analysis_bundle["group_comparisons"],
-        "bivariate_regression": analysis_bundle["bivariate_regression"],
-        "correlation_matrix_pearson": analysis_bundle.get("correlation_matrix_pearson"),
-        "correlation_matrix_spearman": analysis_bundle.get("correlation_matrix_spearman"),
-        "pca_summary": analysis_bundle["pca_summary"],
-        "trend_tests": analysis_bundle["trend_tests"],
+        "panel_statistics": panel_metrics,
     }
     (out_dir / "summary_stats.json").write_text(dumps_strict_json(summary_stats), encoding="utf-8")
 
-    # Early honest partial checkpoint
-    partial_res = build_result(
-        case_profile=profile,
-        viz_plan=viz_plan,
-        analysis_bundle=analysis_bundle,
-        mode="partial",
-        extra_fields=extra_fields,
-        notes=aux_notes,
-        out_dir=out_dir,
-        extra_deliverables_written=written_extra_files,
-    )
-    (out_dir / "result.json").write_text(dumps_strict_json(partial_res), encoding="utf-8")
+    agg_verification = _aggregate_verifications(verifications)
+    (out_dir / "verification_report.json").write_text(dumps_strict_json(agg_verification), encoding="utf-8")
 
-    # Abort rendering cleanly if SQL query failed (never fabricate rows)
-    if analysis_bundle.get("status") == "query_failed":
-        final_failed = build_result(
-            case_profile=profile,
-            viz_plan=viz_plan,
-            analysis_bundle=analysis_bundle,
-            mode="final",
-            extra_fields=extra_fields,
-            notes=aux_notes,
-            out_dir=out_dir,
-            extra_deliverables_written=written_extra_files,
-        )
-        (out_dir / "result.json").write_text(dumps_strict_json(final_failed), encoding="utf-8")
-        return {
-            "status": final_failed["status"],
-            "case_id": final_failed["case_id"],
-            "delivery_ready": False,
-            "error": analysis_bundle.get("error"),
-            "result_path": str(out_dir / "result.json"),
-        }
-
-    # Step 4 & 5: Render + Independent Verify (+ 1 automatic height reflow if clipping/overlap detected)
-    manifest = render_from_spec(spec, out_dir)
-    manifest_path = Path(manifest["exported_files"]["manifest"])
-    verification = verify_manifest(manifest_path, work_dir=work_dir)
-
-    if auto_retry_layout and manifest.get("render_backend") == "matplotlib":
-        needs_reflow = any(
-            d["check"] in ("layout_overlap_clipping", "png_export_spec") and d["severity"] == "warn"
-            for d in verification.get("defects", [])
-        )
-        if needs_reflow:
-            jspec = load_journal_spec(spec.get("journal_preset", "nature_double"))
-            new_h = min(float(jspec["max_height_mm"]), round(float(spec.get("height_mm", jspec["default_height_mm"])) * 1.16, 1))
-            if new_h > float(spec.get("height_mm", 0)):
-                spec["height_mm"] = new_h
-                spec_path.write_text(dumps_strict_json(spec), encoding="utf-8")
-                manifest = render_from_spec(spec, out_dir)
-                manifest_path = Path(manifest["exported_files"]["manifest"])
-                verification = verify_manifest(manifest_path, work_dir=work_dir)
-
-    ver_path = out_dir / "verification_report.json"
-    ver_path.write_text(dumps_strict_json(verification), encoding="utf-8")
-
-    # Emit top-level reproduce_figure.py alias alongside plot_<fig_id>.py
-    repro_src = manifest["exported_files"].get("repro_script")
-    if repro_src and Path(repro_src).exists():
-        shutil.copyfile(repro_src, out_dir / "reproduce_figure.py")
-
-    # Detect existing non-reserved extra deliverables already in out_dir (for follow-up runs)
     all_extra_deliv = list(written_extra_files)
     for ef in (profile.get("output_contract") or {}).get("expected_files") or []:
         ef_name = str(ef).strip()
         if ef_name and ef_name not in RESERVED_OUTPUT_FILES and (out_dir / ef_name).exists() and ef_name not in all_extra_deliv:
             all_extra_deliv.append(ef_name)
 
-    # Step 6: Atomically write final contract-compliant result.json
     final_res = build_result(
-        case_profile=profile,
-        viz_plan=viz_plan,
-        analysis_bundle=analysis_bundle,
-        manifests=[manifest],
-        verifications=[verification],
-        mode="final",
-        extra_fields=extra_fields,
-        notes=aux_notes,
-        out_dir=out_dir,
-        extra_deliverables_written=all_extra_deliv,
+        case_profile=profile, viz_plan=viz_plan_record, analysis_bundle=analysis_bundle,
+        manifests=manifests, verifications=verifications, mode="final",
+        extra_fields=merged_extra_fields, out_dir=out_dir, extra_deliverables_written=all_extra_deliv,
     )
     contract_audit = getattr(build_result, "last_audit", None) or final_res.get("_contract_audit") or {}
-    (work_dir / "result_contract_audit.json").write_text(dumps_strict_json(contract_audit), encoding="utf-8")
-
     res_path = out_dir / "result.json"
-    tmp_p = res_path.with_suffix(".json.tmp")
-    tmp_p.write_text(dumps_strict_json(final_res), encoding="utf-8")
-    tmp_p.replace(res_path)
+    atomic_write_text(res_path, dumps_strict_json(final_res))
 
     delivery_ready = bool(contract_audit.get("delivery_ready"))
     unresolved = contract_audit.get("unresolved_fields") or []
     schema_errs = contract_audit.get("schema_errors") or []
     pending_files = contract_audit.get("pending_expected_files") or []
-
     if delivery_ready:
-        next_action = f"Run `python3 {out_dir / 'reproduce_figure.py'} --verify --input-dir {input_dir}` and STOP once passed=true."
+        next_action = f"Run `(cd /tmp && python3 -B {out_dir / 'reproduce_figure.py'} --verify --input-dir {input_dir})` and STOP once passed=true."
     else:
         parts = []
         if unresolved or schema_errs:
-            parts.append("supply missing/strict contract fields via --extra-fields-json")
+            parts.append(f"supply contract fields {unresolved or schema_errs} via --extra-fields-json")
         if pending_files:
-            parts.append(f"write required extra file(s) {pending_files} via --extra-files-json")
-        next_action = "Re-run run_viz_pipeline.py ONCE to " + " and ".join(parts) + ", then run reproduce_figure.py --verify."
+            parts.append(f"write required file(s) {pending_files} to {out_dir}")
+        next_action = "Re-run `run_viz_pipeline.py render` ONCE to " + " and ".join(parts) + ", then run reproduce_figure.py --verify."
 
-    # Compact high-signal review summary (<= ~40 lines) so agent never needs to dump large JSON files
     src_meta = analysis_bundle.get("source") or {}
-    unitless_cols = [
-        cm["name"]
-        for cm in (ds.get("profile") or {}).get("columns", [])
-        if cm.get("inferred_type") == "continuous" and not cm.get("detected_unit")
-    ]
-    compact_sqlite = {
-        "broken_views": [bv.get("name") for bv in sqlite_audit.get("broken_views", [])],
-        "typeof_anomalies": [
-            {"table": ta.get("table"), "column": ta.get("column"), "text_count": ta.get("text_count"), "samples": ta.get("samples", [])[:3]}
-            for ta in sqlite_audit.get("typeof_anomalies", [])
-        ],
-        "cell_diffs": [
-            {
-                "table": rc.get("table"),
-                "equal": rc.get("equal"),
-                "differing_rows_1based": rc.get("differing_row_indices_1based", [])[:15],
-            }
-            for rc in sqlite_audit.get("cell_reconciliations", [])
-        ],
-    }
-    has_sqlite_findings = bool(compact_sqlite["broken_views"] or compact_sqlite["typeof_anomalies"] or compact_sqlite["cell_diffs"])
-
-    key_metrics_out = _compact_stdout_metrics(analysis_bundle)
-    simpson_alerts = [
-        {
-            "panel_id": p.get("panel_id"),
-            "x": p.get("x"),
-            "y": p.get("y"),
-            "hue": p.get("hue"),
-            "type": (p.get("plotted_stats") or {}).get("simpson_paradox_type"),
-            "pooled_r": (p.get("plotted_stats") or {}).get("pearson_r"),
-            "mean_within_group_r": (p.get("plotted_stats") or {}).get("mean_within_group_r"),
-        }
-        for p in manifest.get("panels", [])
-        if (p.get("plotted_stats") or {}).get("simpson_paradox_detected")
-    ]
-    if simpson_alerts:
-        key_metrics_out["simpson_paradox_alerts"] = simpson_alerts
-
-    summary_payload: Dict[str, Any] = {
+    summary_payload = {
+        "mode": "render",
         "case_id": final_res.get("case_id"),
         "status": final_res.get("status"),
         "delivery_ready": delivery_ready,
-        "inferred_goal": viz_plan["inferred_goal"],
-        "journal_preset": spec["journal_preset"],
-        "n_panels": len(manifest["panels"]),
-        "panels_rendered": [
-            {"id": p.get("panel_id"), "type": p.get("chart_type"), "x": p.get("x_label_rendered"), "y": p.get("y_label_rendered")}
-            for p in manifest.get("panels", [])
+        "figure_count": len(manifests),
+        "figures_rendered": [
+            {
+                "figure_id": m.get("figure_id"),
+                "title": m.get("title"),
+                "journal_preset": (m.get("export_spec") or {}).get("journal_preset"),
+                "n_panels": len(m.get("panels") or []),
+                "exported_files": {k: Path(v).name for k, v in (m.get("exported_files") or {}).items() if v},
+            }
+            for m in manifests
         ],
-        "render_backend": manifest["render_backend"],
         "data_audit": {
             "primary_file": Path(src_meta.get("path", "")).name,
             "encoding": src_meta.get("encoding"),
             "n_raw": analysis_bundle["cleaning"]["n_raw"],
             "n_clean": analysis_bundle["cleaning"]["n_clean"],
-            "exact_duplicates": (analysis_bundle.get("raw_snapshot") or {}).get("exact_duplicate_rows", 0),
+            "exact_duplicates": analysis_bundle.get("exact_duplicate_rows", 0),
             "preamble_stripped": len(src_meta.get("stripped_preamble_lines") or []),
             "footer_stripped": len(src_meta.get("stripped_footer_lines") or []),
-            "unitless_columns": unitless_cols,
-            "unit_conversions": [
-                {"col": u.get("value_column"), "target": u.get("target_unit"), "converted": u.get("cells_converted")}
-                for u in (analysis_bundle["cleaning"].get("unit_conversions") or [])
-            ],
+            "unit_conversions": [{"col": u.get("value_column"), "target": u.get("target_unit"), "converted": u.get("cells_converted")} for u in (analysis_bundle["cleaning"].get("unit_conversions") or [])],
             "censored": {k: v.get("n_censored") for k, v in (analysis_bundle.get("censored_summary") or {}).items()},
             "high_missing_blocked": analysis_bundle.get("high_missing_columns", []),
             "change_steps": [c.get("step") for c in (analysis_bundle["cleaning"].get("change_log") or [])],
         },
-        "rejected_antipatterns": [r.get("chart_type") for r in (viz_plan.get("rejected_antipatterns") or [])],
-        "key_metrics": key_metrics_out,
+        "panel_metrics": panel_metrics,
         "verification": {
-            "status": verification["overall_status"],
-            "passed": verification["summary"]["passed"],
-            "warnings": verification["summary"]["warnings"],
-            "hard_failed": verification["summary"]["hard_failed"],
-            "max_rel_err": verification["summary"]["max_numerical_relative_error"],
-            "defects": [d.get("check") + ": " + d.get("detail", "") for d in verification.get("defects", [])][:5],
+            "status": agg_verification["overall_status"],
+            "passed": agg_verification["summary"]["passed"],
+            "warnings": agg_verification["summary"]["warnings"],
+            "hard_failed": agg_verification["summary"]["hard_failed"],
+            "max_rel_err": agg_verification["summary"]["max_numerical_relative_error"],
+            "defects": [str(d.get("check", "")) + ": " + str(d.get("detail", "")) for d in agg_verification.get("defects", [])][:5],
         },
         "contract_gate": {
             "strict_additional_properties_false": contract_audit.get("strict_additional_properties_false"),
@@ -697,63 +918,55 @@ def run_pipeline(
             "schema_errors": schema_errs,
             "pending_expected_files": pending_files,
         },
-        "exported_files": {k: Path(v).name for k, v in (manifest.get("exported_files") or {}).items() if v},
         "reproduce_figure": str(out_dir / "reproduce_figure.py"),
         "result_json_bytes": res_path.stat().st_size,
         "next_action": next_action,
     }
-    if has_sqlite_findings:
-        summary_payload["sqlite_audit"] = compact_sqlite
+    (work_dir / "render_summary.json").write_text(dumps_strict_json(summary_payload), encoding="utf-8")
     return summary_payload
 
 
+def _load_json_arg(raw_arg: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not raw_arg:
+        return None
+    p = Path(raw_arg)
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else json.loads(raw_arg)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="One-command end-to-end verifiable scientific visualization pipeline.")
-    parser.add_argument("--input-dir", default="/input", help="Case input directory (default: /input)")
-    parser.add_argument("--out", default="/app/output", help="Final deliverables directory (default: /app/output)")
-    parser.add_argument("--work", default="/app/work", help="Intermediate working directory (default: /app/work)")
-    parser.add_argument("--table", default=None, help="Optional SQLite table or Excel sheet name override")
-    parser.add_argument("--sql", default=None, help="Optional read-only SELECT/WITH SQL query")
-    parser.add_argument("--goal", default="auto", help="Optional goal override")
-    parser.add_argument("--x", default=None, help="Optional x column override")
-    parser.add_argument("--y", default=None, help="Optional y/target column override")
-    parser.add_argument("--hue", default=None, help="Optional grouping/hue column override")
-    parser.add_argument("--journal", default="auto", help="Optional journal preset override")
-    parser.add_argument("--language", default=None, help="Optional language override: zh or en")
-    parser.add_argument("--figure-id", default="fig1_main", help="Figure identifier (default: fig1_main)")
-    parser.add_argument("--rules-json", default=None, help="Optional JSON string or path of explicit cleaning_rules")
-    parser.add_argument("--spec-patch", default=None, help="Optional compact (<1.2 KB) JSON path or string deep-merged into figure_spec.json")
-    parser.add_argument("--extra-fields-json", default=None, help="Optional JSON string or path of extra output_contract fields")
-    parser.add_argument("--extra-files-json", default=None, help="Optional JSON string or path mapping extra relative deliverable filename -> content")
-    parser.add_argument("--no-auto-retry", action="store_true", help="Disable 1-shot automatic height reflow retry on layout warnings")
-    args = parser.parse_args()
+    argv = list(sys.argv[1:])
+    subcmd: Optional[str] = None
+    if argv and argv[0] in ("probe", "render"):
+        subcmd = argv.pop(0)
 
-    def _load_json_arg(raw_arg: Optional[str]) -> Optional[Dict[str, Any]]:
-        if not raw_arg:
-            return None
-        p = Path(raw_arg)
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else json.loads(raw_arg)
+    parser = argparse.ArgumentParser(description="Orthogonal scientific visualization probe & plan-driven renderer (`probe` -> author `viz_plan.json` -> `render`).")
+    parser.add_argument("--input-dir", default="/input")
+    parser.add_argument("--work", default="/app/work")
+    parser.add_argument("--out", default="/app/output")
+    parser.add_argument("--plan", default=None)
+    parser.add_argument("--spec-patch", default=None)
+    parser.add_argument("--extra-fields-json", default=None)
+    parser.add_argument("--extra-files-json", default=None)
+    parser.add_argument("--no-auto-retry-layout", action="store_true")
+    args = parser.parse_args(argv)
 
-    out = run_pipeline(
-        Path(args.input_dir),
-        Path(args.out),
-        Path(args.work),
-        table=args.table,
-        sql=args.sql,
-        goal=args.goal,
-        x_col=args.x,
-        y_col=args.y,
-        hue_col=args.hue,
-        journal=args.journal,
-        language=args.language,
-        figure_id=args.figure_id,
-        cleaning_rules=_load_json_arg(args.rules_json),
-        spec_patch=_load_json_arg(args.spec_patch),
-        extra_fields=_load_json_arg(args.extra_fields_json),
-        extra_files=_load_json_arg(args.extra_files_json),
-        auto_retry_layout=not args.no_auto_retry,
+    mode = subcmd or ("render" if args.plan else "probe")
+    if mode == "probe":
+        digest = probe_case(Path(args.input_dir), Path(args.work))
+        print(json.dumps(sanitize_json(digest), ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+        return
+
+    if not args.plan:
+        raise SystemExit("ERROR: `render` requires `--plan <path/to/viz_plan.json>`. Run `probe` first and author a case-specific viz_plan.json.")
+    plan_p = Path(args.plan)
+    plan_arg: Dict[str, Any] | Path = plan_p if plan_p.exists() else json.loads(args.plan)
+    summary = render_plan(
+        Path(args.input_dir), Path(args.out), Path(args.work),
+        plan=plan_arg, spec_patch=_load_json_arg(args.spec_patch),
+        extra_fields=_load_json_arg(args.extra_fields_json), extra_files=_load_json_arg(args.extra_files_json),
+        auto_retry_layout=not args.no_auto_retry_layout,
     )
-    print(dumps_strict_json(out))
+    print(json.dumps(sanitize_json(summary), ensure_ascii=False, separators=(",", ":"), allow_nan=False))
 
 
 if __name__ == "__main__":
