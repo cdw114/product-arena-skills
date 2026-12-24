@@ -1,58 +1,82 @@
 ---
 name: scientific-data-cleaning
-description: Declarative, checkpoint-reusable scientific tabular data cleaning and quality-reporting workflow (CSV/TSV/JSON/JSONL/XLSX/XLS/read-only SQLite). Handles multi-encoding audits (UTF-16 LE/BE, UTF-8, GB18030, Shift-JIS, Big5, CP1252), mojibake and preamble/footer faults, 10-class missing/censored/sentinel rules, 50-digit case-sensitive SI Decimal unit conversion with round-trip & rounding-to-zero verification, semantic CSV/SQLite mirror checks, batch-safe primary-key deduplication & conflict isolation, zero-drift disk reports, independent 8-gate arithmetic verification, and staged JSON Pointer contract binding.
+description: Auditable, Brain-First scientific tabular data cleaning, reconciliation, and visual quality-reporting Skill (CSV/TSV/JSON/JSONL/XLSX/XLS/read-only SQLite). Enforces read-only physical probing first, explicit workorder- and dictionary-grounded rule authoring (zero blind guessing), 10-class missing/censored/sentinel separation without unauthorized imputation, 50-digit case-sensitive SI Decimal unit conversion with affine interval-width safety, fuzzy primary-key & order-invariant priority/completeness deduplication, CSV/SQLite mirror checks, 300-DPI PNG + vector SVG visual quality diagnostics, SQL field catalog generation, 8-gate independent arithmetic verification, and portable replay.
 ---
 
-# Scientific Data Cleaning (`scientific-data-cleaning`)
+# Scientific Data Cleaning & Quality Reconciliation (`scientific-data-cleaning`)
 
-**Fast-Path Execution Rule (Read First)**:
-- Treat `$S/scripts/*.py` as ready-to-run CLIs. **NEVER `cat`, `sed`, or `grep` `$S/scripts/*.py`** unless a script exits non-zero and its error text is unclear. Never run `selfcheck.py` during a case task (it is for offline skill maintenance only).
-- Follow the 4 steps below in **8–14 tool calls total**: (1) run `io_probe.py inspect` + read `/input/` docs & `references/cleaning_guide.md` in 1–2 batched calls → (2) write `$W/plan.json` & run `pipeline.py run` immediately → (3) inspect `$CUR_RUN/report/quality_report.md` & `quality_report.json` keys → (4) write `$W/binding.json` & run `bind.py --build`.
-- Every cleaned cell must trace to a verified raw source, an explicit rule from `/input/`, and an independently recomputed report. **Scripts never guess IDs, units, sentinels, or primary keys.**
+Every cleaned cell must trace to a verified raw source, an explicit rule from `/input/` (`task.md`, data dictionary, QC rules, workorder), and an independently recomputed disk report. **Scripts never guess primary keys, table merges, units, sentinels, or report prose.**
 
-## 1. Inspect Actual Inputs & Read Workorder (1–2 Batched Calls)
+- **Hard turn-budget & black-box discipline (target <= 15 tool calls)**: Always use `$INPUT_DIR`, `$WORK_DIR`, `$OUTPUT_DIR`, `$SKILL_DIR` env vars directly. **Never** open or read `$S/scripts/*.py` by any method (`cat`/`grep`/`sed`, `read_text_file`, or `python open()`) and **never** manually `mv`/`rm`/edit files inside `$OUTPUT_DIR`.
+- **Verified built-in primitives**: `io_probe.py` + `cleaner.py` automatically strip `#`/`*` preamble/footer lines, repair UTF-8/Latin-1 mojibake (`Âµ`→`μ`, `Â°`→`°`, `Â±`→`±`) across data and `unit_column` cells, and `units.py` natively converts SI prefixes (`mg/L`, `ug/L`, `µg/L`, `μg/L`, `ng/L`, `pg/mL`, `mmol/L`, `mg/dL`, `pmol/L`) and affine temperatures (`K`, `°C`, `degC`, `°F`, `degF`) at 50-digit `Decimal` precision.
 
-Read `/input/case.json`, `/input/task.md`, and every dictionary/QC/workorder file under `/input/` (including `/input/artifacts/*`), plus `$S/references/cleaning_guide.md` (which contains both wide-table and long-table+mirror `plan.json` templates and the exact `$ref` pointer table). Never mutate `/input/`.
+---
 
-```bash
-S=/skills/weekly-skill
-W=/app/work
-O=/app/output
-mkdir -p "$W" "$O"
-python3 -B "$S/scripts/io_probe.py" inspect /input --out "$W/intake.json"
-```
+## Step 1 — Read-Only Physical Probe & Full Workorder / Dictionary Review
 
-This single call audits all files, detects encodings (`UTF-8`, `UTF-16 LE/BE`, `GB18030`, `Shift-JIS`, `Big5`, `CP1252`), mojibake, preamble/footer/ragged lines, XLSX sheets & uncached formulas, SQLite `typeof()` mixed storage classes (isolating broken views), and summarizes `case.json`'s `output_contract`.
-
-## 2. Write Declarative `$W/plan.json` & Run Pipeline Immediately
-
-Author `$W/plan.json` directly from the rules in `/input/` and [references/cleaning_guide.md](references/cleaning_guide.md) (starter template: [examples/plan_template.json](examples/plan_template.json); no need to inspect scripts). If raw files require multi-level header flattening or wide↔long pivoting before ingestion, write a small deterministic script in `$W/` to emit a staged input directory `$W/staged_input/` (copying any `/input` rule files alongside the preprocessed table) and pass `$W/staged_input` as the input root to `pipeline.py` and `bind.py` (never mutate `/input/`).
-
-- **Provenance & guardrails**: Cite the dictionary/workorder in `basis` (`>= 8` chars) and list relied-upon `/input/` rule files in `rule_sources`. Keep default `guardrails: {"data_granularity": "published_aggregate_table", "allow_imputation": false, "allow_population_inference": false}` for published aggregate tables (both imputation and population inference are blocked).
-- **10-class separation**: True `0` (protected by zero-unit sentinel guard) ≠ `ND` ≠ `<LOD`/`<LOQ (0.05)`/`<50 μg/L` (exact 50-digit `Decimal` bound converted without fabricating point values or rounding non-zero to `0`) ≠ `NA`/blank ≠ declared `sentinels` (`-999`) ≠ Excel error (`#N/A`).
-- **Units & affine interval safety**: Declare `target_unit` (+ `unit_column` / `source_unit` / `molecular_weight_g_mol` / `on_unit_error`) on wide columns or `long_schema` + `metrics` on long tables; set `scale_mode: "width"` on standalone SD/uncertainty/`ΔT` columns so affine units scale by `|slope|` only (never subtracting `273.15` or `32`). **Do not set `allowed_values` on a raw `unit_column` before conversion.** SI prefixes are case-sensitive (`mPa` ≠ `MPa`); failed conversions preserve raw values/units and skip target-unit QC automatically.
-- **Mirrors, splits & PKs**: When CSV and SQLite mirror the same table, put **only one** in `stack` and declare `mirrors` (**omit `resolve_mismatch` when mirrors match**). Exclude schema-disjoint auxiliary lookup tables from `stack`. `composite_splits` splits `mean ± sd` (auto-applying interval-width scaling on `± sd` when converting units) or `median (q1-q3)` without overwriting existing columns unless `allow_overwrite: true`. Use `deduplication.mode: "collapse"` + `on_conflict: "flag_and_isolate"` when a true PK exists (empty/missing/sentinel PK rows are quarantined automatically unless whitelisted in `allowed_values`); use `mode: "retain"` + `primary_key: []` on keyless replicates.
-
-## 3. Execute Checkpoint Pipeline (Built-In 8-Gate Verification)
+Inspect all files, encodings (`UTF-8`, `UTF-16 LE/BE`, `GB18030`, `Shift-JIS`, `Big5`, `CP1252`), mojibake, preamble/footer rows, XLSX sheets, SQLite tables/`typeof()`, and `output_contract`, while generating an unreviewed starter draft `$WORK/plan.json` (`/app/output` remains untouched):
 
 ```bash
-CUR_RUN="$W/run1"
-python3 -B "$S/scripts/pipeline.py" run "$W/plan.json" /input "$CUR_RUN"
+INP="${INPUT_DIR:-/input}"
+WORK="${WORK_DIR:-/app/work}"
+OUT="${OUTPUT_DIR:-/app/output}"
+S="${SKILL_DIR:-/skills/weekly-skill}"
+[ -f "$S/scripts/io_probe.py" ] || S="$(pwd)"
+mkdir -p "$WORK" "$OUT"
+python3 -B "$S/scripts/io_probe.py" inspect "$INP" \
+  --out "$WORK/intake.json" --draft "$WORK/plan.json"
 ```
 
-`pipeline.py run` automatically runs all 8 independent verification gates against `/input` before exiting `0` (skip redundant standalone `verify.py` when `pipeline.py` exits `0`). Inspect `$CUR_RUN/report/quality_report.md`, `$CUR_RUN/clean/conflicts.csv`, and `$CUR_RUN/clean/row_decisions.csv` in a single command.
-- If a rule needs tweaking or a stage failed (exit `1`), edit `$W/plan.json`, re-run into `$W/run2` with `--reuse "$CUR_RUN"` (`HHH`/`HHR`/`HRR`/`RRR`), and update `CUR_RUN="$W/run2"` once it exits `0`.
-- Never hand-edit files inside `$CUR_RUN`. If inputs are empty or 0 rows survive, bind an honest `"partial"` result matching `output_contract`.
+Immediately read `/input/case.json`, `/input/task.md`, and **every** dictionary / QC / workorder document under `/input/` (JSON, YAML, Markdown, CSV, or TXT) in full so not a single numbered rule or edge constraint is missed.
+*(If a raw table genuinely requires multi-row header flattening or wide↔long pivoting prior to ingestion, write a small deterministic preprocessor in `$WORK/` outputting `$WORK/staged_input/` alongside copies of `/input` rule docs, and pass `--input-dir "$WORK/staged_input"` without touching `$INP`.)*
 
-## 4. Bind Exact `output_contract` & Publish to `/app/output`
+---
 
-Write `$W/binding.json` (model: [examples/minimal_case/binding.json](examples/minimal_case/binding.json); `$ref` pointer leaves in [references/cleaning_guide.md](references/cleaning_guide.md)) mapping every field of `/input/case.json["output_contract"]` via RFC 6901 `{"$ref": "/..."}` roots (`/case`, `/index`, `/report`, `/summary`, `/units`, `/duplicates`, `/mirrors`, `/sources`, `/state`, `/checks`, `/change_log`, `/artifacts`). When any nested contract object sets `additionalProperties: false`, bind its exact allowed leaf fields explicitly (e.g. `{"raw_data_rows": {"$ref": "/report/row_reconciliation/raw_data_rows"}, ...}`) instead of `$ref`-ing a superset object:
+## Step 2 — Author Explicit, Workorder-Grounded `$WORK/plan.json`
+
+Edit `$WORK/plan.json` (remove `"_draft_requires_review": true`) to encode **every** rule from the case materials (full reference: [references/cleaning_guide.md](references/cleaning_guide.md); templates: [examples/plan_template.json](examples/plan_template.json), [examples/data_dictionary_template.json](examples/data_dictionary_template.json)):
+
+1. **Provenance & Granularity Lock**:
+   - Set exact `case_id`, `output_filename` (matching `output_contract` if specified), `rule_sources` (relative paths of `/input/` rule files), and non-empty `basis` (`>= 8` chars citing the workorder/dictionary).
+   - Keep `guardrails: {"data_granularity": "published_aggregate_table", "allow_imputation": false}` when imputation is forbidden (`allow_imputation` defaults to `false`; `iqr_screening` defaults to `false` and is set `true` only when the workorder explicitly asks for distribution-based IQR outlier screening).
+2. **Exact Source Classification (`sources`, `stack`, `mirrors`)**:
+   - Put **only** the true data table(s)/shard(s) in `stack`. **Exclude** auxiliary codebook/lookup CSVs from `stack`. When CSV and SQLite mirror the same table, put **only one** in `stack` and declare `mirrors: [{"left": "...", "right": "...", "fields": [...]}]` (include `resolve_mismatch` only when documenting a real discrepancy). Use `drop_columns` only for verified synthetic row-index columns (e.g. `unnamed_1`).
+3. **Field / Metric Rules, Units & Composite Splits**:
+   - For each column (`columns.<col>`): set `type` (`id` | `number` | `integer` | `date` | `datetime` | `string`), `meaning`, `basis` (exact rule ID/clause), `aliases`, `sentinels` (zero `0` is protected against sentinel deletion unless `allow_zero_as_sentinel: true`), `min` / `max`, `on_qc_fail` (`flag_only` | `null_and_flag` | `quarantine`), `case_transform` (`"upper"` | `"lower"` on `id` or `string`), `collapse_whitespace`, `strip_footnote_markers`, `decimal_mark`, `date_format` (optional `str` or `list[str]`; ISO `YYYY-MM-DD` and unambiguous `YYYY/MM/DD` / `YYYY.MM.DD` normalize to `YYYY-MM-DD` automatically when `date_format` is omitted!), `max_decimals`.
+   - **Built-in 10-Class Semantics (no extra config needed)**: `""`/`NA`/`N/A`/`NULL`/`None`/`NaN`/`-`/`--` → `""` (`missing_explicit`); `ND`/`N.D.`/`not detected` → `""` (`not_detected`, unless column has `allowed_values` containing `"ND"`, e.g. state code `"ND"`!); censored inequalities `<40`/`<=0.5`/`>100` → threshold converted to `target_unit` with `<`/`>` preserved directly in cleaned CSV (e.g. `"<0.04"`), while strictly excluded from quantitative `mean`/`median`/`sd`; `0`/`0.0` → preserved as `"0"` (`true_zero`); declared `sentinels` → `""` (`sentinel_numeric`).
+   - **Units & Affine Width Safety**: Set `target_unit` + `unit_column` or `source_unit` (+ `molecular_weight_g_mol` when molar↔mass conversion is authorized; when MW is missing, omit `molecular_weight_g_mol` and `on_unit_error: "flag_and_preserve"` automatically preserves raw value+unit, sets `status="partial"`, and populates `uncertainty`!). Companion `unit_column` auto-syncs to canonical `target_unit` on converted rows. Set `scale_mode: "width"` on standalone SD/uncertainty/`ΔT` columns so affine units (`K`/`°F` → `°C`) scale by `|slope|` only. Do **not** set `allowed_values` on a raw `unit_column` before conversion. For long tables, set `long_schema: {"metric_column": "...", "value_column": "...", "unit_column": "..."}` and per-metric rules in `metrics`.
+   - **Composite Splits**: `composite_splits` supports `"mean_plus_minus_sd"` (`[mean_col, sd_col]`, auto-applying affine width safety to `± sd`), `"median_iqr"` (`[med_col, q1_col, q3_col]`), and `"range_interval"` (`[low_col, high_col]` for `[a, b]` / `a–b`).
+4. **Fuzzy Primary Key & Order-Invariant Deduplication (`deduplication`)**:
+   - When a true PK exists: `"mode": "collapse"`, `"primary_key": [...]`, `"normalize_key": true` (matches case/whitespace/Unicode variants cleanly; blank/missing/sentinel PKs are auto-quarantined while valid codes like `"ND"` are preserved if in `allowed_values` or non-missing ID).
+   - Set **`"keep_policy"`** strictly per workorder:
+     - Workorder specifies priority column (e.g. `final > draft`): `{"strategy": "priority", "column": "revision", "order": ["final", "draft"], "then": "most_complete"}`;
+     - Workorder specifies keeping most complete row: `"most_complete"`;
+     - Workorder specifies timestamp order: `{"strategy": "latest", "column": "updated_at"}` (or `"earliest"`);
+     - No winner rule given: `"conflict_isolate"` with `"on_conflict": "flag_and_isolate"` (isolates unresolved conflicts to `conflicts.csv`) or `"keep_all_flagged"`.
+   - On keyless replicate tables: `"mode": "retain", "primary_key": []`.
+5. **Visual Quality Dashboard & Case-Specific Report (`report_options`)**:
+   - Set `"language": "zh"` when `task.md` is Chinese (`"en"` when English), a domain-specific `"title"`, `"executive_findings"` (3–6 concrete bullets summarizing discovered storage/encoding faults, unit/censoring actions, and PK adjudications), and `"downstream_notes"` (statistical assumption & chart guardrails tailored to this dataset).
+   - Keep `"visual_audit": {"enabled": true}` (renders 300-DPI CJK-ready `charts/quality_overview.png` + `.svg`); if `task.md` requests a domain plot, configure `"domain_plot": {"chart_type": "group_bar"|"trend_line"|"scatter", "x": "...", "y": "...", "title": "...", "filename_stem": "...", "rationale": "..."}` (outputs 300-DPI `charts/<filename_stem>.png` + `.svg`, plotting retained valid + QC-flagged points and excluding censored/ND rows).
+   - **Only** when `output_contract.expected_files` explicitly requires an extra Markdown file, define `"extra_files": {"<filename>": "..."}` using verified `{{M:...}}` tokens (`raw_data_rows`, `cleaned_rows`, `exact_duplicate_removed`, `superseded_duplicate_removed`, `duplicate_removed_total`, `conflict_isolated_rows`, `quarantined_rows`, `unit_conversions_total`, `col::<c>::<mean|median|sd|min|max|valid_point_count|non_null_count|censored_count>`, `metric::<m>::<mean|median|valid_point_count>`). Do **not** add unrequested `extra_files`.
+
+---
+
+## Step 3 — Execute Pipeline, Audit Report, Verify `/tmp` Replay & Finish Cleanly
 
 ```bash
-python3 -B "$S/scripts/bind.py" /input/case.json "$CUR_RUN" "$W/binding.json" "$O" --inputs /input --build && \
-python3 -B "$S/scripts/bind.py" /input/case.json "$CUR_RUN" "$W/binding.json" "$O" --inputs /input
+python3 -B "$S/scripts/pipeline.py" run \
+  --plan "$WORK/plan.json" \
+  --input-dir "$INP" --case "$INP/case.json" \
+  --work "$WORK/run1" --out "$OUT"
 ```
 
-`bind.py --build` runs all 8 verification gates against `/input`, stages outputs cleanly before committing to `/app/output/` (exiting `1` with a concise 1-line JSON error on stderr and leaving existing outputs untouched on any mismatch), enforces root `case_id` and honest `status`, checks `output_contract` constraints, writes `published_manifest.json` + flat `replay.md`, and verifies byte-exact parity on `/app/output/result.json`.
+1. **Audit deliverables**: Check stdout JSON (`passed: true`, `checks: "8/8"`, `delivery_ready`, `unresolved_fields`, `pending_expected_files`, `review`) and read `$OUT/quality_report.md` + `$OUT/result.json`. (`bind.py` auto-materializes nested `output_contract` paths alongside the root cleaned CSV; `visual_qc.py` auto-configures verified CJK fonts and Gate 8 verifies PNG/SVG integrity, so do **not** run manual PIL/SVG/font-probing scripts or move files in `$OUT`.)
+2. **Resolve any remaining contract or rule gap in 1 `--reuse` pass** (only if `delivery_ready` is `false` or an audit finding needs adjustment):
+   - Supply custom top-level or nested keys in `unresolved_fields` via `--extra-fields "$WORK/extra.json"` (or `--binding "$WORK/binding.json"`), re-running into `--work "$WORK/run2" --reuse "$WORK/run1"`.
+3. **Portable cross-directory replay & immediate completion**:
+   ```bash
+   (cd /tmp && python3 -B "$OUT/reproduce_cleaning.py" --execute)
+   ```
+   **HARD STOP RULE**: Immediately once `reproduce_cleaning.py --execute` prints `"passed": true`, `"checks": "8/8"`, and `"mismatches": 0`, **emit your final text answer on the very next turn with ZERO further tool calls** (summarize reconciliation counts, remediated faults, honest limitations, and output paths in the language of `task.md`).
 
-**Out of scope**: statistical hypothesis testing/modeling, publication figure styling, database IAM, and manuscript writing.
+**Out of scope**: unauthorized imputation, population hypothesis testing/modeling, decorative figure retouching, database IAM, and manuscript writing.

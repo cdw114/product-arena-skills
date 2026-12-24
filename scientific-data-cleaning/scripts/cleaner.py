@@ -32,8 +32,9 @@ _DEFAULT_MISSING = {"", "na", "n/a", "nr", "n/r", "null", "none", "nan", "-", "-
 _RESERVED_COLS = {"_row_id", "_source", "_line", "_line_end", "_overflow", "_null_cols", "_blob_cols"}
 _RESERVED_OUT_FILES = {
     "result.json", "quality_report.json", "quality_report.md", "checks.json", "state.json",
-    "plan.json", "replay.md", "change_log.jsonl", "row_decisions.csv", "unit_mapping.json",
+    "plan.json", "effective_plan.json", "replay.md", "change_log.jsonl", "row_decisions.csv", "unit_mapping.json",
     "duplicate_groups.json", "conflicts.csv", "quarantine.csv", "mirrors.json", "published_manifest.json",
+    "publish_recipe.json", "reproduce_cleaning.py", "field_catalog.csv", "schema.sql",
 }
 _VALID_DTYPES = {"id", "number", "integer", "date", "datetime", "string"}
 
@@ -46,6 +47,10 @@ _AMBIG_COMMA_RE = re.compile(r"^([+-]?\d+,\d+)(?:\s+(.*))?$")
 _MEAN_SD_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?|\.\d+)(?:\s+(.+?)|([°%][A-Za-z]?))?\s*$")
 _MED_IQR_RE = re.compile(
     r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[\(\[]\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?:,|to|–|—|\s+-\s+|(?<=[\d.])-(?=[+-]?[\d.]))\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[\)\]]\s*(?:(.+?))?\s*$",
+    re.IGNORECASE,
+)
+_RANGE_INTERVAL_RE = re.compile(
+    r"^\s*[\[\(]?\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?:,|~|～|to|–|—|\s+-\s+|(?<=[\d.])-(?=[+-]?[\d.]))\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*[\]\)]?\s*(?:(.+?))?\s*$",
     re.IGNORECASE,
 )
 _AMBIG_DATE_RE = re.compile(r"^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$")
@@ -166,6 +171,7 @@ def _normalize_column_spec(name: str, spec: Dict[str, Any]) -> Dict[str, Any]:
         "name": name,
         "type": dt,
         "meaning": str(spec.get("meaning") or spec.get("description") or ""),
+        "basis": str(spec.get("basis") or spec.get("rule_id") or ""),
         "aliases": [str(a) for a in (spec.get("aliases") or [])],
         "source_unit": spec.get("source_unit"),
         "target_unit": spec.get("target_unit") or spec.get("unit"),
@@ -184,20 +190,53 @@ def _normalize_column_spec(name: str, spec: Dict[str, Any]) -> Dict[str, Any]:
         "max_decimals": spec.get("max_decimals"),
         "scale_mode": str(spec.get("scale_mode") or "point").strip().lower(),
         "repair_mojibake_on_id": bool(spec.get("repair_mojibake_on_id", False)),
+        "case_transform": (str(spec.get("case_transform")).strip().lower() if spec.get("case_transform") else None),
+        "collapse_whitespace": bool(spec.get("collapse_whitespace", False)),
     }
     require(out["on_qc_fail"] in ("flag_only", "null_and_flag", "quarantine"), f"Invalid on_qc_fail for {name}: {out['on_qc_fail']}")
     require(out["on_unit_error"] in ("flag_and_preserve", "null_and_flag", "quarantine"), f"Invalid on_unit_error for {name}: {out['on_unit_error']}")
     require(out["scale_mode"] in ("point", "width", "difference"), f"Invalid scale_mode for {name}: {out['scale_mode']}; allowed: point, width, difference.")
+    require(out["case_transform"] in (None, "upper", "lower"), f"Invalid case_transform for {name}: {out['case_transform']}")
     _check_sentinels_no_zero(out["sentinels"], out["allow_zero_as_sentinel"], f"column '{name}'")
     return out
 
 
+def _validate_keep_policy(kp: Any) -> None:
+    if kp is None:
+        return
+    if isinstance(kp, str):
+        require(
+            kp in ("conflict_isolate", "keep_all_flagged", "most_complete"),
+            f"Invalid string deduplication.keep_policy {kp!r}; allowed: 'conflict_isolate', 'keep_all_flagged', 'most_complete', or dict.",
+        )
+        return
+    require(isinstance(kp, dict), f"deduplication.keep_policy must be str or dict, got {type(kp).__name__}")
+    strat = str(kp.get("strategy") or kp.get("mode") or "").strip().lower()
+    require(strat in ("priority", "most_complete", "latest", "earliest"), f"Invalid keep_policy.strategy: {strat!r}")
+    if strat == "priority":
+        col = str(kp.get("column") or kp.get("by") or "").strip()
+        order = kp.get("order") or kp.get("priority")
+        require(bool(col) and isinstance(order, list) and len(order) > 0, "keep_policy strategy='priority' requires non-empty `column` (or `by`) and `order` list.")
+    elif strat in ("latest", "earliest"):
+        col = str(kp.get("column") or kp.get("by") or "").strip()
+        require(bool(col), f"keep_policy strategy={strat!r} requires non-empty `column` (or `by`).")
+    if kp.get("then") is not None:
+        _validate_keep_policy(kp["then"])
+
+
 def validate_plan(plan: Dict[str, Any]) -> None:
     require(isinstance(plan, dict), "Plan must be a JSON object.")
+    require(not plan.get("_draft_requires_review"), "Draft plan still has `_draft_requires_review: true`; read /input/ dictionary & workorder, complete plan.json rules, and remove `_draft_requires_review`.")
     require(bool(plan.get("case_id")), "Plan missing `case_id`.")
     require(isinstance(plan.get("sources"), dict) and bool(plan["sources"]), "Plan missing non-empty `sources`.")
-    for tag in plan["sources"]:
+    for tag, spec in plan["sources"].items():
         validate_source_tag(tag)
+        if isinstance(spec, dict) and not spec.get("file") and isinstance(spec.get("path"), str):
+            spec["file"] = spec.pop("path")
+        require(
+            isinstance(spec, dict) and isinstance(spec.get("file"), str) and bool(spec["file"].strip()),
+            f"Source {tag!r} in `sources` must be an object with a non-empty `file` path (valid existing tags: {sorted(k for k, v in plan['sources'].items() if isinstance(v, dict) and v.get('file'))}).",
+        )
     require(isinstance(plan.get("stack"), list) and bool(plan["stack"]), "Plan missing non-empty `stack`.")
     require(len(set(plan["stack"])) == len(plan["stack"]), f"Duplicate source tag in `stack`: {plan['stack']}")
     for tag in plan["stack"]:
@@ -205,18 +244,17 @@ def validate_plan(plan: Dict[str, Any]) -> None:
     basis = str(plan.get("basis") or "").strip()
     require(len(basis) >= 8 and basis.lower() not in ("todo", "tbd", "placeholder") and "todo" not in basis.lower(), "Plan `basis` must cite actual dictionary/workorder authority (>= 8 chars).")
 
-    out_fn = str(plan.get("output_filename") or "cleaned_data.csv").strip()
-    require("/" not in out_fn and "\\" not in out_fn and out_fn.lower().endswith(".csv"), f"output_filename must be a flat .csv filename, got {out_fn!r}")
-    require(out_fn.lower() not in _RESERVED_OUT_FILES, f"output_filename {out_fn!r} collides with reserved pipeline output.")
+    out_fn = str(plan.get("output_filename") or "cleaned_data.csv").strip().replace("\\", "/")
+    require(".." not in Path(out_fn).parts and out_fn.lower().endswith(".csv"), f"output_filename must be a safe .csv filename, got {out_fn!r}")
+    if "/" in out_fn:
+        out_fn = Path(out_fn).name
+        plan["output_filename"] = out_fn
+    require(bool(out_fn) and out_fn.lower() not in _RESERVED_OUT_FILES, f"output_filename {out_fn!r} collides with reserved pipeline output.")
 
     guard = plan.get("guardrails") or {}
-    gran = str(guard.get("data_granularity") or "published_aggregate_table")
-    require(gran in ("published_aggregate_table", "subject_level_dataset"), f"Invalid guardrails.data_granularity: {gran!r}; must be 'published_aggregate_table' or 'subject_level_dataset'.")
+    gran = str(guard.get("data_granularity") or "published_aggregate_table").strip() or "published_aggregate_table"
     allow_imp = bool(guard.get("allow_imputation", False))
-    if gran == "published_aggregate_table":
-        require(not allow_imp, "GUARDRAIL VIOLATION: imputation is strictly forbidden on published_aggregate_table.")
-        require(not bool(guard.get("allow_population_inference", False)), "GUARDRAIL VIOLATION: allow_population_inference is forbidden on published_aggregate_table.")
-    elif allow_imp:
+    if allow_imp:
         require(
             bool(guard.get("workorder_authorized_imputation")) and bool(str(guard.get("imputation_justification") or "").strip()),
             "GUARDRAIL VIOLATION: allow_imputation=true requires workorder_authorized_imputation=true and imputation_justification.",
@@ -256,15 +294,16 @@ def validate_plan(plan: Dict[str, Any]) -> None:
     on_conf = str(dedup.get("on_conflict") or "flag_and_isolate")
     require(mode in ("collapse", "retain", "reject"), f"Invalid deduplication.mode: {mode}")
     require(on_conf in ("flag_and_isolate", "keep_all_flagged"), f"Invalid deduplication.on_conflict: {on_conf}")
+    _validate_keep_policy(dedup.get("keep_policy"))
     pk = dedup.get("primary_key") or []
     if mode == "collapse":
         require(isinstance(pk, list) and len(pk) > 0, "deduplication.mode='collapse' requires non-empty `primary_key`.")
 
     for sp in plan.get("composite_splits") or []:
         pat = str(sp.get("pattern") or "mean_plus_minus_sd")
-        require(pat in ("mean_plus_minus_sd", "median_iqr"), f"Unsupported composite_split pattern: {pat}")
+        require(pat in ("mean_plus_minus_sd", "median_iqr", "range_interval"), f"Unsupported composite_split pattern: {pat}")
         tcols = list(sp.get("target_columns") or [])
-        expected_n = 2 if pat == "mean_plus_minus_sd" else 3
+        expected_n = 3 if pat == "median_iqr" else 2
         require(len(tcols) == expected_n and len(set(tcols)) == expected_n, f"composite_split {pat} requires {expected_n} distinct target_columns.")
 
     for chk in plan.get("cross_checks") or []:
@@ -272,25 +311,81 @@ def validate_plan(plan: Dict[str, Any]) -> None:
         require(ctype in ("order", "le", "sum_check"), f"Unsupported cross_check type: {ctype!r}")
         require(isinstance(chk.get("columns"), list) and len(chk["columns"]) >= 2, f"cross_check requires >= 2 columns: {chk}")
 
+    drop_cols = plan.get("drop_columns")
+    if drop_cols is not None:
+        require(isinstance(drop_cols, list) and all(isinstance(c, str) and c.strip() for c in drop_cols), "drop_columns must be a list of non-empty column names.")
+        v_alias_to_canon: Dict[str, str] = {}
+        for cname, cspec in (plan.get("columns") or {}).items():
+            v_alias_to_canon[str(cname).strip().lower()] = str(cname)
+            if isinstance(cspec, dict):
+                for a in cspec.get("aliases") or []:
+                    v_alias_to_canon[str(a).strip().lower()] = str(cname)
 
-def _validate_calendar_date(s: str, *, is_datetime: bool, fmt: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
-    if fmt:
+        def _canon_key(col_name: Any) -> str:
+            s = str(col_name).strip()
+            return v_alias_to_canon.get(s.lower(), s).lower()
+
+        drop_canon = {_canon_key(c) for c in drop_cols}
+        protected_drop: Set[str] = {_canon_key(c) for c in pk}
+        ls_cfg = plan.get("long_schema") or {}
+        for k in ("metric_column", "value_column", "unit_column"):
+            if ls_cfg.get(k):
+                protected_drop.add(_canon_key(ls_cfg[k]))
+        for cname, cspec in (plan.get("columns") or {}).items():
+            if isinstance(cspec, dict) and cspec.get("unit_column"):
+                protected_drop.add(_canon_key(cspec["unit_column"]))
+        for sp in plan.get("composite_splits") or []:
+            if sp.get("source_column"):
+                protected_drop.add(_canon_key(sp["source_column"]))
+            if sp.get("unit_column"):
+                protected_drop.add(_canon_key(sp["unit_column"]))
+            for tc in sp.get("target_columns") or []:
+                protected_drop.add(_canon_key(tc))
+        for chk in plan.get("cross_checks") or []:
+            for cc in chk.get("columns") or []:
+                protected_drop.add(_canon_key(cc))
+        for m in plan.get("mirrors") or []:
+            for mf in m.get("fields") or []:
+                protected_drop.add(_canon_key(mf))
+        bad_drop = sorted(drop_canon & protected_drop)
+        require(not bad_drop, f"Cannot drop active primary_key/unit/split/check/mirror columns (including aliases): {bad_drop}")
+
+
+def _validate_calendar_date(s: str, *, is_datetime: bool, fmt: Any) -> Tuple[Optional[str], Optional[str]]:
+    fmts: List[str] = []
+    if isinstance(fmt, str) and fmt.strip():
+        fmts = [fmt.strip()]
+    elif isinstance(fmt, list):
+        fmts = [str(f).strip() for f in fmt if str(f).strip()]
+    for f_one in fmts:
         try:
-            dt = datetime.datetime.strptime(s, fmt)
-            has_time = any(tok in fmt for tok in ("%H", "%I", "%M", "%S", "%f"))
+            dt = datetime.datetime.strptime(s, f_one)
+            has_time = any(tok in f_one for tok in ("%H", "%I", "%M", "%S", "%f"))
             if is_datetime or has_time:
-                if dt.microsecond or "%f" in fmt:
+                if dt.microsecond or "%f" in f_one:
                     return dt.isoformat(), None
                 return dt.isoformat(timespec="seconds"), None
             return dt.strftime("%Y-%m-%d"), None
         except ValueError:
-            return None, "bad_date"
-    # Strict ISO date / datetime validation via real calendar parser (catches 2023-02-29 & 'yesterday?'!)
+            pass
+    # Strict ISO date / datetime validation + unambiguous 4-digit-year-first YYYY/MM/DD or YYYY.MM.DD
+    s_norm = s
+    m_yfirst = re.match(r"^(\d{4})[/.](\d{1,2})[/.](\d{1,2})(?:([T ])(\d{1,2}):(\d{2})(?::(\d{2}))?)?$", s)
+    if m_yfirst:
+        y_i, m_i, d_i = int(m_yfirst.group(1)), int(m_yfirst.group(2)), int(m_yfirst.group(3))
+        if m_yfirst.group(5) is not None:
+            hh_i, mm_i, ss_i = int(m_yfirst.group(5)), int(m_yfirst.group(6)), int(m_yfirst.group(7) or 0)
+            s_norm = f"{y_i:04d}-{m_i:02d}-{d_i:02d}T{hh_i:02d}:{mm_i:02d}:{ss_i:02d}"
+        else:
+            s_norm = f"{y_i:04d}-{m_i:02d}-{d_i:02d}"
+    elif fmts:
+        # When explicit non-ISO date_format(s) were supplied and none matched, still allow strict ISO YYYY-MM-DD
+        pass
     try:
-        if "T" in s or (" " in s and ":" in s):
-            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if "T" in s_norm or (" " in s_norm and ":" in s_norm):
+            dt = datetime.datetime.fromisoformat(s_norm.replace("Z", "+00:00"))
             return dt.isoformat(), None
-        d = datetime.date.fromisoformat(s)
+        d = datetime.date.fromisoformat(s_norm)
         return d.isoformat(), None
     except ValueError:
         m_ad = _AMBIG_DATE_RE.match(s)
@@ -430,6 +525,13 @@ def _clean_single_source_rows(
         raw_unit_view: Dict[str, str] = {c: cells[c].strip() for c in canon_order}
         pending_ucol_updates: Dict[str, List[Tuple[str, bool, Optional[str]]]] = defaultdict(list)
         declared_local_units = {canonicalize_unit(str(u))["canonical"] for u in (plan.get("declared_local_units") or []) if str(u).strip()}
+        claimed_explicit_ucols: Set[str] = {str(cs_v["unit_column"]) for cs_v in col_specs.values() if cs_v.get("unit_column")}
+        for sp_u in plan.get("composite_splits") or []:
+            if sp_u.get("unit_column"):
+                claimed_explicit_ucols.add(str(sp_u["unit_column"]))
+        if long_unit_col:
+            claimed_explicit_ucols.add(str(long_unit_col))
+        canon_low_to_name: Dict[str, str] = {c.strip().lower(): c for c in canon_order}
 
         # Resolve per-row metric spec for long tables
         row_metric_spec: Optional[Dict[str, Any]] = None
@@ -466,6 +568,18 @@ def _clean_single_source_rows(
                 dtype = "number"
 
             if dtype == "id":
+                if cur != "" and col not in null_cols_canon:
+                    norm_id = cur
+                    if cs.get("collapse_whitespace"):
+                        norm_id = re.sub(r"\s+", " ", norm_id)
+                    if cs.get("case_transform") == "upper":
+                        norm_id = norm_id.upper()
+                    elif cs.get("case_transform") == "lower":
+                        norm_id = norm_id.lower()
+                    if norm_id != cur:
+                        emit(rid, ln, col, "format", "id_normalized", orig_raw, cur, norm_id, "Normalized identifier case/whitespace per rule.")
+                        cur = norm_id
+                        cells[col] = cur
                 st = "sqlite_null" if col in null_cols_canon else ("missing_explicit" if cur == "" else "valid_id")
                 row_obj["cell_status"][col] = st
                 row_obj["sem"][col] = (st, cur)
@@ -503,8 +617,20 @@ def _clean_single_source_rows(
                 continue
 
             if dtype not in ("number", "integer"):
+                if col not in null_cols_canon and cur != "":
+                    norm_s = cur
+                    if cs.get("collapse_whitespace"):
+                        norm_s = re.sub(r"\s+", " ", norm_s)
+                    if cs.get("case_transform") == "upper":
+                        norm_s = norm_s.upper()
+                    elif cs.get("case_transform") == "lower":
+                        norm_s = norm_s.lower()
+                    if norm_s != cur:
+                        emit(rid, ln, col, "format", "string_normalized", orig_raw, cur, norm_s, "Normalized string case/whitespace per rule.")
+                        cur = norm_s
+                        cells[col] = cur
                 low = cur.lower()
-                # Check explicit allowed_values BEFORE global missing words (N07: allowed category 'NA' is preserved!)
+                # Check explicit allowed_values BEFORE global missing words (N07: allowed category 'NA' or 'ND' is preserved!)
                 if cs["allowed_values"] is not None and cur in cs["allowed_values"]:
                     row_obj["cell_status"][col] = "valid_string"
                     row_obj["sem"][col] = ("str", cur)
@@ -561,6 +687,37 @@ def _clean_single_source_rows(
             tgt_u = eff_spec.get("target_unit") or eff_spec.get("unit")
             col_u_raw = raw_unit_view.get(ucol) if (ucol and ucol in raw_unit_view) else None
             extra_allowed_u = [u for u in (col_u_raw, eff_spec.get("source_unit"), tgt_u) if u]
+
+            def _sync_companion_fixed_ucol(to_u: str, converted: bool = True) -> None:
+                """Keep an unattached companion `<col>_unit` label consistent with converted `target_unit` when fixed `source_unit` governs."""
+                if ucol or not eff_spec.get("source_unit"):
+                    return
+                comp_col = canon_low_to_name.get(f"{col.strip().lower()}_unit")
+                if not comp_col or comp_col not in raw_unit_view:
+                    return
+                if comp_col in claimed_explicit_ucols:
+                    # Claimed by another column or composite_split: register our resulting unit so contradictory labels fail closed
+                    pending_ucol_updates[comp_col].append((col, converted, to_u))
+                    return
+                if not converted:
+                    return
+                comp_raw = raw_unit_view[comp_col]
+                if not comp_raw:
+                    return
+                comp_c = canonicalize_unit(comp_raw)["canonical"]
+                src_c = canonicalize_unit(str(eff_spec["source_unit"]))["canonical"]
+                if comp_c != to_u:
+                    pending_ucol_updates[comp_col].append((col, True, to_u))
+                    if comp_c != src_c:
+                        row_obj["flags"].append(f"{col}:fixed_source_unit_overrides_unit_col")
+                        note_review({
+                            "row_id": rid,
+                            "source": tag,
+                            "column": comp_col,
+                            "issue": "fixed_source_unit_overrides_unit_col",
+                            "raw_value": comp_raw,
+                            "detail": f"Column '{col}' converted via declared fixed source_unit '{eff_spec['source_unit']}' -> '{to_u}', overriding contradictory raw '{comp_col}'='{comp_raw}'.",
+                        })
 
             def _sync_equiv_ucol() -> None:
                 if ucol and tgt_u and col_u_raw:
@@ -637,7 +794,7 @@ def _clean_single_source_rows(
                 # Check conflict between embedded censor unit and unit_column (U04/U05/X09)
                 if lim_u and col_u_raw and canonicalize_unit(lim_u)["canonical"] != canonicalize_unit(col_u_raw)["canonical"]:
                     if ucol:
-                        pending_ucol_updates[ucol].append((col, False, None))
+                        pending_ucol_updates[ucol].append((col, False, None if oue_c in ("null_and_flag", "quarantine") else "__unresolved__"))
                     row_obj["flags"].append(f"{col}:unit_source_conflict")
                     note_review({"row_id": rid, "source": tag, "column": col, "issue": "unit_source_conflict", "raw_value": orig_raw, "detail": f"Censor unit {lim_u!r} conflicts with unit column {col_u_raw!r}."})
                     if oue_c == "quarantine":
@@ -653,7 +810,7 @@ def _clean_single_source_rows(
                 src_u = lim_u or col_u_raw or eff_spec.get("source_unit")
                 if tgt_u and not src_u and ucol:
                     # Missing source unit on censor bound when unit_column declared (X09)
-                    pending_ucol_updates[ucol].append((col, False, None))
+                    pending_ucol_updates[ucol].append((col, False, None if oue_c in ("null_and_flag", "quarantine") else "__unresolved__"))
                     row_obj["flags"].append(f"{col}:missing_source_unit")
                     note_review({"row_id": rid, "source": tag, "column": col, "issue": "missing_source_unit", "raw_value": orig_raw, "detail": f"Censor bound missing source unit for target {tgt_u!r}."})
                     if oue_c == "quarantine":
@@ -672,6 +829,7 @@ def _clean_single_source_rows(
                 censor_rtz = q_lim["rounding_to_zero_loss"]
                 conv_u = canonicalize_unit(src_u)["canonical"] if src_u else (canonicalize_unit(tgt_u)["canonical"] if tgt_u else None)
                 eff_op = op
+                censor_conv_failed = False
                 if src_u and tgt_u:
                     is_width_c = str(eff_spec.get("scale_mode") or "point").strip().lower() in ("width", "difference")
                     conv = convert_decimal(
@@ -693,6 +851,8 @@ def _clean_single_source_rows(
                             eff_op = _FLIP_OP.get(op, op)
                         if ucol:
                             pending_ucol_updates[ucol].append((col, True, conv["to_unit"]))
+                        else:
+                            _sync_companion_fixed_ucol(conv["to_unit"])
                         if record_logs and conv["status"] not in ("identity", "identity_unverified_unit"):
                             um_c_rec: Dict[str, Any] = {
                                 "kind": "censor_bound",
@@ -714,19 +874,27 @@ def _clean_single_source_rows(
                                 um_c_rec["is_interval_width"] = True
                             unit_mappings.append(um_c_rec)
                     else:
+                        censor_conv_failed = True
                         if ucol:
-                            pending_ucol_updates[ucol].append((col, False, None))
+                            c_pres_u = None if oue_c in ("null_and_flag", "quarantine") else canonicalize_unit(src_u)["canonical"]
+                            pending_ucol_updates[ucol].append((col, False, c_pres_u))
                         row_obj["flags"].append(f"{col}:censor_{conv['status']}")
                         note_review({"row_id": rid, "source": tag, "column": col, "issue": conv["status"], "raw_value": orig_raw, "detail": conv.get("detail", conv["status"])})
                         if oue_c == "quarantine":
                             row_obj["quarantine_reasons"].append(f"{col}:{conv['status']}")
+                elif ucol and src_u:
+                    pending_ucol_updates[ucol].append((col, False, canonicalize_unit(src_u)["canonical"]))
+                elif not tgt_u and eff_spec.get("source_unit"):
+                    _sync_companion_fixed_ucol(canonicalize_unit(str(eff_spec["source_unit"]))["canonical"], converted=False)
                 if censor_rtz:
                     row_obj["flags"].append(f"{col}:censor_rounding_to_zero_loss")
                     note_review({"row_id": rid, "source": tag, "column": col, "issue": "rounding_to_zero_loss", "raw_value": orig_raw, "detail": f"Censor bound {eff_op}{conv_lim_exact} would round to 0 at max_decimals={eff_spec.get('max_decimals')}; preserved exact bound."})
                 status_lbl = "below_lod" if eff_op.startswith("<") else "above_ulq"
                 note = f"{col}:{status_lbl}({eff_op}{conv_lim_disp}{(' ' + conv_u) if conv_u else ''})"
-                emit(rid, ln, col, "missing", f"{status_lbl}_bound_recorded", orig_raw, cells[col], "", f"Recorded censored bound {note} in metadata without fabricating point value.")
-                cells[col] = ""
+                censor_cell_val = "" if (censor_conv_failed and oue_c == "null_and_flag") else f"{eff_op}{conv_lim_disp}"
+                if cells[col] != censor_cell_val:
+                    emit(rid, ln, col, "censor", f"{status_lbl}_bound_harmonized", orig_raw, cells[col], censor_cell_val, f"Harmonized censored inequality {note} while preserving inequality operator and excluding from point statistics.")
+                    cells[col] = censor_cell_val
                 row_obj["cell_status"][col] = status_lbl
                 row_obj["effective_unit"][col] = conv_u
                 row_obj["sem"][col] = (status_lbl, eff_op, conv_lim_exact, conv_u)
@@ -775,7 +943,7 @@ def _clean_single_source_rows(
             oue_p = str(eff_spec.get("on_unit_error") or "flag_and_preserve")
             if emb_u and col_u_raw and canonicalize_unit(emb_u)["canonical"] != canonicalize_unit(col_u_raw)["canonical"]:
                 if ucol:
-                    pending_ucol_updates[ucol].append((col, False, None))
+                    pending_ucol_updates[ucol].append((col, False, None if oue_p in ("null_and_flag", "quarantine") else "__unresolved__"))
                 row_obj["flags"].append(f"{col}:unit_source_conflict")
                 note_review({"row_id": rid, "source": tag, "column": col, "issue": "unit_source_conflict", "raw_value": orig_raw, "detail": f"Embedded unit {emb_u!r} conflicts with unit column {col_u_raw!r}."})
                 if oue_p == "null_and_flag":
@@ -810,7 +978,7 @@ def _clean_single_source_rows(
             if tgt_u and not src_u and not ucol:
                 eff_unit_canon = canonicalize_unit(tgt_u)["canonical"]
             elif tgt_u and not src_u and ucol:
-                pending_ucol_updates[ucol].append((col, False, None))
+                pending_ucol_updates[ucol].append((col, False, None if oue_p in ("null_and_flag", "quarantine") else "__unresolved__"))
                 row_obj["flags"].append(f"{col}:missing_source_unit")
                 note_review({"row_id": rid, "source": tag, "column": col, "issue": "missing_source_unit", "raw_value": orig_raw, "detail": f"Target unit {tgt_u!r} required, but both embedded unit and '{ucol}' are blank."})
                 if oue_p == "null_and_flag":
@@ -839,6 +1007,8 @@ def _clean_single_source_rows(
                     rtz_loss = bool(conv.get("rounding_to_zero_loss", False))
                     if ucol:
                         pending_ucol_updates[ucol].append((col, True, conv["to_unit"]))
+                    else:
+                        _sync_companion_fixed_ucol(conv["to_unit"])
                     if conv["status"] == "identity_unverified_unit":
                         if eff_unit_canon not in declared_local_units:
                             unverified_unit_flag = True
@@ -871,7 +1041,8 @@ def _clean_single_source_rows(
                         note_review({"row_id": rid, "source": tag, "column": col, "issue": "rounding_to_zero_loss", "raw_value": orig_raw, "detail": f"Non-zero {conv['exact_str']} {conv['to_unit']} rounded to 0 at max_decimals={eff_spec.get('max_decimals')}."})
                 else:
                     if ucol:
-                        pending_ucol_updates[ucol].append((col, False, None))
+                        p_pres_u = None if oue_p in ("null_and_flag", "quarantine") else canonicalize_unit(src_u)["canonical"]
+                        pending_ucol_updates[ucol].append((col, False, p_pres_u))
                     row_obj["flags"].append(f"{col}:{conv['status']}")
                     note_review({"row_id": rid, "source": tag, "column": col, "issue": conv["status"], "raw_value": orig_raw, "detail": conv.get("detail", conv["status"])})
                     if oue_p == "null_and_flag":
@@ -883,6 +1054,10 @@ def _clean_single_source_rows(
                     row_obj["effective_unit"][col] = canonicalize_unit(src_u)["canonical"]
                     row_obj["sem"][col] = ("unit_conversion_failed", format_decimal(dec_val), canonicalize_unit(src_u)["canonical"], conv["status"])
                     continue  # STOP before target-domain QC (U03)!
+            elif ucol and src_u:
+                pending_ucol_updates[ucol].append((col, False, canonicalize_unit(src_u)["canonical"]))
+            elif not tgt_u and eff_spec.get("source_unit"):
+                _sync_companion_fixed_ucol(canonicalize_unit(str(eff_spec["source_unit"]))["canonical"], converted=False)
 
             # Universal rounding-to-zero protection on ALL numeric branches (no-unit X06, identity X07, converted U06)
             q_fin = quantize_checked(final_dec, eff_spec.get("max_decimals"))
@@ -968,6 +1143,18 @@ def _clean_single_source_rows(
                         else:
                             row_obj["flags"].append(f"{scol}:median_iqr_order_invalid")
                             note_review({"row_id": rid, "source": tag, "column": scol, "issue": "median_iqr_order_invalid", "raw_value": raw_comp, "detail": f"Expected lower<=median<=upper, got {v_lo}, {v_med}, {v_hi}"})
+            elif pat == "range_interval":
+                m = _RANGE_INTERVAL_RE.match(raw_comp)
+                if m:
+                    tail_u = (m.group(3) or "").strip()
+                    if not tail_u or is_recognized_unit(tail_u, custom_factors, extra_sp_u):
+                        v_a, v_b = Decimal(m.group(1)), Decimal(m.group(2))
+                        if v_a <= v_b:
+                            split_vals = [v_a, v_b]
+                            emb_u_sp = tail_u or None
+                        else:
+                            row_obj["flags"].append(f"{scol}:range_interval_order_invalid")
+                            note_review({"row_id": rid, "source": tag, "column": scol, "issue": "range_interval_order_invalid", "raw_value": raw_comp, "detail": f"Expected lower<=upper in range interval, got {v_a}, {v_b}"})
             if split_vals is None:
                 row_obj["flags"].append(f"{scol}:composite_split_failed")
                 note_review({"row_id": rid, "source": tag, "column": scol, "issue": "composite_split_failed", "raw_value": raw_comp, "detail": f"Could not parse {pat} from {raw_comp!r}"})
@@ -986,7 +1173,7 @@ def _clean_single_source_rows(
 
                 if emb_u_sp and t_col_u_raw and canonicalize_unit(emb_u_sp)["canonical"] != canonicalize_unit(t_col_u_raw)["canonical"]:
                     if t_ucol:
-                        pending_ucol_updates[t_ucol].append((tc, False, None))
+                        pending_ucol_updates[t_ucol].append((tc, False, None if oue_t in ("null_and_flag", "quarantine") else "__unresolved__"))
                     row_obj["flags"].append(f"{tc}:unit_source_conflict")
                     note_review({"row_id": rid, "source": tag, "column": tc, "issue": "unit_source_conflict", "raw_value": raw_comp, "detail": f"Split unit {emb_u_sp!r} conflicts with unit column {t_col_u_raw!r}."})
                     if oue_t == "quarantine":
@@ -1034,7 +1221,8 @@ def _clean_single_source_rows(
                             unit_mappings.append(um_s_rec)
                     else:
                         if t_ucol:
-                            pending_ucol_updates[t_ucol].append((tc, False, None))
+                            s_pres_u = None if oue_t in ("null_and_flag", "quarantine") else canonicalize_unit(src_u_t)["canonical"]
+                            pending_ucol_updates[t_ucol].append((tc, False, s_pres_u))
                         row_obj["flags"].append(f"{tc}:{conv_t['status']}")
                         note_review({"row_id": rid, "source": tag, "column": tc, "issue": conv_t["status"], "raw_value": raw_comp, "detail": conv_t.get("detail", conv_t["status"])})
                         if oue_t == "quarantine":
@@ -1047,6 +1235,8 @@ def _clean_single_source_rows(
                         row_obj["effective_unit"][tc] = canonicalize_unit(src_u_t)["canonical"]
                         row_obj["sem"][tc] = ("unit_conversion_failed", format_decimal(orig_dv), canonicalize_unit(src_u_t)["canonical"], conv_t["status"])
                         continue
+                elif t_ucol and src_u_t:
+                    pending_ucol_updates[t_ucol].append((tc, False, canonicalize_unit(src_u_t)["canonical"]))
 
                 mn, mx = t_spec.get("min"), t_spec.get("max")
                 qc_bad = (mn is not None and dv < Decimal(str(mn))) or (mx is not None and dv > Decimal(str(mx)))
@@ -1087,17 +1277,20 @@ def _clean_single_source_rows(
         for ucol, updates in pending_ucol_updates.items():
             if ucol not in cells:
                 continue
-            all_ok = all(ok_u for _, ok_u, _ in updates)
+            resulting_units = {ru for _, _, ru in updates if ru}
+            require(
+                len(resulting_units) <= 1,
+                f"Shared unit column {ucol!r} cannot truthfully represent conflicting post-clean units {sorted(resulting_units)} on row {rid!r}; "
+                "declare separate unit columns or align target units.",
+            )
+            any_ok = any(ok_u for _, ok_u, _ in updates)
             targets = {tu for _, ok_u, tu in updates if ok_u and tu}
-            if all_ok and len(targets) == 1:
+            if any_ok and len(resulting_units) == 1 and targets == resulting_units:
                 new_u = next(iter(targets))
                 if cells[ucol] != new_u:
                     emit(rid, ln, ucol, "unit", "unit_column_synced", raw_cells_orig[ucol], cells[ucol], new_u, "Synchronized unit column after all dependent conversions succeeded.")
                     cells[ucol] = new_u
                     row_obj["sem"][ucol] = ("str", new_u)
-            elif len(targets) > 1:
-                row_obj["flags"].append(f"{ucol}:shared_unit_column_conflict")
-                note_review({"row_id": rid, "source": tag, "column": ucol, "issue": "shared_unit_column_conflict", "detail": f"Multiple distinct target units share unit_column '{ucol}': {sorted(targets)}"})
 
         # Step 4: Cross-column checks (only on valid numeric values, converting differing units or flagging unit mismatch X37!)
         for chk in plan.get("cross_checks") or []:
@@ -1327,6 +1520,16 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
                 canon_order.append(cn)
                 col_specs[cn] = _normalize_column_spec(cn, {"type": "string"})
 
+    pre_drop_canon_order = list(canon_order)
+    pre_drop_col_specs = dict(col_specs)
+    drop_cols_requested = [alias_to_canon.get(str(c).strip().lower(), str(c).strip()) for c in (plan.get("drop_columns") or [])]
+    drop_cols_set: Set[str] = set(drop_cols_requested)
+    dropped_columns: List[str] = [c for c in canon_order if c in drop_cols_set]
+    if dropped_columns:
+        canon_order = [c for c in canon_order if c not in drop_cols_set]
+        for dc in dropped_columns:
+            col_specs.pop(dc, None)
+
     derived_cols: Set[str] = set()
     derived_meta: Dict[str, Dict[str, Any]] = {}
     for sp in plan.get("composite_splits") or []:
@@ -1368,18 +1571,68 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
     unit_mappings: List[Dict[str, Any]] = []
     manual_review: List[Dict[str, Any]] = []
 
-    # Step A: Verify CSV/SQLite mirrors using semantic tuples
+    # Step A: Verify CSV/SQLite mirrors using semantic tuples (freeze default mirror fields BEFORE drop_columns!)
     mirrors_report: List[Dict[str, Any]] = []
     for m in plan.get("mirrors") or []:
         l_tag, r_tag = m["left"], m["right"]
-        m_fields = list(m.get("fields") or canon_order)
         l_hdrs = {alias_to_canon.get(h.strip().lower(), h) for h in catalog[l_tag]["headers"]}
         r_hdrs = {alias_to_canon.get(h.strip().lower(), h) for h in catalog[r_tag]["headers"]}
+        if m.get("fields"):
+            m_fields = [alias_to_canon.get(str(f).strip().lower(), str(f).strip()) for f in m["fields"]]
+        else:
+            m_fields = [c for c in pre_drop_canon_order if c in l_hdrs and c in r_hdrs]
+            dropped_in_mirror = sorted(set(m_fields) & drop_cols_set)
+            require(
+                not dropped_in_mirror,
+                f"Cannot drop column(s) {dropped_in_mirror} in implicit mirror comparison ({l_tag} vs {r_tag}); declare explicit mirrors.fields if excluding columns.",
+            )
+            pk_or_id_low = {str(c).strip().lower() for c in pk_cols} | {
+                cn.strip().lower() for cn, cs in pre_drop_col_specs.items() if cs.get("type") == "id"
+            }
+            unit_col_low = {
+                str(cs["unit_column"]).strip().lower() for cs in pre_drop_col_specs.values() if cs.get("unit_column")
+            }
+            l_schema = plan.get("long_schema") or {}
+            if l_schema.get("unit_column"):
+                unit_col_low.add(str(l_schema["unit_column"]).strip().lower())
+            meas_low = {
+                cn.strip().lower()
+                for cn, cs in pre_drop_col_specs.items()
+                if (cs.get("type") in ("number", "integer", "date", "datetime") or cs.get("target_unit"))
+                and cn.strip().lower() not in pk_or_id_low
+                and cn.strip().lower() not in unit_col_low
+            }
+            if l_schema.get("value_column"):
+                meas_low.add(str(l_schema["value_column"]).strip().lower())
+            l_low = {c.strip().lower() for c in l_hdrs}
+            r_low = {c.strip().lower() for c in r_hdrs}
+            m_low = {c.strip().lower() for c in m_fields}
+            if (l_low & meas_low) or (r_low & meas_low):
+                require(
+                    bool(m_low & meas_low),
+                    f"Implicit mirror ({l_tag} vs {r_tag}) shares no declared measurement column "
+                    f"(shared={m_fields}, left={sorted(l_hdrs)}, right={sorted(r_hdrs)}); "
+                    "declare explicit mirrors[].fields or fix column aliases.",
+                )
+            non_id_m = [
+                c for c in m_fields
+                if c.strip().lower() not in pk_or_id_low and c.strip().lower() not in unit_col_low
+            ]
+            l_has_non_id = any(c.strip().lower() not in pk_or_id_low and c.strip().lower() not in unit_col_low for c in l_hdrs)
+            r_has_non_id = any(c.strip().lower() not in pk_or_id_low and c.strip().lower() not in unit_col_low for c in r_hdrs)
+            require(
+                bool(non_id_m) or not (l_has_non_id or r_has_non_id),
+                f"Implicit mirror ({l_tag} vs {r_tag}) shares only key/ID field(s) {m_fields} with no overlapping measurement/value columns "
+                f"(left={sorted(l_hdrs)}, right={sorted(r_hdrs)}); declare explicit mirrors[].fields if intentional.",
+            )
+        require(bool(m_fields), f"Mirror ({l_tag} vs {r_tag}) has empty comparison field set.")
         for f in m_fields:
             require(f in l_hdrs and f in r_hdrs, f"Mirror field {f!r} missing from '{l_tag}' or '{r_tag}' headers.")
+        m_canon = list(dict.fromkeys([*canon_order, *m_fields]))
+        m_specs = {c: (col_specs.get(c) or pre_drop_col_specs.get(c) or _normalize_column_spec(c, {"type": "string"})) for c in m_canon}
         m_review: List[Dict[str, Any]] = []
-        l_clean = _clean_single_source_rows(l_tag, read_json(ingest_dir / f"{l_tag}.rows.json"), catalog[l_tag]["headers"], col_specs, canon_order, plan, [], [], m_review, record_logs=False)
-        r_clean = _clean_single_source_rows(r_tag, read_json(ingest_dir / f"{r_tag}.rows.json"), catalog[r_tag]["headers"], col_specs, canon_order, plan, [], [], m_review, record_logs=False)
+        l_clean = _clean_single_source_rows(l_tag, read_json(ingest_dir / f"{l_tag}.rows.json"), catalog[l_tag]["headers"], m_specs, m_canon, plan, [], [], m_review, record_logs=False)
+        r_clean = _clean_single_source_rows(r_tag, read_json(ingest_dir / f"{r_tag}.rows.json"), catalog[r_tag]["headers"], m_specs, m_canon, plan, [], [], m_review, record_logs=False)
         lc = Counter(tuple(r["sem"].get(f) for f in m_fields) for r in l_clean)
         rc = Counter(tuple(r["sem"].get(f) for f in m_fields) for r in r_clean)
         left_only = [dict(zip(m_fields, [list(x) if isinstance(x, tuple) else x for x in k])) for k, cnt in (lc - rc).items() for _ in range(cnt)]
@@ -1446,19 +1699,106 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
         else:
             active_rows.append(r)
 
-    # Step D: Batch-safe PK deduplication & conflict isolation using EXACT semantic tuples (D01/D02/D05/D07)!
+    # Step D: Batch-safe PK deduplication & conflict isolation using EXACT semantic tuples + order-invariant keep_policy!
     dedup_mode = str(dedup_cfg.get("mode") or "retain")
     on_conflict = str(dedup_cfg.get("on_conflict") or "flag_and_isolate")
+    normalize_pk_key = bool(dedup_cfg.get("normalize_key", False))
+    keep_policy = dedup_cfg.get("keep_policy")
 
     kept: List[Dict[str, Any]] = []
     exact_dups_removed: List[Dict[str, Any]] = []
+    superseded_dups_removed: List[Dict[str, Any]] = []
     conflicts_isolated: List[Dict[str, Any]] = []
     conflicts_exported: List[Dict[str, Any]] = []
     dup_groups_list: List[Dict[str, Any]] = []
     keyless_dup_extra_rows = 0
 
-    def _semantic_sig(r: Dict[str, Any]) -> Tuple[Any, ...]:
-        return tuple(r["sem"].get(c, ("raw", r["cells"].get(c, ""))) for c in output_cols)
+    def _semantic_sig(r: Dict[str, Any], exclude_cols: Optional[Set[str]] = None) -> Tuple[Any, ...]:
+        ex = exclude_cols or set()
+        return tuple(r["sem"].get(c, ("raw", r["cells"].get(c, ""))) for c in output_cols if c not in ex)
+
+    def _norm_pk_token(val: str) -> str:
+        s_n = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", val).strip())
+        return s_n.casefold() if normalize_pk_key else val
+
+    def _collect_policy_cols(kp: Any) -> Set[str]:
+        cols_p: Set[str] = set(str(x) for x in (dedup_cfg.get("policy_ignore_columns") or []))
+        if isinstance(kp, dict):
+            c_by = str(kp.get("column") or kp.get("by") or "").strip()
+            if c_by:
+                cols_p.add(c_by)
+            if kp.get("then") is not None:
+                cols_p |= _collect_policy_cols(kp["then"])
+        return cols_p
+
+    def _policy_score(r: Dict[str, Any], kp: Any) -> Tuple[Any, ...]:
+        if kp == "most_complete":
+            kp = {"strategy": "most_complete"}
+        if not isinstance(kp, dict):
+            return (0,)
+        strat = str(kp.get("strategy") or kp.get("mode") or "").strip().lower()
+        head_score: Tuple[Any, ...]
+        if strat == "priority":
+            c_by = str(kp.get("column") or kp.get("by") or "").strip()
+            order = [str(x).strip().casefold() for x in (kp.get("order") or kp.get("priority") or [])]
+            rv_p = str(r["cells"].get(c_by, "")).strip().casefold()
+            rank = (len(order) - order.index(rv_p)) if rv_p in order else 0
+            head_score = (rank,)
+        elif strat == "most_complete":
+            ignore_c = set(pk_cols) | _collect_policy_cols(keep_policy)
+            valid_cnt = 0
+            quant_cnt = 0
+            for c_chk in output_cols:
+                if c_chk in ignore_c:
+                    continue
+                stc = r["cell_status"].get(c_chk, "")
+                if stc in ("valid_numeric", "true_zero", "valid_date", "valid_datetime", "valid_string", "valid_id"):
+                    valid_cnt += 1
+                    quant_cnt += 1
+                elif stc in ("below_lod", "above_ulq", "above_uloq", "censored_left", "censored_right", "not_detected"):
+                    valid_cnt += 1
+            head_score = (valid_cnt, quant_cnt)
+        elif strat in ("latest", "earliest"):
+            c_by = str(kp.get("column") or kp.get("by") or "").strip()
+            rv_t = str(r["cells"].get(c_by, "")).strip()
+            sign = 1 if strat == "latest" else -1
+            if not rv_t:
+                head_score = (0, 0.0)
+            else:
+                ts_num: Optional[float] = None
+                parsed_iso, _ = _validate_calendar_date(rv_t, is_datetime=("T" in rv_t or ":" in rv_t), fmt=None)
+                probe_t = parsed_iso or rv_t
+                try:
+                    if "T" in probe_t or (" " in probe_t and ":" in probe_t):
+                        ts_num = datetime.datetime.fromisoformat(probe_t.replace("Z", "+00:00")).timestamp()
+                    else:
+                        ts_num = float(datetime.date.fromisoformat(probe_t).toordinal())
+                except ValueError:
+                    try:
+                        ts_num = float(Decimal(rv_t))
+                    except InvalidOperation:
+                        ts_num = None
+                if ts_num is not None:
+                    head_score = (1, sign * ts_num)
+                else:
+                    head_score = (0, 0.0)
+        else:
+            head_score = (0,)
+        if kp.get("then") is not None:
+            return head_score + _policy_score(r, kp["then"])
+        return head_score
+
+    def _policy_label(kp: Any) -> str:
+        if isinstance(kp, str):
+            return kp
+        if isinstance(kp, dict):
+            s = str(kp.get("strategy") or kp.get("mode") or "policy")
+            c_by = kp.get("column") or kp.get("by")
+            base = f"{s}({c_by})" if c_by else s
+            if kp.get("then"):
+                return f"{base} -> {_policy_label(kp['then'])}"
+            return base
+        return "none"
 
     if pk_cols:
         global_pk_sents = {str(x).strip() for x in (plan.get("sentinels") or [])}
@@ -1495,6 +1835,7 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
         pk_disp_map: Dict[Tuple[Any, ...], Dict[str, str]] = {}
         for r in active_rows:
             disp_k = tuple(r["cells"].get(c, "") for c in pk_cols)
+            match_k = tuple(_norm_pk_token(r["cells"].get(c, "")) for c in pk_cols)
             bad_pk = _pk_bad_reason(r)
             if bad_pk is not None:
                 r["flags"].append(bad_pk)
@@ -1509,8 +1850,11 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
                 )
                 manual_review.append({"row_id": r["_row_id"], "column": ",".join(pk_cols), "issue": bad_pk, "detail": detail_pk})
             else:
-                by_pk[disp_k].append(r)
-                pk_disp_map.setdefault(disp_k, dict(zip(pk_cols, disp_k)))
+                by_pk[match_k].append(r)
+                pk_disp_map.setdefault(match_k, dict(zip(pk_cols, disp_k)))
+
+        active_policy = keep_policy if (keep_policy not in (None, "conflict_isolate", "keep_all_flagged") and dedup_mode == "collapse") else None
+        policy_meta_cols = _collect_policy_cols(active_policy) | (set(pk_cols) if normalize_pk_key else set())
 
         for pk_val, grp in by_pk.items():
             pk_label = pk_disp_map[pk_val]
@@ -1519,17 +1863,20 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
                 grp[0]["survivor_row_id"] = grp[0]["_row_id"]
                 kept.append(grp[0])
                 continue
-            sigs = {_semantic_sig(r) for r in grp}
+            sigs = {_semantic_sig(r, exclude_cols=(set(pk_cols) if normalize_pk_key else None)) for r in grp}
             if len(sigs) == 1:
                 if dedup_mode == "reject":
                     raise ValueError(f"Duplicate PK rejected under mode=reject: {pk_label}")
                 if dedup_mode == "collapse":
-                    surv = grp[0]
+                    # Order-invariant survivor selection: prefer uppercase/canonical PK representation
+                    surv = sorted(grp, key=lambda x: tuple(x["cells"].get(c, "") for c in output_cols))[0]
                     surv["disposition"] = "kept"
                     surv["survivor_row_id"] = surv["_row_id"]
                     kept.append(surv)
                     dropped_ids = []
-                    for drow in grp[1:]:
+                    for drow in grp:
+                        if drow is surv:
+                            continue
                         drow["disposition"] = "exact_duplicate_removed"
                         drow["survivor_row_id"] = surv["_row_id"]
                         exact_dups_removed.append(drow)
@@ -1546,19 +1893,55 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
                 if dedup_mode == "reject":
                     raise ValueError(f"Conflicting duplicate PK rejected under mode=reject: {pk_label}")
                 diff_cols = [c for c in output_cols if len({r["sem"].get(c) for r in grp}) > 1]
-                manual_review.append({"row_id": ",".join(r["_row_id"] for r in grp), "column": ",".join(diff_cols), "issue": "pk_conflict", "detail": f"Substantive semantic conflict on PK {pk_label} in columns {diff_cols}"})
-                for r in grp:
-                    r["flags"].append("pk_conflict")
-                    conflicts_exported.append(r)
-                    if on_conflict == "flag_and_isolate":
-                        r["disposition"] = "conflict_isolated"
-                        r["survivor_row_id"] = ""
-                        conflicts_isolated.append(r)
-                    else:
-                        r["disposition"] = "kept"
-                        r["survivor_row_id"] = r["_row_id"]
-                        kept.append(r)
-                dup_groups_list.append({"kind": "pk_conflict", "primary_key": pk_label, "differing_columns": diff_cols, "action": on_conflict, "row_ids": [r["_row_id"] for r in grp]})
+                resolved_winner: Optional[Dict[str, Any]] = None
+                if active_policy is not None:
+                    scored = [(_policy_score(r, active_policy), r) for r in grp]
+                    best_sc = max(sc for sc, _ in scored)
+                    # Require strictly positive/differentiating winner OR unanimous non-policy semantic agreement among top scorers
+                    top_rows = [r for sc, r in scored if sc == best_sc]
+                    top_non_meta_sigs = {_semantic_sig(r, exclude_cols=policy_meta_cols) for r in top_rows}
+                    min_sc = min(sc for sc, _ in scored)
+                    if len(top_non_meta_sigs) == 1 and (len(top_rows) == 1 or best_sc > min_sc):
+                        resolved_winner = sorted(top_rows, key=lambda x: tuple(x["cells"].get(c, "") for c in output_cols))[0]
+
+                if resolved_winner is not None:
+                    pol_desc = _policy_label(active_policy)
+                    resolved_winner["disposition"] = "kept"
+                    resolved_winner["survivor_row_id"] = resolved_winner["_row_id"]
+                    resolved_winner["flags"].append(f"pk_winner:{pol_desc}")
+                    kept.append(resolved_winner)
+                    sup_ids = []
+                    for srow in grp:
+                        if srow is resolved_winner:
+                            continue
+                        srow["disposition"] = "duplicate_superseded"
+                        srow["survivor_row_id"] = resolved_winner["_row_id"]
+                        srow["flags"].append(f"superseded_by:{pol_desc}")
+                        superseded_dups_removed.append(srow)
+                        sup_ids.append(srow["_row_id"])
+                    dup_groups_list.append({
+                        "kind": "pk_resolved_by_policy",
+                        "policy": pol_desc,
+                        "primary_key": pk_label,
+                        "survivor": resolved_winner["_row_id"],
+                        "superseded": sup_ids,
+                        "differing_columns": diff_cols,
+                    })
+                else:
+                    tie_note = f" (unresolved tie under keep_policy={_policy_label(active_policy)})" if active_policy is not None else ""
+                    manual_review.append({"row_id": ",".join(r["_row_id"] for r in grp), "column": ",".join(diff_cols), "issue": "pk_conflict", "detail": f"Substantive semantic conflict on PK {pk_label} in columns {diff_cols}{tie_note}"})
+                    for r in grp:
+                        r["flags"].append("pk_conflict")
+                        conflicts_exported.append(r)
+                        if on_conflict == "flag_and_isolate":
+                            r["disposition"] = "conflict_isolated"
+                            r["survivor_row_id"] = ""
+                            conflicts_isolated.append(r)
+                        else:
+                            r["disposition"] = "kept"
+                            r["survivor_row_id"] = r["_row_id"]
+                            kept.append(r)
+                    dup_groups_list.append({"kind": "pk_conflict", "primary_key": pk_label, "differing_columns": diff_cols, "action": on_conflict, "row_ids": [r["_row_id"] for r in grp]})
     else:
         # Keyless retain mode: preserve EXACT original row order (D07)!
         sig_groups: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = defaultdict(list)
@@ -1579,11 +1962,12 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
                 r["flags"].append("keyless_exact_duplicate_preserved")
             kept.append(r)
 
-    # Step E: Layer 2 post-dedup advisory IQR outlier flagging (STRICTLY unit-homogeneous per metric/unit X19/D10!)
+    # Step E: Optional post-dedup IQR outlier sensitivity (ONLY when explicitly requested via plan/guardrails iqr_screening=true!)
     outlier_sensitivity: Dict[str, Any] = {}
+    enable_iqr = bool((plan.get("guardrails") or {}).get("iqr_screening", False) or plan.get("iqr_screening", False))
 
     def _run_iqr(label: str, pts: List[Tuple[Dict[str, Any], float]], flag_col: str) -> None:
-        if len(pts) < 6:
+        if not enable_iqr or len(pts) < 6:
             return
         vals_sorted = sorted(x for _, x in pts)
         q1 = vals_sorted[len(vals_sorted) // 4]
@@ -1690,9 +2074,12 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
         {
             "mode": dedup_mode,
             "primary_key": pk_cols,
+            "normalize_key": normalize_pk_key,
+            "keep_policy": keep_policy,
             "on_conflict": on_conflict,
             "keyless_extra_rows": keyless_dup_extra_rows,
             "groups": dup_groups_list,
+            "resolved_by_policy_groups": [g for g in dup_groups_list if g.get("kind") == "pk_resolved_by_policy"],
             "conflict_groups": [g for g in dup_groups_list if g.get("kind") == "pk_conflict"],
         },
     )
@@ -1702,23 +2089,34 @@ def run_clean(ingest_dir: Path, plan: Dict[str, Any], out_dir: Path) -> Dict[str
     after_stats, metric_unit_stats = _compute_clean_column_stats(
         kept, output_cols, col_specs, long_val_col=long_val_col, long_metric_col=long_metric_col, derived_cols=derived_cols, all_rows_raw=all_rows
     )
+    part_sum = len(kept) + len(exact_dups_removed) + len(superseded_dups_removed) + len(conflicts_isolated) + len(quarantined)
     row_reconcil = {
         "raw_data_rows": len(all_rows),
         "cleaned_rows": len(kept),
         "exact_duplicate_removed": len(exact_dups_removed),
+        "superseded_duplicate_removed": len(superseded_dups_removed),
+        "duplicate_removed_total": len(exact_dups_removed) + len(superseded_dups_removed),
         "conflict_isolated_rows": len(conflicts_isolated),
         "quarantined_rows": len(quarantined),
         "conflicts_exported_total": len(conflicts_exported),
-        "partition_sum": len(kept) + len(exact_dups_removed) + len(conflicts_isolated) + len(quarantined),
-        "partition_exact_match": (len(kept) + len(exact_dups_removed) + len(conflicts_isolated) + len(quarantined)) == len(all_rows),
+        "partition_sum": part_sum,
+        "partition_exact_match": part_sum == len(all_rows),
     }
     compiled_output_schema = [
-        {"column": c, "type": col_specs[c]["type"], "unit": col_specs[c].get("target_unit"), "meaning": col_specs[c].get("meaning", ""), "is_derived": c in derived_cols}
+        {
+            "column": c,
+            "type": col_specs[c]["type"],
+            "unit": col_specs[c].get("target_unit") or col_specs[c].get("source_unit"),
+            "meaning": col_specs[c].get("meaning", ""),
+            "basis": col_specs[c].get("basis", ""),
+            "is_derived": c in derived_cols,
+        }
         for c in output_cols
     ]
     summary = {
         "cleaned_filename": out_filename,
         "output_columns": output_cols,
+        "dropped_columns": dropped_columns,
         "derived_columns": derived_meta,
         "compiled_output_schema": compiled_output_schema,
         "guardrails": {

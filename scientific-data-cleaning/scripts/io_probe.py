@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SKILL_NAME = "scientific-data-cleaning"
-SKILL_VERSION = "2.2.0"
+SKILL_VERSION = "3.1.3"
 
 # Only unambiguous multi-byte scientific mojibake pairs (never strip legitimate 'Â ' in IDs!)
 _MOJIBAKE_PAIRS: List[Tuple[str, str]] = [
@@ -39,7 +39,10 @@ _MOJIBAKE_PAIRS: List[Tuple[str, str]] = [
 _MIDDOT_DEC_RE = re.compile(r"(?<=\d)\u00b7(?=\d)")
 _FOOTER_RE = re.compile(r"^\s*(?:note|notes|footnote|source|legend|abbreviations?|table\s+note|注|备注|说明|来源|footer)\s*[:：\-]", re.IGNORECASE)
 _TABLE_EXTS = {".csv", ".tsv", ".txt", ".json", ".jsonl", ".xlsx", ".xlsm", ".xls", ".sqlite", ".sqlite3", ".db"}
-_DOC_SHEET_RE = re.compile(r"(?:readme|index|cover|notes?|legend|info|about|dict|metadata|instructions?|说明|目录)", re.IGNORECASE)
+_DOC_SHEET_RE = re.compile(
+    r"(?:^|[\s_\-.])(?:readme|read_me|index|cover|notes?|legend|info|about|dict|dictionary|codebook|metadata|instructions?|guide)(?:$|[\s_\-.])|(?:说明|目录|备注)",
+    re.IGNORECASE,
+)
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 
 
@@ -614,16 +617,22 @@ def load_source(root: Path, spec: Dict[str, Any], *, peek: bool = False) -> Tupl
                     summaries = {}
                     for sn in sheet_names:
                         ws = wb[sn]
-                        sample_rows = []
+                        first_non_empty: List[str] = []
+                        non_empty_count = 0
                         for r_i, row_vals in enumerate(ws.iter_rows(values_only=True)):
-                            if r_i < 8:
-                                sample_rows.append(["" if v is None else str(v) for v in row_vals])
-                            if r_i >= 200:
+                            vals = ["" if v is None else str(v) for v in row_vals]
+                            if any(c.strip() for c in vals):
+                                non_empty_count += 1
+                                if not first_non_empty:
+                                    first_non_empty = vals[:12]
+                            if r_i >= 200 and non_empty_count > 0:
+                                break
+                            if r_i >= 500:
                                 break
                         summaries[sn] = {
-                            "non_empty_preview_rows": sum(1 for r in sample_rows if any(c.strip() for c in r)),
+                            "non_empty_preview_rows": non_empty_count,
                             "likely_doc_sheet": bool(_DOC_SHEET_RE.search(sn)) and len(sheet_names) > 1,
-                            "first_row": sample_rows[0][:12] if sample_rows else [],
+                            "first_row": first_non_empty,
                         }
                     meta["sheet_summaries"] = summaries
                     return meta, []
@@ -876,13 +885,13 @@ def inspect_directory(input_dir: Path) -> Dict[str, Any]:
                 table_probes[rel] = meta
             except Exception as exc:
                 table_probes[rel] = {"load_error": str(exc)}
-        elif ext in (".md", ".markdown"):
-            if sz <= 16384:
+        elif ext in (".md", ".markdown", ".txt"):
+            if sz <= 32768:
                 txt = p.read_text(encoding="utf-8", errors="replace")
-                small_docs[rel] = txt[:4000]
-                doc_status[rel] = "truncated_4000_chars" if len(txt) > 4000 else "loaded"
+                small_docs[rel] = txt[:8000]
+                doc_status[rel] = "truncated_8000_chars" if len(txt) > 8000 else "loaded"
             else:
-                doc_status[rel] = f"not_previewed_over_16kb ({sz} B; read directly)"
+                doc_status[rel] = f"not_previewed_over_32kb ({sz} B; read directly)"
 
     return {
         "skill": {"name": SKILL_NAME, "version": SKILL_VERSION},
@@ -896,17 +905,121 @@ def inspect_directory(input_dir: Path) -> Dict[str, Any]:
     }
 
 
+def build_unreviewed_draft_plan(rep: Dict[str, Any]) -> Dict[str, Any]:
+    """Generate an editable, un-executed starter plan_draft.json from physical probes (NEVER guessing rules or blind-stacking tables)."""
+    case_obj = rep.get("case_json") if isinstance(rep.get("case_json"), dict) else {}
+    case_id = str(case_obj.get("case_id") or Path(rep.get("input_dir", "case")).name)
+    contract = case_obj.get("output_contract") if isinstance(case_obj.get("output_contract"), dict) else {}
+
+    out_fn = "cleaned_data.csv"
+    if isinstance(contract.get("output_filename"), str) and contract["output_filename"].strip().lower().endswith(".csv"):
+        out_fn = Path(contract["output_filename"].strip()).name
+    else:
+        for ef in contract.get("expected_files") or []:
+            ef_name = Path(str(ef).strip()).name
+            if ef_name.lower().endswith(".csv") and ef_name.lower() not in {"conflicts.csv", "quarantine.csv", "row_decisions.csv", "field_catalog.csv"}:
+                out_fn = ef_name
+                break
+
+    rule_sources = sorted(
+        f["path"]
+        for f in (rep.get("files") or [])
+        if f["path"] not in (rep.get("table_probes") or {})
+        and Path(f["path"]).suffix.lower() in (".json", ".yaml", ".yml", ".md", ".markdown", ".txt")
+    )
+
+    sources_draft: Dict[str, Dict[str, Any]] = {}
+    used_tags: set = set()
+    all_headers: List[str] = []
+    for rel, pr in sorted((rep.get("table_probes") or {}).items()):
+        if not isinstance(pr, dict) or "load_error" in pr:
+            continue
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(rel).stem).strip("_-")[:48] or "source"
+        tag = stem
+        k = 2
+        while tag in used_tags:
+            tag = f"{stem}_{k}"
+            k += 1
+        used_tags.add(tag)
+        spec: Dict[str, Any] = {"file": rel}
+        fmt = str(pr.get("format") or "").lower()
+        if fmt in ("sqlite", "sqlite3", "db") and isinstance(pr.get("tables"), dict):
+            tbls = [tn for tn, ti in pr["tables"].items() if str(ti.get("object_type") or ti.get("type") or "table").lower() == "table"]
+            if len(tbls) == 1:
+                spec["table"] = tbls[0]
+                for c in pr["tables"][tbls[0]].get("columns") or []:
+                    cn = str(c.get("name") or "")
+                    if cn and cn not in all_headers:
+                        all_headers.append(cn)
+            elif tbls:
+                spec["table"] = f"TODO_CHOOSE_TABLE_FROM_{tbls}"
+        elif fmt in ("xlsx", "xlsm", "xls") and pr.get("sheets") and not pr.get("headers"):
+            sheets = list(pr.get("sheets") or [])
+            if len(sheets) == 1:
+                spec["sheet"] = sheets[0]
+            elif sheets:
+                spec["sheet"] = f"TODO_CHOOSE_SHEET_FROM_{sheets}"
+        for h in pr.get("headers") or []:
+            hs = str(h)
+            if hs and hs not in all_headers:
+                all_headers.append(hs)
+        sources_draft[tag] = spec
+
+    # Only pre-fill stack when there is a single unambiguous table; with multiple files, require explicit Agent classification!
+    sole_stack = list(sources_draft.keys()) if len(sources_draft) == 1 else []
+    task_preview = str((rep.get("config_and_doc_previews") or {}).get("task.md") or "")
+    lang = "zh" if any("\u4e00" <= ch <= "\u9fff" for ch in task_preview) else "en"
+
+    return {
+        "_draft_requires_review": True,
+        "case_id": case_id,
+        "basis": "TODO: cite exact data dictionary, QC rules, and workorder clauses after reading /input/ files",
+        "rule_sources": rule_sources,
+        "output_filename": out_fn,
+        "guardrails": {
+            "data_granularity": "published_aggregate_table",
+            "allow_imputation": False,
+            "allow_population_inference": False,
+        },
+        "sources": sources_draft,
+        "stack": sole_stack,
+        "mirrors": [],
+        "sentinels": [],
+        "columns": {h: {"type": "string", "meaning": "", "basis": ""} for h in all_headers},
+        "deduplication": {
+            "mode": "retain",
+            "primary_key": [],
+            "normalize_key": True,
+            "keep_policy": "conflict_isolate",
+            "on_conflict": "flag_and_isolate",
+        },
+        "report_options": {
+            "language": lang,
+            "title": "",
+            "executive_findings": [],
+            "downstream_notes": [],
+            "visual_audit": {
+                "enabled": True,
+                "domain_plot": None,
+            },
+        },
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Read-only input & fault inspector for scientific-data-cleaning.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_in = sub.add_parser("inspect", help="Inspect all files, encodings, SQLite typeof(), and contracts in input_dir.")
     p_in.add_argument("input_dir", type=Path)
     p_in.add_argument("--out", type=Path, default=None, help="Optional JSON file path to save full intake report.")
+    p_in.add_argument("--draft", type=Path, default=None, help="Optional path to write an unreviewed starter plan_draft.json.")
     args = ap.parse_args(argv)
 
     rep = inspect_directory(args.input_dir)
     if args.out:
         write_json(args.out, rep)
+    if args.draft:
+        write_json(args.draft, build_unreviewed_draft_plan(rep))
     compact = {
         "file_count": rep["file_count"],
         "files": [{"path": f["path"], "size_bytes": f["size_bytes"]} for f in rep["files"]],
@@ -914,6 +1027,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "output_contract": rep["case_json"].get("output_contract") if isinstance(rep["case_json"], dict) else None,
         "table_probes": {k: _compact_probe_for_stdout(v) for k, v in rep["table_probes"].items()},
         "config_files": rep["config_and_doc_status"],
+        "draft_plan_written": str(args.draft) if args.draft else None,
     }
     print(json.dumps(compact, ensure_ascii=False, indent=2))
     return 0

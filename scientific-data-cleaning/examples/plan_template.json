@@ -9,7 +9,7 @@
   "guardrails": {
     "data_granularity": "published_aggregate_table",
     "allow_imputation": false,
-    "allow_population_inference": false
+    "iqr_screening": false
   },
   "sources": {
     "primary_csv": {
@@ -135,9 +135,22 @@
       "sample_id",
       "cohort"
     ],
+    "normalize_key": true,
+    "keep_policy": "conflict_isolate",
     "on_conflict": "flag_and_isolate"
   },
   "report_options": {
-    "note": "Optional report annotation (modifying report_options triggers HHR checkpoint reuse)."
+    "language": "zh",
+    "title": "科研数据清洗与质量对账报告",
+    "executive_findings": [
+      "Replace with case-specific findings summarizing encoding repairs, 10-class missing/censoring counts, Decimal unit conversions, and PK deduplication decisions."
+    ],
+    "downstream_notes": [
+      "Replace with dataset-specific statistical assumption and chart-selection boundaries."
+    ],
+    "visual_audit": {
+      "enabled": true,
+      "domain_plot": null
+    }
   }
 }

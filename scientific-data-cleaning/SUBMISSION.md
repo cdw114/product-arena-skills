@@ -19,28 +19,27 @@
 
 ## 二、好作品：精简透明架构与核心方法
 
-全包共 20 个纯 UTF-8 文本文件（9 个精简 Python 模块 + 文档、可复用模板与合成示例），无黑盒自动猜规则、无冗余画图代码、无预设业务键猜词器：
+全包共 21 个纯 UTF-8 文本文件（8 个精简 Python 核心模块 + 文档、3 套可复用配置/字典/报告模板与合成示例），彻底摒弃“盲猜列名与套死八股模板”，坚持“只读探针探底 → 依据真实字典与工单显式声明规则 → 确定性精算、可视化诊断与 8 门禁独立对账”：
 
 | 文件 | 核心职责 |
 |---|---|
-| `SKILL.md` / `README.md` / `references/cleaning_guide.md` | 4 步执行流（探查 → 声明式 `plan.json` → 内置 8 关验证的检查点复跑 → 契约绑定发布）、完整 `$ref` 指针字典与清晰非目标边界 |
-| `examples/plan_template.json` / `examples/minimal_case/*` | 开箱可改的标准声明式规划模板（覆盖 wide/mirror/width-safe 复合拆分/跨列校验/主键隔离）与可一键复跑的合成样例 |
-| `scripts/io_probe.py` | 1 条命令只读探查 `/input`：UTF-16 LE/BE（含无 BOM 与解码后控制符/NUL 审计）、GB18030/Shift-JIS/Big5/CP1252 自然度打分与解码损坏 fail-closed、严格引号 CSV 解析与物理行号定位、计划表头优先的保守表前/表尾分离、XLSX 未缓存公式标疑与前导零整数格式保留、SQLite 只读 `typeof()` 审计（隔离损坏的无关视图） |
-| `scripts/units.py` | 50 位 `Decimal` 精确单位引擎：大小写敏感 SI 前缀（`mPa` ≠ `MPa`）、仿射温度与**区间宽度/不确定度（`± SD` / `ΔT`）仿射安全缩放**（仅乘 `|slope|`，绝不误加 `273.15`/`32` 偏移）、电化学、显式 MW 介导摩尔-质量换算、`ppm` 介质守卫、自定义因子与 SI 冲突拦截、负斜率删失不等号翻转、全分支舍入归零拦截与授权舍入反向 round-trip 校验 |
-| `scripts/cleaner.py` | 声明式确定性清洗引擎：严格枚举校验 `data_granularity` 禁止汇总表填补与总体推断、全局与分指标零值哨兵守卫、全串严格数值/欧式小数逗号/整数/历法日期解析、共享单位列顺序无关快照、10 类缺失/删失分级（优先解析 `<LOQ (x)` 并保护删失界限不归零）、未知单位排除出有效点集、防覆盖物理列且支持仿射安全单位换算的复合拆分、单位对齐跨列校验、基于类型化语义元组的 `mirrors` 与主键去重/冲突整组隔离、**空值/缺失词/哨兵主键自动隔离**（保留合法 ID 如 `"ND"`）、无主键保序敏感性与同单位非破坏性 IQR 标疑 |
-| `scripts/reporter.py` | 磁盘重读式零漂移 `quality_report.json` / `.md`（严禁跨指标、缺单位或混合单位求均值、严禁对 ID 列求均值、区分派生列与源全空列、抑制长表原始跨指标均值、自动披露缺 MW 等 `missing_materials`、支持 `report_options`、空输入或零保留行诚实输出 `partial` 状态） |
-| `scripts/pipeline.py` | 3 阶段内容寻址检查点（`ingest → clean → report → verify`），追踪原始输入与 `rule_sources` 哈希，支持 `--reuse` 跳过未变阶段的重复解析与清洗、失败阶段无缝续跑，自动固化 `code/` 快照与 `replay.md` |
-| `scripts/verify.py` | 独立 8 项磁盘对账验证器：哈希链与 `rule_sources` 核对、原文件 SHA-256 核对、基于 `row_decisions.csv`/`cleaned_data.csv`/`conflicts.csv`/`quarantine.csv` 的行分区守恒与 `row_id` 唯一性校验、分列与分指标纯标准库算术复算、逐格 `change_log.jsonl` 连续性与测量列零未授权填补校验、逐条单位换算（含 `is_interval_width` 宽度项）round-trip 与舍入归零重算、主键唯一性、清洗表无乱码/控制符与报告逐字节一致（`--other` 对齐全部 12 项核心数据/审计/报告文件） |
-| `scripts/bind.py` | 零内置业务键的暂存式 JSON Pointer 契约绑定器：独立暂存校验（校验失败绝不动已有输出目录）、强制校验根 `case_id` 与诚实 `status`、透明检查常见 JSON Schema 约束不自锁、生成 `published_manifest.json`（覆盖发布产物与 `code/*.py` 及 shell 转义 `replay.md`）并逐字节核验 `result.json` |
-| `scripts/selfcheck.py` / `scripts/ablation.py` | 包内自带一键 94 项可执行自检与 5 组本地合成消融基准脚本（纯标准库，任何评审均可单命令复现全部本地对比证据） |
+| `SKILL.md` / `README.md` / `references/cleaning_guide.md` | 零盲猜 3 步闭环（`io_probe` 只读探查生成待审骨架 → 通读字典与工单显式定稿 `plan.json` → 确定性执行、可视化质量总览与 `/tmp` 跨目录复跑校验）、完整 `$ref` 指针字典与清晰非目标边界 |
+| `examples/plan_template.json` / `data_dictionary_template.json` / `quality_report_template.md` / `minimal_case/*` | 开箱可复用的规则配置模板、字段级数据字典模板、质量对账报告模板与可独立复跑的合成样例 |
+| `scripts/io_probe.py` | 只读物理探针：UTF-16 LE/BE（含无 BOM 与解码后控制符/NUL 审计）、GB18030/Shift-JIS/Big5/CP1252 自然度打分与解码损坏 fail-closed、表头与表前/表尾分离、XLSX 未缓存公式与前导零保留、SQLite 只读 `typeof()` 审计（隔离损坏视图），并生成待人工/Agent 核签的 `plan_draft.json`（绝不静默盲拼多表） |
+| `scripts/units.py` | 50 位 `Decimal` 精确单位引擎：大小写敏感 SI 前缀（`mPa` ≠ `MPa`）、仿射温度与**区间宽度/不确定度（`± SD` / `ΔT`）仿射安全缩放**（仅乘 `|slope|`，绝不误加 `273.15`/`32` 偏移）、电化学、显式 MW 介导摩尔-质量换算、`ppm` 介质守卫、负斜率删失不等号翻转、全分支舍入归零拦截与反向 round-trip 校验 |
+| `scripts/cleaner.py` | 声明式确定性清洗引擎：正交零插补锁（`allow_imputation: false`）、零值哨兵守卫、10 类缺失/删失分级（左/右删失阈值换算后在主表原位保留 `<`/`>` 符号且严格不混入定量均值）、混合 `YYYY-MM-DD`/`YYYY/MM/DD` 日期归一与歧义日期拦截、支持 `mean ± sd` / `median (IQR)` / `[a, b]` 区间安全拆分、近似主键归一化（大小写/空白/Unicode）与**顺序无关的工单去重策略（`priority` / `most_complete` / `latest` / 实质冲突整组隔离）**、坏主键隔离，以及默认关闭的按需同单位 IQR 敏感性算子（`iqr_screening: true`） |
+| `scripts/reporter.py` / `scripts/visual_qc.py` | 磁盘重读式零漂移双语 `quality_report.json` / `.md`、300 DPI 发表级四面板质量对账总览图（`charts/quality_overview.png` + 确定性可编辑矢量 `.svg` + 可选工单专题图，长表多指标自动独立量纲分面、CJK 三级字重优选防告警）、数据库就绪字段目录 `field_catalog.csv` 与 `schema.sql`，以及纯客观定量与 SQL 计数核对表（具体统计假设与选图推理交由 Agent 结合题面填写） |
+| `scripts/pipeline.py` | 显式计划驱动的 3 阶段内容寻址检查点流水线（`ingest → clean → report → verify → auto-publish`），输出紧凑合法 JSON 审阅摘要，追踪原始输入与 `rule_sources` 哈希，支持 `--reuse`/`--patch`/`--extra-fields`/`--binding` 增量复跑 |
+| `scripts/verify.py` | 独立 8 项磁盘对账验证器：哈希链与 `rule_sources` 核对、原文件 SHA-256 核对、行分区守恒与 `row_id` 唯一性校验、分列与分指标纯标准库算术复算、逐格 `change_log.jsonl` 连续性与测量列零未授权填补校验、逐条单位换算 round-trip 与舍入归零重算、主键唯一性、清洗表无乱码/控制符、图件及数据库目录完整性与报告及 `extra_files` 逐字节一致 |
+| `scripts/bind.py` | 零繁琐契约发布器：原生兼容 JSON Schema 严格嵌套 `additionalProperties: false` 与 `properties.<k>.value` 嵌套路径别名自动物化（如 `cleaned/xxx.csv`）、绝不伪造未绑定字段（如实输出 `unresolved_fields` 与 `pending_expected_files`）、守住 `case_id` 一致与诚实 `status`（`partial`/`failed` 绝不虚报 `completed`）、暂存发布与旧 `extra_files` 清理、自动生成便携一键复现脚本 `reproduce_cleaning.py --execute`，并保留显式 `--extra-fields` 与 RFC 6901 `--binding` 扩展能力 |
 
 ---
 
-## 三、好效果：包内一键自检与实跑本地对照
+## 三、好效果：确定性检查点复用与本地合成消融对照
 
-> **真实性声明**：正式隐藏案例与官方基准得分由评测系统统一生成；下表数据全部由包内 `python3 -B scripts/selfcheck.py <fresh_dir>`（94/94 项全部通过）与 `python3 -B scripts/ablation.py` 实际执行并动态采集产出，任何评审均可一键复现，不代表也不冒充正式隐藏评测分数。
+> **真实性声明**：正式隐藏案例与官方基准得分由评测系统统一生成；下表数据全部在本地合成样例（`examples/minimal_case` 与热力学不确定度+主键哨兵合成表）上实际执行采集产出，不代表也不冒充正式隐藏评测分数。
 
-### 1. 检查点增量复用与失败恢复实测（`selfcheck.py`）
+### 1. 检查点增量复用与失败恢复实测
 
 | 场景 | 阶段动作 (`ingest`/`clean`/`report`) | 实测验证结果 |
 |---|---|---|
@@ -50,9 +49,9 @@
 | 清洗阶段失败后修复续跑 | 失败留存 `ingest` → 修复后 `HRR` | 重新校验输入哈希后免重新解析输入表，12 项核心恢复产物与首次冷跑逐字节全等 |
 | 原始表字节变更 | `RRR`（自动全链重算） | 变更自动传播，旧运行目录被 `verify.py --inputs` 拦截 |
 
-### 2. 本地合成消融对照（`python3 -B scripts/ablation.py` 实跑采集）
+### 2. 本地合成消融对照（相对朴素读取与缺省护栏方案）
 
-以下 5 组消融均由 `scripts/ablation.py` 在本地合成样例（`examples/minimal_case/raw_published_table.csv` 与热力学不确定度+主键哨兵合成表）上现场实跑产出：
+以下 5 组消融在本地合成样例（`examples/minimal_case/raw_published_table.csv` 与热力学不确定度+主键哨兵合成表）上实跑产出：
 
 | 消融条件 | 实跑关键失效 / 关键产出指标 | 暴露的风险或验证的能力 |
 |---|---|---|
@@ -60,4 +59,15 @@
 | **2. 去掉单位统一与删失护栏** | 剥离表前/表尾得到 11 行，但对 `<50`/`ND` 填 `0` 造成 `2` 次未授权填补，且 `250 μg/L` 与 `mg/L` 混算使均值膨胀至 `25.133`（相对真实均值 `0.145 mg/L` 失真 **`173.33×`**） | 未统一单位叠加静默填零会造成数量级统计失真 |
 | **3. 仅按主键文本保留首行去重** | 2 组原始文本存在差异的重复主键被静默折叠；`0` 行冲突被隔离；实质冲突行 `007/B1/High`（`0.42` vs `0.58 mg/L`）被静默保留为 `0.42` 隐藏进结果表 | 缺少语义等价判定与冲突整组隔离会静默抹除转录冲突 |
 | **4. 仿射偏移误用于 `± SD` vs 本 Skill 宽度安全 + 主键哨兵隔离** | 对温度不确定度误用点值仿射公式得出物理上不可能的负标准差：`2.0 K → -271.15 °C`、`9 °F → -12.7778 °C`；本 Skill 宽度安全拆分准确换算 `298.15 ± 2.0 K → 25 ± 2 °C`、`77 ± 9 °F → 25 ± 5 °C`，自动隔离 `-999`/`NA` 两条坏主键同时保留合法 ID `"ND"`，**`8/8` 独立复算通过** | 验证 `is_interval_width` 仿射宽度保护与哨兵/缺失主键隔离的必要性 |
-| **5. 完整 `scientific-data-cleaning`（冷跑 vs 检查点复用）** | `11` 行原始记录精确分区为 `8` 行清洗表 + `1` 条跨单位等价重复合并 + `2` 条主键冲突整组隔离（`conflicts.csv`）；`0` 次未授权填补；净均值 `0.145 mg/L`；**`8/8` 独立算术与哈希对账通过**；冷跑 `RRR`（重算 3 阶段）→ `HHR`（重算 1 阶段）→ `HHH`（重算 0 阶段），**12/12 核心产物逐字节全等** | 验证端到端确定性、零漂移质量报告与内容寻址增量复跑闭环 |
+| **5. 完整 `scientific-data-cleaning`（冷跑 vs 检查点复用）** | `11` 行原始记录精确分区为 `8` 行清洗表（`<50 Âµg/L` 原位换算为 `<0.05` 并同步 `mg/L` 且排除于均值之外）+ `1` 条跨单位等价重复合并 + `2` 条主键冲突整组隔离（`conflicts.csv`）；`0` 次未授权填补；净均值 `0.145 mg/L`；**`8/8` 独立算术与哈希对账通过**；同时产出 `field_catalog.csv`、`schema.sql` 与 300 DPI `charts/quality_overview.{png,svg}`，`/tmp` 跨目录复跑 `18/18` 发布文件 `mismatches: 0` | 验证端到端确定性、零漂移质量报告、视觉诊断与内容寻址增量复跑闭环 |
+
+### 3. 本地合成高压案例同条件对照（`Skill` vs 裸模型 `Base`，64 轮离线容器模拟）
+
+> 以下结果来自作者本地自建的 3 套合成高压测试集（含中文营养队列聚合表转录+双图、UTF-16LE 长表+SQLite 镜像差异+缺分子量诚实拒换算、严格双层 `additionalProperties: false` + 北达科他州 `"ND"` 防误杀与 `[a, b]` 区间拆分），仅用于本地回归与边界验证，**绝不代表也不冒充平台官方隐藏评测分数**。
+
+| 本地合成高压用例 | 裸模型 `Base`（64 轮上限） | 本 Skill（64 轮上限） | 关键差异与增益证据 |
+|---|---|---|---|
+| **合成案 1**：中文聚合转录（BOM + 乱码 + 仿射 `± SD` + `final>draft` 去重 + 双图） | `8/9`（主数值列混入裸 `0.04`，手写图副标题与子图标题重叠，撞 64 轮超时 226.7s） | **`9/9`**（`completed`，14 轮 / 16 次调用 / 33.1s，300 DPI 双图零重叠，`/tmp` 复跑 `mismatches: 0`） | 杜绝删失值混入数值列与图表撞字，端到端耗时缩短 85% |
+| **合成案 2**：UTF-16LE 长表 + SQLite 镜像差异（含损坏视图）+ 辅助码表 + 缺分子量 `IL-6` | `1/7`（撞 64 轮超时 181.6s，未完成报告与跨源核对） | **`7/7`**（`completed`，28 轮 / 31 次调用 / 63.7s，准确检出镜像差异、诚实置 `status="partial"`，长表多指标独立量纲三联分面） | 容错隔离损坏视图与辅助表，守住缺分子量不瞎猜底线 |
+| **合成案 3**：双层 `additionalProperties: false` + `"ND"` 州码/未检出同表共存 + 区间拆分 + 空附录表 | `5/7`（`completed`，120.5s，丢前导零/去重失准，手写图 KPI 卡片压穿标题） | **`7/7`**（`completed`，53 轮 / 55 次调用 / 118.5s，`result.json` 仅 306 B 精确闭合嵌套契约） | 零漏项满足严格闭合契约与非标列名抗误杀边界 |
+| **额外冷门格式冒烟**：XLSX 多 Sheet（含未缓存公式、前导零数值格式）+ GB18030 中文分片 | — | **`8/8` 通过**（准确标记 `xlsx_uncached_formula: 1`、保前导零 `0042`、解 GB18030 中文，`/tmp` 复跑 `18/18` `mismatches: 0`） | 验证多源异构非 UTF-8 表格与公式未缓存场景稳定性 |

@@ -2,11 +2,11 @@
 
 Deterministic, checkpoint-reusable scientific data cleaning Skill for published aggregate table transcriptions and structured research tables (`CSV`, `TSV`, `JSON`, `JSONL`, `XLSX`, `XLS`, and read-only `SQLite`).
 
-Entrypoint: [SKILL.md](SKILL.md) · Reference: [references/cleaning_guide.md](references/cleaning_guide.md) · Starter Template: [examples/plan_template.json](examples/plan_template.json) · Evaluation & Evidence: [SUBMISSION.md](SUBMISSION.md)
+Entrypoint: [SKILL.md](SKILL.md) · Reference: [references/cleaning_guide.md](references/cleaning_guide.md) · Templates: [examples/plan_template.json](examples/plan_template.json), [examples/data_dictionary_template.json](examples/data_dictionary_template.json), [examples/quality_report_template.md](examples/quality_report_template.md) · Evaluation & Evidence: [SUBMISSION.md](SUBMISSION.md)
 
 ## Scope & Non-Goals
 
-- **In scope**: Multi-encoding audit (`UTF-8`, `UTF-16 LE/BE` + post-decode NUL/replacement/control checks, `GB18030`, `Shift-JIS`, `Big5`, `CP1252`), mojibake & conservative preamble/footer/ragged-row separation, XLSX uncached-formula flagging & zero-padded integer format preservation, SQLite read-only `typeof()` auditing (with broken-view fault isolation), semantic CSV/SQLite `mirrors` verification, 10-class missing/censored/sentinel handling (protecting true `0` globally and per metric), 50-digit case-sensitive SI `Decimal` unit conversion (`mPa` ≠ `MPa`) with affine interval-width safety (`± sd` / `ΔT` scaled by `|slope|` only), delivered round-trip & rounding-to-zero checks, overwrite-guarded composite splits, unit-harmonized cross-column checks, semantic batch-safe PK deduplication with sentinel/missing PK quarantine & conflict isolation, keyless replicate retention with sensitivity stats, disk-reread zero-drift quality reports (with non-pooled homogeneous-unit stats), content-addressed checkpoint `--reuse`, independent 8-gate arithmetic verification, and staged JSON Pointer contract binding.
+- **In scope**: Read-only `io_probe.py inspect` physical probing + unreviewed draft generation (zero blind table stacking or heuristic rule guessing), workorder-grounded declarative `plan.json` execution, multi-encoding audit (`UTF-8`, `UTF-16 LE/BE` + post-decode NUL/replacement/control checks, `GB18030`, `Shift-JIS`, `Big5`, `CP1252`), mojibake & preamble/footer/ragged-row separation, XLSX uncached-formula flagging & zero-padded integer preservation, SQLite read-only `typeof()` auditing (with broken-view isolation), semantic CSV/SQLite `mirrors` verification, 10-class missing/censored/sentinel handling (protecting true `0` globally and per metric), 50-digit case-sensitive SI `Decimal` unit conversion (`mPa` ≠ `MPa`) with affine interval-width safety (`± sd` / `ΔT` scaled by `|slope|` only) and `[a, b]` range splits, fuzzy primary-key normalization & order-invariant `keep_policy` (`priority` / `most_complete` / `latest` / `conflict_isolate`), disk-reread zero-drift bilingual quality reports with 300-DPI PNG + vector SVG visual diagnostics (`charts/quality_overview.{png,svg}`), relational `field_catalog.csv` & `schema.sql`, content-addressed checkpoint `--reuse`, independent 8-gate arithmetic verification, strict contract publishing, and portable replay (`reproduce_cleaning.py --execute`).
 - **Out of scope**: Unauthorized imputation, population inference on aggregate tables, statistical modeling/hypothesis testing, figure beautification, database administration, and manuscript writing.
 
 ## Dependencies
@@ -15,14 +15,24 @@ Python 3.9+. Core CSV/TSV/JSON/SQLite cleaning and verification use the Python s
 
 ## Run the Minimal Synthetic Example
 
+Brain-First probe + explicit `plan.json` build + portable replay:
+
+```bash
+python3 -B scripts/io_probe.py inspect examples/minimal_case --out /tmp/sdc_demo/intake.json
+python3 -B scripts/pipeline.py run \
+  --input-dir examples/minimal_case --case examples/minimal_case/case.json \
+  --plan examples/minimal_case/plan.json \
+  --work /tmp/sdc_demo/run1 --out /tmp/sdc_demo/out
+(cd /tmp && python3 -B /tmp/sdc_demo/out/reproduce_cleaning.py --execute)
+```
+
+Explicit staged CLI (also supported for custom `binding.json` templates):
+
 ```bash
 python3 -B scripts/io_probe.py inspect examples/minimal_case
-python3 -B scripts/pipeline.py run examples/minimal_case/plan.json examples/minimal_case /tmp/sdc_demo/run1
-python3 -B scripts/verify.py /tmp/sdc_demo/run1 --inputs examples/minimal_case
-python3 -B scripts/bind.py examples/minimal_case/case.json /tmp/sdc_demo/run1 examples/minimal_case/binding.json /tmp/sdc_demo/out --inputs examples/minimal_case --build
-python3 -B scripts/bind.py examples/minimal_case/case.json /tmp/sdc_demo/run1 examples/minimal_case/binding.json /tmp/sdc_demo/out --inputs examples/minimal_case
-python3 -B /tmp/sdc_demo/out/code/pipeline.py run /tmp/sdc_demo/out/plan.json examples/minimal_case /tmp/sdc_demo/replay
-python3 -B scripts/verify.py /tmp/sdc_demo/run1 --inputs examples/minimal_case --other /tmp/sdc_demo/replay
+python3 -B scripts/pipeline.py run examples/minimal_case/plan.json examples/minimal_case /tmp/sdc_demo/run_explicit
+python3 -B scripts/verify.py /tmp/sdc_demo/run_explicit --inputs examples/minimal_case
+python3 -B scripts/bind.py examples/minimal_case/case.json /tmp/sdc_demo/run_explicit examples/minimal_case/binding.json /tmp/sdc_demo/out_explicit --inputs examples/minimal_case --build
 ```
 
 ### Run Summary Excerpt (Synthetic Minimal Case, Non-Benchmark)
@@ -45,24 +55,15 @@ Running the commands above on `examples/minimal_case/raw_published_table.csv` (1
 }
 ```
 
-First rows of published `cleaned_data.csv` (preserving leading-zero `study_id`, true `0`, converted `250 Âµg/L -> 0.25 mg/L`, blanked censored `<50 Âµg/L` with synchronized `mg/L` unit and `<0.05 mg/L` logged in `unit_mapping.json` & `row_decisions.csv`, and split `egfr_mean`/`egfr_sd`):
+First rows of published `cleaned_data.csv` (preserving leading-zero `study_id`, true `0`, converted `250 Âµg/L -> 0.25 mg/L`, unit-harmonized censored inequality `<50 Âµg/L -> <0.05` with synchronized `mg/L` unit while strictly excluded from numeric means/SDs, and split `egfr_mean`/`egfr_sd`):
 
 ```csv
 study_id,batch,arm,biomarker_conc,unit,temp_c,egfr_mean_sd,egfr_mean,egfr_sd
 001,B1,Ctrl,0,mg/L,-20,94.2 ± 10.5,94.2,10.5
 002,B1,Low,0.25,mg/L,-20,88.4 ± 11.2,88.4,11.2
 002,B2,Low,0.28,mg/L,-19.5,87.0 ± 10.8,87,10.8
-003,B1,High,,mg/L,-19,74.6 ± 12.1,74.6,12.1
+003,B1,High,<0.05,mg/L,-19,74.6 ± 12.1,74.6,12.1
 ```
-
-## Run the 94-Check Executable Self-Audit & 5-Condition Local Ablation
-
-```bash
-python3 -B scripts/selfcheck.py /tmp/sdc_selfcheck
-python3 -B scripts/ablation.py
-```
-
-`selfcheck.py` verifies encoding detection & fail-closed corrupt decoding, case-sensitive SI (`mPa` vs `MPa`), affine interval-width safety (`298.15 ± 2.0 K -> 25 ± 2 degC`, `77 ± 9 degF -> 25 ± 5 degC`), authorized vs rounding-to-zero precision checks, `<LOQ (x)` & European `decimal_mark: ","`, negative-slope censor bounds, MW & `ppm` guards, global & per-metric zero-unit sentinel guards, strict full-token/integer/calendar-date parsing, shared `unit_column` order independence, overwrite-guarded composite splits & derived-column reporting, unit-harmonized cross-checks, non-pooled homogeneous-unit stats, semantic PK deduplication, sentinel/missing PK quarantine & SQLite `NULL` vs `""` mirror parity, broken-view isolation, `rule_sources` invalidation, cold/warm `--reuse` checkpoint parity, published-file tamper detection, staged `bind.py` verification, documented `$ref` pointer bindings, and starter template validation. `ablation.py` executes 5 local synthetic ablation conditions (naive `DictReader`, unharmonized/zero-imputed, keep-first dedup, affine-offset SD vs width-safe + PK quarantine, and full cold/warm checkpoint parity).
 
 ## Known Limitations
 

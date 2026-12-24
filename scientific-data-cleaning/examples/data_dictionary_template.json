@@ -1,0 +1,59 @@
+{
+  "schema_version": "sdc-data-dictionary-template/v1.0",
+  "dataset_id": "replace_with_dataset_id",
+  "data_granularity": "published_aggregate_table",
+  "primary_key": ["study_id", "arm"],
+  "global_sentinels": [-999, -9999],
+  "notes": "Reusable field-level data dictionary & QC specification template. For published_aggregate_table, do NOT impute missing/censored cells or infer subject-level population p-values.",
+  "fields": [
+    {
+      "name": "study_id",
+      "aliases": ["id", "center_id"],
+      "type": "id",
+      "case_transform": "upper",
+      "required_for_pk": true,
+      "meaning": "Canonical study or center identifier (leading zeros preserved; blank/sentinel PKs quarantined).",
+      "rule_basis": "Dictionary Table 1, Row 1"
+    },
+    {
+      "name": "arm",
+      "type": "string",
+      "allowed_values": ["Control", "Low", "High"],
+      "meaning": "Reported study exposure or treatment arm.",
+      "rule_basis": "Dictionary Table 1, Row 2"
+    },
+    {
+      "name": "revision",
+      "type": "string",
+      "allowed_values": ["final", "verified", "draft"],
+      "meaning": "Transcription revision tag used by deduplication priority rule (final > verified > draft).",
+      "rule_basis": "Workorder Rule D-02"
+    },
+    {
+      "name": "biomarker_conc",
+      "type": "number",
+      "unit_column": "unit",
+      "target_unit": "mg/L",
+      "min": 0.0,
+      "max": 500.0,
+      "on_qc_fail": "flag_only",
+      "on_unit_error": "flag_and_preserve",
+      "sentinels": [-999],
+      "strip_footnote_markers": true,
+      "meaning": "Reported concentration harmonized to mg/L; preserve true 0, keep ND and <LOD bounds un-imputed.",
+      "rule_basis": "QC Rules Section 2.1"
+    },
+    {
+      "name": "temp_mean_sd",
+      "type": "string",
+      "composite_split": {
+        "pattern": "mean_plus_minus_sd",
+        "target_columns": ["temp_mean_c", "temp_sd_c"],
+        "target_unit": "degC",
+        "keep_source": true
+      },
+      "meaning": "Composite temperature mean ± SD (SD converted via interval-width |slope| scaling only).",
+      "rule_basis": "QC Rules Section 2.4"
+    }
+  ]
+}
