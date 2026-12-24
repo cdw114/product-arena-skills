@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from data_io import (  # noqa: E402
     apply_cleaning_rules,
+    dumps_strict_json,
     load_tabular,
     profile_table,
     sha256_file,
@@ -148,19 +149,26 @@ def run_analysis(
         write_csv(cleaned_csv_out, cleaned["columns"], cleaned["rows"])
 
     num_cols = clean_profile["numeric_columns"]
+    high_missing_cols = set(clean_profile.get("high_missing_columns") or [])
+    id_cols = set(clean_profile.get("id_columns") or [])
     analysis_cols = [c for c in (target_cols or num_cols) if c in cleaned["columns"]]
+    inferential_cols = [c for c in analysis_cols if c not in high_missing_cols and c not in id_cols]
 
-    # 1. Descriptive stats per numeric column (on cleaned data)
+    # 1. Descriptive stats per numeric column (on cleaned data; high-missing columns still get descriptives, never imputed)
     descriptives: Dict[str, Any] = {}
     for col in analysis_cols:
-        descriptives[col] = describe_numeric(_extract_numeric_col(cleaned["rows"], col))
+        desc_obj = describe_numeric(_extract_numeric_col(cleaned["rows"], col))
+        if col in high_missing_cols:
+            desc_obj["inferential_blocked"] = True
+            desc_obj["block_reason"] = "Missing rate > 50%; excluded from inferential tests without imputation."
+        descriptives[col] = desc_obj
 
-    # 2. Sensitivity checks (raw vs deduplicated, and raw vs IQR-trimmed for primary numeric columns)
+    # 2. Sensitivity checks (raw vs deduplicated, and full vs IQR-trimmed for primary numeric columns)
     sensitivity: Dict[str, Any] = {}
     if raw_profile["exact_duplicate_rows"] > 0:
         dedup = apply_cleaning_rules(raw["columns"], raw["rows"], {"drop_exact_duplicates": True})
         dedup_comp = {}
-        for col in analysis_cols[:8]:
+        for col in inferential_cols[:8]:
             raw_d = describe_numeric(_extract_numeric_col(raw["rows"], col))
             ded_d = describe_numeric(_extract_numeric_col(dedup["rows"], col))
             if raw_d.get("n") and ded_d.get("n"):
@@ -178,11 +186,11 @@ def run_analysis(
             "column_shifts": dedup_comp,
         }
 
-    # 3. Group comparisons if group_col specified (or auto-detected low-cardinality categorical)
+    # 3. Group comparisons if group_col specified (exclude >50% missing columns from inferential tests)
     group_comparisons: Dict[str, Any] = {}
     gcol = group_col
     if gcol and gcol in cleaned["columns"]:
-        for col in analysis_cols[:13]:
+        for col in inferential_cols[:13]:
             grouped: Dict[str, List[float]] = {}
             for r in cleaned["rows"]:
                 gval = r.get(gcol)
@@ -192,9 +200,60 @@ def run_analysis(
             if len(grouped) >= 2:
                 group_comparisons[col] = compare_groups(grouped)
 
+    # 2b. IQR outlier sensitivity (overall + per-group trimmed means & omnibus p-value when outliers exist)
+    clean_col_map = {c["name"]: c for c in clean_profile.get("columns", [])}
+    outlier_sens: Dict[str, Any] = {}
+    for col in inferential_cols[:8]:
+        cm = clean_col_map.get(col) or {}
+        if int(cm.get("iqr_outlier_count", 0)) <= 0:
+            continue
+        trimmed = apply_cleaning_rules(cleaned["columns"], cleaned["rows"], {"exclude_iqr_outliers_cols": [col]})
+        full_d = descriptives.get(col) or {}
+        trim_d = describe_numeric(_extract_numeric_col(trimmed["rows"], col))
+        if not full_d.get("n") or not trim_d.get("n"):
+            continue
+        entry: Dict[str, Any] = {
+            "iqr_outlier_count": int(cm.get("iqr_outlier_count", 0)),
+            "full_n": full_d["n"],
+            "trimmed_n": trim_d["n"],
+            "full_mean": full_d["mean"],
+            "trimmed_mean": trim_d["mean"],
+            "mean_diff": round(trim_d["mean"] - full_d["mean"], 6),
+            "full_median": full_d["median"],
+            "trimmed_median": trim_d["median"],
+            "median_diff": round(trim_d["median"] - full_d["median"], 6),
+        }
+        if gcol and gcol in cleaned["columns"] and col in group_comparisons:
+            g_trim: Dict[str, List[float]] = {}
+            for r in trimmed["rows"]:
+                gv = r.get(gcol)
+                fv, ok = try_parse_float(r.get(col))
+                if gv is not None and str(gv).strip() != "" and ok and fv is not None:
+                    g_trim.setdefault(str(gv).strip(), []).append(fv)
+            if len(g_trim) >= 2:
+                trim_gc = compare_groups(g_trim)
+                entry["group_means_full"] = {
+                    k: v.get("mean") for k, v in (group_comparisons[col].get("descriptives") or {}).items()
+                }
+                entry["group_means_trimmed"] = {
+                    k: v.get("mean") for k, v in (trim_gc.get("descriptives") or {}).items()
+                }
+                entry["omnibus_p_full"] = (group_comparisons[col].get("omnibus") or {}).get("p_value")
+                entry["omnibus_p_trimmed"] = (trim_gc.get("omnibus") or {}).get("p_value")
+        outlier_sens[col] = entry
+    if outlier_sens:
+        sensitivity["iqr_outlier_sensitivity"] = outlier_sens
+
     # 4. Pairwise correlation / OLS if x_col & y_col provided
     bivariate: Optional[Dict[str, Any]] = None
-    if x_col and y_col and x_col in cleaned["columns"] and y_col in cleaned["columns"]:
+    if (
+        x_col
+        and y_col
+        and x_col in cleaned["columns"]
+        and y_col in cleaned["columns"]
+        and x_col not in high_missing_cols
+        and y_col not in high_missing_cols
+    ):
         xs, ys = [], []
         for r in cleaned["rows"]:
             fx, okx = try_parse_float(r.get(x_col))
@@ -204,11 +263,11 @@ def run_analysis(
                 ys.append(fy)
         bivariate = {"x": x_col, "y": y_col, **correlation_and_ols(xs, ys)}
 
-    # 5. Correlation matrices & PCA if >= 2 numeric columns
+    # 5. Correlation matrices & PCA if >= 2 numeric columns (excluding >50% missing and IDs)
     corr_pearson = None
     corr_spearman = None
     pca_res = None
-    valid_num = [c for c in analysis_cols if c in num_cols][:15]
+    valid_num = [c for c in inferential_cols if c in num_cols][:15]
     if len(valid_num) >= 2:
         # Build row-aligned numeric lists for correlation matrix
         aligned_rows = []
@@ -229,13 +288,19 @@ def run_analysis(
     trend_results: Dict[str, Any] = {}
     if time_col and time_col in cleaned["columns"]:
         sorted_rows = sorted(cleaned["rows"], key=lambda r: str(r.get(time_col) or ""))
-        for col in analysis_cols[:4]:
+        for col in inferential_cols[:4]:
             vals = _extract_numeric_col(sorted_rows, col)
             if len(vals) >= 4:
                 trend_results[col] = mann_kendall_trend(vals)
 
+    censored_summary = {
+        c["name"]: {"n_censored": c["n_censored"], "samples": c.get("censored_samples", [])}
+        for c in clean_profile.get("columns", [])
+        if int(c.get("n_censored", 0)) > 0
+    }
+
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "2.0.0",
         "status": "empty" if raw["n_rows"] == 0 else "ok",
         "source": {
             "path": raw["path"],
@@ -244,6 +309,8 @@ def run_analysis(
             "encoding": raw["encoding"],
             "table": raw.get("table"),
             "sql": raw.get("sql"),
+            "stripped_preamble_lines": raw.get("stripped_preamble_lines", []),
+            "stripped_footer_lines": raw.get("stripped_footer_lines", []),
             "load_warnings": raw["warnings"],
         },
         "sql_log": sql_log,
@@ -251,15 +318,21 @@ def run_analysis(
             "n_rows": raw_profile["n_rows"],
             "n_cols": raw_profile["n_cols"],
             "exact_duplicate_rows": raw_profile["exact_duplicate_rows"],
+            "adjacent_unit_pairs": raw_profile.get("adjacent_unit_pairs", []),
             "anomalies": raw_profile["anomalies"],
         },
         "cleaning": {
             "n_raw": cleaned["n_raw"],
             "n_clean": cleaned["n_clean"],
             "rules_applied": cleaned["rules_applied"],
+            "unit_conversions": cleaned.get("unit_conversions", []),
             "change_log": cleaned["change_log"],
             "cleaned_csv_path": str(cleaned_csv_out) if cleaned_csv_out else None,
         },
+        "clean_anomalies": clean_profile["anomalies"],
+        "high_missing_columns": sorted(high_missing_cols),
+        "id_columns": sorted(id_cols),
+        "censored_summary": censored_summary,
         "descriptives": descriptives,
         "sensitivity": sensitivity,
         "group_comparisons": group_comparisons,
@@ -306,24 +379,23 @@ def main() -> None:
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(dumps_strict_json(bundle), encoding="utf-8")
 
     print(
-        json.dumps(
+        dumps_strict_json(
             {
                 "status": bundle.get("status", "ok"),
                 "error": bundle.get("error"),
                 "n_raw": bundle["cleaning"]["n_raw"],
                 "n_clean": bundle["cleaning"]["n_clean"],
                 "n_anomalies_raw": len(bundle["raw_snapshot"]["anomalies"]),
+                "high_missing_columns": bundle.get("high_missing_columns", []),
                 "sql_log": bundle["sql_log"],
                 "group_comparisons_cols": list(bundle["group_comparisons"].keys()),
                 "has_bivariate": bundle["bivariate_regression"] is not None,
                 "has_pca": bundle["pca_summary"] is not None,
                 "out": str(out_path),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     )
 

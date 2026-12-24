@@ -223,9 +223,21 @@ def render_svg_figure(
                     cx = px0 + ((p["x"] - xmin) / (xmax - xmin)) * pw
                     cy = py0 + ph - ((p["y"] - ymin) / (ymax - ymin)) * ph
                     parts.append(_draw_marker(cx, cy, p.get("marker", "o"), p.get("color", "#0072B2"), r=2.6, opacity=0.72))
-                # Regression line if present
+                # Regression line(s) if present (prefer per-group OLS fits when available)
+                grp_ols = payload.get("svg_group_ols")
                 ols = payload.get("svg_ols")
-                if ols:
+                if grp_ols:
+                    for item in grp_ols:
+                        gols = item["ols"]
+                        x0_d, x1_d = item["xmin"], item["xmax"]
+                        y0_d = gols["slope"] * x0_d + gols["intercept"]
+                        y1_d = gols["slope"] * x1_d + gols["intercept"]
+                        lx0 = px0 + ((x0_d - xmin) / (xmax - xmin)) * pw
+                        ly0 = py0 + ph - ((y0_d - ymin) / (ymax - ymin)) * ph
+                        lx1 = px0 + ((x1_d - xmin) / (xmax - xmin)) * pw
+                        ly1 = py0 + ph - ((y1_d - ymin) / (ymax - ymin)) * ph
+                        parts.append(f'<line x1="{lx0:.1f}" y1="{ly0:.1f}" x2="{lx1:.1f}" y2="{ly1:.1f}" stroke="{item["color"]}" stroke-width="1.6"/>')
+                elif ols:
                     x0_d, x1_d = min(xs), max(xs)
                     y0_d = ols["slope"] * x0_d + ols["intercept"]
                     y1_d = ols["slope"] * x1_d + ols["intercept"]

@@ -349,12 +349,12 @@ def despine(ax: Any, top: bool = True, right: bool = True) -> None:
 def add_panel_label(ax: Any, label: str, spec: Dict[str, Any]) -> None:
     ax.text(
         -0.14,
-        1.08,
+        1.04,
         str(label),
         transform=ax.transAxes,
         fontsize=spec["panel_label_pt"],
         fontweight="bold",
-        va="top",
+        va="bottom",
         ha="left",
         color="#1A1A1A",
     )

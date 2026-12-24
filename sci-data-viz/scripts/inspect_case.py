@@ -24,6 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from data_io import (  # noqa: E402
     detect_encoding,
+    dumps_strict_json,
     inspect_sqlite_schema,
     inspect_xlsx_sheets,
     load_tabular,
@@ -336,24 +337,37 @@ def inspect_directory(input_dir: Path, extra_paths: Optional[List[Path]] = None)
             try:
                 schema = inspect_sqlite_schema(fpath)
                 table_profiles = []
+                all_typeof_anoms = []
                 for tbl in schema["tables"]:
                     loaded = load_tabular(fpath, fmt="sqlite", table=tbl["name"])
                     prof = profile_table(loaded["columns"], loaded["rows"])
+                    t_anoms = tbl.get("typeof_anomalies") or []
+                    all_typeof_anoms.extend(t_anoms)
+                    for ta in t_anoms:
+                        prof["anomalies"].append({"type": "sqlite_typeof_text_in_numeric", "severity": "warn", **ta})
                     table_profiles.append(
                         {
                             "table": tbl["name"],
                             "row_count": tbl["row_count"],
                             "declared_columns": tbl["columns"],
                             "foreign_keys": tbl["foreign_keys"],
+                            "typeof_anomalies": t_anoms,
                             "profile": prof,
                         }
                     )
+                broken_views = schema.get("broken_views") or []
+                for bv in broken_views:
+                    inspection_warnings.append(bv["detail"])
+                for ta in all_typeof_anoms:
+                    inspection_warnings.append(ta["detail"])
                 sqlite_databases.append(
                     {
                         "path": str(fpath),
                         "relative_path": rel,
                         "sha256": schema["sha256"],
                         "tables": table_profiles,
+                        "broken_views": broken_views,
+                        "typeof_anomalies": all_typeof_anoms,
                     }
                 )
             except Exception as exc:
@@ -505,7 +519,7 @@ def main() -> None:
     profile = inspect_directory(Path(args.input_dir), [Path(p) for p in args.extra_file])
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(dumps_strict_json(profile), encoding="utf-8")
 
     # Compact console summary for fast Agent orientation
     summary = {
@@ -571,7 +585,7 @@ def main() -> None:
         "warnings": profile["inspection_warnings"],
         "saved_profile": str(out_path),
     }
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    print(dumps_strict_json(summary))
 
 
 if __name__ == "__main__":

@@ -230,6 +230,68 @@ def check_normality(values: Sequence[float]) -> Dict[str, Any]:
     }
 
 
+def _f_upper_p_stdlib(f_stat: float, df1: float, df2: float) -> float:
+    """Paulson (1942) / Abramowitz-Stegun 26.6.15 normal approximation for upper-tail F(df1, df2) p-value."""
+    if f_stat <= 0.0 or df1 <= 0.0 or df2 <= 0.0:
+        return 1.0
+    a1 = 2.0 / (9.0 * df1)
+    a2 = 2.0 / (9.0 * df2)
+    f_cbrt = f_stat ** (1.0 / 3.0)
+    denom = math.sqrt(max(1e-15, a2 * (f_cbrt ** 2) + a1))
+    z = ((1.0 - a2) * f_cbrt - (1.0 - a1)) / denom
+    return float(max(0.0, min(1.0, 0.5 * math.erfc(z / math.sqrt(2.0)))))
+
+
+def _welch_oneway_anova(arrays: Sequence[Sequence[float]], eta_sq: float) -> Dict[str, Any]:
+    """Exact Welch (1951) one-way ANOVA for k >= 2 groups with unequal variances."""
+    k = len(arrays)
+    if k < 2:
+        return {"test": "welch_anova", "statistic": None, "p_value": None, "eta_squared": round(eta_sq, 4)}
+    ns = [len(a) for a in arrays]
+    if any(n < 2 for n in ns):
+        return {
+            "test": "welch_anova",
+            "statistic": None,
+            "p_value": None,
+            "eta_squared": round(eta_sq, 4),
+            "note": "n < 2 in at least one group",
+        }
+    means = [sum(a) / n for a, n in zip(arrays, ns)]
+    variances = [sum((x - m) ** 2 for x in a) / (n - 1) for a, m, n in zip(arrays, means, ns)]
+    if any(v <= 0.0 for v in variances):
+        return {
+            "test": "welch_anova",
+            "statistic": None,
+            "p_value": None,
+            "eta_squared": round(eta_sq, 4),
+            "note": "zero within-group variance in at least one group",
+        }
+    weights = [n / v for n, v in zip(ns, variances)]
+    w_sum = sum(weights)
+    y_bar_w = sum(w * m for w, m in zip(weights, means)) / w_sum
+    num = sum(w * ((m - y_bar_w) ** 2) for w, m in zip(weights, means)) / (k - 1)
+    lam = (3.0 / (k * k - 1.0)) * sum(((1.0 - w / w_sum) ** 2) / (n - 1) for w, n in zip(weights, ns))
+    den = 1.0 + (2.0 * (k - 2.0) / 3.0) * lam
+    f_stat = num / den if den > 0 else 0.0
+    df1 = k - 1
+    df2 = (1.0 / lam) if lam > 0 else float(sum(ns) - k)
+    if HAS_SCIPY:
+        p_val = float(sp_stats.f.sf(f_stat, df1, df2))
+        backend = "scipy"
+    else:
+        p_val = _f_upper_p_stdlib(f_stat, float(df1), df2)
+        backend = "stdlib_approx"
+    return {
+        "test": "welch_anova",
+        "statistic": round(float(f_stat), 6),
+        "df1": df1,
+        "df2": round(float(df2), 3),
+        "p_value": p_val,
+        "eta_squared": round(eta_sq, 4),
+        "backend": backend,
+    }
+
+
 def _welch_t_test(x: Sequence[float], y: Sequence[float]) -> Dict[str, Any]:
     nx, ny = len(x), len(y)
     if nx < 2 or ny < 2:
@@ -328,14 +390,29 @@ def compare_groups(groups: Dict[str, Sequence[float]]) -> Dict[str, Any]:
     levene_res: Dict[str, Any] = {"test": "levene", "p_value": None, "equal_var_at_005": None}
     if k >= 2 and all(len(v) >= 2 for v in clean_groups.values()):
         if HAS_SCIPY:
-            stat, p = sp_stats.levene(*[clean_groups[n] for n in names], center="median")
-            levene_res = {
-                "test": "brown_forsythe_levene",
-                "statistic": round(float(stat), 6),
-                "p_value": float(p),
-                "equal_var_at_005": bool(p >= 0.05),
-                "backend": "scipy",
-            }
+            import warnings as _w
+
+            with _w.catch_warnings():
+                _w.simplefilter("ignore", RuntimeWarning)
+                stat, p = sp_stats.levene(*[clean_groups[n] for n in names], center="median")
+            stat_f = float(stat)
+            p_f = float(p)
+            if math.isnan(stat_f) or math.isinf(stat_f) or math.isnan(p_f):
+                levene_res = {
+                    "test": "brown_forsythe_levene",
+                    "statistic": None,
+                    "p_value": None,
+                    "equal_var_at_005": True,
+                    "backend": "scipy",
+                }
+            else:
+                levene_res = {
+                    "test": "brown_forsythe_levene",
+                    "statistic": round(stat_f, 6),
+                    "p_value": p_f,
+                    "equal_var_at_005": bool(p_f >= 0.05),
+                    "backend": "scipy",
+                }
         else:
             # Variance ratio heuristic fallback
             vars_list = [desc[n]["sd"] ** 2 for n in names if desc[n]["sd"] > 0]
@@ -378,8 +455,12 @@ def compare_groups(groups: Dict[str, Sequence[float]]) -> Dict[str, Any]:
         primary = wt if recommended_family.startswith("parametric") else mw
         omnibus = {
             "primary_test": primary["test"],
+            "statistic": primary.get("statistic"),
+            "df": primary.get("df"),
             "p_value": primary.get("p_value"),
             "stars": p_to_stars(primary.get("p_value")),
+            "effect_size_name": primary.get("effect_size_name"),
+            "effect_size": primary.get("effect_size"),
             "welch_t": wt,
             "mann_whitney_u": mw,
         }
@@ -415,7 +496,13 @@ def compare_groups(groups: Dict[str, Sequence[float]]) -> Dict[str, Any]:
         H_raw = (12.0 / (N_total * (N_total + 1))) * h_sum - 3.0 * (N_total + 1) if N_total > 1 else 0.0
         epsilon_sq = max(0.0, (H_raw - k + 1) / (N_total - k)) if N_total > k else 0.0
 
-        anova_res: Dict[str, Any] = {"test": "one_way_anova", "eta_squared": round(eta_sq, 4)}
+        anova_res: Dict[str, Any] = {
+            "test": "one_way_anova",
+            "df1": k - 1,
+            "df2": N_total - k,
+            "eta_squared": round(eta_sq, 4),
+        }
+        welch_res: Dict[str, Any] = _welch_oneway_anova(arrays, eta_sq)
         kw_res: Dict[str, Any] = {"test": "kruskal_wallis", "epsilon_squared": round(epsilon_sq, 4)}
 
         if HAS_SCIPY:
@@ -430,19 +517,36 @@ def compare_groups(groups: Dict[str, Sequence[float]]) -> Dict[str, Any]:
             ms_between = ss_between / max(1, k - 1)
             ms_within = max(1e-12, (ss_total - ss_between) / max(1, N_total - k))
             f_stat = ms_between / ms_within
-            anova_res.update({"statistic": round(f_stat, 6), "p_value": None, "backend": "stdlib_no_f_cdf"})
+            f_p_approx = _f_upper_p_stdlib(f_stat, float(k - 1), float(max(1, N_total - k)))
+            anova_res.update({"statistic": round(f_stat, 6), "p_value": f_p_approx, "backend": "stdlib_approx"})
             # Chi-square(df=k-1) approximate survival via Wilson-Hilferty
             df_kw = k - 1
             z_wh = ((H_raw / df_kw) ** (1.0 / 3.0) - (1.0 - 2.0 / (9.0 * df_kw))) / math.sqrt(2.0 / (9.0 * df_kw)) if H_raw > 0 else -10.0
             kw_p = 0.5 * math.erfc(z_wh / math.sqrt(2.0))
             kw_res.update({"statistic": round(H_raw, 6), "p_value": float(max(0.0, min(1.0, kw_p))), "backend": "stdlib_approx"})
 
-        primary_omni = anova_res if (recommended_family.startswith("parametric") and anova_res.get("p_value") is not None) else kw_res
+        if recommended_family == "parametric_welch" and welch_res.get("p_value") is not None:
+            primary_omni = welch_res
+        elif recommended_family.startswith("parametric") and anova_res.get("p_value") is not None:
+            primary_omni = anova_res
+        elif recommended_family.startswith("parametric") and welch_res.get("p_value") is not None:
+            primary_omni = welch_res
+        else:
+            primary_omni = kw_res
+
+        es_name = "eta_squared" if primary_omni["test"] in ("one_way_anova", "welch_anova") else "epsilon_squared"
+        es_val = primary_omni.get(es_name)
         omnibus = {
             "primary_test": primary_omni["test"],
+            "statistic": primary_omni.get("statistic"),
+            "df1": primary_omni.get("df1"),
+            "df2": primary_omni.get("df2"),
             "p_value": primary_omni.get("p_value"),
             "stars": p_to_stars(primary_omni.get("p_value")),
+            "effect_size_name": es_name,
+            "effect_size": es_val,
             "one_way_anova": anova_res,
+            "welch_anova": welch_res,
             "kruskal_wallis": kw_res,
         }
 
@@ -553,6 +657,37 @@ def correlation_and_ols(x: Sequence[float], y: Sequence[float]) -> Dict[str, Any
         ci_lo, ci_hi = r, r
 
     nonlinear_gap = abs(spearman_rho - r)
+    # Optional log10(x) OLS regression for positive multi-order predictors (used cleanly on log-x scatter panels)
+    log10_x_ols: Optional[Dict[str, Any]] = None
+    pos_pairs = [(math.log10(a), b) for a, b in pairs if a > 0]
+    if len(pos_pairs) >= 3:
+        lx = [p[0] for p in pos_pairs]
+        ly = [p[1] for p in pos_pairs]
+        mlx, mly = sum(lx) / len(lx), sum(ly) / len(ly)
+        slxx = sum((a - mlx) ** 2 for a in lx)
+        slyy = sum((b - mly) ** 2 for b in ly)
+        slxy = sum((a - mlx) * (b - mly) for a, b in pos_pairs)
+        if slxx > 0 and slyy > 0:
+            l_slope = slxy / slxx
+            l_int = mly - l_slope * mlx
+            l_sse = sum((b - (l_slope * a + l_int)) ** 2 for a, b in pos_pairs)
+            l_r2 = max(0.0, 1.0 - l_sse / slyy)
+            l_r = max(-1.0, min(1.0, slxy / math.sqrt(slxx * slyy)))
+            if HAS_SCIPY:
+                _, l_p = sp_stats.pearsonr(lx, ly)
+                l_p = float(l_p)
+            else:
+                t_lr = l_r * math.sqrt((len(pos_pairs) - 2) / max(1e-12, 1.0 - l_r * l_r))
+                l_p = _t_two_sided_p(t_lr, len(pos_pairs) - 2)
+            log10_x_ols = {
+                "n_positive": len(pos_pairs),
+                "slope": round(l_slope, 6),
+                "intercept": round(l_int, 6),
+                "r_squared": round(l_r2, 6),
+                "pearson_r_log10x": round(l_r, 6),
+                "pearson_p_log10x": float(l_p),
+            }
+
     return {
         "n": n,
         "pearson_r": round(r, 6),
@@ -570,6 +705,7 @@ def correlation_and_ols(x: Sequence[float], y: Sequence[float]) -> Dict[str, Any
             "rmse": round(rmse, 6),
             "mae": round(mae, 6),
         },
+        "log10_x_ols": log10_x_ols,
         "backend": backend,
     }
 

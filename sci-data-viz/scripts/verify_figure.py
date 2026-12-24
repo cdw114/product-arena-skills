@@ -27,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from color_audit import audit_palette, render_cvd_contact_sheet  # noqa: E402
 from data_io import (  # noqa: E402
     apply_cleaning_rules,
+    dumps_strict_json,
     is_missing_token,
     load_tabular,
     sha256_file,
@@ -243,13 +244,15 @@ def verify_manifest(
 
             elif ctype == "scatter_regression":
                 xcol, ycol = p["x"], p["y"]
-                xs, ys = [], []
+                hcol = p.get("hue")
+                xs, ys, hs = [], [], []
                 for r in cleaned_rows:
                     fx, okx = try_parse_float(r.get(xcol))
                     fy, oky = try_parse_float(r.get(ycol))
                     if okx and oky and fx is not None and fy is not None:
                         xs.append(fx)
                         ys.append(fy)
+                        hs.append(str(r.get(hcol)).strip() if (hcol and not is_missing_token(r.get(hcol))) else "All")
                 recomp = correlation_and_ols(xs, ys)
                 for k in ("n", "pearson_r", "spearman_rho"):
                     if k in pstats and k in recomp:
@@ -263,6 +266,37 @@ def verify_manifest(
                         max_num_err = max(max_num_err, err)
                         if err > tolerance:
                             mismatches.append(f"Panel {pid} ols.{k}: manifest={pstats['ols'][k]} vs recomp={recomp['ols'][k]}")
+                if p.get("x_scale") == "log" and isinstance(pstats.get("log10_x_ols"), dict) and isinstance(recomp.get("log10_x_ols"), dict):
+                    for k in ("slope", "intercept", "r_squared"):
+                        err = _rel_diff(float(pstats["log10_x_ols"][k]), float(recomp["log10_x_ols"][k]))
+                        max_num_err = max(max_num_err, err)
+                        if err > tolerance:
+                            mismatches.append(f"Panel {pid} log10_x_ols.{k}: manifest={pstats['log10_x_ols'][k]} vs recomp={recomp['log10_x_ols'][k]}")
+                # Independently verify per-group OLS fits when present
+                if hcol and isinstance(pstats.get("per_group_stats"), dict):
+                    cnts = Counter(hs)
+                    if len(cnts) > 7:
+                        kept = {k for k, _ in cnts.most_common(6)}
+                        other_lbl = f"Other ({len(cnts) - 6})"
+                        hs_eff = [g if g in kept else other_lbl for g in hs]
+                    else:
+                        hs_eff = hs
+                    for g, man_gs in pstats["per_group_stats"].items():
+                        gx = [xs[i] for i in range(len(xs)) if hs_eff[i] == g]
+                        gy = [ys[i] for i in range(len(ys)) if hs_eff[i] == g]
+                        rec_gs = correlation_and_ols(gx, gy)
+                        for k in ("n", "pearson_r"):
+                            if k in man_gs and k in rec_gs:
+                                err = _rel_diff(float(man_gs[k]), float(rec_gs[k]))
+                                max_num_err = max(max_num_err, err)
+                                if err > tolerance:
+                                    mismatches.append(f"Panel {pid} group '{g}' {k}: manifest={man_gs[k]} vs recomp={rec_gs[k]}")
+                        if isinstance(man_gs.get("ols"), dict) and isinstance(rec_gs.get("ols"), dict):
+                            for k in ("slope", "intercept", "r_squared"):
+                                err = _rel_diff(float(man_gs["ols"][k]), float(rec_gs["ols"][k]))
+                                max_num_err = max(max_num_err, err)
+                                if err > tolerance:
+                                    mismatches.append(f"Panel {pid} group '{g}' ols.{k}: manifest={man_gs['ols'][k]} vs recomp={rec_gs['ols'][k]}")
 
             elif ctype == "distribution":
                 xcol = p["x"]
@@ -319,6 +353,21 @@ def verify_manifest(
                             max_num_err = max(max_num_err, err)
                             if err > tolerance:
                                 mismatches.append(f"Panel {pid} category '{cat}': manifest={item['value']} vs recomp={cnts[cat]}")
+                else:
+                    agg: Dict[str, List[float]] = {}
+                    for r in cleaned_rows:
+                        k = str(r.get(xcol)).strip()
+                        fv, ok = try_parse_float(r.get(ycol))
+                        if k and ok and fv is not None:
+                            agg.setdefault(k, []).append(fv)
+                    for item in pstats.get("items") or []:
+                        cat = item["category"]
+                        if not cat.startswith("Other (") and cat in agg:
+                            mean_v = sum(agg[cat]) / len(agg[cat])
+                            err = _rel_diff(float(item["value"]), float(mean_v))
+                            max_num_err = max(max_num_err, err)
+                            if err > tolerance:
+                                mismatches.append(f"Panel {pid} category '{cat}': manifest={item['value']} vs recomp={mean_v}")
 
         if mismatches:
             _record(
@@ -505,7 +554,16 @@ def verify_manifest(
     # 4. CVD & Grayscale Color Accessibility Audit
     color_audits = manifest.get("color_audits") or {}
     color_fails = [pid for pid, ca in color_audits.items() if ca.get("status") == "fail"]
-    color_warns = [pid for pid, ca in color_audits.items() if ca.get("status") == "warn"]
+    color_warns_unmitigated = [
+        pid
+        for pid, ca in color_audits.items()
+        if ca.get("status") == "warn" and not (ca.get("redundant_channels") or {}).get("any_redundant", False)
+    ]
+    color_redundant_pass = [
+        pid
+        for pid, ca in color_audits.items()
+        if ca.get("status") == "warn" and (ca.get("redundant_channels") or {}).get("any_redundant", False)
+    ]
     if color_fails:
         _record(
             "cvd_grayscale_accessibility",
@@ -515,16 +573,17 @@ def verify_manifest(
             blocking=False,
             fix_hint="Switch to Okabe-Ito/high_contrast_3 palette, cap categorical hue to <=7, or pair with distinct markers/linestyles.",
         )
-    elif color_warns:
+    elif color_warns_unmitigated:
         _record(
             "cvd_grayscale_accessibility",
             "warn",
-            f"Panel(s) {color_warns} passed via redundant shape/linestyle encoding; inspect grayscale contrast.",
+            f"Panel(s) {color_warns_unmitigated} have borderline grayscale contrast without redundant markers/linestyles.",
             color_audits,
-            fix_hint="Inspect generated *_cvd_audit.png to confirm redundant markers/linestyles clearly separate series.",
+            fix_hint="Add distinct markers or linestyles to strengthen grayscale separability.",
         )
     else:
-        _record("cvd_grayscale_accessibility", "pass", "All panel palettes pass normal, CVD (Deut/Prot/Trit), and grayscale checks.", color_audits)
+        extra_note = f" (panel(s) {color_redundant_pass} strengthened by redundant shape/linestyle channels)" if color_redundant_pass else ""
+        _record("cvd_grayscale_accessibility", "pass", f"All panel palettes pass normal, CVD (Deut/Prot/Trit), and grayscale checks{extra_note}.", color_audits)
 
     # 5. Font Glyph & Layout Overlap Gate (soft warn on benign fallback; hard blocking fail only on PUA / unrenderable glyphs)
     fa = manifest.get("font_audit") or {}
@@ -667,9 +726,9 @@ def main() -> None:
     )
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_p.write_text(dumps_strict_json(report), encoding="utf-8")
     print(
-        json.dumps(
+        dumps_strict_json(
             {
                 "figure_id": report["figure_id"],
                 "overall_status": report["overall_status"],
@@ -677,9 +736,7 @@ def main() -> None:
                 "defects": report["defects"],
                 "cvd_diagnostic_sheet": report["cvd_diagnostic_sheet"],
                 "report_path": str(out_p),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     )
 

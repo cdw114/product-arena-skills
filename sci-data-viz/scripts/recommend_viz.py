@@ -23,7 +23,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from color_audit import audit_palette  # noqa: E402
-from data_io import is_missing_token, load_tabular, profile_table, try_parse_float  # noqa: E402
+from data_io import (  # noqa: E402
+    apply_cleaning_rules,
+    dumps_strict_json,
+    is_missing_token,
+    load_tabular,
+    profile_table,
+    try_parse_float,
+)
 from stats_engine import correlation_and_ols  # noqa: E402
 
 
@@ -190,12 +197,48 @@ def recommend_for_profile(
     max_hues = int(matrix.get("encoding_guardrails", {}).get("max_categorical_hues", 7))
     guardrail_actions: List[Dict[str, Any]] = []
 
-    # Filter out obvious ID-like columns and zero-variance constant columns from numeric features
+    # Auto-detect adjacent mixed-unit pairs and prepare exact Decimal SI unit unification
+    unit_pairs = list(prof.get("adjacent_unit_pairs") or [])
+    auto_unify_units: List[Dict[str, Any]] = []
+    unified_unit_map: Dict[str, str] = {}
+    for up in unit_pairs:
+        auto_unify_units.append(
+            {
+                "value_column": up["value_column"],
+                "unit_column": up["unit_column"],
+                "target_unit": up["suggested_target_unit"],
+            }
+        )
+        unified_unit_map[up["value_column"]] = up["suggested_target_unit"]
+    if auto_unify_units:
+        guardrail_actions.append(
+            {
+                "rule": "auto_unify_mixed_si_units",
+                "rules": auto_unify_units,
+                "reason": "Automatically enabled exact Decimal SI unit unification for adjacent value+unit column pairs so statistics and plots use a single consistent unit.",
+            }
+        )
+        if sample_rows:
+            sample_cols = [c["name"] for c in prof.get("columns", [])]
+            sample_rows = apply_cleaning_rules(sample_cols, sample_rows, {"unify_units": auto_unify_units})["rows"]
+
+    def _effective_unit(col_name: str) -> Optional[str]:
+        if col_name in unified_unit_map:
+            return unified_unit_map[col_name]
+        return _col_meta(prof, col_name).get("detected_unit")
+
+    # Filter out obvious ID-like columns, >50% high-missing columns, and zero-variance constant columns
+    id_col_set = set(prof.get("id_columns") or [])
+    high_missing_set = set(prof.get("high_missing_columns") or [])
     skipped_constant_cols: List[str] = []
+    skipped_high_missing_cols: List[str] = []
     feature_num_cols: List[str] = []
     for c in num_cols:
         cm = _col_meta(prof, c)
-        if c.lower() in ("id", "row_id", "index", "sample_id", "record_id"):
+        if c in id_col_set or c.lower() in ("id", "row_id", "index", "sample_id", "record_id"):
+            continue
+        if c in high_missing_set or cm.get("high_missing_blocked"):
+            skipped_high_missing_cols.append(c)
             continue
         if cm.get("is_constant") or cm.get("sd") == 0 or cm.get("n_distinct", 2) <= 1:
             skipped_constant_cols.append(c)
@@ -209,8 +252,16 @@ def recommend_for_profile(
                 "reason": "Skipped constant (zero-variance) numeric column(s) from automatic x/y selection.",
             }
         )
+    if skipped_high_missing_cols:
+        guardrail_actions.append(
+            {
+                "rule": "high_missing_columns_skipped",
+                "columns": skipped_high_missing_cols,
+                "reason": "Excluded >50% missing column(s) from automatic inferential plotting without imputing.",
+            }
+        )
     if not feature_num_cols:
-        feature_num_cols = list(num_cols)
+        feature_num_cols = [c for c in num_cols if c not in skipped_constant_cols] or list(num_cols)
 
     # Determine grouping column strictly respecting max_categorical_hues (<= 7)
     group_candidates: List[str] = []
@@ -315,7 +366,7 @@ def recommend_for_profile(
             cm.get("orders_of_magnitude_positive", 0.0) >= 2.0
             and not cm.get("has_negative", False)
             and not cm.get("has_zero", False)
-            and abs(cm.get("skewness", 0.0)) >= 1.5
+            and abs(cm.get("skewness", 0.0)) >= 1.0
         ):
             return "log"
         return "linear"
@@ -347,16 +398,31 @@ def recommend_for_profile(
                 "y": ty,
                 "hue": chosen_hue,
                 "x_label": _col_meta(prof, tx)["base_name"],
-                "x_unit": _col_meta(prof, tx).get("detected_unit"),
+                "x_unit": _effective_unit(tx),
                 "y_label": _col_meta(prof, ty)["base_name"],
-                "y_unit": _col_meta(prof, ty).get("detected_unit"),
+                "y_unit": _effective_unit(ty),
                 "y_scale": _axis_scale_hint(ty),
                 "gap_break": True,
                 "palette": pal_key,
             }
         )
-        if len(feature_num_cols) >= 2:
-            ty2 = feature_num_cols[1]
+        if chosen_hue:
+            panels.append(
+                {
+                    "panel_id": "B",
+                    "chart_type": "group_comparison",
+                    "x": chosen_hue,
+                    "y": ty,
+                    "x_label": _col_meta(prof, chosen_hue)["base_name"],
+                    "y_label": _col_meta(prof, ty)["base_name"],
+                    "y_unit": _effective_unit(ty),
+                    "y_scale": _axis_scale_hint(ty),
+                    "error_bar_type": "auto",
+                    "show_significance": True,
+                    "palette": pal_key,
+                }
+            )
+        elif len(feature_num_cols) >= 2:
             panels.append(
                 {
                     "panel_id": "B",
@@ -365,11 +431,10 @@ def recommend_for_profile(
                     "x": ty,
                     "hue": chosen_hue,
                     "x_label": _col_meta(prof, ty)["base_name"],
-                    "x_unit": _col_meta(prof, ty).get("detected_unit"),
+                    "x_unit": _effective_unit(ty),
                     "palette": pal_key,
                 }
             )
-            _ = ty2
 
     elif inferred_goal == "multivariate_grouped":
         # Ideal for Iris(4 features, 3 classes) or Wine(13 features, 3 classes) or general grouped multi-feature data
@@ -406,7 +471,7 @@ def recommend_for_profile(
                 "y": primary_y,
                 "x_label": _col_meta(prof, chosen_hue)["base_name"],
                 "y_label": _col_meta(prof, primary_y)["base_name"],
-                "y_unit": _col_meta(prof, primary_y).get("detected_unit"),
+                "y_unit": _effective_unit(primary_y),
                 "y_scale": _axis_scale_hint(primary_y),
                 "error_bar_type": "auto",
                 "show_significance": True,
@@ -443,9 +508,9 @@ def recommend_for_profile(
                     "y": second_y,
                     "hue": chosen_hue,
                     "x_label": _col_meta(prof, primary_y)["base_name"],
-                    "x_unit": _col_meta(prof, primary_y).get("detected_unit"),
+                    "x_unit": _effective_unit(primary_y),
                     "y_label": _col_meta(prof, second_y)["base_name"],
-                    "y_unit": _col_meta(prof, second_y).get("detected_unit"),
+                    "y_unit": _effective_unit(second_y),
                     "palette": pal_key,
                 }
             )
@@ -496,9 +561,9 @@ def recommend_for_profile(
                 "x": predictor_x,
                 "y": target_y,
                 "x_label": _col_meta(prof, predictor_x)["base_name"],
-                "x_unit": _col_meta(prof, predictor_x).get("detected_unit"),
+                "x_unit": _effective_unit(predictor_x),
                 "y_label": _col_meta(prof, target_y)["base_name"],
-                "y_unit": _col_meta(prof, target_y).get("detected_unit"),
+                "y_unit": _effective_unit(target_y),
                 "x_scale": _axis_scale_hint(predictor_x),
                 "y_scale": _axis_scale_hint(target_y),
                 "palette": pal_key,
@@ -511,7 +576,7 @@ def recommend_for_profile(
                 "variant": "hist_kde_rug",
                 "x": target_y,
                 "x_label": _col_meta(prof, target_y)["base_name"],
-                "x_unit": _col_meta(prof, target_y).get("detected_unit"),
+                "x_unit": _effective_unit(target_y),
                 "palette": pal_key,
             }
         )
@@ -527,9 +592,9 @@ def recommend_for_profile(
                     "x": pred2,
                     "y": target_y,
                     "x_label": _col_meta(prof, pred2)["base_name"],
-                    "x_unit": _col_meta(prof, pred2).get("detected_unit"),
+                    "x_unit": _effective_unit(pred2),
                     "y_label": _col_meta(prof, target_y)["base_name"],
-                    "y_unit": _col_meta(prof, target_y).get("detected_unit"),
+                    "y_unit": _effective_unit(target_y),
                     "x_scale": _axis_scale_hint(pred2),
                     "y_scale": _axis_scale_hint(target_y),
                     "palette": pal_key,
@@ -553,21 +618,37 @@ def recommend_for_profile(
             )
         recommendations.append({"goal": "comparison", "rule_id": rule["id"], "recommended": rule["recommended"]})
         rejections.extend(rule["rejected"])
-        panels.append(
-            {
-                "panel_id": "A",
-                "chart_type": "group_comparison",
-                "x": gx,
-                "y": gy,
-                "x_label": _col_meta(prof, gx)["base_name"],
-                "y_label": _col_meta(prof, gy)["base_name"],
-                "y_unit": _col_meta(prof, gy).get("detected_unit"),
-                "y_scale": _axis_scale_hint(gy),
-                "error_bar_type": "auto",
-                "show_significance": True,
-                "palette": pal_key,
-            }
-        )
+        if gx_nd > max_hues:
+            panels.append(
+                {
+                    "panel_id": "A",
+                    "chart_type": "ranked_dot",
+                    "x": gx,
+                    "y": gy,
+                    "x_label": _col_meta(prof, gx)["base_name"],
+                    "y_label": _col_meta(prof, gy)["base_name"],
+                    "y_unit": _effective_unit(gy),
+                    "include_zero_baseline": True,
+                    "top_k": min(15, gx_nd),
+                    "palette": pal_key,
+                }
+            )
+        else:
+            panels.append(
+                {
+                    "panel_id": "A",
+                    "chart_type": "group_comparison",
+                    "x": gx,
+                    "y": gy,
+                    "x_label": _col_meta(prof, gx)["base_name"],
+                    "y_label": _col_meta(prof, gy)["base_name"],
+                    "y_unit": _effective_unit(gy),
+                    "y_scale": _axis_scale_hint(gy),
+                    "error_bar_type": "auto",
+                    "show_significance": True,
+                    "palette": pal_key,
+                }
+            )
         panels.append(
             {
                 "panel_id": "B",
@@ -576,7 +657,7 @@ def recommend_for_profile(
                 "x": gy,
                 "hue": gx if gx_nd <= max_hues else None,
                 "x_label": _col_meta(prof, gy)["base_name"],
-                "x_unit": _col_meta(prof, gy).get("detected_unit"),
+                "x_unit": _effective_unit(gy),
                 "palette": pal_key,
             }
         )
@@ -584,7 +665,7 @@ def recommend_for_profile(
     elif inferred_goal == "correlation_or_regression":
         rule = _rule_by_id("continuous_relationship_regression")
         rx = x_col or feature_num_cols[0]
-        ry = y_col or feature_num_cols[1]
+        ry = y_col or (next((c for c in feature_num_cols if c != rx), feature_num_cols[1]))
         recommendations.append({"goal": "correlation_or_regression", "rule_id": rule["id"], "recommended": rule["recommended"]})
         rejections.extend(rule["rejected"])
         panels.append(
@@ -596,9 +677,9 @@ def recommend_for_profile(
                 "y": ry,
                 "hue": chosen_hue,
                 "x_label": _col_meta(prof, rx)["base_name"],
-                "x_unit": _col_meta(prof, rx).get("detected_unit"),
+                "x_unit": _effective_unit(rx),
                 "y_label": _col_meta(prof, ry)["base_name"],
-                "y_unit": _col_meta(prof, ry).get("detected_unit"),
+                "y_unit": _effective_unit(ry),
                 "x_scale": _axis_scale_hint(rx),
                 "y_scale": _axis_scale_hint(ry),
                 "palette": pal_key,
@@ -607,6 +688,7 @@ def recommend_for_profile(
         # If an unrequested high-cardinality category was excluded from scatter hue, summarize it cleanly in Panel B!
         if not chosen_hue and high_card_cats:
             hc_col = high_card_cats[0]["column"]
+            hc_nd = int(high_card_cats[0].get("n_distinct", 12))
             panels.append(
                 {
                     "panel_id": "B",
@@ -615,12 +697,31 @@ def recommend_for_profile(
                     "y": ry,
                     "x_label": _col_meta(prof, hc_col)["base_name"],
                     "y_label": _col_meta(prof, ry)["base_name"],
-                    "y_unit": _col_meta(prof, ry).get("detected_unit"),
+                    "y_unit": _effective_unit(ry),
                     "include_zero_baseline": True,
-                    "top_k": 10,
+                    "top_k": min(15, max(12, hc_nd)),
                     "palette": pal_key,
                 }
             )
+            extra_nums = [c for c in feature_num_cols if c not in (rx, ry)]
+            if extra_nums:
+                ez = extra_nums[0]
+                panels.append(
+                    {
+                        "panel_id": "C",
+                        "chart_type": "scatter_regression",
+                        "variant": "scatter_ols_ci",
+                        "x": rx,
+                        "y": ez,
+                        "x_label": _col_meta(prof, rx)["base_name"],
+                        "x_unit": _effective_unit(rx),
+                        "y_label": _col_meta(prof, ez)["base_name"],
+                        "y_unit": _effective_unit(ez),
+                        "x_scale": _axis_scale_hint(rx),
+                        "y_scale": _axis_scale_hint(ez),
+                        "palette": pal_key,
+                    }
+                )
 
     elif inferred_goal == "distribution":
         rule = _rule_by_id("single_variable_distribution")
@@ -634,7 +735,7 @@ def recommend_for_profile(
                 "variant": "hist_kde_rug",
                 "x": dx,
                 "x_label": _col_meta(prof, dx)["base_name"],
-                "x_unit": _col_meta(prof, dx).get("detected_unit"),
+                "x_unit": _effective_unit(dx),
                 "palette": pal_key,
             }
         )
@@ -656,13 +757,20 @@ def recommend_for_profile(
             }
         )
 
-    # Deduplicate rejection list by chart_type
+    # Deduplicate rejection list by chart_type (keep concise for clean result.json)
     seen_rej = set()
     unique_rejections = []
     for item in rejections:
-        if item["chart_type"] not in seen_rej:
-            seen_rej.add(item["chart_type"])
-            unique_rejections.append(item)
+        ct = item.get("chart_type")
+        if ct and ct not in seen_rej:
+            seen_rej.add(ct)
+            unique_rejections.append(
+                {
+                    "chart_type": ct,
+                    "reason": item.get("reason", ""),
+                    "use_instead": item.get("use_instead") or item.get("alternative", ""),
+                }
+            )
 
     # Choose layout and journal preset
     n_panels = len(panels)
@@ -677,13 +785,20 @@ def recommend_for_profile(
         height_mm = j_spec["default_height_mm"]
     elif n_panels == 2:
         nrows, ncols = 1, 2
-        height_mm = round(j_spec["width_mm"] * 0.46, 1)
+        height_mm = round(j_spec["width_mm"] * 0.48, 1)
     elif n_panels == 3:
         nrows, ncols = 1, 3
-        height_mm = round(j_spec["width_mm"] * 0.38, 1)
+        height_mm = round(j_spec["width_mm"] * 0.40, 1)
     else:
         nrows, ncols = 2, 2
-        height_mm = round(j_spec["width_mm"] * 0.82, 1)
+        height_mm = round(j_spec["width_mm"] * 0.85, 1)
+
+    default_cleaning_rules: Dict[str, Any] = {
+        "drop_exact_duplicates": False,
+        "drop_missing_cols": [],
+    }
+    if auto_unify_units:
+        default_cleaning_rules["unify_units"] = auto_unify_units
 
     figure_spec = {
         "figure_id": figure_id,
@@ -702,10 +817,7 @@ def recommend_for_profile(
             "format": ds["format"],
             "table": ds.get("table"),
             "sql": None,
-            "cleaning_rules": {
-                "drop_exact_duplicates": False,
-                "drop_missing_cols": [],
-            },
+            "cleaning_rules": default_cleaning_rules,
         },
         "layout": {
             "nrows": nrows,
@@ -721,15 +833,15 @@ def recommend_for_profile(
             ),
             "source_attribution": Path(ds["path"]).name + (f" [table: {ds['table']}]" if ds.get("table") else ""),
             "cleaning_summary": (
-                "保留全部原始观测记录，未静默删除重复或异常值；已显式审计缺失值、重复记录与离群点。"
+                "保留全部原始观测记录，未静默删除重复或异常值；已显式审计缺失值、单位换算、重复记录与离群点。"
                 if language == "zh"
-                else "Raw observations preserved without silent deletion; missing/duplicate/outlier counts audited."
+                else "Raw observations preserved without silent deletion; missingness, SI unit unification, duplicates, and outliers explicitly audited."
             ),
         },
     }
 
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "2.0.0",
         "inferred_goal": inferred_goal,
         "dataset_summary": {
             "path": ds["path"],
@@ -738,6 +850,7 @@ def recommend_for_profile(
             "n_rows": n_rows,
             "numeric_columns": num_cols,
             "skipped_constant_columns": skipped_constant_cols,
+            "skipped_high_missing_columns": skipped_high_missing_cols,
             "categorical_columns": cat_cols,
             "datetime_columns": dt_cols,
             "exact_duplicates": prof["exact_duplicate_rows"],
@@ -806,14 +919,14 @@ def main() -> None:
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(dumps_strict_json(plan), encoding="utf-8")
 
     spec_path = Path(args.spec_out)
     spec_path.parent.mkdir(parents=True, exist_ok=True)
-    spec_path.write_text(json.dumps(plan["figure_spec_draft"], ensure_ascii=False, indent=2), encoding="utf-8")
+    spec_path.write_text(dumps_strict_json(plan["figure_spec_draft"]), encoding="utf-8")
 
     print(
-        json.dumps(
+        dumps_strict_json(
             {
                 "inferred_goal": plan["inferred_goal"],
                 "journal_preset": plan["journal_spec"]["preset"],
@@ -826,9 +939,7 @@ def main() -> None:
                 "palette_audit_status": plan["palette_plan"]["accessibility_audit"]["status"],
                 "viz_plan_path": str(out_path),
                 "figure_spec_path": str(spec_path),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     )
 

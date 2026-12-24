@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""One-command end-to-end verifiable scientific data visualization pipeline.
+"""One-command end-to-end verifiable scientific data visualization pipeline (v2.0.0).
 
 Orchestrates all 6 sci-data-viz stages deterministically from /input -> /app/work -> /app/output:
-  1. inspect_case: reads actual CSV/TSV/JSON/Excel/SQLite files, SHA-256, output_contract, fonts
-  2. task-aware recommend_viz: drafts multi-panel publication figure_spec.json with anti-pattern rejections
-  3. analyze_and_query: read-only SQLite + auditable cleaning + assumption-checked stats + early partial checkpoint
-  4. render_figure: >=300 DPI PNG + TrueType PDF + editable SVG + manifest + bilingual caption + reproduce_figure.py
+  1. inspect_case: reads actual CSV/TSV/JSON/Excel/SQLite files (incl. BOM-less UTF-16 & GB18030),
+     strips preamble/footer notes, detects mixed units/sentinels/censoring, audits SQLite broken views
+     and typeof() storage anomalies, extracts output_contract and runtime fonts.
+  2. recommend_viz: drafts multi-panel publication figure_spec.json with anti-pattern rejections,
+     exact Decimal SI unit unification, >50% missing & constant-column exclusion, and CVD-safe encoding.
+  3. analyze_and_query: auditable cleaning + cell-by-cell SQLite mirror reconciliation + assumption-checked
+     stats + deduplication & IQR outlier sensitivity + early honest partial checkpoint.
+  4. render_figure: >=300 DPI PNG + TrueType PDF + editable SVG + manifest + localized caption +
+     portable reproduce_figure.py (--verify / --out-dir).
   5. verify_figure: independent raw-data fidelity (0.0 error), blank-canvas/DPI/PDF/CVD/glyph/layout audit
-     (+ 1 automatic layout reflow pass if clipping/overlap is detected!)
-  6. build_result: atomically emits contract-compliant /app/output/result.json (status='ok' unless true hard failure)
+     (+ 1 automatic layout reflow pass if clipping/overlap is detected).
+  6. build_result: atomically emits compact, strict-JSON, schema-validated /app/output/result.json
+     and prints a concise review summary with delivery_ready + next_action.
 """
 
 from __future__ import annotations
@@ -17,7 +23,6 @@ import argparse
 import json
 import re
 import shutil
-import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,18 +33,27 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from analyze_and_query import run_analysis  # noqa: E402
 from build_result import build_result  # noqa: E402
+from data_io import dumps_strict_json, load_tabular, reconcile_tabular_vs_sqlite  # noqa: E402
 from inspect_case import inspect_directory  # noqa: E402
 from pub_style import load_journal_spec  # noqa: E402
 from recommend_viz import _pick_primary_dataset, recommend_for_profile  # noqa: E402
 from render_figure import apply_spec_patch, render_from_spec  # noqa: E402
 from verify_figure import verify_manifest  # noqa: E402
 
+RESERVED_OUTPUT_FILES = {
+    "result.json",
+    "verification_report.json",
+    "summary_stats.json",
+    "reproduce_figure.py",
+    "cleaned_data.csv",
+}
+
 
 def _infer_task_hints(
     profile: Dict[str, Any],
     ds_profile: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Keyword & structured-workorder extraction of journal, table, and variables from task.md/case.json/material.json/artifacts."""
+    """Extract journal, table, variable, and sentinel hints from task.md/case.json/material.json/artifacts."""
     material_obj = profile.get("material_json") or {}
     workorders = profile.get("workorder_artifacts") or []
     task_text = (
@@ -53,7 +67,6 @@ def _infer_task_hints(
     )
     low = task_text.lower()
 
-    # 0. Structured workorder / material.json direct hints (if explicitly specified by benchmark metadata)
     structured_blobs: List[Dict[str, Any]] = []
     if isinstance(profile.get("case_json"), dict):
         structured_blobs.append(profile["case_json"])
@@ -89,24 +102,29 @@ def _infer_task_hints(
                 journal = preset_name
                 break
 
-    # 2. Match explicitly mentioned table / sheet name if multiple exist
-    mentioned_table = _first_str_hint(("table", "table_name", "sheet", "sheet_name"))
-    candidate_tables: List[str] = []
-    for db in profile.get("sqlite_databases", []):
-        for t in db.get("tables", []):
-            candidate_tables.append(t["table"])
-    for wb in profile.get("excel_workbooks", []):
-        for sh in wb.get("sheets", []):
-            candidate_tables.append(sh["sheet"])
-    if not mentioned_table:
+    # 2. Match explicitly mentioned table / sheet ONLY when structured metadata specifies it OR when no standalone CSV exists
+    explicit_table = _first_str_hint(("table", "table_name", "sheet", "sheet_name"))
+    mentioned_table = explicit_table
+    has_standalone_csv = any(
+        td.get("format") in ("csv", "tsv", "json", "jsonl") for td in profile.get("tabular_datasets", [])
+    )
+    if not mentioned_table and not has_standalone_csv:
+        candidate_tables: List[str] = []
+        for wb in profile.get("excel_workbooks", []):
+            for sh in wb.get("sheets", []):
+                candidate_tables.append(sh["sheet"])
+        for db in profile.get("sqlite_databases", []):
+            for t in db.get("tables", []):
+                candidate_tables.append(t["table"])
         for tname in sorted(candidate_tables, key=len, reverse=True):
             if tname and len(tname) >= 3 and tname.lower() in low:
                 mentioned_table = tname
                 break
 
-    # 3. Match mentioned numeric/categorical column names (ordered by mention appearance)
+    # 3. Match mentioned numeric/categorical column names
     num_cols = list(ds_profile.get("numeric_columns", []))
     cat_cols = list(ds_profile.get("categorical_columns", []))
+    high_missing = set(ds_profile.get("high_missing_columns", []))
     all_cols = num_cols + cat_cols
     all_cols_by_low = {c.lower(): c for c in all_cols}
 
@@ -125,6 +143,8 @@ def _infer_task_hints(
 
     mentioned_num = []
     for c in num_cols:
+        if c in high_missing:
+            continue
         base = c.split("(")[0].split("[")[0].strip()
         for tok in (c.lower(), base.lower()):
             if len(tok) >= 3 and tok in low:
@@ -143,12 +163,13 @@ def _infer_task_hints(
                 break
     mentioned_cat.sort()
 
-    # Target & grouping heuristics (structured workorder hint first, then keyword match)
     target_y = _resolve_col_hint(("target", "target_column", "target_y", "y_col", "response_column"))
     if not target_y:
         for c in num_cols:
+            if c in high_missing:
+                continue
             cl = c.lower()
-            if any(kw in cl for kw in ("strength", "target", "response", "yield", "efficiency", "score", "rate", "flux", "去除率", "效率", "强度")):
+            if any(kw in cl for kw in ("strength", "target", "response", "yield", "efficiency", "score", "rate", "flux", "通量", "去除率", "效率", "强度")):
                 target_y = c
                 break
     hinted_x = _resolve_col_hint(("x_col", "primary_x", "predictor_column"))
@@ -162,54 +183,176 @@ def _infer_task_hints(
         "inferred_target_y": target_y,
         "inferred_x": hinted_x,
         "inferred_hue": hinted_hue,
+        "task_text": task_text,
     }
+
+
+def _detect_auto_sentinels(ds_profile: Dict[str, Any], task_text: str) -> Dict[str, List[Any]]:
+    """Auto-enable sentinel replacement ONLY when confirmed in task text OR extreme negative sentinel in positive series."""
+    sentinel_map: Dict[str, List[Any]] = {}
+    col_by_name = {c["name"]: c for c in ds_profile.get("columns", [])}
+    for anom in ds_profile.get("anomalies", []):
+        if anom.get("type") != "potential_numeric_sentinel":
+            continue
+        col = anom.get("column")
+        vals = anom.get("values") or []
+        if not col or not vals:
+            continue
+        cm = col_by_name.get(col) or {}
+        q25 = cm.get("q25")
+        iqr = cm.get("iqr") or 1.0
+        confirmed: List[Any] = []
+        for v in vals:
+            v_str = str(int(v)) if abs(float(v) - round(float(v))) < 1e-9 else str(v)
+            in_task = v_str in task_text
+            extreme_neg = (
+                float(v) <= -999.0
+                and q25 is not None
+                and float(q25) >= 0.0
+                and (float(q25) - float(v)) > 10.0 * max(1.0, float(iqr))
+            )
+            if in_task or extreme_neg:
+                confirmed.append(v)
+        if confirmed:
+            sentinel_map[col] = confirmed
+    return sentinel_map
 
 
 def _cross_check_auxiliary_sqlite(
     profile: Dict[str, Any],
     primary_ds: Dict[str, Any],
-) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """If /input contains a SQLite DB alongside a CSV snapshot, run read-only verification SQL & row count cross-check."""
+) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+    """Run read-only cell-by-cell reconciliation, broken-view audit, and typeof() audit on auxiliary SQLite DBs."""
     sql_checks: List[Dict[str, Any]] = []
     notes: List[str] = []
+    audit_summary: Dict[str, Any] = {
+        "databases_checked": [],
+        "broken_views": [],
+        "typeof_anomalies": [],
+        "cell_reconciliations": [],
+    }
     primary_path = str(Path(primary_ds["path"]).resolve())
-    primary_rows = primary_ds["profile"]["n_rows"]
+
+    try:
+        prim_loaded = load_tabular(
+            primary_ds["path"],
+            fmt=primary_ds.get("format"),
+            table=primary_ds.get("table"),
+        )
+        prim_cols = prim_loaded["columns"]
+        prim_rows = prim_loaded["rows"]
+    except Exception:
+        prim_cols, prim_rows = [], []
 
     for db in profile.get("sqlite_databases", []):
         db_path = Path(db["path"])
+        audit_summary["databases_checked"].append(db["relative_path"])
+        for bv in db.get("broken_views") or []:
+            audit_summary["broken_views"].append({"database": db["relative_path"], **bv})
+            notes.append(f"SQLite broken view isolated in '{db['relative_path']}': {bv.get('name')} ({bv.get('error')}).")
+        for ta in db.get("typeof_anomalies") or []:
+            audit_summary["typeof_anomalies"].append({"database": db["relative_path"], **ta})
+            notes.append(f"SQLite typeof() anomaly in '{db['relative_path']}::{ta.get('table')}.{ta.get('column')}': {ta.get('text_count')} TEXT cell(s) {ta.get('samples')[:3]}.")
+
         if str(db_path.resolve()) == primary_path:
             continue
-        try:
-            uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True)
+
+        for t in db.get("tables", []):
+            tname = t["table"]
             try:
-                cur = conn.cursor()
-                for t in db.get("tables", []):
-                    tname = t["table"]
-                    q = f'SELECT COUNT(*) AS n_rows FROM "{tname}"'
-                    cur.execute(q)
-                    cnt = int(cur.fetchone()[0])
-                    sql_checks.append(
-                        {
-                            "database": db["relative_path"],
-                            "table": tname,
-                            "sql": q,
-                            "status": "ok",
-                            "rows_returned": 1,
-                            "verified_row_count": cnt,
-                            "matches_primary_row_count": (cnt == primary_rows),
-                        }
-                    )
-                    if cnt != primary_rows and cnt > 0:
+                rec = reconcile_tabular_vs_sqlite(prim_cols, prim_rows, db_path, tname)
+                sql_checks.append(
+                    {
+                        "database": db["relative_path"],
+                        "table": tname,
+                        "sql": f'SELECT * FROM "{tname}"',
+                        "status": "ok",
+                        "rows_returned": rec["sqlite_rows"],
+                        "row_count_match": rec["row_count_match"],
+                        "comparable": rec["comparable"],
+                        "equal": rec["equal"],
+                        "differing_row_count": rec["differing_row_count"],
+                        "differing_row_indices_1based": rec["differing_row_indices_1based"],
+                    }
+                )
+                if rec["comparable"]:
+                    audit_summary["cell_reconciliations"].append({"database": db["relative_path"], **rec})
+                    if rec["differing_row_count"] > 0:
                         notes.append(
-                            f"Cross-source check: primary source has {primary_rows} rows while SQLite '{db['relative_path']}::{tname}' has {cnt} rows."
+                            f"CSV-vs-SQLite cell-level mismatch in '{db['relative_path']}::{tname}': "
+                            f"{rec['differing_row_count']} differing row(s) at 1-based indices {rec['differing_row_indices_1based'][:20]} "
+                            f"(row counts primary={rec['primary_rows']} vs sqlite={rec['sqlite_rows']})."
                         )
-            finally:
-                conn.close()
-        except Exception as exc:
-            sql_checks.append({"database": db["relative_path"], "status": "error", "error": str(exc)})
-            notes.append(f"Auxiliary SQLite cross-check failed for {db['relative_path']}: {exc}")
-    return sql_checks, notes
+            except Exception as exc:
+                sql_checks.append({"database": db["relative_path"], "table": tname, "status": "error", "error": str(exc)})
+                notes.append(f"Auxiliary SQLite reconciliation failed for {db['relative_path']}::{tname}: {exc}")
+
+    return sql_checks, notes, audit_summary
+
+
+def _write_extra_deliverables(out_dir: Path, extra_files: Optional[Dict[str, str]]) -> List[str]:
+    """Safely write extra deliverable files requested by output_contract (blocks path traversal & reserved names)."""
+    written: List[str] = []
+    if not extra_files or not isinstance(extra_files, dict):
+        return written
+    out_resolved = out_dir.resolve()
+    for rel_name, content in extra_files.items():
+        clean_name = str(rel_name).strip().replace("\\", "/")
+        if not clean_name or clean_name.startswith("/") or ".." in Path(clean_name).parts:
+            raise ValueError(f"Refused unsafe extra deliverable path: {rel_name!r}")
+        if Path(clean_name).name in RESERVED_OUTPUT_FILES:
+            raise ValueError(f"Refused overwriting reserved pipeline file via extra_files: {clean_name!r}")
+        target = (out_resolved / clean_name).resolve()
+        if not str(target).startswith(str(out_resolved)):
+            raise ValueError(f"Refused path escaping output directory: {rel_name!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+        written.append(clean_name)
+    return written
+
+
+def _compact_stdout_metrics(analysis_bundle: Dict[str, Any]) -> Dict[str, Any]:
+    """Build concise key_metrics preview for stdout so the agent never needs to read large JSON blobs."""
+    out: Dict[str, Any] = {}
+    desc = analysis_bundle.get("descriptives") or {}
+    if desc:
+        out["descriptives_head"] = {
+            col: {k: d.get(k) for k in ("n", "mean", "median", "sd", "iqr", "inferential_blocked") if k in d}
+            for col, d in list(desc.items())[:6]
+        }
+    biv = analysis_bundle.get("bivariate_regression")
+    if isinstance(biv, dict) and "pearson_r" in biv:
+        out["bivariate"] = {
+            "x": biv.get("x"),
+            "y": biv.get("y"),
+            "n": biv.get("n"),
+            "pearson_r": biv.get("pearson_r"),
+            "spearman_rho": biv.get("spearman_rho"),
+            "ols_r2": (biv.get("ols") or {}).get("r_squared"),
+            "log10_x_r2": (biv.get("log10_x_ols") or {}).get("r_squared"),
+        }
+    gcs = analysis_bundle.get("group_comparisons") or {}
+    if gcs:
+        first_col = next(iter(gcs.keys()))
+        gc = gcs[first_col]
+        omni = gc.get("omnibus") or {}
+        out["primary_group_comparison"] = {
+            "column": first_col,
+            "test": omni.get("primary_test"),
+            "statistic": omni.get("statistic"),
+            "df1": omni.get("df1"),
+            "df2": omni.get("df2"),
+            "p_value": omni.get("p_value"),
+            "effect_size": omni.get("effect_size"),
+            "small_sample_warning": (gc.get("assumptions") or {}).get("small_sample_warning"),
+            "group_means": {g: d.get("mean") for g, d in (gc.get("descriptives") or {}).items()},
+            "group_medians": {g: d.get("median") for g, d in (gc.get("descriptives") or {}).items()},
+        }
+    if analysis_bundle.get("sensitivity"):
+        out["sensitivity"] = analysis_bundle["sensitivity"]
+    if analysis_bundle.get("pca_summary"):
+        out["pca_explained_variance"] = analysis_bundle["pca_summary"].get("explained_variance_ratio")
+    return out
 
 
 def run_pipeline(
@@ -229,17 +372,27 @@ def run_pipeline(
     cleaning_rules: Optional[Dict[str, Any]] = None,
     spec_patch: Optional[Dict[str, Any]] = None,
     extra_fields: Optional[Dict[str, Any]] = None,
+    extra_files: Optional[Dict[str, str]] = None,
     auto_retry_layout: bool = True,
 ) -> Dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Allow extra_files inside spec_patch as convenience shortcut
+    merged_extra_files: Dict[str, str] = {}
+    if isinstance(spec_patch, dict) and isinstance(spec_patch.get("extra_files"), dict):
+        merged_extra_files.update(spec_patch["extra_files"])
+        spec_patch = {k: v for k, v in spec_patch.items() if k != "extra_files"}
+    if isinstance(extra_files, dict):
+        merged_extra_files.update(extra_files)
+    written_extra_files = _write_extra_deliverables(out_dir, merged_extra_files)
+
     # Step 1: Inspect actual input directory
     profile = inspect_directory(input_dir)
     profile_path = work_dir / "case_profile.json"
-    profile_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    profile_path.write_text(dumps_strict_json(profile), encoding="utf-8")
 
-    # Select primary dataset (honoring --table or task-mentioned table/sheet)
+    # Select primary dataset (prefer standalone CSV/TSV unless --table or structured metadata overrides)
     prelim_hints = _infer_task_hints(profile, {"numeric_columns": [], "categorical_columns": []})
     chosen_table = table or prelim_hints.get("mentioned_table")
     ds = _pick_primary_dataset(profile, dataset_index=0, table_name=chosen_table)
@@ -262,8 +415,15 @@ def run_pipeline(
         language=eff_lang,
         figure_id=figure_id,
     )
+
+    # Auto-enable confirmed sentinel replacement (e.g., -999 explicitly described in task.md or >10x IQR jump)
+    auto_sentinels = _detect_auto_sentinels(ds["profile"], hints.get("task_text", ""))
+    base_rules = dict(viz_plan["figure_spec_draft"]["data_source"].get("cleaning_rules") or {})
+    if auto_sentinels and "replace_sentinels_with_null" not in base_rules:
+        base_rules["replace_sentinels_with_null"] = auto_sentinels
     if cleaning_rules:
-        viz_plan["figure_spec_draft"]["data_source"]["cleaning_rules"] = cleaning_rules
+        base_rules.update(cleaning_rules)
+    viz_plan["figure_spec_draft"]["data_source"]["cleaning_rules"] = base_rules
     if sql:
         viz_plan["figure_spec_draft"]["data_source"]["sql"] = sql
 
@@ -274,17 +434,16 @@ def run_pipeline(
         viz_plan["spec_patch_applied"] = spec_patch
 
     viz_plan_path = work_dir / "viz_plan.json"
-    viz_plan_path.write_text(json.dumps(viz_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    viz_plan_path.write_text(dumps_strict_json(viz_plan), encoding="utf-8")
     spec_path = work_dir / "figure_spec.json"
-    spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+    spec_path.write_text(dumps_strict_json(spec), encoding="utf-8")
 
-    # Sync effective data_source / cleaning_rules / sql after spec_patch so Step 3 analysis matches Step 4 rendering!
+    # Sync effective data_source / cleaning_rules / sql after spec_patch
     eff_ds_cfg = spec.get("data_source") or {}
-    eff_rules = eff_ds_cfg.get("cleaning_rules") or cleaning_rules or {}
+    eff_rules = eff_ds_cfg.get("cleaning_rules") or base_rules
     eff_sql = eff_ds_cfg.get("sql") if eff_ds_cfg.get("sql") is not None else sql
     eff_table = eff_ds_cfg.get("table") or eff_ds_cfg.get("sheet") or ds.get("table")
 
-    # Determine primary group/x/y/time columns for statistical bundle from drafted/patched panels
     panels = spec.get("panels") or []
     ana_group = eff_hue
     ana_x = eff_x
@@ -317,28 +476,35 @@ def run_pipeline(
         cleaned_csv_out=cleaned_csv_path,
     )
 
-    # Optional read-only cross-check of auxiliary SQLite DBs in /input
-    aux_sql, aux_notes = _cross_check_auxiliary_sqlite(profile, ds)
+    # Full cell-by-cell reconciliation + broken-view / typeof() audit on auxiliary SQLite DBs
+    aux_sql, aux_notes, sqlite_audit = _cross_check_auxiliary_sqlite(profile, ds)
     if aux_sql:
         analysis_bundle.setdefault("sql_log", []).extend(aux_sql)
+    analysis_bundle["sqlite_audit"] = sqlite_audit
 
     analysis_path = work_dir / "analysis_bundle.json"
-    analysis_path.write_text(json.dumps(analysis_bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    analysis_path.write_text(dumps_strict_json(analysis_bundle), encoding="utf-8")
 
-    # Save concise summary_stats.json in /app/output for easy verification
+    # Save full summary_stats.json in /app/output for lossless numerical verification
     summary_stats = {
         "case_id": profile["case_id"],
         "source": analysis_bundle["source"],
         "n_raw": analysis_bundle["cleaning"]["n_raw"],
         "n_clean": analysis_bundle["cleaning"]["n_clean"],
+        "unit_conversions": analysis_bundle["cleaning"].get("unit_conversions", []),
+        "high_missing_columns": analysis_bundle.get("high_missing_columns", []),
+        "censored_summary": analysis_bundle.get("censored_summary", {}),
+        "sqlite_audit": sqlite_audit,
         "descriptives": analysis_bundle["descriptives"],
         "sensitivity": analysis_bundle["sensitivity"],
         "group_comparisons": analysis_bundle["group_comparisons"],
         "bivariate_regression": analysis_bundle["bivariate_regression"],
+        "correlation_matrix_pearson": analysis_bundle.get("correlation_matrix_pearson"),
+        "correlation_matrix_spearman": analysis_bundle.get("correlation_matrix_spearman"),
         "pca_summary": analysis_bundle["pca_summary"],
         "trend_tests": analysis_bundle["trend_tests"],
     }
-    (out_dir / "summary_stats.json").write_text(json.dumps(summary_stats, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / "summary_stats.json").write_text(dumps_strict_json(summary_stats), encoding="utf-8")
 
     # Early honest partial checkpoint
     partial_res = build_result(
@@ -348,10 +514,12 @@ def run_pipeline(
         mode="partial",
         extra_fields=extra_fields,
         notes=aux_notes,
+        out_dir=out_dir,
+        extra_deliverables_written=written_extra_files,
     )
-    (out_dir / "result.json").write_text(json.dumps(partial_res, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / "result.json").write_text(dumps_strict_json(partial_res), encoding="utf-8")
 
-    # Abort rendering cleanly if SQL query failed (never fabricate rows!)
+    # Abort rendering cleanly if SQL query failed (never fabricate rows)
     if analysis_bundle.get("status") == "query_failed":
         final_failed = build_result(
             case_profile=profile,
@@ -360,11 +528,14 @@ def run_pipeline(
             mode="final",
             extra_fields=extra_fields,
             notes=aux_notes,
+            out_dir=out_dir,
+            extra_deliverables_written=written_extra_files,
         )
-        (out_dir / "result.json").write_text(json.dumps(final_failed, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out_dir / "result.json").write_text(dumps_strict_json(final_failed), encoding="utf-8")
         return {
             "status": final_failed["status"],
             "case_id": final_failed["case_id"],
+            "delivery_ready": False,
             "error": analysis_bundle.get("error"),
             "result_path": str(out_dir / "result.json"),
         }
@@ -384,18 +555,25 @@ def run_pipeline(
             new_h = min(float(jspec["max_height_mm"]), round(float(spec.get("height_mm", jspec["default_height_mm"])) * 1.16, 1))
             if new_h > float(spec.get("height_mm", 0)):
                 spec["height_mm"] = new_h
-                spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+                spec_path.write_text(dumps_strict_json(spec), encoding="utf-8")
                 manifest = render_from_spec(spec, out_dir)
                 manifest_path = Path(manifest["exported_files"]["manifest"])
                 verification = verify_manifest(manifest_path, work_dir=work_dir)
 
     ver_path = out_dir / "verification_report.json"
-    ver_path.write_text(json.dumps(verification, ensure_ascii=False, indent=2), encoding="utf-8")
+    ver_path.write_text(dumps_strict_json(verification), encoding="utf-8")
 
-    # Emit convenient top-level reproduce_figure.py alias alongside plot_<fig_id>.py
+    # Emit top-level reproduce_figure.py alias alongside plot_<fig_id>.py
     repro_src = manifest["exported_files"].get("repro_script")
     if repro_src and Path(repro_src).exists():
         shutil.copyfile(repro_src, out_dir / "reproduce_figure.py")
+
+    # Detect existing non-reserved extra deliverables already in out_dir (for follow-up runs)
+    all_extra_deliv = list(written_extra_files)
+    for ef in (profile.get("output_contract") or {}).get("expected_files") or []:
+        ef_name = str(ef).strip()
+        if ef_name and ef_name not in RESERVED_OUTPUT_FILES and (out_dir / ef_name).exists() and ef_name not in all_extra_deliv:
+            all_extra_deliv.append(ef_name)
 
     # Step 6: Atomically write final contract-compliant result.json
     final_res = build_result(
@@ -407,39 +585,125 @@ def run_pipeline(
         mode="final",
         extra_fields=extra_fields,
         notes=aux_notes,
+        out_dir=out_dir,
+        extra_deliverables_written=all_extra_deliv,
     )
     contract_audit = getattr(build_result, "last_audit", None) or final_res.get("_contract_audit") or {}
-    if contract_audit.get("strict_additional_properties_false"):
-        (work_dir / "result_contract_audit.json").write_text(
-            json.dumps(contract_audit, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    (work_dir / "result_contract_audit.json").write_text(dumps_strict_json(contract_audit), encoding="utf-8")
 
     res_path = out_dir / "result.json"
     tmp_p = res_path.with_suffix(".json.tmp")
-    tmp_p.write_text(json.dumps(final_res, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_p.write_text(dumps_strict_json(final_res), encoding="utf-8")
     tmp_p.replace(res_path)
+
+    delivery_ready = bool(contract_audit.get("delivery_ready"))
+    unresolved = contract_audit.get("unresolved_fields") or []
+    schema_errs = contract_audit.get("schema_errors") or []
+    pending_files = contract_audit.get("pending_expected_files") or []
+
+    if delivery_ready:
+        next_action = f"Run `python3 {out_dir / 'reproduce_figure.py'} --verify --input-dir {input_dir}` and STOP once passed=true."
+    else:
+        parts = []
+        if unresolved or schema_errs:
+            parts.append("supply missing/strict contract fields via --extra-fields-json")
+        if pending_files:
+            parts.append(f"write required extra file(s) {pending_files} via --extra-files-json")
+        next_action = "Re-run run_viz_pipeline.py ONCE to " + " and ".join(parts) + ", then run reproduce_figure.py --verify."
+
+    # Compact high-signal review summary (<= ~40 lines) so agent never needs to dump large JSON files
+    src_meta = analysis_bundle.get("source") or {}
+    unitless_cols = [
+        cm["name"]
+        for cm in (ds.get("profile") or {}).get("columns", [])
+        if cm.get("inferred_type") == "continuous" and not cm.get("detected_unit")
+    ]
+    compact_sqlite = {
+        "broken_views": [bv.get("name") for bv in sqlite_audit.get("broken_views", [])],
+        "typeof_anomalies": [
+            {"table": ta.get("table"), "column": ta.get("column"), "text_count": ta.get("text_count"), "samples": ta.get("samples", [])[:3]}
+            for ta in sqlite_audit.get("typeof_anomalies", [])
+        ],
+        "cell_diffs": [
+            {
+                "table": rc.get("table"),
+                "equal": rc.get("equal"),
+                "differing_rows_1based": rc.get("differing_row_indices_1based", [])[:15],
+            }
+            for rc in sqlite_audit.get("cell_reconciliations", [])
+        ],
+    }
+    has_sqlite_findings = bool(compact_sqlite["broken_views"] or compact_sqlite["typeof_anomalies"] or compact_sqlite["cell_diffs"])
+
+    key_metrics_out = _compact_stdout_metrics(analysis_bundle)
+    simpson_alerts = [
+        {
+            "panel_id": p.get("panel_id"),
+            "x": p.get("x"),
+            "y": p.get("y"),
+            "hue": p.get("hue"),
+            "type": (p.get("plotted_stats") or {}).get("simpson_paradox_type"),
+            "pooled_r": (p.get("plotted_stats") or {}).get("pearson_r"),
+            "mean_within_group_r": (p.get("plotted_stats") or {}).get("mean_within_group_r"),
+        }
+        for p in manifest.get("panels", [])
+        if (p.get("plotted_stats") or {}).get("simpson_paradox_detected")
+    ]
+    if simpson_alerts:
+        key_metrics_out["simpson_paradox_alerts"] = simpson_alerts
 
     summary_payload: Dict[str, Any] = {
         "case_id": final_res.get("case_id"),
         "status": final_res.get("status"),
+        "delivery_ready": delivery_ready,
         "inferred_goal": viz_plan["inferred_goal"],
         "journal_preset": spec["journal_preset"],
         "n_panels": len(manifest["panels"]),
+        "panels_rendered": [
+            {"id": p.get("panel_id"), "type": p.get("chart_type"), "x": p.get("x_label_rendered"), "y": p.get("y_label_rendered")}
+            for p in manifest.get("panels", [])
+        ],
         "render_backend": manifest["render_backend"],
-        "verification_status": verification["overall_status"],
-        "verification_summary": verification["summary"],
-        "exported_files": manifest["exported_files"],
+        "data_audit": {
+            "primary_file": Path(src_meta.get("path", "")).name,
+            "encoding": src_meta.get("encoding"),
+            "n_raw": analysis_bundle["cleaning"]["n_raw"],
+            "n_clean": analysis_bundle["cleaning"]["n_clean"],
+            "exact_duplicates": (analysis_bundle.get("raw_snapshot") or {}).get("exact_duplicate_rows", 0),
+            "preamble_stripped": len(src_meta.get("stripped_preamble_lines") or []),
+            "footer_stripped": len(src_meta.get("stripped_footer_lines") or []),
+            "unitless_columns": unitless_cols,
+            "unit_conversions": [
+                {"col": u.get("value_column"), "target": u.get("target_unit"), "converted": u.get("cells_converted")}
+                for u in (analysis_bundle["cleaning"].get("unit_conversions") or [])
+            ],
+            "censored": {k: v.get("n_censored") for k, v in (analysis_bundle.get("censored_summary") or {}).items()},
+            "high_missing_blocked": analysis_bundle.get("high_missing_columns", []),
+            "change_steps": [c.get("step") for c in (analysis_bundle["cleaning"].get("change_log") or [])],
+        },
+        "rejected_antipatterns": [r.get("chart_type") for r in (viz_plan.get("rejected_antipatterns") or [])],
+        "key_metrics": key_metrics_out,
+        "verification": {
+            "status": verification["overall_status"],
+            "passed": verification["summary"]["passed"],
+            "warnings": verification["summary"]["warnings"],
+            "hard_failed": verification["summary"]["hard_failed"],
+            "max_rel_err": verification["summary"]["max_numerical_relative_error"],
+            "defects": [d.get("check") + ": " + d.get("detail", "") for d in verification.get("defects", [])][:5],
+        },
+        "contract_gate": {
+            "strict_additional_properties_false": contract_audit.get("strict_additional_properties_false"),
+            "unresolved_fields": unresolved,
+            "schema_errors": schema_errs,
+            "pending_expected_files": pending_files,
+        },
+        "exported_files": {k: Path(v).name for k, v in (manifest.get("exported_files") or {}).items() if v},
         "reproduce_figure": str(out_dir / "reproduce_figure.py"),
-        "result_path": str(res_path),
-        "contract_audit": contract_audit,
-        "auto_synthesized_custom_keys": contract_audit.get("auto_synthesized_custom_keys", []),
-        "defects": verification["defects"],
+        "result_json_bytes": res_path.stat().st_size,
+        "next_action": next_action,
     }
-    if contract_audit.get("auto_synthesized_custom_keys"):
-        summary_payload["review_reminder"] = (
-            f"Auto-synthesized custom output_contract keys {contract_audit['auto_synthesized_custom_keys']} from verified computations. "
-            "Check /input/task.md & material.json/artifacts and refine via --extra-fields-json if a specific custom schema is expected."
-        )
+    if has_sqlite_findings:
+        summary_payload["sqlite_audit"] = compact_sqlite
     return summary_payload
 
 
@@ -460,23 +724,15 @@ def main() -> None:
     parser.add_argument("--rules-json", default=None, help="Optional JSON string or path of explicit cleaning_rules")
     parser.add_argument("--spec-patch", default=None, help="Optional compact (<1.2 KB) JSON path or string deep-merged into figure_spec.json")
     parser.add_argument("--extra-fields-json", default=None, help="Optional JSON string or path of extra output_contract fields")
+    parser.add_argument("--extra-files-json", default=None, help="Optional JSON string or path mapping extra relative deliverable filename -> content")
     parser.add_argument("--no-auto-retry", action="store_true", help="Disable 1-shot automatic height reflow retry on layout warnings")
     args = parser.parse_args()
 
-    rules: Optional[Dict[str, Any]] = None
-    if args.rules_json:
-        rp = Path(args.rules_json)
-        rules = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else json.loads(args.rules_json)
-
-    patch_obj: Optional[Dict[str, Any]] = None
-    if args.spec_patch:
-        sp = Path(args.spec_patch)
-        patch_obj = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else json.loads(args.spec_patch)
-
-    extra: Optional[Dict[str, Any]] = None
-    if args.extra_fields_json:
-        ep = Path(args.extra_fields_json)
-        extra = json.loads(ep.read_text(encoding="utf-8")) if ep.exists() else json.loads(args.extra_fields_json)
+    def _load_json_arg(raw_arg: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not raw_arg:
+            return None
+        p = Path(raw_arg)
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else json.loads(raw_arg)
 
     out = run_pipeline(
         Path(args.input_dir),
@@ -491,12 +747,13 @@ def main() -> None:
         journal=args.journal,
         language=args.language,
         figure_id=args.figure_id,
-        cleaning_rules=rules,
-        spec_patch=patch_obj,
-        extra_fields=extra,
+        cleaning_rules=_load_json_arg(args.rules_json),
+        spec_patch=_load_json_arg(args.spec_patch),
+        extra_fields=_load_json_arg(args.extra_fields_json),
+        extra_files=_load_json_arg(args.extra_files_json),
         auto_retry_layout=not args.no_auto_retry,
     )
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    print(dumps_strict_json(out))
 
 
 if __name__ == "__main__":

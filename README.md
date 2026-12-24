@@ -24,7 +24,7 @@
 | `学术PPT生成与编辑` | [`academic-ppt-studio`](./academic-ppt-studio) | 学术 PPT 生成与编辑 | 面向科研汇报的学术 PPT 一键生成（auto-build）、外科式局部改稿（quick-edit）与 <1.5KB 增量补丁精修 Skill：兼容多形态契约与工单、母版与未改动页 SHA-256 零误伤证明、图表三分类闸门、三分法异常分桶及像素级导出自检。 |
 | `科研数据清洗` | [`scientific-data-cleaning`](./scientific-data-cleaning) | 科研数据清洗与处理 | 面向已发表论文汇总表与多源科研数据的确定性一键清洗（auto-clean）Skill：支持编码自评分修复、0/ND/<LOD/哨兵零填补分级、列级 <1KB 增量规则覆盖、无主键重复敏感性保留、精确十进制单位换算、诊断图及异地零参复现。 |
 | `统计分析与解读` | [`sci-stats-interpreter`](./sci-stats-interpreter) | 统计分析与结果解读 | 面向科研表格与只读 SQLite 数据库的一键端到端统计分析（auto-suite）Skill：留痕清洗与整型分组识别、正态/方差齐性假设自动路由检验与多重校正、显式否决误用方法留痕、<1KB 增量补丁精修、相关性/回归诊断图及异地零参复跑。 |
-| `科研数据可视化` | [`sci-data-viz`](./sci-data-viz) | 科研数据可视化 | 面向科研表格与只读 SQLite 数据库的一键多面板出版级可视化（run_viz_pipeline）Skill：先读字典与非静默清洗、假设检验与防反模式选图、<1.2KB 增量规格补丁、CJK/MathTeX 零缺字与色盲审计、300DPI PNG/PDF/SVG 导出及异地复跑核验。 |
+| `科研数据可视化` | [`sci-data-viz`](./sci-data-viz) | 科研数据可视化 | 面向科研表格与只读 SQLite 数据库的一键多面板出版级可视化（v2.1.0 run_viz_pipeline）Skill：无 BOM UTF-16/GB18030/删失/50 位十进制单位换算与 SQLite 逐格对账、正态/Levene 假设路由与精确 Welch ANOVA、分组散点分层 OLS 拟合与辛普森悖论守卫、论文级双语图注、300DPI PNG/PDF/SVG 导出、1e-4 独立图-数复核、严格递归 Schema 校验及异地隔离复现。 |
 | `多步骤数据分析` | [`scientific-multistep-analysis`](./scientific-multistep-analysis) | 科研多步骤数据分析 | 面向多表科研数据与只读 SQLite 数据库的 6 阶段一键多步骤分析（run_pipeline）Skill：自动安全外键 LEFT JOIN、字典对齐血缘清洗、假设闸门检验与纯标准库 HC3 稳健回归、三路敏感性矩阵、同源四图、<1KB 增量补丁及异地零参复跑。 |
 | `学术PPT模板适配` | [`academic-template-fit`](./academic-template-fit) | 学术 PPT 模板与格式适配 | 将论文、科研材料与起始幻灯片迁入指定 PPTX/POTX 模板（v5.5 Brain-First 视觉组件引擎）：一步全量探针 300 DPI 无图注切图（含 Nature 竖线图注）、物理 y 坐标 1-to-1 拆行表与多 PDF 隔离、8 类原生 OOXML 组件零静默丢弃排版、母版 SHA-256 严格守恒、表格 0/headers 保真、WCAG 对比度核验与独立验收。 |
 
