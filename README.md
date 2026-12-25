@@ -26,7 +26,7 @@
 | `统计分析与解读` | [`sci-stats-interpreter`](./sci-stats-interpreter) | 统计分析与结果解读 | 面向科研表格与只读 SQLite 数据库的一键端到端统计分析（auto-suite）Skill：留痕清洗与整型分组识别、正态/方差齐性假设自动路由检验与多重校正、显式否决误用方法留痕、<1KB 增量补丁精修、相关性/回归诊断图及异地零参复跑。 |
 | `科研数据可视化` | [`sci-data-viz`](./sci-data-viz) | 科研数据可视化 | 面向科研表格与只读 SQLite 数据库的正交算子可验证可视化（v3.2.0 probe → viz_plan → render）Skill：多编码与删失解析、显式受控十进制 SI 单位统一、SQLite 多表 JOIN 与面板级队列过滤、ANOVA/精确 Welch ANOVA/Kruskal + Holm 检验、分层/整体/对数坐标 OLS 回归、CVD/灰度与字形/重叠审计、300DPI PNG/PDF/SVG 导出、1e-4 独立图-数复算及递归 JSON Schema 契约校验。 |
 | `多步骤数据分析` | [`scientific-multistep-analysis`](./scientific-multistep-analysis) | 科研多步骤数据分析 | 面向多表科研数据与只读 SQLite 数据库的 6 阶段一键多步骤分析（run_pipeline）Skill：自动安全外键 LEFT JOIN、字典对齐血缘清洗、假设闸门检验与纯标准库 HC3 稳健回归、三路敏感性矩阵、同源四图、<1KB 增量补丁及异地零参复跑。 |
-| `学术PPT模板适配` | [`academic-template-fit`](./academic-template-fit) | 学术 PPT 模板与格式适配 | 将论文、科研材料与起始幻灯片迁入指定 PPTX/POTX 模板（v5.5 Brain-First 视觉组件引擎）：一步全量探针 300 DPI 无图注切图（含 Nature 竖线图注）、物理 y 坐标 1-to-1 拆行表与多 PDF 隔离、8 类原生 OOXML 组件零静默丢弃排版、母版 SHA-256 严格守恒、表格 0/headers 保真、WCAG 对比度核验与独立验收。 |
+| `学术PPT模板适配` | [`academic-template-fit`](./academic-template-fit) | 学术 PPT 模板与格式适配 | 将学术论文、科研材料与旧稿迁入指定 PPTX/POTX 模板（v6.2 纯 Linux 评测容器适配版）：一步探针 300 DPI 自动无图注切图（含无 PyMuPDF 时 Poppler 降级切图）、跨模板原生可编辑图表与内嵌 .xlsx SHA-256 保真及四象限明暗自适应、9 类原生 OOXML 学术组件与右侧 Logo 障碍避让、真动态页码与零 AutoFit、严格契约裁剪/任意拒答枚举兜底与独立核验。 |
 
 ## 怎么用这些 Skill
 
