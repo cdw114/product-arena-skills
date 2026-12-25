@@ -1,21 +1,17 @@
-"""Read-only SQLite database schema/type-affinity auditor and query runner.
-
-Guards against SQLite's dynamic typing pitfalls (e.g., strings silently stored
-in REAL/INTEGER columns), inspects foreign keys and metadata/unit tables, and
-logs every executed SQL query with honest failure diagnostics.
-"""
+"""Read-only SQLite schema/type-affinity auditor and query runner."""
 
 from __future__ import annotations
 
 import csv
 import hashlib
-import json
-import os
 import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_READONLY_SQL_START = re.compile(r"^\s*(SELECT|WITH|PRAGMA|EXPLAIN)\b", re.IGNORECASE)
+_MUTATING_SQL = re.compile(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|VACUUM|REINDEX)\b", re.IGNORECASE)
 
 
 def sha256_file(path: Path) -> str:
@@ -26,304 +22,149 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _quote_ident(name: str) -> str:
+def _q(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _open_readonly(db_path: Path) -> sqlite3.Connection:
+def _open_ro(db_path: Path) -> sqlite3.Connection:
     if not db_path.exists():
-        raise FileNotFoundError(f"SQLite database not found: {db_path}")
+        raise FileNotFoundError(f"DB not found: {db_path}")
     if db_path.stat().st_size == 0:
-        raise sqlite3.DatabaseError(f"SQLite file is empty (0 bytes): {db_path}")
-    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+        raise sqlite3.DatabaseError(f"Empty SQLite: {db_path}")
+    uri = db_path.resolve().as_uri()
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+    except sqlite3.OperationalError:
+        if conn is not None:
+            conn.close()
+        conn = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def _is_declared_numeric(decl_type: str) -> bool:
-    up = (decl_type or "").upper()
-    return any(tok in up for tok in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC"))
-
-
-def _looks_like_metadata_table(name: str) -> bool:
-    low = name.lower()
-    return any(
-        tok in low
-        for tok in ("dict", "meta", "unit", "schema", "variable", "column", "codebook", "info")
-    )
-
-
 def inspect_sqlite(db_path: str | Path, sample_rows: int = 5) -> Dict[str, Any]:
-    """Perform comprehensive read-only schema, storage-class, and FK audit."""
     path = Path(db_path)
-    report: Dict[str, Any] = {
-        "path": str(path),
-        "status": "ok",
-        "sha256": None,
-        "size_bytes": None,
-        "sqlite_version": sqlite3.sqlite_version,
-        "tables": [],
-        "views": [],
-        "metadata_tables_preview": {},
-        "type_affinity_anomalies": [],
-        "warnings": [],
-        "error": None,
-    }
+    report: Dict[str, Any] = {"path": str(path), "status": "ok", "sha256": None, "size_bytes": None, "sqlite_version": sqlite3.sqlite_version, "integrity_check": None, "tables": [], "views": [], "broken_views": [], "metadata_tables_preview": {}, "type_affinity_anomalies": [], "warnings": [], "error": None}
     try:
-        if not path.exists():
-            raise FileNotFoundError(f"SQLite database not found: {path}")
-        report["size_bytes"] = path.stat().st_size
-        report["sha256"] = sha256_file(path)
-        conn = _open_readonly(path)
+        conn = _open_ro(path)
+        report["size_bytes"], report["sha256"] = path.stat().st_size, sha256_file(path)
+        if Path(f"{path}-wal").exists():
+            report["warnings"].append("Sibling -wal detected; opened read-only.")
     except Exception as exc:
-        report["status"] = "failed"
-        report["error"] = f"{type(exc).__name__}: {exc}"
-        report["warnings"].append(
-            f"Unable to open SQLite database '{path}': {report['error']}. "
-            "Do not fabricate table contents; report database unavailability honestly."
-        )
+        report.update({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+        report["warnings"].append(f"Cannot open SQLite '{path}': {report['error']}.")
         return report
 
     try:
         cur = conn.cursor()
-        cur.execute(
-            "SELECT type, name, sql FROM sqlite_master "
-            "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' "
-            "ORDER BY type, name"
-        )
-        objects = cur.fetchall()
-        if not objects:
-            report["warnings"].append("SQLite database contains no user tables or views.")
+        try:
+            ic = [str(r[0]) for r in cur.execute("PRAGMA quick_check(5)").fetchall() if r]
+            report["integrity_check"] = "ok" if ic == ["ok"] else "; ".join(ic)
+        except Exception as exc:
+            report["integrity_check"] = f"error: {exc}"
 
-        for obj in objects:
-            obj_type = obj["type"]
-            name = obj["name"]
-            ddl = obj["sql"]
-            qname = _quote_ident(name)
+        objs = cur.execute("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name").fetchall()
+        for obj in objs:
+            otype, name, ddl = obj["type"], obj["name"], obj["sql"]
+            qn = _q(name)
             try:
-                row_count = int(cur.execute(f"SELECT COUNT(*) FROM {qname}").fetchone()[0])
+                rcnt = int(cur.execute(f"SELECT COUNT(*) FROM {qn}").fetchone()[0])
+                cinfo = cur.execute(f"PRAGMA table_info({qn})").fetchall()
             except Exception as exc:
-                report["warnings"].append(f"Failed counting rows in {obj_type} '{name}': {exc}")
-                row_count = -1
+                report["warnings"].append(f"Failed inspecting {otype} '{name}': {exc}")
+                if otype == "view":
+                    report["broken_views"].append({"name": name, "ddl": ddl, "error": str(exc)})
+                    report["views"].append({"name": name, "row_count": -1, "status": "broken", "ddl": ddl, "error": str(exc), "columns": [], "foreign_keys": [], "sample_rows": []})
+                    continue
+                rcnt, cinfo = -1, []
 
-            cols_info = cur.execute(f"PRAGMA table_info({qname})").fetchall()
-            fks_info = (
-                cur.execute(f"PRAGMA foreign_key_list({qname})").fetchall()
-                if obj_type == "table"
-                else []
-            )
+            fks = cur.execute(f"PRAGMA foreign_key_list({qn})").fetchall() if otype == "table" else []
             columns: List[Dict[str, Any]] = []
-            for c in cols_info:
-                col_name = c["name"]
-                decl_type = c["type"] or ""
-                qcol = _quote_ident(col_name)
-                storage_classes: Dict[str, int] = {}
-                try:
-                    for sc, cnt in cur.execute(
-                        f"SELECT typeof({qcol}), COUNT(*) FROM {qname} GROUP BY typeof({qcol})"
-                    ).fetchall():
-                        storage_classes[str(sc)] = int(cnt)
-                except Exception as exc:
-                    storage_classes["error"] = -1
-                    report["warnings"].append(
-                        f"Failed typeof audit on {name}.{col_name}: {exc}"
-                    )
+            for c in cinfo:
+                cname, dtype = c["name"], c["type"] or ""
+                qc = _q(cname)
+                sc_map = {str(sc): int(cnt) for sc, cnt in cur.execute(f"SELECT typeof({qc}), COUNT(*) FROM {qn} GROUP BY typeof({qc})").fetchall()}
+                non_null = {k for k in sc_map if k != "null"}
+                is_num = any(tok in dtype.upper() for tok in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC"))
+                if (is_num and ("text" in non_null or "blob" in non_null)) or (len(non_null) > 1 and not (non_null <= {"integer", "real"})):
+                    report["type_affinity_anomalies"].append({"table": name, "column": cname, "declared_type": dtype, "storage_classes": sc_map})
+                columns.append({"cid": int(c["cid"]), "name": cname, "declared_type": dtype, "notnull": bool(c["notnull"]), "default_value": c["dflt_value"], "primary_key": int(c["pk"]), "storage_classes": sc_map, "null_count": sc_map.get("null", 0)})
 
-                non_null_classes = {k: v for k, v in storage_classes.items() if k != "null"}
-                anomaly = None
-                if _is_declared_numeric(decl_type) and ("text" in non_null_classes or "blob" in non_null_classes):
-                    anomaly = {
-                        "table": name,
-                        "column": col_name,
-                        "declared_type": decl_type,
-                        "storage_classes": storage_classes,
-                        "issue": "Numeric-declared column contains text/blob storage values (SQLite dynamic typing).",
-                    }
-                    report["type_affinity_anomalies"].append(anomaly)
-                elif len(non_null_classes) > 1 and not (
-                    set(non_null_classes.keys()) <= {"integer", "real"}
-                ):
-                    anomaly = {
-                        "table": name,
-                        "column": col_name,
-                        "declared_type": decl_type,
-                        "storage_classes": storage_classes,
-                        "issue": "Column contains mixed non-null SQLite storage classes.",
-                    }
-                    report["type_affinity_anomalies"].append(anomaly)
-
-                columns.append(
-                    {
-                        "cid": int(c["cid"]),
-                        "name": col_name,
-                        "declared_type": decl_type,
-                        "notnull": bool(c["notnull"]),
-                        "default_value": c["dflt_value"],
-                        "primary_key": int(c["pk"]),
-                        "storage_classes": storage_classes,
-                        "null_count": storage_classes.get("null", 0),
-                    }
-                )
-
-            sample: List[Dict[str, Any]] = []
-            if sample_rows > 0 and row_count != 0:
-                try:
-                    for r in cur.execute(f"SELECT * FROM {qname} LIMIT {int(sample_rows)}").fetchall():
-                        sample.append({k: r[k] for k in r.keys()})
-                except Exception as exc:
-                    report["warnings"].append(f"Failed sampling {name}: {exc}")
-
-            entry = {
-                "name": name,
-                "row_count": row_count,
-                "ddl": ddl,
-                "columns": columns,
-                "foreign_keys": [
-                    {
-                        "id": int(fk["id"]),
-                        "from": fk["from"],
-                        "to_table": fk["table"],
-                        "to_column": fk["to"],
-                    }
-                    for fk in fks_info
-                ],
-                "sample_rows": sample,
-            }
-            if obj_type == "table":
-                report["tables"].append(entry)
-            else:
-                report["views"].append(entry)
-
-            if _looks_like_metadata_table(name) and row_count > 0 and row_count <= 200:
-                try:
-                    rows_all = [
-                        {k: r[k] for k in r.keys()}
-                        for r in cur.execute(f"SELECT * FROM {qname}").fetchall()
-                    ]
-                    report["metadata_tables_preview"][name] = rows_all
-                except Exception:
-                    pass
+            sample = [{k: r[k] for k in r.keys()} for r in cur.execute(f"SELECT * FROM {qn} LIMIT {int(sample_rows)}").fetchall()] if (sample_rows > 0 and rcnt > 0) else []
+            fk_list = [{"id": int(fk["id"]), "from": fk["from"], "to_table": fk["table"], "to_column": fk["to"]} for fk in fks]
+            (report["tables"] if otype == "table" else report["views"]).append({"name": name, "row_count": rcnt, "ddl": ddl, "columns": columns, "foreign_keys": fk_list, "sample_rows": sample})
+            if any(tok in name.lower() for tok in ("dict", "meta", "unit", "schema", "variable", "column", "codebook", "info")) and 0 < rcnt <= 200:
+                report["metadata_tables_preview"][name] = [{k: r[k] for k in r.keys()} for r in cur.execute(f"SELECT * FROM {qn}").fetchall()]
     except Exception as exc:
-        report["status"] = "failed"
-        report["error"] = f"{type(exc).__name__}: {exc}"
+        report["status"], report["error"] = "failed", f"{type(exc).__name__}: {exc}"
     finally:
         conn.close()
-
     return report
 
 
-_READONLY_SQL_START = re.compile(r"^\s*(SELECT|WITH|PRAGMA|EXPLAIN)\b", re.IGNORECASE)
-_MUTATING_SQL = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|VACUUM|REINDEX)\b",
-    re.IGNORECASE,
-)
-
-
-def execute_audited_query(
-    db_path: str | Path,
-    sql: str,
-    out_csv: Optional[str | Path] = None,
-    params: Optional[Sequence[Any]] = None,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Execute a read-only SQL query and return (rows, audit_record).
-
-    Never raises on SQL/DB errors; returns an empty list with honest failure
-    details in ``audit_record`` so the pipeline can document failed queries
-    transparently without fabricating data.
-    """
-    path = Path(db_path)
-    t0 = time.perf_counter()
-    audit: Dict[str, Any] = {
-        "db_path": str(path),
-        "db_sha256": None,
-        "sql": sql.strip(),
-        "params": list(params) if params is not None else [],
-        "status": "ok",
-        "row_count": 0,
-        "columns": [],
-        "elapsed_ms": 0.0,
-        "exported_csv": None,
-        "exported_csv_sha256": None,
-        "error": None,
-        "warnings": [],
-    }
+def execute_audited_query(db_path: str | Path, sql: str, out_csv: Optional[str | Path] = None, params: Optional[Sequence[Any]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    path, t0 = Path(db_path), time.perf_counter()
+    audit: Dict[str, Any] = {"db_path": str(path), "db_sha256": None, "sql": sql.strip(), "params": list(params or []), "status": "ok", "row_count": 0, "columns": [], "elapsed_ms": 0.0, "exported_csv": None, "exported_csv_sha256": None, "error": None, "warnings": []}
     if not _READONLY_SQL_START.match(sql) or _MUTATING_SQL.search(sql):
-        audit["status"] = "rejected"
-        audit["error"] = "Only read-only SELECT/WITH/PRAGMA queries are permitted."
-        audit["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        audit.update({"status": "rejected", "error": "Only read-only SELECT/WITH/PRAGMA allowed.", "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)})
         return [], audit
 
     conn: Optional[sqlite3.Connection] = None
+    rows: List[Dict[str, Any]] = []
     try:
-        if path.exists():
-            audit["db_sha256"] = sha256_file(path)
-        conn = _open_readonly(path)
+        conn = _open_ro(path)
+        audit["db_sha256"] = sha256_file(path)
         cur = conn.cursor()
-        if params is not None:
-            cur.execute(sql, tuple(params))
-        else:
-            cur.execute(sql)
+        cur.execute(sql, tuple(params)) if params is not None else cur.execute(sql)
         fetched = cur.fetchall()
         cols = [d[0] for d in cur.description] if cur.description else []
-        rows = [{col: r[idx] for idx, col in enumerate(cols)} for r in fetched]
-        audit["columns"] = cols
-        audit["row_count"] = len(rows)
-        if len(rows) == 0:
+        rows = [{col: r[i] for i, col in enumerate(cols)} for r in fetched]
+        audit["columns"], audit["row_count"] = cols, len(rows)
+        if not rows:
             audit["status"] = "empty"
-            audit["warnings"].append("Query succeeded but returned 0 rows.")
+            audit["warnings"].append("Query returned 0 rows.")
         if out_csv is not None and cols:
-            out_path = Path(out_csv)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with out_path.open("w", encoding="utf-8", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=cols)
-                writer.writeheader()
+            op = Path(out_csv)
+            op.parent.mkdir(parents=True, exist_ok=True)
+            with op.open("w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=cols, lineterminator="\n")
+                w.writeheader()
                 for row in rows:
-                    writer.writerow({c: ("" if row[c] is None else row[c]) for c in cols})
-            audit["exported_csv"] = str(out_path)
-            audit["exported_csv_sha256"] = sha256_file(out_path)
+                    w.writerow({c: ("" if row[c] is None else row[c]) for c in cols})
+            audit["exported_csv"], audit["exported_csv_sha256"] = str(op), sha256_file(op)
     except Exception as exc:
-        audit["status"] = "failed"
-        audit["error"] = f"{type(exc).__name__}: {exc}"
-        rows = []
+        audit["status"], audit["error"], rows = "failed", f"{type(exc).__name__}: {exc}", []
     finally:
         if conn is not None:
             conn.close()
         audit["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
-
     return rows, audit
 
 
 def extract_units_from_metadata_tables(inspect_report: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Heuristically extract field unit/description entries from SQLite metadata tables."""
     extracted: Dict[str, Dict[str, Any]] = {}
     for tbl_name, rows in inspect_report.get("metadata_tables_preview", {}).items():
         if not rows:
             continue
-        keys = list(rows[0].keys())
-        low_map = {k.lower(): k for k in keys}
-        field_key = next(
-            (low_map[k] for k in ("column_name", "field_name", "variable", "field", "column", "name") if k in low_map),
-            None,
-        )
-        unit_key = next(
-            (low_map[k] for k in ("unit", "units", "measurement_unit", "uom") if k in low_map),
-            None,
-        )
-        desc_key = next(
-            (low_map[k] for k in ("description", "meaning", "definition", "label", "notes") if k in low_map),
-            None,
-        )
-        if not field_key:
+        low_map = {k.lower(): k for k in rows[0].keys()}
+        fk = next((low_map[k] for k in ("column_name", "field_name", "variable", "field", "column", "name") if k in low_map), None)
+        uk = next((low_map[k] for k in ("unit", "units", "measurement_unit", "uom") if k in low_map), None)
+        dk = next((low_map[k] for k in ("description", "meaning", "definition", "label", "notes") if k in low_map), None)
+        if not fk:
             continue
         for r in rows:
-            fname = str(r.get(field_key, "")).strip()
-            if not fname:
-                continue
-            entry: Dict[str, Any] = {"source": f"sqlite:{tbl_name}"}
-            if unit_key and r.get(unit_key) not in (None, ""):
-                entry["unit"] = str(r[unit_key]).strip()
-            if desc_key and r.get(desc_key) not in (None, ""):
-                entry["description"] = str(r[desc_key]).strip()
-            extracted[fname] = entry
+            fn = str(r.get(fk, "")).strip()
+            if fn:
+                entry: Dict[str, Any] = {"source": f"sqlite:{tbl_name}"}
+                if uk and r.get(uk) not in (None, ""):
+                    entry["unit"] = str(r[uk]).strip()
+                if dk and r.get(dk) not in (None, ""):
+                    entry["description"] = str(r[dk]).strip()
+                extracted[fn] = entry
     return extracted

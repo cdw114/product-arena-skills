@@ -1,65 +1,26 @@
-"""Assumption-first, design-aware scientific statistical analysis engine.
-
-Supports:
-  - Descriptive statistics with units, distribution diagnostics, and CIs
-  - Normality (Shapiro-Wilk + skew/kurtosis large-N rule) & variance homogeneity
-    (Brown-Forsythe Levene + variance ratio)
-  - 2 independent groups (Welch t, Student t, Mann-Whitney U + Hedges' g,
-    Glass's Delta, Cliff's delta, rank-biserial r, Hodges-Lehmann shift + CIs)
-  - 2 paired groups (Paired t, Wilcoxon signed-rank + d_z, g_av, r_rb, HL + CIs)
-  - k >= 3 groups (One-way ANOVA, Welch ANOVA, Kruskal-Wallis + eta^2, omega^2,
-    epsilon^2 + Tukey HSD, Games-Howell, Dunn with Holm & BH-FDR post-hoc)
-  - Correlation (Pearson + Fisher-z CI, Spearman + bootstrap CI, Kendall tau-b,
-    multi-pair Holm/BH-FDR matrix)
-  - Simple & Multiple OLS regression (classic + HC3 robust SE, standardized beta,
-    Breusch-Pagan heteroscedasticity test, VIF, Cook's distance)
-  - Categorical contingency (Pearson chi^2, 2x2 Fisher exact, Cramer's V,
-    Odds Ratio, Risk Difference, Wilson proportion CIs)
-  - Automatic sensitivity matrix (method, outliers, duplicates) and CI-p audit
-"""
+"""Assumption-first, design-aware scientific statistical analysis engine."""
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 from .math_core import (
-    adjust_pvalues,
-    bootstrap_ci,
-    chi2_sf,
-    excess_kurtosis_g2,
-    f_sf,
-    fisher_exact_2x2,
-    is_finite,
-    mad_raw,
-    mann_whitney_exact_two_sided_p,
-    mat_invert,
-    mat_mul,
-    mat_transpose,
-    mean,
-    median,
-    norm_ppf,
-    norm_sf,
-    quantile,
-    rankdata,
-    shapiro_wilk,
-    skewness_g1,
-    sp_stats,
-    stdev,
-    studentized_range_ppf,
-    studentized_range_sf,
-    t_ppf,
-    t_sf_two_sided,
-    variance,
-    wilcoxon_exact_two_sided_p,
-    wilson_ci,
+    adjust_pvalues, bootstrap_ci, chi2_sf, excess_kurtosis_g2, f_sf, fisher_exact_2x2,
+    hodges_lehmann_paired_ci, hodges_lehmann_two_sample_ci, is_finite, mad_raw, mat_invert,
+    mean, median, newcombe_wilson_rd_ci, noncentral_t_ci_for_smd, norm_ppf, norm_sf,
+    quantile, rankdata, shapiro_wilk, skewness_g1, sp_stats, stdev, studentized_range_ppf,
+    studentized_range_sf, t_ppf, t_sf_two_sided, variance, wilson_ci,
 )
 
 
 def _clean_float(x: Any) -> Optional[float]:
-    if x is None:
+    if x is None or isinstance(x, bool):
         return None
     try:
         v = float(x)
@@ -68,2700 +29,1140 @@ def _clean_float(x: Any) -> Optional[float]:
         return None
 
 
-def _round_opt(x: Optional[float], digits: int = 6) -> Optional[float]:
-    if x is None or not is_finite(x):
-        return None
-    return round(float(x), digits)
+def _ci(a: Optional[float], b: Optional[float]) -> List[Optional[float]]:
+    return [_ro(a), _ro(b)]
 
 
-def _round_p(p: Optional[float]) -> Optional[float]:
-    """Round p-values without collapsing small p < 1e-4 to 0.0 or losing precision."""
+def _ro(x: Optional[float], digits: int = 6) -> Optional[float]:
+    return round(float(x), digits) if (x is not None and is_finite(x)) else None
+
+
+def _rp(p: Optional[float]) -> Optional[float]:
     if p is None or not is_finite(p):
         return None
-    pf = float(p)
-    if pf <= 0.0:
-        return 0.0
-    if pf >= 1e-4:
-        return round(pf, 8)
-    return float(f"{pf:.6e}")
+    pf = min(1.0, max(0.0, float(p)))
+    return 1e-300 if pf < 1e-300 else (round(pf, 8) if pf >= 1e-4 else float(f"{pf:.6e}"))
 
 
-def _format_p(p: Optional[float]) -> str:
+def _fp(p: Optional[float]) -> str:
     if p is None or not is_finite(p):
         return "NA"
-    if p < 1e-4:
-        return f"{p:.2e} (<0.0001)"
-    return f"{p:.4f}"
+    return "<1e-300 (<0.0001)" if p <= 1e-300 else (f"{p:.2e} (<0.0001)" if p < 1e-4 else f"{p:.4f}")
 
 
-def _effect_label_d(abs_d: float) -> str:
-    if abs_d < 0.2:
-        return "negligible (<0.2, Cohen convention)"
-    if abs_d < 0.5:
-        return "small (0.2-0.5, Cohen convention)"
-    if abs_d < 0.8:
-        return "medium (0.5-0.8, Cohen convention)"
-    return "large (>=0.8, Cohen convention)"
+def _mag(val: Optional[float], cuts: Sequence[Tuple[float, str]], tail: str) -> str:
+    if val is None or not is_finite(val):
+        return "uncomputable"
+    av = abs(float(val))
+    return next((lbl for thr, lbl in cuts if av < thr), tail)
 
 
-def _effect_label_cliffs(abs_delta: float) -> str:
-    if abs_delta < 0.147:
-        return "negligible (<0.147, Romano convention)"
-    if abs_delta < 0.33:
-        return "small (0.147-0.33, Romano convention)"
-    if abs_delta < 0.474:
-        return "medium (0.33-0.474, Romano convention)"
-    return "large (>=0.474, Romano convention)"
-
-
-def _effect_label_r(abs_r: float) -> str:
-    if abs_r < 0.1:
-        return "negligible (<0.1)"
-    if abs_r < 0.3:
-        return "small (0.1-0.3)"
-    if abs_r < 0.5:
-        return "moderate (0.3-0.5)"
-    return "strong (>=0.5)"
-
-
-def _effect_label_eta2(val: float) -> str:
-    if val < 0.01:
-        return "negligible (<0.01)"
-    if val < 0.06:
-        return "small (0.01-0.06)"
-    if val < 0.14:
-        return "medium (0.06-0.14)"
-    return "large (>=0.14)"
+_MD = ((0.2, "negligible (<0.2)"), (0.5, "small (0.2-0.5)"), (0.8, "medium (0.5-0.8)"))
+_MC = ((0.147, "negligible (<0.147)"), (0.33, "small (0.147-0.33)"), (0.474, "medium (0.33-0.474)"))
+_MR = ((0.1, "negligible (<0.1)"), (0.3, "small (0.1-0.3)"), (0.5, "moderate (0.3-0.5)"))
+_ME = ((0.01, "negligible (<0.01)"), (0.06, "small (0.01-0.06)"), (0.14, "medium (0.06-0.14)"))
+_UNSP = "unspecified (requires human confirmation)"
 
 
 def _practical_normality(n: int, sw_p: float, skew: float, kurt: float, alpha: float = 0.05) -> Tuple[bool, str]:
-    """Combine Shapiro-Wilk with sample-size-aware skew/kurtosis rules."""
     if n < 3:
-        return False, "n < 3: insufficient sample size to evaluate normality."
-    skew_ok = is_finite(skew) and abs(skew) < 2.0
-    kurt_ok = (not is_finite(kurt)) or abs(kurt) < 7.0
+        return False, "n < 3: insufficient sample size."
+    shape_ok = (is_finite(skew) and abs(skew) < 2.0) and ((not is_finite(kurt)) or abs(kurt) < 7.0)
     if n > 200:
-        if is_finite(sw_p) and sw_p < alpha and skew_ok and kurt_ok:
-            return (
-                True,
-                f"Shapiro-Wilk p={_format_p(sw_p)} is hypersensitive at large n={n}; "
-                f"|skew|={abs(skew):.2f}<2 and |excess_kurtosis|={abs(kurt):.2f}<7 indicate "
-                "practical normality (CLT applies for mean inference; non-parametric sensitivity still checked).",
-            )
-        if not (skew_ok and kurt_ok):
-            return (
-                False,
-                f"Substantial departure from normality (skew={skew:.2f}, excess_kurtosis={kurt:.2f}).",
-            )
-        return True, f"Consistent with normality (Shapiro-Wilk p={_format_p(sw_p)}, skew={skew:.2f})."
-    if is_finite(sw_p) and sw_p >= alpha:
-        return True, f"No evidence against normality (Shapiro-Wilk p={_format_p(sw_p)} >= {alpha})."
-    return (
-        False,
-        f"Departure from normality detected (Shapiro-Wilk p={_format_p(sw_p)} < {alpha}, skew={skew:.2f}).",
-    )
+        return (True, f"Large n={n}: practical normality holds.") if shape_ok else (False, f"Non-normal shape (skew={skew:.2f}).")
+    return (True, f"SW p={_fp(sw_p)} >= {alpha}.") if (is_finite(sw_p) and sw_p >= alpha) else (False, f"SW p={_fp(sw_p)} < {alpha} (skew={skew:.2f}).")
 
 
-# ---------------------------------------------------------------------------
-# 1. Descriptive statistics
-# ---------------------------------------------------------------------------
+def _ci_p_ok(lo: Optional[float], hi: Optional[float], pv: Optional[float], alpha: float = 0.05) -> Dict[str, Any]:
+    if lo is None or hi is None or pv is None or not all(is_finite(v) for v in (lo, hi, pv)):
+        return {"checked": False, "consistent": None, "note": "Missing CI or p."}
+    excl, sig = (lo > 0.0) or (hi < 0.0), pv < alpha
+    return {"checked": True, "ci_excludes_null": excl, "p_below_alpha": sig, "consistent": excl == sig, "note": f"CI [{lo:.4g}, {hi:.4g}] vs p={_fp(pv)}."}
 
 
-def describe_vector(
-    raw_values: Sequence[Any],
-    name: str = "value",
-    unit: Optional[str] = None,
-    alpha: float = 0.05,
-    seed: int = 42,
-    n_boot: int = 1000,
-) -> Dict[str, Any]:
-    """Compute comprehensive descriptive statistics with CIs and shape diagnosis."""
-    n_total = len(raw_values)
-    vals = [v for v in (_clean_float(x) for x in raw_values) if v is not None]
-    n_valid = len(vals)
-    n_missing = n_total - n_valid
-    miss_pct = (100.0 * n_missing / n_total) if n_total > 0 else 0.0
+def _t_test_dict(label: str, diff: float, se: float, df: float, alpha: float, degen_status: str) -> Dict[str, Any]:
+    if se <= 1e-18:
+        z = abs(diff) <= 1e-18
+        return {"test": label, "status": degen_status, "t": 0.0 if z else None, "df": _ro(df, 4), "p_value": 1.0 if z else None, "mean_diff": _ro(diff), "mean_diff_ci": _ci(diff, diff)}
+    tv, pv, hw = diff / se, t_sf_two_sided(diff / se, df), t_ppf(1.0 - alpha / 2.0, df) * se
+    return {"test": label, "status": "ok", "t": _ro(tv), "df": _ro(df, 4), "p_value": _rp(pv), "mean_diff": _ro(diff), "se_diff": _ro(se), "mean_diff_ci": _ci(diff - hw, diff + hw), "ci_p_consistency": _ci_p_ok(diff - hw, diff + hw, pv, alpha)}
 
-    out: Dict[str, Any] = {
-        "variable": name,
-        "unit": unit or "unspecified (requires human confirmation)",
-        "n_total": n_total,
-        "n_valid": n_valid,
-        "n_missing": n_missing,
-        "missing_pct": round(miss_pct, 4),
+
+def describe_vector(raw_values: Sequence[Any], name: str = "value", unit: Optional[str] = None, alpha: float = 0.05, seed: int = 42, n_boot: int = 1000) -> Dict[str, Any]:
+    nt, vals = len(raw_values), [v for v in (_clean_float(x) for x in raw_values) if v is not None]
+    nv, nm, us = len(vals), nt - len(vals), unit or _UNSP
+    base: Dict[str, Any] = {"variable": name, "unit": us, "n_total": nt, "n_valid": nv, "n_missing": nm, "missing_pct": round((100.0 * nm / nt) if nt else 0.0, 4)}
+    if nv == 0:
+        return {**base, "status": "all_missing", "recommended_summary_format": "uncomputable"}
+
+    sv, m = sorted(vals), mean(vals)
+    sd = stdev(vals, ddof=1) if nv >= 2 else float("nan")
+    se = (sd / math.sqrt(nv)) if (nv >= 2 and is_finite(sd)) else float("nan")
+    hw_m = t_ppf(1.0 - alpha / 2.0, nv - 1) * se if (nv >= 2 and is_finite(se) and se > 0.0) else None
+    mci = _ci(m - hw_m, m + hw_m) if hw_m is not None else (_ci(m, m) if (nv >= 2 and is_finite(sd) and sd == 0.0) else [None, None])
+    q1, med, q3 = quantile(sv, 0.25), quantile(sv, 0.5), quantile(sv, 0.75)
+    med_ci = _ci(*bootstrap_ci(lambda a: median(a), [vals], n_boot=n_boot, alpha=alpha, seed=seed)[:2]) if (nv >= 3 and sv[0] != sv[-1]) else _ci(med, med)
+
+    sk, ku = (skewness_g1(vals) if nv >= 3 else float("nan")), (excess_kurtosis_g2(vals) if nv >= 4 else float("nan"))
+    sww, swp = shapiro_wilk(vals) if 3 <= nv <= 5000 else (float("nan"), float("nan"))
+    nok, nnote = _practical_normality(nv, swp, sk, ku, alpha=alpha)
+    zv = bool(nv >= 2 and is_finite(sd) and sd == 0.0)
+    sym = nok and (not is_finite(sk) or abs(sk) < 1.0) and (not is_finite(ku) or abs(ku) < 3.0) and not (nv > 200 and is_finite(swp) and swp < alpha and q1 == sv[0] and is_finite(sk) and abs(sk) >= 0.75)
+
+    return {
+        **base, "status": "zero_variance" if zv else "ok", "zero_variance": zv, "mean": _ro(m), "sd_ddof1": _ro(sd), "se": _ro(se), "mean_ci": mci,
+        "median": _ro(med), "median_ci_bootstrap": med_ci, "q1": _ro(q1), "q3": _ro(q3), "iqr": _ro(q3 - q1), "mad": _ro(mad_raw(vals)),
+        "min": _ro(sv[0]), "max": _ro(sv[-1]), "range": _ro(sv[-1] - sv[0]), "skewness_g1": _ro(sk), "excess_kurtosis_g2": _ro(ku),
+        "cv": _ro((sd / abs(m)) if (is_finite(sd) and abs(m) > 1e-12) else None),
+        "normality": {"test": "Shapiro-Wilk" if 3 <= nv <= 5000 else "not_applicable", "W": _ro(sww), "p_value": _rp(swp), "practically_normal": nok, "note": nnote},
+        "recommended_summary_format": "mean_sd" if (sym and not zv) else "median_iqr",
     }
-    if n_valid == 0:
-        out["status"] = "all_missing"
-        out["recommended_summary_format"] = "uncomputable"
-        return out
-
-    svals = sorted(vals)
-    m = mean(vals)
-    sd = stdev(vals, ddof=1) if n_valid >= 2 else float("nan")
-    se = (sd / math.sqrt(n_valid)) if (n_valid >= 2 and is_finite(sd)) else float("nan")
-    if n_valid >= 2 and is_finite(se) and se > 0.0:
-        tcrit = t_ppf(1.0 - alpha / 2.0, n_valid - 1)
-        mean_ci = [m - tcrit * se, m + tcrit * se]
-    elif n_valid >= 2 and is_finite(sd) and sd == 0.0:
-        mean_ci = [m, m]
-    else:
-        mean_ci = [None, None]
-
-    q1 = quantile(svals, 0.25)
-    med = quantile(svals, 0.5)
-    q3 = quantile(svals, 0.75)
-    iqr = q3 - q1
-    mad = mad_raw(vals)
-    if n_valid >= 3 and svals[0] != svals[-1]:
-        med_lo, med_hi, _ = bootstrap_ci(lambda a: median(a), [vals], n_boot=n_boot, alpha=alpha, seed=seed)
-        med_ci = [_round_opt(med_lo), _round_opt(med_hi)]
-    else:
-        med_ci = [_round_opt(med), _round_opt(med)]
-
-    skew = skewness_g1(vals) if n_valid >= 3 else float("nan")
-    kurt = excess_kurtosis_g2(vals) if n_valid >= 4 else float("nan")
-    sw_w, sw_p = shapiro_wilk(vals) if 3 <= n_valid <= 5000 else (float("nan"), float("nan"))
-    norm_ok, norm_note = _practical_normality(n_valid, sw_p, skew, kurt, alpha=alpha)
-    zero_var = bool(n_valid >= 2 and is_finite(sd) and sd == 0.0)
-    cv = (sd / abs(m)) if (is_finite(sd) and abs(m) > 1e-12) else None
-
-    rec_fmt = "mean_sd" if (norm_ok and not zero_var) else "median_iqr"
-    out.update(
-        {
-            "status": "ok" if not zero_var else "zero_variance",
-            "zero_variance": zero_var,
-            "mean": _round_opt(m),
-            "sd_ddof1": _round_opt(sd),
-            "se": _round_opt(se),
-            "mean_ci": [_round_opt(mean_ci[0]), _round_opt(mean_ci[1])],
-            "ci_level": round(1.0 - alpha, 4),
-            "ci_interpretation_note": (
-                f"The {int(round((1-alpha)*100))}% CI estimates uncertainty around the population mean, "
-                "NOT the range covering individual observations (use SD or IQR/quantiles for individual spread)."
-            ),
-            "median": _round_opt(med),
-            "median_ci_bootstrap": med_ci,
-            "q1": _round_opt(q1),
-            "q3": _round_opt(q3),
-            "iqr": _round_opt(iqr),
-            "mad": _round_opt(mad),
-            "min": _round_opt(svals[0]),
-            "max": _round_opt(svals[-1]),
-            "range": _round_opt(svals[-1] - svals[0]),
-            "quantiles": {
-                "p5": _round_opt(quantile(svals, 0.05)),
-                "p10": _round_opt(quantile(svals, 0.10)),
-                "p25": _round_opt(q1),
-                "p50": _round_opt(med),
-                "p75": _round_opt(q3),
-                "p90": _round_opt(quantile(svals, 0.90)),
-                "p95": _round_opt(quantile(svals, 0.95)),
-            },
-            "skewness_g1": _round_opt(skew),
-            "excess_kurtosis_g2": _round_opt(kurt),
-            "cv": _round_opt(cv),
-            "normality": {
-                "test": "Shapiro-Wilk" if 3 <= n_valid <= 5000 else "not_applicable",
-                "W": _round_opt(sw_w),
-                "p_value": _round_p(sw_p),
-                "practically_normal": norm_ok,
-                "note": norm_note,
-            },
-            "recommended_summary_format": rec_fmt,
-            "recommended_summary_text": (
-                f"Mean = {m:.4g} (SD = {sd:.4g}, 95% CI [{mean_ci[0]:.4g}, {mean_ci[1]:.4g}]) {out['unit']}"
-                if (rec_fmt == "mean_sd" and is_finite(sd) and mean_ci[0] is not None)
-                else f"Median = {med:.4g} (IQR = {iqr:.4g} [{q1:.4g}, {q3:.4g}]) {out['unit']}"
-            ),
-        }
-    )
-    return out
-
-
-# ---------------------------------------------------------------------------
-# 2. Assumption checks (Brown-Forsythe Levene + per-group normality)
-# ---------------------------------------------------------------------------
 
 
 def levene_brown_forsythe(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
-    """Brown-Forsythe median-centered Levene test for homogeneity of variance."""
-    valid_groups = [list(g) for g in groups if len(g) >= 2]
-    k = len(valid_groups)
-    n_tot = sum(len(g) for g in valid_groups)
-    if k < 2 or n_tot <= k:
-        return {"test": "Levene (Brown-Forsythe, center=median)", "status": "insufficient_data", "F": None, "df1": None, "df2": None, "p_value": None}
-    if sp_stats is not None:
-        stat, p = sp_stats.levene(*valid_groups, center="median")
-        if math.isfinite(float(stat)) and math.isfinite(float(p)):
-            return {
-                "test": "Levene (Brown-Forsythe, center=median)",
-                "status": "ok",
-                "F": _round_opt(float(stat)),
-                "df1": k - 1,
-                "df2": n_tot - k,
-                "p_value": _round_opt(float(p), 8),
-            }
-    z_groups = []
-    for g in valid_groups:
-        med = median(g)
-        z_groups.append([abs(x - med) for x in g])
-    z_all = [z for zg in z_groups for z in zg]
-    grand = mean(z_all)
-    ss_b = math.fsum(len(zg) * (mean(zg) - grand) ** 2 for zg in z_groups)
-    ss_w = math.fsum(math.fsum((z - mean(zg)) ** 2 for z in zg) for zg in z_groups)
-    df1 = k - 1
-    df2 = n_tot - k
-    if ss_w <= 1e-18:
-        return {
-            "test": "Levene (Brown-Forsythe, center=median)",
-            "status": "degenerate_zero_within_dispersion",
-            "F": 0.0 if ss_b <= 1e-18 else None,
-            "df1": df1,
-            "df2": df2,
-            "p_value": 1.0 if ss_b <= 1e-18 else 0.0,
-        }
-    f_val = (ss_b / df1) / (ss_w / df2)
-    p_val = f_sf(f_val, df1, df2)
-    return {
-        "test": "Levene (Brown-Forsythe, center=median)",
-        "status": "ok",
-        "F": _round_opt(f_val),
-        "df1": df1,
-        "df2": df2,
-        "p_value": _round_p(p_val),
-    }
+    vg = [list(g) for g in groups if len(g) >= 2]
+    k, nt, lbl = len(vg), sum(len(g) for g in vg), "Levene (Brown-Forsythe, center=median)"
+    if k < 2 or nt <= k:
+        return {"test": lbl, "status": "insufficient_data", "F": None, "df1": None, "df2": None, "p_value": None}
+    st, p = sp_stats.levene(*vg, center="median")
+    if math.isfinite(float(st)) and math.isfinite(float(p)):
+        return {"test": lbl, "status": "ok", "F": _ro(float(st)), "df1": k - 1, "df2": nt - k, "p_value": _rp(float(p))}
+    meds = [median(g) for g in vg]
+    za = [abs(x - med) for g, med in zip(vg, meds) for x in g]
+    ssb = sum(len(g) * (mean([abs(x - med) for x in g]) - mean(za)) ** 2 for g, med in zip(vg, meds))
+    return {"test": lbl, "status": "degenerate_zero_within_dispersion", "F": 0.0 if ssb <= 1e-18 else None, "df1": k - 1, "df2": nt - k, "p_value": 1.0 if ssb <= 1e-18 else 0.0}
 
 
-def check_group_assumptions(
-    grouped: Dict[str, List[float]],
-    alpha: float = 0.05,
-) -> Dict[str, Any]:
-    """Run full pre-test assumption checks across 2 or more independent groups."""
-    names = list(grouped.keys())
-    ns = {g: len(v) for g, v in grouped.items()}
-    vars_map = {g: (variance(v, ddof=1) if len(v) >= 2 else float("nan")) for g, v in grouped.items()}
-    zero_var_groups = [g for g, var in vars_map.items() if is_finite(var) and var <= 1e-18]
-    insufficient_groups = [g for g, n in ns.items() if n < 3]
-
-    normality_by_group: Dict[str, Dict[str, Any]] = {}
-    all_normal = True
-    for g in names:
-        vals = grouped[g]
+def check_group_assumptions(grouped: Dict[str, List[float]], alpha: float = 0.05) -> Dict[str, Any]:
+    names, ns = list(grouped.keys()), {g: len(v) for g, v in grouped.items()}
+    vmap = {g: (variance(v, ddof=1) if len(v) >= 2 else float("nan")) for g, v in grouped.items()}
+    zv_g = [g for g, v in vmap.items() if is_finite(v) and v <= 1e-18]
+    nbg, all_n = {}, True
+    for g, vals in grouped.items():
         n = len(vals)
-        skew = skewness_g1(vals) if n >= 3 else float("nan")
-        kurt = excess_kurtosis_g2(vals) if n >= 4 else float("nan")
-        sw_w, sw_p = shapiro_wilk(vals) if 3 <= n <= 5000 else (float("nan"), float("nan"))
-        ok, note = _practical_normality(n, sw_p, skew, kurt, alpha=alpha)
-        if not ok:
-            all_normal = False
-        normality_by_group[g] = {
-            "n": n,
-            "W": _round_opt(sw_w),
-            "p_value": _round_p(sw_p),
-            "skewness_g1": _round_opt(skew),
-            "excess_kurtosis_g2": _round_opt(kurt),
-            "practically_normal": ok,
-            "note": note,
-        }
-
+        sk, ku = (skewness_g1(vals) if n >= 3 else float("nan")), (excess_kurtosis_g2(vals) if n >= 4 else float("nan"))
+        sww, swp = shapiro_wilk(vals) if 3 <= n <= 5000 else (float("nan"), float("nan"))
+        ok, note = _practical_normality(n, swp, sk, ku, alpha=alpha)
+        all_n = all_n and ok
+        nbg[g] = {"n": n, "W": _ro(sww), "p_value": _rp(swp), "skewness_g1": _ro(sk), "excess_kurtosis_g2": _ro(ku), "practically_normal": ok, "note": note}
     lev = levene_brown_forsythe([grouped[g] for g in names])
-    pos_vars = [v for v in vars_map.values() if is_finite(v) and v > 0.0]
-    var_ratio = (max(pos_vars) / min(pos_vars)) if len(pos_vars) >= 2 else None
-    levene_p = lev.get("p_value")
-    homoscedastic = bool(
-        (levene_p is None or levene_p >= alpha)
-        and (var_ratio is None or var_ratio <= 4.0)
-        and not zero_var_groups
-    )
-
-    min_n = min(ns.values()) if ns else 0
-    max_n = max(ns.values()) if ns else 0
-    balanced = (max_n / max(1, min_n)) <= 1.5 if min_n > 0 else False
-
+    pv = [v for v in vmap.values() if is_finite(v) and v > 0.0]
+    vr, lp = ((max(pv) / min(pv)) if len(pv) >= 2 else None), lev.get("p_value")
+    mn, mx = (min(ns.values()), max(ns.values())) if ns else (0, 0)
     return {
-        "n_groups": len(names),
-        "group_sizes": ns,
-        "min_group_n": min_n,
-        "balanced_design": balanced,
-        "insufficient_n_groups": insufficient_groups,
-        "zero_variance_groups": zero_var_groups,
-        "normality_by_group": normality_by_group,
-        "all_groups_practically_normal": all_normal,
-        "homogeneity_of_variance": lev,
-        "variance_ratio_max_to_min": _round_opt(var_ratio, 4),
-        "homoscedastic": homoscedastic,
+        "n_groups": len(names), "group_sizes": ns, "min_group_n": mn, "balanced_design": (mx / max(1, mn)) <= 1.5 if mn > 0 else False,
+        "insufficient_n_groups": [g for g, n in ns.items() if n < 3], "zero_variance_groups": zv_g, "normality_by_group": nbg,
+        "all_groups_practically_normal": all_n, "homogeneity_of_variance": lev, "variance_ratio_max_to_min": _ro(vr, 4),
+        "homoscedastic": bool((lp is None or lp >= alpha) and (vr is None or vr <= 4.0) and not zv_g),
     }
 
 
-# ---------------------------------------------------------------------------
-# 3. Effect-size & non-parametric building blocks
-# ---------------------------------------------------------------------------
-
-
-def _hedges_g_independent(x1: Sequence[float], x2: Sequence[float], welch: bool = True) -> Tuple[float, float, float]:
-    """Return (hedges_g, cohens_d, se_g) for x1 - x2."""
+def _hedges_g_ind(x1: Sequence[float], x2: Sequence[float], welch: bool = True) -> Tuple[float, float, float]:
     n1, n2 = len(x1), len(x2)
     if n1 < 2 or n2 < 2:
         return float("nan"), float("nan"), float("nan")
-    v1 = variance(x1, ddof=1)
-    v2 = variance(x2, ddof=1)
-    diff = mean(x1) - mean(x2)
-    if welch:
-        denom = math.sqrt(0.5 * (v1 + v2))
-        df = n1 + n2 - 2
-    else:
-        sp2 = ((n1 - 1) * v1 + (n2 - 1) * v2) / (n1 + n2 - 2)
-        denom = math.sqrt(sp2)
-        df = n1 + n2 - 2
-    if denom <= 1e-18:
+    v1, v2, diff, df = variance(x1, ddof=1), variance(x2, ddof=1), mean(x1) - mean(x2), n1 + n2 - 2
+    den = math.sqrt(0.5 * (v1 + v2)) if welch else math.sqrt(((n1 - 1) * v1 + (n2 - 1) * v2) / df)
+    if den <= 1e-18:
         return (0.0 if abs(diff) <= 1e-18 else float("nan")), float("nan"), float("nan")
-    d = diff / denom
-    # Exact/accurate Hedges correction factor J(df)
-    j = 1.0 - 3.0 / (4.0 * df - 1.0)
-    g = j * d
-    se_g = math.sqrt((n1 + n2) / (n1 * n2) + (g * g) / (2.0 * (n1 + n2)))
-    return g, d, se_g
+    d = diff / den
+    g = (1.0 - 3.0 / (4.0 * df - 1.0)) * d
+    return g, d, math.sqrt((n1 + n2) / (n1 * n2) + (g * g) / (2.0 * (n1 + n2)))
 
 
 def _cliffs_delta(x1: Sequence[float], x2: Sequence[float]) -> float:
-    """Exact Cliff's delta in [-1, 1] (positive when x1 > x2)."""
     n1, n2 = len(x1), len(x2)
     if n1 == 0 or n2 == 0:
         return float("nan")
-    # O((n1+n2) log(n1+n2)) via sorted search
     s2 = sorted(x2)
-    import bisect
-
-    gt = 0
-    lt = 0
-    for a in x1:
-        lo = bisect.bisect_left(s2, a)
-        hi = bisect.bisect_right(s2, a)
-        gt += lo
-        lt += n2 - hi
-    return (gt - lt) / (n1 * n2)
+    return sum(bisect.bisect_left(s2, a) - (n2 - bisect.bisect_right(s2, a)) for a in x1) / (n1 * n2)
 
 
-def _hodges_lehmann_two_sample(x1: Sequence[float], x2: Sequence[float], seed: int = 42) -> float:
-    """Median of pairwise differences x1_i - x2_j."""
+def _hl_fast(x1: Sequence[float], x2: Sequence[float], seed: int = 42) -> float:
     n1, n2 = len(x1), len(x2)
     if n1 == 0 or n2 == 0:
         return float("nan")
     if n1 * n2 <= 25000:
-        diffs = [a - b for a in x1 for b in x2]
-    else:
-        rng = random.Random(seed)
-        diffs = [x1[rng.randrange(n1)] - x2[rng.randrange(n2)] for _ in range(25000)]
-    return median(diffs)
+        return float(np.median(np.subtract.outer(np.asarray(x1, dtype=float), np.asarray(x2, dtype=float))))
+    rng = random.Random(seed)
+    return median([x1[rng.randrange(n1)] - x2[rng.randrange(n2)] for _ in range(25000)])
 
 
-def _mann_whitney_u_core(x1: Sequence[float], x2: Sequence[float]) -> Dict[str, Any]:
-    """Two-sided Mann-Whitney U with tie correction and rank-biserial r."""
+def _mwu_core(x1: Sequence[float], x2: Sequence[float]) -> Dict[str, Any]:
     n1, n2 = len(x1), len(x2)
     if n1 == 0 or n2 == 0:
         return {"status": "insufficient_data"}
-    combined = list(x1) + list(x2)
-    ranks, ties = rankdata(combined)
-    r1 = math.fsum(ranks[:n1])
-    u1 = r1 - n1 * (n1 + 1) / 2.0
-    u2 = n1 * n2 - u1
-    # Rank-biserial correlation: positive when x1 > x2
-    r_rb = (2.0 * u1) / (n1 * n2) - 1.0
-
-    if sp_stats is not None:
-        try:
-            res = sp_stats.mannwhitneyu(x1, x2, alternative="two-sided")
-            return {
-                "status": "ok",
-                "U1": _round_opt(float(res.statistic)),
-                "U_min": _round_opt(min(u1, u2)),
-                "p_value": _round_p(float(res.pvalue)),
-                "rank_biserial_r": _round_opt(r_rb),
-                "ties_present": bool(ties),
-                "method": "scipy.stats.mannwhitneyu",
-            }
-        except Exception:
-            pass
-
-    # Exact DP for small untied samples (matches scipy.stats.mannwhitneyu method='auto')
-    if not ties and n1 <= 8 and n2 <= 8:
-        p_ex = mann_whitney_exact_two_sided_p(n1, n2, int(round(min(u1, u2))))
-        return {
-            "status": "ok",
-            "U1": _round_opt(u1),
-            "U_min": _round_opt(min(u1, u2)),
-            "p_value": _round_p(p_ex),
-            "rank_biserial_r": _round_opt(r_rb),
-            "ties_present": False,
-            "method": "exact_dp",
-        }
-
-    n = n1 + n2
-    tie_corr = math.fsum(t ** 3 - t for t in ties)
-    denom_var = n1 * n2 * ((n + 1.0) - tie_corr / (n * (n - 1.0))) / 12.0 if n > 1 else 0.0
-    if denom_var <= 1e-18:
-        return {
-            "status": "degenerate_all_tied",
-            "U1": _round_opt(u1),
-            "U_min": _round_opt(min(u1, u2)),
-            "z": 0.0,
-            "p_value": 1.0,
-            "rank_biserial_r": 0.0,
-            "ties_present": True,
-            "method": "asymptotic_tie_corrected",
-        }
-    mu_u = 0.5 * n1 * n2
-    sd_u = math.sqrt(denom_var)
-    # Continuity correction
-    diff_u = abs(u1 - mu_u)
-    z = max(0.0, diff_u - 0.5) / sd_u
-    p = 2.0 * norm_sf(z)
-    return {
-        "status": "ok",
-        "U1": _round_opt(u1),
-        "U_min": _round_opt(min(u1, u2)),
-        "z": _round_opt((u1 - mu_u) / sd_u),
-        "p_value": _round_p(min(1.0, max(0.0, p))),
-        "rank_biserial_r": _round_opt(r_rb),
-        "ties_present": bool(ties),
-        "method": "asymptotic_tie_corrected_continuity",
-    }
+    ranks, ties = rankdata(list(x1) + list(x2))
+    u1 = sum(ranks[:n1]) - n1 * (n1 + 1) / 2.0
+    res = sp_stats.mannwhitneyu(x1, x2, alternative="two-sided")
+    pv = float(res.pvalue)
+    if not math.isfinite(pv):
+        return {"test": "Mann-Whitney U test", "status": "degenerate_all_tied", "U1": _ro(u1), "U_min": _ro(min(u1, n1 * n2 - u1)), "p_value": 1.0, "rank_biserial_r": 0.0, "ties_present": True}
+    return {"test": "Mann-Whitney U test", "status": "ok", "U1": _ro(float(res.statistic)), "U_min": _ro(min(u1, n1 * n2 - u1)), "p_value": _rp(pv), "rank_biserial_r": _ro((2.0 * u1) / (n1 * n2) - 1.0), "ties_present": bool(ties)}
 
 
-def _ci_p_consistency(ci_low: Optional[float], ci_high: Optional[float], p_val: Optional[float], null_val: float = 0.0, alpha: float = 0.05) -> Dict[str, Any]:
-    """Verify consistency between (1-alpha) CI excluding null_val and p < alpha."""
-    if ci_low is None or ci_high is None or p_val is None or not all(is_finite(v) for v in (ci_low, ci_high, p_val)):
-        return {"checked": False, "consistent": None, "note": "Missing CI or p-value."}
-    ci_excludes_null = (ci_low > null_val) or (ci_high < null_val)
-    p_sig = p_val < alpha
-    consistent = ci_excludes_null == p_sig
-    note = (
-        f"Consistent: {int(round((1-alpha)*100))}% CI [{ci_low:.4g}, {ci_high:.4g}] "
-        f"{'excludes' if ci_excludes_null else 'includes'} null={null_val} and p={_format_p(p_val)} "
-        f"{'<' if p_sig else '>='} {alpha}."
-        if consistent
-        else (
-            f"Borderline divergence: {int(round((1-alpha)*100))}% CI [{ci_low:.4g}, {ci_high:.4g}] "
-            f"{'excludes' if ci_excludes_null else 'includes'} null={null_val} while p={_format_p(p_val)} "
-            f"(can happen with bootstrap vs rank/exact tests near alpha={alpha}; interpret cautiously)."
-        )
-    )
-    return {"checked": True, "ci_excludes_null": ci_excludes_null, "p_below_alpha": p_sig, "consistent": consistent, "note": note}
+def _norm_forced(forced: Optional[str], aliases: Dict[str, str]) -> Optional[str]:
+    if not forced:
+        return None
+    return aliases.get(str(forced).strip().lower().replace("-", "_").replace(" ", "_").strip("_"))
 
 
-# ---------------------------------------------------------------------------
-# 4. Two independent groups comparison
-# ---------------------------------------------------------------------------
-
-
-def compare_two_groups(
-    group1_name: str,
-    x1_raw: Sequence[Any],
-    group2_name: str,
-    x2_raw: Sequence[Any],
-    outcome_name: str = "outcome",
-    unit: Optional[str] = None,
-    alpha: float = 0.05,
-    seed: int = 42,
-    n_boot: int = 1500,
-) -> Dict[str, Any]:
-    """Full two-group independent comparison with assumption routing, effect sizes & CIs."""
-    x1 = [v for v in (_clean_float(x) for x in x1_raw) if v is not None]
-    x2 = [v for v in (_clean_float(x) for x in x2_raw) if v is not None]
-    n1, n2 = len(x1), len(x2)
-    unit_str = unit or "unspecified (requires human confirmation)"
-
-    desc = {
-        group1_name: describe_vector(x1_raw, name=f"{outcome_name} [{group1_name}]", unit=unit_str, alpha=alpha, seed=seed, n_boot=min(n_boot, 1000)),
-        group2_name: describe_vector(x2_raw, name=f"{outcome_name} [{group2_name}]", unit=unit_str, alpha=alpha, seed=seed + 1, n_boot=min(n_boot, 1000)),
-    }
-
+def compare_two_groups(group1_name: str, x1_raw: Sequence[Any], group2_name: str, x2_raw: Sequence[Any], outcome_name: str = "outcome", unit: Optional[str] = None, alpha: float = 0.05, seed: int = 42, n_boot: int = 1500, forced_method: Optional[str] = None) -> Dict[str, Any]:
+    x1, x2 = [v for v in (_clean_float(x) for x in x1_raw) if v is not None], [v for v in (_clean_float(x) for x in x2_raw) if v is not None]
+    n1, n2, us = len(x1), len(x2), unit or _UNSP
+    desc = {group1_name: describe_vector(x1_raw, name=f"{outcome_name} [{group1_name}]", unit=us, alpha=alpha, seed=seed, n_boot=min(n_boot, 1000)), group2_name: describe_vector(x2_raw, name=f"{outcome_name} [{group2_name}]", unit=us, alpha=alpha, seed=seed + 1, n_boot=min(n_boot, 1000))}
     if n1 < 2 or n2 < 2:
-        return {
-            "design": "two_independent_groups",
-            "status": "blocked_insufficient_n",
-            "groups": [group1_name, group2_name],
-            "outcome": outcome_name,
-            "unit": unit_str,
-            "descriptives": desc,
-            "error": f"Insufficient valid observations (n1={n1}, n2={n2}); at least 2 valid observations per group required.",
-        }
+        return {"design": "two_independent_groups", "status": "blocked_insufficient_n", "groups": [group1_name, group2_name], "outcome": outcome_name, "unit": us, "descriptives": desc, "error": f"Insufficient valid observations (n1={n1}, n2={n2})."}
 
-    assumptions = check_group_assumptions({group1_name: x1, group2_name: x2}, alpha=alpha)
-    m1, m2 = mean(x1), mean(x2)
-    v1, v2 = variance(x1, ddof=1), variance(x2, ddof=1)
-    diff = m1 - m2
-    direction = f"{group1_name} - {group2_name}"
+    assump = check_group_assumptions({group1_name: x1, group2_name: x2}, alpha=alpha)
+    v1, v2, diff = variance(x1, ddof=1), variance(x2, ddof=1), mean(x1) - mean(x2)
+    den_df = ((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1)
+    df_w, df_s = (((v1 / n1 + v2 / n2) ** 2) / den_df if den_df > 0 else float(n1 + n2 - 2)), float(n1 + n2 - 2)
+    w_res = _t_test_dict("Welch's t-test", diff, math.sqrt(v1 / n1 + v2 / n2), df_w, alpha, "degenerate_zero_variance_both_groups")
+    s_res = _t_test_dict("Student's t-test (equal variances)", diff, math.sqrt((((n1 - 1) * v1 + (n2 - 1) * v2) / df_s) * (1.0 / n1 + 1.0 / n2)), df_s, alpha, "degenerate_zero_variance_both_groups")
 
-    # Parametric: Welch's t & Student's t
-    if v1 == 0.0 and v2 == 0.0:
-        welch_res = {
-            "test": "Welch's t-test",
-            "status": "degenerate_zero_variance_both_groups",
-            "t": 0.0 if abs(diff) <= 1e-18 else None,
-            "df": float(n1 + n2 - 2),
-            "p_value": 1.0 if abs(diff) <= 1e-18 else None,
-            "mean_diff": _round_opt(diff),
-            "mean_diff_ci": [_round_opt(diff), _round_opt(diff)],
-            "note": "Both groups have zero within-group variance; parametric t-test SE is 0.",
-        }
-        student_res = dict(welch_res, test="Student's t-test (equal variances)")
-    else:
-        se_w = math.sqrt(v1 / n1 + v2 / n2)
-        num_df = (v1 / n1 + v2 / n2) ** 2
-        den_df = ((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1)
-        df_w = num_df / den_df if den_df > 0 else float(n1 + n2 - 2)
-        t_w = diff / se_w
-        p_w = t_sf_two_sided(t_w, df_w)
-        tc_w = t_ppf(1.0 - alpha / 2.0, df_w)
-        welch_res = {
-            "test": "Welch's t-test",
-            "status": "ok",
-            "t": _round_opt(t_w),
-            "df": _round_opt(df_w, 4),
-            "p_value": _round_p(p_w),
-            "mean_diff": _round_opt(diff),
-            "se_diff": _round_opt(se_w),
-            "mean_diff_ci": [_round_opt(diff - tc_w * se_w), _round_opt(diff + tc_w * se_w)],
-            "ci_p_consistency": _ci_p_consistency(diff - tc_w * se_w, diff + tc_w * se_w, p_w, 0.0, alpha),
-        }
+    mwu = _mwu_core(x1, x2)
+    hls = _hl_fast(x1, x2, seed=seed)
+    hlo, hhi, _ = bootstrap_ci(lambda a, b: _hl_fast(a, b, seed=seed), [x1, x2], n_boot=min(n_boot, 800), alpha=alpha, seed=seed + 10)
+    mwu.update({"hodges_lehmann_shift": _ro(hls), "hodges_lehmann_ci_bootstrap": _ci(hlo, hhi), "ci_p_consistency": _ci_p_ok(hlo, hhi, mwu.get("p_value"), alpha)})
 
-        df_s = n1 + n2 - 2
-        sp2 = ((n1 - 1) * v1 + (n2 - 1) * v2) / df_s
-        se_s = math.sqrt(sp2 * (1.0 / n1 + 1.0 / n2))
-        t_s = diff / se_s
-        p_s = t_sf_two_sided(t_s, df_s)
-        tc_s = t_ppf(1.0 - alpha / 2.0, df_s)
-        student_res = {
-            "test": "Student's t-test (equal variances)",
-            "status": "ok",
-            "t": _round_opt(t_s),
-            "df": float(df_s),
-            "p_value": _round_p(p_s),
-            "mean_diff": _round_opt(diff),
-            "se_diff": _round_opt(se_s),
-            "mean_diff_ci": [_round_opt(diff - tc_s * se_s), _round_opt(diff + tc_s * se_s)],
-            "ci_p_consistency": _ci_p_consistency(diff - tc_s * se_s, diff + tc_s * se_s, p_s, 0.0, alpha),
-        }
+    gw, dw, segw = _hedges_g_ind(x1, x2, welch=True)
+    gp, _, segp = _hedges_g_ind(x1, x2, welch=False)
+    zc = norm_ppf(1.0 - alpha / 2.0)
+    glb, ghb, _ = bootstrap_ci(lambda a, b: _hedges_g_ind(a, b, welch=True)[0], [x1, x2], n_boot=n_boot, alpha=alpha, seed=seed + 20)
+    cd = _cliffs_delta(x1, x2)
+    clo, chi, _ = bootstrap_ci(_cliffs_delta, [x1, x2], n_boot=n_boot, alpha=alpha, seed=seed + 30)
 
-    # Non-parametric: Mann-Whitney U + Hodges-Lehmann shift + Cliff's delta
-    mwu = _mann_whitney_u_core(x1, x2)
-    hl_shift = _hodges_lehmann_two_sample(x1, x2, seed=seed)
-    hl_lo, hl_hi, hl_n = bootstrap_ci(
-        lambda a, b: _hodges_lehmann_two_sample(a, b, seed=seed),
-        [x1, x2],
-        n_boot=min(n_boot, 800),
-        alpha=alpha,
-        seed=seed + 10,
-    )
-    mwu["hodges_lehmann_shift"] = _round_opt(hl_shift)
-    mwu["hodges_lehmann_ci_bootstrap"] = [_round_opt(hl_lo), _round_opt(hl_hi)]
-    mwu["bootstrap_replicates"] = hl_n
-    mwu["ci_p_consistency"] = _ci_p_consistency(hl_lo, hl_hi, mwu.get("p_value"), 0.0, alpha)
-
-    # Effect sizes
-    g_w, d_w, se_gw = _hedges_g_independent(x1, x2, welch=True)
-    g_p, d_p, se_gp = _hedges_g_independent(x1, x2, welch=False)
-    zcrit = norm_ppf(1.0 - alpha / 2.0)
-    g_ci_analytic = (
-        [_round_opt(g_w - zcrit * se_gw), _round_opt(g_w + zcrit * se_gw)]
-        if is_finite(g_w) and is_finite(se_gw)
-        else [None, None]
-    )
-    g_lo_b, g_hi_b, _ = bootstrap_ci(
-        lambda a, b: _hedges_g_independent(a, b, welch=True)[0],
-        [x1, x2],
-        n_boot=n_boot,
-        alpha=alpha,
-        seed=seed + 20,
-    )
-    cliffs = _cliffs_delta(x1, x2)
-    cd_lo, cd_hi, _ = bootstrap_ci(
-        lambda a, b: _cliffs_delta(a, b),
-        [x1, x2],
-        n_boot=n_boot,
-        alpha=alpha,
-        seed=seed + 30,
-    )
-    glass_delta = (diff / math.sqrt(v2)) if v2 > 1e-18 else None
-
-    # Decision tree routing
-    decision_trace: List[str] = []
-    if assumptions["zero_variance_groups"]:
-        decision_trace.append(
-            f"Zero variance detected in group(s) {assumptions['zero_variance_groups']}; "
-            "parametric variance-based inference unreliable -> routing to Mann-Whitney U."
-        )
-        primary_key = "mann_whitney_u"
-    elif not assumptions["all_groups_practically_normal"]:
-        decision_trace.append(
-            "Normality assumption not met in at least one group -> routing to non-parametric Mann-Whitney U "
-            "(with Welch's t-test retained for sensitivity comparison)."
-        )
-        primary_key = "mann_whitney_u"
-    elif not assumptions["homoscedastic"] or not assumptions["balanced_design"]:
-        decision_trace.append(
-            "Groups are practically normal, with heteroscedasticity or unequal group sizes -> "
-            "routing to Welch's t-test (robust to unequal variances; Mann-Whitney U retained for sensitivity)."
-        )
-        primary_key = "welch_t"
-    else:
-        decision_trace.append(
-            "Groups are practically normal, homoscedastic, and balanced -> routing to Welch's t-test "
-            "(modern robust default; Student's t-test and Mann-Whitney U reported alongside for verification)."
-        )
-        primary_key = "welch_t"
-
-    tests_map = {
-        "welch_t": welch_res,
-        "student_t": student_res,
-        "mann_whitney_u": mwu,
-    }
-    primary = tests_map[primary_key]
-    alternative_key = "mann_whitney_u" if primary_key != "mann_whitney_u" else "welch_t"
-
-    effect_sizes = {
-        "direction": direction,
-        "unit": unit_str,
-        "mean_difference": {
-            "estimate": _round_opt(diff),
-            "ci95": welch_res.get("mean_diff_ci"),
-            "unit": unit_str,
-        },
-        "hedges_g_welch": {
-            "estimate": _round_opt(g_w),
-            "cohens_d_uncorrected": _round_opt(d_w),
-            "ci95_analytic_hedges_olkin": g_ci_analytic,
-            "ci95_bootstrap": [_round_opt(g_lo_b), _round_opt(g_hi_b)],
-            "magnitude": _effect_label_d(abs(g_w)) if is_finite(g_w) else "uncomputable",
-        },
-        "hedges_g_pooled": {
-            "estimate": _round_opt(g_p),
-            "ci95_analytic_hedges_olkin": (
-                [_round_opt(g_p - zcrit * se_gp), _round_opt(g_p + zcrit * se_gp)]
-                if is_finite(g_p) and is_finite(se_gp)
-                else [None, None]
-            ),
-        },
-        "glass_delta_ref_group2": _round_opt(glass_delta),
-        "cliffs_delta": {
-            "estimate": _round_opt(cliffs),
-            "ci95_bootstrap": [_round_opt(cd_lo), _round_opt(cd_hi)],
-            "magnitude": _effect_label_cliffs(abs(cliffs)) if is_finite(cliffs) else "uncomputable",
-        },
-        "rank_biserial_r": mwu.get("rank_biserial_r"),
-        "hodges_lehmann_shift": {
-            "estimate": mwu.get("hodges_lehmann_shift"),
-            "ci95_bootstrap": mwu.get("hodges_lehmann_ci_bootstrap"),
-            "unit": unit_str,
-        },
-    }
+    fm = _norm_forced(forced_method, {"welch": "welch_t", "welch_t": "welch_t", "student": "student_t", "student_t": "student_t", "mann_whitney": "mann_whitney_u", "mann_whitney_u": "mann_whitney_u", "mannwhitney": "mann_whitney_u", "mwu": "mann_whitney_u"})
+    pk, dt = (fm, [f"Forced '{fm}'."]) if fm else (("mann_whitney_u", ["Non-normal/zero-var -> Mann-Whitney U."]) if (assump["zero_variance_groups"] or not assump["all_groups_practically_normal"]) else ("welch_t", ["Normal -> Welch's t."]))
+    tmap = {"welch_t": w_res, "student_t": s_res, "mann_whitney_u": mwu}
+    tp = s_res.get("t")
+    nlo, nhi, nm = noncentral_t_ci_for_smd(float(tp), df_s, math.sqrt(1.0 / n1 + 1.0 / n2), j_factor=(1.0 - 3.0 / (4.0 * df_s - 1.0)) if (n1 + n2) > 3 else 1.0, alpha=alpha) if (tp is not None and is_finite(tp)) else (None, None, "unavailable")
+    h_os, hlo_os, hhi_os, hm_os = hodges_lehmann_two_sample_ci(x1, x2, alpha=alpha)
 
     return {
-        "design": "two_independent_groups",
-        "status": "ok" if primary.get("status") == "ok" else "partial_degenerate",
-        "groups": [group1_name, group2_name],
-        "outcome": outcome_name,
-        "unit": unit_str,
-        "alpha": alpha,
-        "seed": seed,
-        "descriptives": desc,
-        "assumptions": assumptions,
-        "decision_trace": decision_trace,
-        "primary_test_key": primary_key,
-        "primary_test": primary,
-        "sensitivity_counterpart_key": alternative_key,
-        "all_tests": tests_map,
-        "effect_sizes": effect_sizes,
+        "design": "two_independent_groups", "status": "ok" if tmap[pk].get("status") == "ok" else "partial_degenerate",
+        "groups": [group1_name, group2_name], "outcome": outcome_name, "unit": us, "alpha": alpha, "seed": seed,
+        "descriptives": desc, "assumptions": assump, "decision_trace": dt, "primary_test_key": pk, "primary_test": tmap[pk],
+        "sensitivity_counterpart_key": "mann_whitney_u" if pk != "mann_whitney_u" else "welch_t", "all_tests": tmap,
+        "effect_sizes": {
+            "direction": f"{group1_name} - {group2_name}", "unit": us,
+            "mean_difference": {"estimate": _ro(diff), "ci95": w_res.get("mean_diff_ci"), "unit": us},
+            "hedges_g_welch": {"estimate": _ro(gw), "cohens_d_uncorrected": _ro(dw), "ci95_analytic_hedges_olkin": _ci(gw - zc * segw, gw + zc * segw) if (is_finite(gw) and is_finite(segw)) else [None, None], "ci95_bootstrap": _ci(glb, ghb), "magnitude": _mag(gw, _MD, "large (>=0.8)")},
+            "hedges_g_pooled": {"estimate": _ro(gp), "ci95_noncentral_t": _ci(nlo, nhi), "ci95_method": nm, "ci95_analytic_hedges_olkin": _ci(gp - zc * segp, gp + zc * segp) if (is_finite(gp) and is_finite(segp)) else [None, None]},
+            "glass_delta_ref_group2": _ro((diff / math.sqrt(v2)) if v2 > 1e-18 else None),
+            "cliffs_delta": {"estimate": _ro(cd), "ci95_bootstrap": _ci(clo, chi), "magnitude": _mag(cd, _MC, "large (>=0.474)")},
+            "rank_biserial_r": mwu.get("rank_biserial_r"),
+            "hodges_lehmann_shift": {"estimate": _ro(h_os) if is_finite(h_os) else mwu.get("hodges_lehmann_shift"), "ci95_order_stat": _ci(hlo_os, hhi_os), "ci95_method": hm_os, "ci95_bootstrap": mwu.get("hodges_lehmann_ci_bootstrap"), "unit": us},
+        },
     }
 
 
-# ---------------------------------------------------------------------------
-# 5. Two paired groups comparison
-# ---------------------------------------------------------------------------
-
-
-def _wilcoxon_signed_rank(diffs: Sequence[float]) -> Dict[str, Any]:
-    """Two-sided Wilcoxon signed-rank test on paired differences (zero-diff excluded)."""
-    nonzero = [d for d in diffs if d != 0.0]
-    n_zeros = len(diffs) - len(nonzero)
-    n = len(nonzero)
+def _wilcoxon_sr(diffs: Sequence[float]) -> Dict[str, Any]:
+    nz = [d for d in diffs if d != 0.0]
+    n_z, n = len(diffs) - len(nz), len(nz)
     if n < 2:
-        return {
-            "test": "Wilcoxon signed-rank test",
-            "status": "insufficient_nonzero_differences",
-            "n_nonzero": n,
-            "n_zeros_excluded": n_zeros,
-            "W_plus": None,
-            "p_value": None,
-        }
-    abs_d = [abs(d) for d in nonzero]
-    ranks, ties = rankdata(abs_d)
-    w_plus = math.fsum(r for r, d in zip(ranks, nonzero) if d > 0)
-    w_minus = math.fsum(r for r, d in zip(ranks, nonzero) if d < 0)
-    total_r = n * (n + 1) / 2.0
-    r_rb = (w_plus - w_minus) / total_r
-
-    if sp_stats is not None:
-        try:
-            res = sp_stats.wilcoxon(nonzero, alternative="two-sided")
-            return {
-                "test": "Wilcoxon signed-rank test",
-                "status": "ok",
-                "n_nonzero": n,
-                "n_zeros_excluded": n_zeros,
-                "W_plus": _round_opt(w_plus),
-                "W_min": _round_opt(float(res.statistic)),
-                "p_value": _round_p(float(res.pvalue)),
-                "matched_rank_biserial_r": _round_opt(r_rb),
-                "ties_present": bool(ties),
-                "method": "scipy.stats.wilcoxon",
-            }
-        except Exception:
-            pass
-
-    w_min = min(w_plus, w_minus)
-    if n <= 25:
-        p_ex = wilcoxon_exact_two_sided_p(ranks, w_min)
-        return {
-            "test": "Wilcoxon signed-rank test",
-            "status": "ok",
-            "n_nonzero": n,
-            "n_zeros_excluded": n_zeros,
-            "W_plus": _round_opt(w_plus),
-            "W_min": _round_opt(w_min),
-            "p_value": _round_p(p_ex),
-            "matched_rank_biserial_r": _round_opt(r_rb),
-            "ties_present": bool(ties),
-            "method": "exact_dp_signed_rank",
-        }
-
-    mu = n * (n + 1) / 4.0
-    tie_corr = math.fsum(t ** 3 - t for t in ties)
-    var_w = (n * (n + 1) * (2 * n + 1) - 0.5 * tie_corr) / 24.0
-    if var_w <= 1e-18:
-        return {
-            "test": "Wilcoxon signed-rank test",
-            "status": "degenerate",
-            "n_nonzero": n,
-            "n_zeros_excluded": n_zeros,
-            "W_plus": _round_opt(w_plus),
-            "W_min": _round_opt(w_min),
-            "p_value": 1.0,
-            "matched_rank_biserial_r": _round_opt(r_rb),
-        }
-    z_signed = (w_plus - mu) / math.sqrt(var_w)
-    p = 2.0 * norm_sf(abs(z_signed))
-    return {
-        "test": "Wilcoxon signed-rank test",
-        "status": "ok",
-        "n_nonzero": n,
-        "n_zeros_excluded": n_zeros,
-        "W_plus": _round_opt(w_plus),
-        "W_min": _round_opt(w_min),
-        "z": _round_opt(z_signed),
-        "p_value": _round_p(min(1.0, max(0.0, p))),
-        "matched_rank_biserial_r": _round_opt(r_rb),
-        "ties_present": bool(ties),
-        "method": "asymptotic_tie_corrected",
-    }
+        return {"test": "Wilcoxon signed-rank test", "status": "insufficient_nonzero_differences", "n_nonzero": n, "n_zeros_excluded": n_z, "W_plus": None, "p_value": None}
+    ranks, ties = rankdata([abs(d) for d in nz])
+    wp, wm = sum(r for r, d in zip(ranks, nz) if d > 0), sum(r for r, d in zip(ranks, nz) if d < 0)
+    rrb = (wp - wm) / (n * (n + 1) / 2.0)
+    res = sp_stats.wilcoxon(nz, alternative="two-sided")
+    pv = float(res.pvalue)
+    return {"test": "Wilcoxon signed-rank test", "status": "ok" if math.isfinite(pv) else "degenerate", "n_nonzero": n, "n_zeros_excluded": n_z, "W_plus": _ro(wp), "W_min": _ro(float(res.statistic) if math.isfinite(pv) else min(wp, wm)), "p_value": _rp(pv) if math.isfinite(pv) else 1.0, "matched_rank_biserial_r": _ro(rrb), "ties_present": bool(ties)}
 
 
-def _pseudomedian(diffs: Sequence[float], seed: int = 42) -> float:
-    """Hodges-Lehmann one-sample pseudomedian: median of Walsh averages (d_i + d_j)/2."""
+def _pseudomed(diffs: Sequence[float], seed: int = 42) -> float:
     n = len(diffs)
     if n == 0:
         return float("nan")
     if n <= 300:
-        walsh = [0.5 * (diffs[i] + diffs[j]) for i in range(n) for j in range(i, n)]
-    else:
-        rng = random.Random(seed)
-        walsh = [0.5 * (diffs[rng.randrange(n)] + diffs[rng.randrange(n)]) for _ in range(25000)]
-    return median(walsh)
+        arr, iu = np.asarray(diffs, dtype=float), np.triu_indices(n)
+        return float(np.median(0.5 * (arr[iu[0]] + arr[iu[1]])))
+    rng = random.Random(seed)
+    return median([0.5 * (diffs[rng.randrange(n)] + diffs[rng.randrange(n)]) for _ in range(25000)])
 
 
-def compare_paired(
-    cond1_name: str,
-    x1_raw: Sequence[Any],
-    cond2_name: str,
-    x2_raw: Sequence[Any],
-    unit: Optional[str] = None,
-    alpha: float = 0.05,
-    seed: int = 42,
-    n_boot: int = 1500,
-) -> Dict[str, Any]:
-    """Paired two-condition comparison checking normality of paired differences."""
-    n_rows = min(len(x1_raw), len(x2_raw))
-    x1_c: List[float] = []
-    x2_c: List[float] = []
-    incomplete_indices: List[int] = []
-    for i in range(n_rows):
-        a = _clean_float(x1_raw[i])
-        b = _clean_float(x2_raw[i])
+def compare_paired(cond1_name: str, x1_raw: Sequence[Any], cond2_name: str, x2_raw: Sequence[Any], unit: Optional[str] = None, alpha: float = 0.05, seed: int = 42, n_boot: int = 1500, forced_method: Optional[str] = None) -> Dict[str, Any]:
+    nr = min(len(x1_raw), len(x2_raw))
+    x1c, x2c, inc = [], [], []
+    for i in range(nr):
+        a, b = _clean_float(x1_raw[i]), _clean_float(x2_raw[i])
         if a is not None and b is not None:
-            x1_c.append(a)
-            x2_c.append(b)
+            x1c.append(a)
+            x2c.append(b)
         else:
-            incomplete_indices.append(i)
+            inc.append(i)
+    us, np_, diffs, direc = unit or _UNSP, len(x1c), [a - b for a, b in zip(x1c, x2c)], f"{cond1_name} - {cond2_name}"
+    desc = {cond1_name: describe_vector(x1c, name=cond1_name, unit=us, alpha=alpha, seed=seed, n_boot=min(n_boot, 800)), cond2_name: describe_vector(x2c, name=cond2_name, unit=us, alpha=alpha, seed=seed + 1, n_boot=min(n_boot, 800)), "paired_difference": describe_vector(diffs, name=direc, unit=us, alpha=alpha, seed=seed + 2, n_boot=min(n_boot, 800))}
+    if np_ < 3:
+        return {"design": "paired_two_conditions", "status": "blocked_insufficient_pairs", "conditions": [cond1_name, cond2_name], "n_total_rows": nr, "n_complete_pairs": np_, "n_incomplete_pairs_dropped": len(inc), "incomplete_pair_indices_sample": inc[:50], "unit": us, "descriptives": desc, "error": f"Insufficient complete pairs (n={np_})."}
 
-    unit_str = unit or "unspecified (requires human confirmation)"
-    n_pairs = len(x1_c)
-    diffs = [a - b for a, b in zip(x1_c, x2_c)]
-    direction = f"{cond1_name} - {cond2_name}"
+    md, sdd = mean(diffs), stdev(diffs, ddof=1)
+    sww, swp = shapiro_wilk(diffs) if 3 <= np_ <= 5000 else (float("nan"), float("nan"))
+    skd, kud = skewness_g1(diffs), (excess_kurtosis_g2(diffs) if np_ >= 4 else float("nan"))
+    dn, dnote = _practical_normality(np_, swp, skd, kud, alpha=alpha)
+    pt_res = _t_test_dict("Paired t-test", md, (sdd / math.sqrt(np_)) if sdd > 1e-18 else 0.0, float(np_ - 1), alpha, "degenerate_zero_difference_variance")
+    dz = (md / sdd) if sdd > 1e-18 else (0.0 if abs(md) <= 1e-18 else float("nan"))
 
-    desc = {
-        cond1_name: describe_vector(x1_c, name=cond1_name, unit=unit_str, alpha=alpha, seed=seed, n_boot=min(n_boot, 800)),
-        cond2_name: describe_vector(x2_c, name=cond2_name, unit=unit_str, alpha=alpha, seed=seed + 1, n_boot=min(n_boot, 800)),
-        "paired_difference": describe_vector(diffs, name=direction, unit=unit_str, alpha=alpha, seed=seed + 2, n_boot=min(n_boot, 800)),
-    }
+    w_res = _wilcoxon_sr(diffs)
+    pm = _pseudomed(diffs, seed=seed)
+    plo, phi, _ = bootstrap_ci(lambda d: _pseudomed(d, seed=seed), [diffs], n_boot=min(n_boot, 800), alpha=alpha, seed=seed + 15)
+    w_res.update({"hodges_lehmann_pseudomedian": _ro(pm), "pseudomedian_ci_bootstrap": _ci(plo, phi), "ci_p_consistency": _ci_p_ok(plo, phi, w_res.get("p_value"), alpha)})
 
-    if n_pairs < 3:
-        return {
-            "design": "paired_two_conditions",
-            "status": "blocked_insufficient_pairs",
-            "conditions": [cond1_name, cond2_name],
-            "n_total_rows": n_rows,
-            "n_complete_pairs": n_pairs,
-            "n_incomplete_pairs_dropped": len(incomplete_indices),
-            "incomplete_pair_indices_sample": incomplete_indices[:50],
-            "unit": unit_str,
-            "descriptives": desc,
-            "error": f"Insufficient complete pairs (n={n_pairs}); at least 3 complete pairs required.",
-        }
+    sdav = 0.5 * (stdev(x1c, ddof=1) + stdev(x2c, ddof=1))
+    gav = ((1.0 - 3.0 / (4.0 * (np_ - 1) - 1.0)) * md / sdav) if (is_finite(sdav) and sdav > 1e-18) else float("nan")
+    dzlo, dzhi, _ = bootstrap_ci(lambda a, b: mean([u - v for u, v in zip(a, b)]) / max(1e-18, stdev([u - v for u, v in zip(a, b)], ddof=1)), [x1c, x2c], n_boot=n_boot, alpha=alpha, seed=seed + 25, paired=True)
 
-    md = mean(diffs)
-    sd_d = stdev(diffs, ddof=1)
-    sw_w, sw_p = shapiro_wilk(diffs) if 3 <= n_pairs <= 5000 else (float("nan"), float("nan"))
-    skew_d = skewness_g1(diffs)
-    kurt_d = excess_kurtosis_g2(diffs) if n_pairs >= 4 else float("nan")
-    diff_norm, diff_norm_note = _practical_normality(n_pairs, sw_p, skew_d, kurt_d, alpha=alpha)
+    fm = _norm_forced(forced_method, {"paired": "paired_t", "paired_t": "paired_t", "t": "paired_t", "wilcoxon": "wilcoxon_signed_rank", "wilcoxon_signed_rank": "wilcoxon_signed_rank"})
+    pk, dt = (fm, [f"Forced '{fm}'."]) if fm else (("wilcoxon_signed_rank", [f"Diffs non-normal ({dnote}) -> Wilcoxon."]) if (sdd <= 1e-18 or not dn) else ("paired_t", [f"Diffs normal ({dnote}) -> Paired t."]))
+    hle, hlo, hhi, hlm = hodges_lehmann_paired_ci(diffs, alpha=alpha)
+    tp = pt_res.get("t")
+    nlo, nhi, nm = noncentral_t_ci_for_smd(float(tp), float(np_ - 1), 1.0 / math.sqrt(np_), j_factor=1.0, alpha=alpha) if (tp is not None and is_finite(tp) and np_ > 2) else (None, None, "unavailable")
+    tmap = {"paired_t": pt_res, "wilcoxon_signed_rank": w_res}
 
-    if sd_d <= 1e-18:
-        paired_t = {
-            "test": "Paired t-test",
-            "status": "degenerate_zero_difference_variance",
-            "t": 0.0 if abs(md) <= 1e-18 else None,
-            "df": n_pairs - 1,
-            "p_value": 1.0 if abs(md) <= 1e-18 else None,
-            "mean_diff": _round_opt(md),
-            "mean_diff_ci": [_round_opt(md), _round_opt(md)],
-        }
-        dz = 0.0 if abs(md) <= 1e-18 else float("nan")
-    else:
-        se_d = sd_d / math.sqrt(n_pairs)
-        t_val = md / se_d
-        p_t = t_sf_two_sided(t_val, n_pairs - 1)
-        tc = t_ppf(1.0 - alpha / 2.0, n_pairs - 1)
-        paired_t = {
-            "test": "Paired t-test",
-            "status": "ok",
-            "t": _round_opt(t_val),
-            "df": n_pairs - 1,
-            "p_value": _round_p(p_t),
-            "mean_diff": _round_opt(md),
-            "se_diff": _round_opt(se_d),
-            "mean_diff_ci": [_round_opt(md - tc * se_d), _round_opt(md + tc * se_d)],
-            "ci_p_consistency": _ci_p_consistency(md - tc * se_d, md + tc * se_d, p_t, 0.0, alpha),
-        }
-        dz = md / sd_d
-
-    wilcox = _wilcoxon_signed_rank(diffs)
-    pmed = _pseudomedian(diffs, seed=seed)
-    pm_lo, pm_hi, _ = bootstrap_ci(
-        lambda d: _pseudomedian(d, seed=seed),
-        [diffs],
-        n_boot=min(n_boot, 800),
-        alpha=alpha,
-        seed=seed + 15,
-    )
-    wilcox["hodges_lehmann_pseudomedian"] = _round_opt(pmed)
-    wilcox["pseudomedian_ci_bootstrap"] = [_round_opt(pm_lo), _round_opt(pm_hi)]
-    wilcox["ci_p_consistency"] = _ci_p_consistency(pm_lo, pm_hi, wilcox.get("p_value"), 0.0, alpha)
-
-    s1, s2 = stdev(x1_c, ddof=1), stdev(x2_c, ddof=1)
-    sd_av = 0.5 * (s1 + s2)
-    j = 1.0 - 3.0 / (4.0 * (n_pairs - 1) - 1.0)
-    g_av = (j * md / sd_av) if (is_finite(sd_av) and sd_av > 1e-18) else float("nan")
-    dz_lo, dz_hi, _ = bootstrap_ci(
-        lambda a, b: (mean([u - v for u, v in zip(a, b)]) / max(1e-18, stdev([u - v for u, v in zip(a, b)], ddof=1))),
-        [x1_c, x2_c],
-        n_boot=n_boot,
-        alpha=alpha,
-        seed=seed + 25,
-        paired=True,
-    )
-
-    decision_trace: List[str] = []
-    if sd_d <= 1e-18 or not diff_norm:
-        primary_key = "wilcoxon_signed_rank"
-        decision_trace.append(
-            f"Paired differences failed practical normality ({diff_norm_note}) -> routing to Wilcoxon signed-rank test "
-            "(paired t-test retained for sensitivity)."
-        )
-    else:
-        primary_key = "paired_t"
-        decision_trace.append(
-            f"Paired differences satisfy practical normality ({diff_norm_note}) -> routing to Paired t-test "
-            "(Wilcoxon signed-rank retained for sensitivity)."
-        )
-
-    tests_map = {"paired_t": paired_t, "wilcoxon_signed_rank": wilcox}
     return {
-        "design": "paired_two_conditions",
-        "status": "ok" if tests_map[primary_key].get("status") == "ok" else "partial_degenerate",
-        "conditions": [cond1_name, cond2_name],
-        "n_total_rows": n_rows,
-        "n_complete_pairs": n_pairs,
-        "n_incomplete_pairs_dropped": len(incomplete_indices),
-        "incomplete_pair_indices_sample": incomplete_indices[:50],
-        "unit": unit_str,
-        "alpha": alpha,
-        "seed": seed,
-        "descriptives": desc,
-        "assumptions": {
-            "difference_normality": {
-                "test": "Shapiro-Wilk on paired differences (d_i = x1_i - x2_i)",
-                "W": _round_opt(sw_w),
-                "p_value": _round_p(sw_p),
-                "skewness_g1": _round_opt(skew_d),
-                "excess_kurtosis_g2": _round_opt(kurt_d),
-                "practically_normal": diff_norm,
-                "note": diff_norm_note,
-            }
-        },
-        "decision_trace": decision_trace,
-        "primary_test_key": primary_key,
-        "primary_test": tests_map[primary_key],
-        "sensitivity_counterpart_key": "wilcoxon_signed_rank" if primary_key == "paired_t" else "paired_t",
-        "all_tests": tests_map,
+        "design": "paired_two_conditions", "status": "ok" if tmap[pk].get("status") == "ok" else "partial_degenerate",
+        "conditions": [cond1_name, cond2_name], "n_total_rows": nr, "n_complete_pairs": np_, "n_incomplete_pairs_dropped": len(inc),
+        "incomplete_pair_indices_sample": inc[:50], "unit": us, "alpha": alpha, "seed": seed, "descriptives": desc,
+        "assumptions": {"difference_normality": {"test": "Shapiro-Wilk on paired differences", "W": _ro(sww), "p_value": _rp(swp), "skewness_g1": _ro(skd), "excess_kurtosis_g2": _ro(kud), "practically_normal": dn, "note": dnote}},
+        "decision_trace": dt, "primary_test_key": pk, "primary_test": tmap[pk],
+        "sensitivity_counterpart_key": "wilcoxon_signed_rank" if pk == "paired_t" else "paired_t", "all_tests": tmap,
         "effect_sizes": {
-            "direction": direction,
-            "unit": unit_str,
-            "mean_paired_difference": {"estimate": _round_opt(md), "ci95": paired_t.get("mean_diff_ci"), "unit": unit_str},
-            "cohens_dz": {
-                "estimate": _round_opt(dz),
-                "ci95_bootstrap": [_round_opt(dz_lo), _round_opt(dz_hi)],
-                "magnitude": _effect_label_d(abs(dz)) if is_finite(dz) else "uncomputable",
-            },
-            "hedges_gav": _round_opt(g_av),
-            "matched_rank_biserial_r": wilcox.get("matched_rank_biserial_r"),
-            "hodges_lehmann_pseudomedian": {
-                "estimate": wilcox.get("hodges_lehmann_pseudomedian"),
-                "ci95_bootstrap": wilcox.get("pseudomedian_ci_bootstrap"),
-                "unit": unit_str,
-            },
+            "direction": direc, "unit": us, "mean_paired_difference": {"estimate": _ro(md), "ci95": pt_res.get("mean_diff_ci"), "unit": us},
+            "cohens_dz": {"estimate": _ro(dz), "ci95_noncentral_t": _ci(nlo, nhi), "ci95_method": nm, "ci95_bootstrap": _ci(dzlo, dzhi), "magnitude": _mag(dz, _MD, "large (>=0.8)")},
+            "hedges_gav": _ro(gav), "matched_rank_biserial_r": w_res.get("matched_rank_biserial_r"),
+            "hodges_lehmann_pseudomedian": {"estimate": _ro(hle) if is_finite(hle) else w_res.get("hodges_lehmann_pseudomedian"), "ci95_order_stat": _ci(hlo, hhi), "ci95_method": hlm, "ci95_bootstrap": w_res.get("pseudomedian_ci_bootstrap"), "unit": us},
         },
     }
 
 
-# ---------------------------------------------------------------------------
-# 6. Multi-group comparison (k >= 3): ANOVA, Welch ANOVA, Kruskal-Wallis + Post-hoc
-# ---------------------------------------------------------------------------
+def one_sample_test(raw_values: Sequence[Any], outcome_name: str = "outcome", mu0: Optional[float] = None, p0: Optional[float] = None, success_level: Optional[str] = None, unit: Optional[str] = None, alpha: float = 0.05, seed: int = 42, n_boot: int = 1200, forced_method: Optional[str] = None) -> Dict[str, Any]:
+    if p0 is not None:
+        vs = [str(v).strip() for v in raw_values if v is not None and str(v).strip() != ""]
+        n = len(vs)
+        if n < 2 or not (0.0 < float(p0) < 1.0):
+            return {"design": "one_sample_proportion", "status": "blocked_insufficient_n", "outcome": outcome_name, "error": f"Need n>=2, 0<p0<1; got n={n}, p0={p0}."}
+        sl = str(success_level).strip() if success_level is not None else sorted(set(vs))[0]
+        k, p_obs = sum(1 for v in vs if v == sl), 0.0
+        p_obs = k / float(n)
+        lo, hi = wilson_ci(k, n, alpha=alpha)
+        pt = {"test": "Exact binomial test (two-sided)", "status": "ok", "k": k, "n": n, "p0": float(p0), "observed_proportion": _ro(p_obs), "p_value": _rp(float(sp_stats.binomtest(k, n, p=float(p0), alternative="two-sided").pvalue))}
+        return {"design": "one_sample_proportion", "status": "ok", "outcome": outcome_name, "success_level": sl, "p0": float(p0), "n_complete": n, "alpha": alpha, "seed": seed, "decision_trace": [f"Binomial P({sl})={p0} ({k}/{n})."], "primary_test_key": "exact_binomial", "primary_test": pt, "all_tests": {"exact_binomial": pt}, "effect_sizes": {"observed_proportion": {"estimate": _ro(p_obs), "ci95_wilson": _ci(lo, hi)}, "diff_from_p0": {"estimate": _ro(p_obs - float(p0)), "ci95": _ci(lo - float(p0), hi - float(p0))}}}
+    mu, x, us = float(0.0 if mu0 is None else mu0), [v for v in (_clean_float(v) for v in raw_values) if v is not None], unit or _UNSP
+    n, desc = len(x), describe_vector(raw_values, name=outcome_name, unit=us, alpha=alpha, seed=seed, n_boot=min(n_boot, 800))
+    if n < 3:
+        return {"design": "one_sample_test", "status": "blocked_insufficient_n", "outcome": outcome_name, "mu0": mu, "unit": us, "descriptives": desc, "error": f"Need n>=3 (n={n})."}
+    diffs = [v - mu for v in x]
+    md, sd = mean(diffs), stdev(x, ddof=1)
+    tr = _t_test_dict("One-sample t-test", md, (sd / math.sqrt(n)) if sd > 1e-18 else 0.0, float(n - 1), alpha, "degenerate_zero_variance")
+    wr = _wilcoxon_sr(diffs)
+    hle, hlo, hhi, hlm = hodges_lehmann_paired_ci(diffs, alpha=alpha)
+    wr.update({"hodges_lehmann_shift": _ro(hle), "ci95_order_stat": _ci(hlo, hhi)})
+    fm = _norm_forced(forced_method, {"t": "one_sample_t", "one_sample_t": "one_sample_t", "wilcoxon": "wilcoxon_signed_rank", "wilcoxon_signed_rank": "wilcoxon_signed_rank"})
+    pk, dt = (fm, [f"Forced '{fm}'."]) if fm else (("wilcoxon_signed_rank", ["Non-normal/zero-var -> Wilcoxon."]) if (sd <= 1e-18 or not (desc.get("normality") or {}).get("practically_normal")) else ("one_sample_t", ["Normal -> One-sample t."]))
+    tm, d_est, tp = {"one_sample_t": tr, "wilcoxon_signed_rank": wr}, ((md / sd) if sd > 1e-18 else (0.0 if abs(md) <= 1e-18 else float("nan"))), tr.get("t")
+    nlo, nhi, nm = noncentral_t_ci_for_smd(float(tp), float(n - 1), 1.0 / math.sqrt(n), j_factor=1.0, alpha=alpha) if (tp is not None and is_finite(tp)) else (None, None, "unavailable")
+    return {"design": "one_sample_test", "status": "ok" if tm[pk].get("status") == "ok" else "partial_degenerate", "outcome": outcome_name, "mu0": mu, "n_complete": n, "unit": us, "alpha": alpha, "seed": seed, "descriptives": desc, "decision_trace": dt, "primary_test_key": pk, "primary_test": tm[pk], "sensitivity_counterpart_key": "wilcoxon_signed_rank" if pk == "one_sample_t" else "one_sample_t", "all_tests": tm, "effect_sizes": {"unit": us, "mean_difference": {"estimate": _ro(md), "ci95": tr.get("mean_diff_ci"), "unit": us}, "cohens_d": {"estimate": _ro(d_est), "ci95_noncentral_t": _ci(nlo, nhi), "ci95_method": nm}, "hodges_lehmann_shift": {"estimate": _ro(hle), "ci95_order_stat": _ci(hlo, hhi), "ci95_method": hlm, "unit": us}}}
 
 
-def _one_way_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
-    k = len(groups)
-    ns = [len(g) for g in groups]
-    n_tot = sum(ns)
-    if k < 2 or n_tot <= k:
+def compare_repeated_k(subject_map: Dict[str, Dict[str, Any]], cond_order: Sequence[str], outcome_name: str = "outcome", unit: Optional[str] = None, alpha: float = 0.05, seed: int = 42) -> Dict[str, Any]:
+    conds, us = list(cond_order), unit or _UNSP
+    k = len(conds)
+    blks = [[float(v) for v in vs if v is not None] for _, m in sorted(subject_map.items()) for vs in [[_clean_float(m.get(c)) for c in conds]] if all(v is not None for v in vs)]
+    n, unm = len(blks), len(subject_map) - len(blks)
+    cols = [[b[j] for b in blks] for j in range(k)]
+    desc = {c: describe_vector(cols[j], name=f"{outcome_name} [{c}]", unit=us, alpha=alpha, seed=seed + j, n_boot=400) for j, c in enumerate(conds)}
+    if k < 3 or n < 3:
+        return {"design": "repeated_k_conditions", "status": "blocked_insufficient_pairs", "conditions": conds, "outcome": outcome_name, "n_complete_subjects": n, "n_unmatched_subjects": unm, "unit": us, "descriptives": desc, "error": f"Friedman needs k>=3, n>=3 (got k={k}, n={n})."}
+    try:
+        fr = sp_stats.friedmanchisquare(*cols)
+        qv, pv = (float(fr.statistic), float(fr.pvalue)) if (math.isfinite(float(fr.statistic)) and math.isfinite(float(fr.pvalue))) else (0.0, 1.0)
+    except ValueError:
+        qv, pv = 0.0, 1.0
+    kw = max(0.0, min(1.0, qv / float(n * (k - 1))))
+    pt = {"test": "Friedman test", "status": "ok", "chi2": _ro(qv), "df": k - 1, "p_value": _rp(pv), "kendalls_w": _ro(kw)}
+    pw, rps = [], []
+    for i in range(k):
+        for j in range(i + 1, k):
+            ds = [a - b for a, b in zip(cols[i], cols[j])]
+            wr = _wilcoxon_sr(ds)
+            pv_ij = wr.get("p_value")
+            rps.append(float(pv_ij) if (pv_ij is not None and is_finite(pv_ij)) else float("nan"))
+            pw.append({"pair": f"{conds[i]} - {conds[j]}", "mean_diff": _ro(mean(ds)), "median_diff": _ro(median(ds)), "p_raw": pv_ij, "matched_rank_biserial_r": wr.get("matched_rank_biserial_r"), "method": "Pairwise Wilcoxon (Holm & BH-FDR)"})
+    for it, ph, pb in zip(pw, adjust_pvalues(rps, "holm"), adjust_pvalues(rps, "bh")):
+        it.update({"p_adjusted": _rp(ph), "p_adjusted_bh_fdr": _rp(pb), "significant": bool(is_finite(ph) and ph < alpha)})
+    return {"design": "repeated_k_conditions", "status": "ok", "conditions": conds, "outcome": outcome_name, "n_complete_subjects": n, "n_unmatched_subjects": unm, "n_complete_pairs": n, "unit": us, "alpha": alpha, "seed": seed, "descriptives": desc, "decision_trace": [f"Repeated k={k}, n={n} -> Friedman + pairwise Wilcoxon."], "primary_test_key": "friedman", "primary_test": pt, "all_tests": {"friedman": pt}, "effect_sizes": {"kendalls_w": {"estimate": _ro(kw), "magnitude": _mag(kw, _MR, "large (>=0.5)")}}, "post_hoc": {"method": "Pairwise Wilcoxon (Holm & BH-FDR)", "n_comparisons": len(pw), "pairs": pw}}
+
+
+def _anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
+    k, nt = len(groups), sum(len(g) for g in groups)
+    if k < 2 or nt <= k:
         return {"test": "One-way ANOVA (classic)", "status": "insufficient_data"}
-    all_v = [x for g in groups for x in g]
-    grand = mean(all_v)
-    ss_b = math.fsum(len(g) * (mean(g) - grand) ** 2 for g in groups)
-    ss_w = math.fsum(math.fsum((x - mean(g)) ** 2 for x in g) for g in groups)
-    ss_t = ss_b + ss_w
-    df1 = k - 1
-    df2 = n_tot - k
-    ms_b = ss_b / df1
-    ms_w = ss_w / df2
-    if ms_w <= 1e-18:
-        return {
-            "test": "One-way ANOVA (classic)",
-            "status": "degenerate_zero_within_variance",
-            "F": 0.0 if ss_b <= 1e-18 else None,
-            "df1": df1,
-            "df2": df2,
-            "p_value": 1.0 if ss_b <= 1e-18 else None,
-            "ss_between": _round_opt(ss_b),
-            "ss_within": _round_opt(ss_w),
-            "ss_total": _round_opt(ss_t),
-        }
-    f_val = ms_b / ms_w
-    p_val = f_sf(f_val, df1, df2)
-    eta2 = ss_b / ss_t if ss_t > 0 else 0.0
-    omega2 = max(0.0, (ss_b - df1 * ms_w) / (ss_t + ms_w)) if (ss_t + ms_w) > 0 else 0.0
-    return {
-        "test": "One-way ANOVA (classic)",
-        "status": "ok",
-        "F": _round_opt(f_val),
-        "df1": df1,
-        "df2": df2,
-        "p_value": _round_p(p_val),
-        "ss_between": _round_opt(ss_b),
-        "ss_within": _round_opt(ss_w),
-        "ss_total": _round_opt(ss_t),
-        "ms_between": _round_opt(ms_b),
-        "ms_within": _round_opt(ms_w),
-        "eta_squared": _round_opt(eta2),
-        "omega_squared": _round_opt(omega2),
-    }
+    grand, ms = mean([x for g in groups for x in g]), [mean(g) for g in groups]
+    ssb, ssw = sum(len(g) * (m - grand) ** 2 for g, m in zip(groups, ms)), sum(sum((x - m) ** 2 for x in g) for g, m in zip(groups, ms))
+    sst, df1, df2 = ssb + ssw, k - 1, nt - k
+    msb, msw = ssb / df1, ssw / df2
+    if msw <= 1e-18:
+        return {"test": "One-way ANOVA (classic)", "status": "degenerate_zero_within_variance", "F": 0.0 if ssb <= 1e-18 else None, "df1": df1, "df2": df2, "p_value": 1.0 if ssb <= 1e-18 else None}
+    fv = msb / msw
+    return {"test": "One-way ANOVA (classic)", "status": "ok", "F": _ro(fv), "df1": df1, "df2": df2, "p_value": _rp(f_sf(fv, df1, df2)), "ms_within": _ro(msw), "eta_squared": _ro(ssb / sst if sst > 0 else 0.0), "omega_squared": _ro(max(0.0, (ssb - df1 * msw) / (sst + msw)) if (sst + msw) > 0 else 0.0)}
 
 
-def _welch_anova_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
-    """Welch's (1951) heteroscedastic one-way ANOVA."""
-    k = len(groups)
-    ns = [len(g) for g in groups]
+def _welch_anova(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
+    k, ns = len(groups), [len(g) for g in groups]
     if k < 2 or any(n < 2 for n in ns):
         return {"test": "Welch's one-way ANOVA", "status": "insufficient_data"}
-    means = [mean(g) for g in groups]
-    vars_ = [variance(g, ddof=1) for g in groups]
-    if any(v <= 1e-18 for v in vars_):
-        return {
-            "test": "Welch's one-way ANOVA",
-            "status": "degenerate_zero_variance_group",
-            "F": None,
-            "df1": k - 1,
-            "df2": None,
-            "p_value": None,
-            "note": "At least one group has zero variance; Welch weights w_i = n_i / s_i^2 are undefined.",
-        }
-    w = [n / v for n, v in zip(ns, vars_)]
-    w_sum = math.fsum(w)
-    x_bar_w = math.fsum(wi * mi for wi, mi in zip(w, means)) / w_sum
-    num = math.fsum(wi * (mi - x_bar_w) ** 2 for wi, mi in zip(w, means)) / (k - 1)
-    lam = math.fsum(((1.0 - wi / w_sum) ** 2) / (n - 1) for wi, n in zip(w, ns))
-    den = 1.0 + (2.0 * (k - 2) / (k * k - 1)) * lam
-    f_w = num / den
-    df1 = k - 1
+    ms, vs = [mean(g) for g in groups], [variance(g, ddof=1) for g in groups]
+    if any(v <= 1e-18 for v in vs):
+        return {"test": "Welch's one-way ANOVA", "status": "degenerate_zero_variance_group", "F": None, "df1": k - 1, "df2": None, "p_value": None}
+    w = [n / v for n, v in zip(ns, vs)]
+    ws = sum(w)
+    xw = sum(wi * mi for wi, mi in zip(w, ms)) / ws
+    lam = sum(((1.0 - wi / ws) ** 2) / (n - 1) for wi, n in zip(w, ns))
+    fw = (sum(wi * (mi - xw) ** 2 for wi, mi in zip(w, ms)) / (k - 1)) / (1.0 + (2.0 * (k - 2) / (k * k - 1)) * lam)
     df2 = (k * k - 1) / (3.0 * lam) if lam > 1e-18 else float(sum(ns) - k)
-    p_w = f_sf(f_w, df1, df2)
-    return {
-        "test": "Welch's one-way ANOVA",
-        "status": "ok",
-        "F": _round_opt(f_w),
-        "df1": df1,
-        "df2": _round_opt(df2, 4),
-        "p_value": _round_p(p_w),
-    }
+    return {"test": "Welch's one-way ANOVA", "status": "ok", "F": _ro(fw), "df1": k - 1, "df2": _ro(df2, 4), "p_value": _rp(f_sf(fw, k - 1, df2))}
 
 
-def _kruskal_wallis_core(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
-    """Tie-corrected Kruskal-Wallis H test + epsilon^2 & eta^2_H."""
-    k = len(groups)
-    ns = [len(g) for g in groups]
-    n_tot = sum(ns)
-    if k < 2 or any(n < 1 for n in ns) or n_tot <= k:
+def _kw_core(groups: Sequence[Sequence[float]], seed: int = 42, do_perm: bool = True) -> Dict[str, Any]:
+    k, nt = len(groups), sum(len(g) for g in groups)
+    if k < 2 or any(len(g) < 1 for g in groups) or nt <= k:
         return {"test": "Kruskal-Wallis H test", "status": "insufficient_data"}
-    all_v = [x for g in groups for x in g]
-    ranks, ties = rankdata(all_v)
-    idx = 0
-    r_sums = []
-    for n in ns:
-        r_sums.append(math.fsum(ranks[idx : idx + n]))
-        idx += n
-    h_raw = (12.0 / (n_tot * (n_tot + 1.0))) * math.fsum((rs ** 2) / n for rs, n in zip(r_sums, ns)) - 3.0 * (n_tot + 1.0)
-    tie_denom = 1.0 - math.fsum(t ** 3 - t for t in ties) / (n_tot ** 3 - n_tot) if n_tot > 1 else 0.0
-    if tie_denom <= 1e-18:
-        return {
-            "test": "Kruskal-Wallis H test",
-            "status": "degenerate_all_tied",
-            "H": 0.0,
-            "df": k - 1,
-            "p_value": 1.0,
-            "epsilon_squared": 0.0,
-            "eta_squared_H": 0.0,
-        }
-    h_val = max(0.0, h_raw / tie_denom)
-    df = k - 1
-    p_val = chi2_sf(h_val, df)
-    eps2 = h_val / (n_tot - 1.0)
-    eta2_h = max(0.0, (h_val - k + 1.0) / (n_tot - k))
-    return {
-        "test": "Kruskal-Wallis H test",
-        "status": "ok",
-        "H": _round_opt(h_val),
-        "df": df,
-        "p_value": _round_p(p_val),
-        "epsilon_squared": _round_opt(eps2),
-        "eta_squared_H": _round_opt(eta2_h),
-        "ties_present": bool(ties),
-    }
+    try:
+        res = sp_stats.kruskal(*groups)
+        hv, pv = float(res.statistic), float(res.pvalue)
+    except ValueError:
+        return {"test": "Kruskal-Wallis H test", "status": "degenerate_all_tied", "H": 0.0, "df": k - 1, "p_value": 1.0, "epsilon_squared": 0.0, "eta_squared_H": 0.0}
+    extra: Dict[str, Any] = {}
+    ns = np.array([len(g) for g in groups], dtype=int)
+    if do_perm and int(ns.min()) < 10 and nt <= 200:
+        ranks = sp_stats.rankdata(np.concatenate([np.asarray(g, dtype=float) for g in groups]))
+        starts = np.r_[0, ns.cumsum()[:-1]]
+        obs = float(np.sum((np.add.reduceat(ranks, starts) ** 2) / ns))
+        rng, B = np.random.default_rng(seed + 71), 4999
+        hits = sum(float(np.sum((np.add.reduceat(rng.permutation(ranks), starts) ** 2) / ns)) >= obs - 1e-10 for _ in range(B))
+        extra = {"permutation_p": _rp((hits + 1) / (B + 1)), "n_permutations": B}
+    return {"test": "Kruskal-Wallis H test", "status": "ok", "H": _ro(hv), "df": k - 1, "p_value": _rp(pv), "epsilon_squared": _ro(hv / (nt - 1.0)), "eta_squared_H": _ro(max(0.0, (hv - k + 1.0) / (nt - k))), **extra}
 
 
-def _posthoc_tukey(names: Sequence[str], groups: Sequence[Sequence[float]], ms_w: float, df_w: int, alpha: float = 0.05) -> List[Dict[str, Any]]:
-    k = len(names)
-    q_crit = studentized_range_ppf(1.0 - alpha, k, df_w)
-    pairs: List[Dict[str, Any]] = []
+def _posthoc_q_range(names: Sequence[str], groups: Sequence[Sequence[float]], welch: bool, ms_w: float, df_w: int, alpha: float = 0.05) -> List[Dict[str, Any]]:
+    k, pairs = len(names), []
+    qc_fix = None if welch else studentized_range_ppf(1.0 - alpha, k, df_w)
+    m_lbl = "Games-Howell" if welch else "Tukey-Kramer HSD"
     for i in range(k):
         for j in range(i + 1, k):
             g1, g2 = groups[i], groups[j]
-            diff = mean(g1) - mean(g2)
-            se_tukey = math.sqrt(0.5 * ms_w * (1.0 / len(g1) + 1.0 / len(g2)))
-            q_stat = abs(diff) / se_tukey if se_tukey > 1e-18 else 0.0
-            p_adj = studentized_range_sf(q_stat, k, df_w)
-            half = q_crit * se_tukey
-            hg, _, _ = _hedges_g_independent(g1, g2, welch=False)
-            pairs.append(
-                {
-                    "pair": f"{names[i]} - {names[j]}",
-                    "mean_diff": _round_opt(diff),
-                    "se": _round_opt(se_tukey),
-                    "q_statistic": _round_opt(q_stat),
-                    "df": df_w,
-                    "p_adjusted": _round_p(p_adj),
-                    "ci95_simultaneous": [_round_opt(diff - half), _round_opt(diff + half)],
-                    "hedges_g": _round_opt(hg),
-                    "significant": bool(is_finite(p_adj) and p_adj < alpha),
-                    "method": "Tukey-Kramer HSD",
-                }
-            )
-    return pairs
-
-
-def _posthoc_games_howell(names: Sequence[str], groups: Sequence[Sequence[float]], alpha: float = 0.05) -> List[Dict[str, Any]]:
-    k = len(names)
-    pairs: List[Dict[str, Any]] = []
-    for i in range(k):
-        for j in range(i + 1, k):
-            g1, g2 = groups[i], groups[j]
-            n1, n2 = len(g1), len(g2)
-            v1, v2 = variance(g1, ddof=1), variance(g2, ddof=1)
-            diff = mean(g1) - mean(g2)
-            se_pair = math.sqrt(v1 / n1 + v2 / n2)
-            if se_pair <= 1e-18:
-                pairs.append(
-                    {
-                        "pair": f"{names[i]} - {names[j]}",
-                        "mean_diff": _round_opt(diff),
-                        "p_adjusted": 1.0 if abs(diff) <= 1e-18 else None,
-                        "significant": False,
-                        "method": "Games-Howell",
-                        "note": "Zero variance in both groups.",
-                    }
-                )
-                continue
-            df_ij = ((v1 / n1 + v2 / n2) ** 2) / (((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1))
-            q_stat = abs(diff) / (se_pair / math.sqrt(2.0))
-            p_adj = studentized_range_sf(q_stat, k, df_ij)
-            q_crit = studentized_range_ppf(1.0 - alpha, k, df_ij)
-            half = (q_crit / math.sqrt(2.0)) * se_pair
-            hg, _, _ = _hedges_g_independent(g1, g2, welch=True)
-            pairs.append(
-                {
-                    "pair": f"{names[i]} - {names[j]}",
-                    "mean_diff": _round_opt(diff),
-                    "se": _round_opt(se_pair),
-                    "q_statistic": _round_opt(q_stat),
-                    "df": _round_opt(df_ij, 4),
-                    "p_adjusted": _round_p(p_adj),
-                    "ci95_simultaneous": [_round_opt(diff - half), _round_opt(diff + half)],
-                    "hedges_g_welch": _round_opt(hg),
-                    "significant": bool(is_finite(p_adj) and p_adj < alpha),
-                    "method": "Games-Howell",
-                }
-            )
+            n1, n2, diff = len(g1), len(g2), mean(g1) - mean(g2)
+            if welch:
+                v1, v2 = variance(g1, ddof=1), variance(g2, ddof=1)
+                se = math.sqrt(v1 / n1 + v2 / n2)
+                if se <= 1e-18:
+                    pairs.append({"pair": f"{names[i]} - {names[j]}", "mean_diff": _ro(diff), "p_adjusted": 1.0 if abs(diff) <= 1e-18 else None, "significant": False, "method": m_lbl})
+                    continue
+                df_ij = ((v1 / n1 + v2 / n2) ** 2) / (((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1))
+                qs = abs(diff) / (se / math.sqrt(2.0))
+                hw = (studentized_range_ppf(1.0 - alpha, k, df_ij) / math.sqrt(2.0)) * se
+            else:
+                df_ij = float(df_w)
+                se = math.sqrt(0.5 * ms_w * (1.0 / n1 + 1.0 / n2))
+                qs = abs(diff) / se if se > 1e-18 else 0.0
+                hw = float(qc_fix or 0.0) * se
+            pa = studentized_range_sf(qs, k, df_ij)
+            hg_k = "hedges_g_welch" if welch else "hedges_g"
+            pairs.append({"pair": f"{names[i]} - {names[j]}", "mean_diff": _ro(diff), "se": _ro(se), "q_statistic": _ro(qs), "df": _ro(df_ij, 4) if welch else df_w, "p_adjusted": _rp(pa), "ci95_simultaneous": _ci(diff - hw, diff + hw), hg_k: _ro(_hedges_g_ind(g1, g2, welch=welch)[0]), "significant": bool(is_finite(pa) and pa < alpha), "method": m_lbl})
     return pairs
 
 
 def _posthoc_dunn(names: Sequence[str], groups: Sequence[Sequence[float]], alpha: float = 0.05) -> List[Dict[str, Any]]:
-    """Dunn's pairwise rank test with tie correction + Holm and BH-FDR adjusted p-values."""
-    k = len(names)
-    ns = [len(g) for g in groups]
-    n_tot = sum(ns)
-    all_v = [x for g in groups for x in g]
-    ranks, ties = rankdata(all_v)
-    tie_term = math.fsum(t ** 3 - t for t in ties) / (12.0 * (n_tot - 1.0)) if n_tot > 1 else 0.0
-    base_var = n_tot * (n_tot + 1.0) / 12.0 - tie_term
-
-    idx = 0
-    mean_ranks = []
+    k, ns = len(names), [len(g) for g in groups]
+    nt = sum(ns)
+    ranks, ties = rankdata([x for g in groups for x in g])
+    bvar = nt * (nt + 1.0) / 12.0 - (sum(t ** 3 - t for t in ties) / (12.0 * (nt - 1.0)) if nt > 1 else 0.0)
+    idx, mr = 0, []
     for n in ns:
-        mean_ranks.append(mean(ranks[idx : idx + n]))
+        mr.append(mean(ranks[idx : idx + n]))
         idx += n
-
-    raw_pairs: List[Dict[str, Any]] = []
-    p_raw_list: List[float] = []
+    pairs, praws = [], []
     for i in range(k):
         for j in range(i + 1, k):
-            r_diff = mean_ranks[i] - mean_ranks[j]
-            se = math.sqrt(max(0.0, base_var * (1.0 / ns[i] + 1.0 / ns[j])))
-            z = (r_diff / se) if se > 1e-18 else 0.0
-            p_raw = 2.0 * norm_sf(abs(z))
-            p_raw_list.append(p_raw)
-            cd = _cliffs_delta(groups[i], groups[j])
-            hl = _hodges_lehmann_two_sample(groups[i], groups[j])
-            raw_pairs.append(
-                {
-                    "pair": f"{names[i]} - {names[j]}",
-                    "mean_rank_diff": _round_opt(r_diff, 4),
-                    "z_statistic": _round_opt(z, 4),
-                    "p_unadjusted": _round_p(p_raw),
-                    "cliffs_delta": _round_opt(cd),
-                    "hodges_lehmann_shift": _round_opt(hl),
-                    "method": "Dunn's test (tie-adjusted)",
-                }
-            )
-    p_holm = adjust_pvalues(p_raw_list, method="holm")
-    p_bh = adjust_pvalues(p_raw_list, method="bh")
-    for entry, ph, pbh in zip(raw_pairs, p_holm, p_bh):
-        entry["p_adjusted_holm"] = _round_p(ph)
-        entry["p_adjusted_bh_fdr"] = _round_p(pbh)
-        entry["p_adjusted"] = entry["p_adjusted_holm"]
-        entry["significant_holm"] = bool(is_finite(ph) and ph < alpha)
-        entry["significant_bh_fdr"] = bool(is_finite(pbh) and pbh < alpha)
-        entry["significant"] = entry["significant_holm"]
-    return raw_pairs
+            rd, se = mr[i] - mr[j], math.sqrt(max(0.0, bvar * (1.0 / ns[i] + 1.0 / ns[j])))
+            z = (rd / se) if se > 1e-18 else 0.0
+            pr = 2.0 * norm_sf(abs(z))
+            praws.append(pr)
+            pairs.append({"pair": f"{names[i]} - {names[j]}", "mean_rank_diff": _ro(rd, 4), "z_statistic": _ro(z, 4), "p_unadjusted": _rp(pr), "cliffs_delta": _ro(_cliffs_delta(groups[i], groups[j])), "hodges_lehmann_shift": _ro(_hl_fast(groups[i], groups[j])), "method": "Dunn's test (tie-adjusted)"})
+    for e, ph, pbh in zip(pairs, adjust_pvalues(praws, "holm"), adjust_pvalues(praws, "bh")):
+        e.update({"p_adjusted_holm": _rp(ph), "p_adjusted_bh_fdr": _rp(pbh), "p_adjusted": _rp(ph), "significant": bool(is_finite(ph) and ph < alpha)})
+    return pairs
 
 
-def compare_k_groups(
-    grouped_raw: Dict[str, Sequence[Any]],
-    outcome_name: str = "outcome",
-    unit: Optional[str] = None,
-    alpha: float = 0.05,
-    seed: int = 42,
-    n_boot: int = 1200,
-) -> Dict[str, Any]:
-    """Compare k >= 3 independent groups with full assumption routing, effect sizes & post-hoc."""
-    unit_str = unit or "unspecified (requires human confirmation)"
-    names = list(grouped_raw.keys())
-    grouped: Dict[str, List[float]] = {
-        g: [v for v in (_clean_float(x) for x in grouped_raw[g]) if v is not None]
-        for g in names
-    }
-    desc = {
-        g: describe_vector(grouped_raw[g], name=f"{outcome_name} [{g}]", unit=unit_str, alpha=alpha, seed=seed + idx, n_boot=min(n_boot, 800))
-        for idx, g in enumerate(names)
-    }
-
-    if len(names) < 2:
-        return {
-            "design": "k_independent_groups",
-            "status": "blocked_insufficient_groups",
-            "groups": names,
-            "outcome": outcome_name,
-            "unit": unit_str,
-            "descriptives": desc,
-            "error": f"At least 2 groups required; found {len(names)}.",
-        }
+def compare_k_groups(grouped_raw: Dict[str, Sequence[Any]], outcome_name: str = "outcome", unit: Optional[str] = None, alpha: float = 0.05, seed: int = 42, n_boot: int = 1200, forced_method: Optional[str] = None) -> Dict[str, Any]:
+    us, names = unit or _UNSP, list(grouped_raw.keys())
     if len(names) == 2:
-        return compare_two_groups(names[0], grouped_raw[names[0]], names[1], grouped_raw[names[1]], outcome_name=outcome_name, unit=unit_str, alpha=alpha, seed=seed, n_boot=n_boot)
+        return compare_two_groups(names[0], grouped_raw[names[0]], names[1], grouped_raw[names[1]], outcome_name=outcome_name, unit=us, alpha=alpha, seed=seed, n_boot=n_boot, forced_method=forced_method)
+    grouped = {g: [v for v in (_clean_float(x) for x in grouped_raw[g]) if v is not None] for g in names}
+    desc = {g: describe_vector(grouped_raw[g], name=f"{outcome_name} [{g}]", unit=us, alpha=alpha, seed=seed + i, n_boot=min(n_boot, 800)) for i, g in enumerate(names)}
+    if len(names) < 2 or any(len(grouped[g]) < 2 for g in names):
+        st = "blocked_insufficient_groups" if len(names) < 2 else "blocked_insufficient_n"
+        return {"design": "k_independent_groups", "status": st, "groups": names, "outcome": outcome_name, "unit": us, "descriptives": desc, "error": "Insufficient groups or <2 observations per group."}
 
-    small_groups = [g for g in names if len(grouped[g]) < 2]
-    if small_groups:
-        return {
-            "design": "k_independent_groups",
-            "status": "blocked_insufficient_n",
-            "groups": names,
-            "outcome": outcome_name,
-            "unit": unit_str,
-            "descriptives": desc,
-            "error": f"Group(s) {small_groups} have fewer than 2 valid numeric observations.",
-        }
+    assump = check_group_assumptions(grouped, alpha=alpha)
+    glists = [grouped[g] for g in names]
+    ar, wr, kr = _anova_core(glists), _welch_anova(glists), _kw_core(glists, seed=seed)
+    omlo, omhi, _ = bootstrap_ci(lambda *gs: float(_anova_core(gs).get("omega_squared") or float("nan")), glists, n_boot=min(n_boot, 800), alpha=alpha, seed=seed + 40)
+    eplo, ephi, _ = bootstrap_ci(lambda *gs: float(_kw_core(gs, seed=seed, do_perm=False).get("epsilon_squared") or float("nan")), glists, n_boot=min(n_boot, 800), alpha=alpha, seed=seed + 50)
 
-    assumptions = check_group_assumptions(grouped, alpha=alpha)
-    group_lists = [grouped[g] for g in names]
-    anova_res = _one_way_anova_core(group_lists)
-    welch_res = _welch_anova_core(group_lists)
-    kw_res = _kruskal_wallis_core(group_lists)
-
-    # Bootstrap CIs for omega^2 and epsilon^2
-    om_lo, om_hi, _ = bootstrap_ci(
-        lambda *gs: float(_one_way_anova_core(gs).get("omega_squared") or float("nan")),
-        group_lists,
-        n_boot=min(n_boot, 800),
-        alpha=alpha,
-        seed=seed + 40,
-    )
-    ep_lo, ep_hi, _ = bootstrap_ci(
-        lambda *gs: float(_kruskal_wallis_core(gs).get("epsilon_squared") or float("nan")),
-        group_lists,
-        n_boot=min(n_boot, 800),
-        alpha=alpha,
-        seed=seed + 50,
-    )
-
-    decision_trace: List[str] = []
-    if assumptions["zero_variance_groups"]:
-        primary_key = "kruskal_wallis"
-        decision_trace.append(
-            f"Zero variance in group(s) {assumptions['zero_variance_groups']} -> routing to Kruskal-Wallis + Dunn's post-hoc (Holm/BH-FDR)."
-        )
-    elif not assumptions["all_groups_practically_normal"]:
-        primary_key = "kruskal_wallis"
-        decision_trace.append(
-            "At least one group violates practical normality -> routing to Kruskal-Wallis H test + Dunn's post-hoc (Holm & BH-FDR); "
-            "Welch's ANOVA retained for sensitivity comparison."
-        )
-    elif not assumptions["homoscedastic"]:
-        primary_key = "welch_anova"
-        decision_trace.append(
-            "Groups satisfy practical normality but violate homogeneity of variance "
-            f"(Levene p={_format_p(assumptions['homogeneity_of_variance'].get('p_value'))}, var_ratio={assumptions['variance_ratio_max_to_min']}) -> "
-            "routing to Welch's one-way ANOVA + Games-Howell post-hoc (Kruskal-Wallis retained for sensitivity)."
-        )
+    fm = _norm_forced(forced_method, {"anova": "one_way_anova", "one_way_anova": "one_way_anova", "welch": "welch_anova", "welch_anova": "welch_anova", "kruskal": "kruskal_wallis", "kruskal_wallis": "kruskal_wallis"})
+    if fm:
+        pk, dt = fm, [f"Forced '{fm}'."]
+    elif assump["zero_variance_groups"] or not assump["all_groups_practically_normal"]:
+        pk, dt = "kruskal_wallis", ["Non-normal/zero-var -> Kruskal-Wallis + Dunn."]
+    elif not assump["homoscedastic"]:
+        pk, dt = "welch_anova", [f"Levene p={_fp(assump['homogeneity_of_variance'].get('p_value'))} -> Welch ANOVA + Games-Howell."]
     else:
-        primary_key = "one_way_anova"
-        decision_trace.append(
-            "Groups satisfy practical normality and homogeneity of variance -> routing to Classic One-Way ANOVA + Tukey HSD post-hoc "
-            "(Welch's ANOVA and Kruskal-Wallis retained for sensitivity)."
-        )
+        pk, dt = "one_way_anova", ["Normal & homoscedastic -> ANOVA + Tukey HSD."]
 
-    tests_map = {
-        "one_way_anova": anova_res,
-        "welch_anova": welch_res,
-        "kruskal_wallis": kw_res,
-    }
-    primary = tests_map[primary_key]
-    p_omni = primary.get("p_value")
-
-    posthoc_method = ""
-    posthoc_pairs: List[Dict[str, Any]] = []
-    posthoc_note = ""
-    if primary_key == "one_way_anova" and anova_res.get("status") == "ok":
-        posthoc_method = "Tukey-Kramer HSD"
-        posthoc_pairs = _posthoc_tukey(names, group_lists, float(anova_res["ms_within"]), int(anova_res["df2"]), alpha=alpha)
-    elif primary_key == "welch_anova" and welch_res.get("status") == "ok":
-        posthoc_method = "Games-Howell"
-        posthoc_pairs = _posthoc_games_howell(names, group_lists, alpha=alpha)
+    tmap = {"one_way_anova": ar, "welch_anova": wr, "kruskal_wallis": kr}
+    if pk == "one_way_anova" and ar.get("status") == "ok":
+        phm, php = "Tukey-Kramer HSD", _posthoc_q_range(names, glists, False, float(ar["ms_within"]), int(ar["df2"]), alpha=alpha)
+    elif pk == "welch_anova" and wr.get("status") == "ok":
+        phm, php = "Games-Howell", _posthoc_q_range(names, glists, True, 0.0, 0, alpha=alpha)
     else:
-        posthoc_method = "Dunn's test (Holm & BH-FDR)"
-        posthoc_pairs = _posthoc_dunn(names, group_lists, alpha=alpha)
+        phm, php = "Dunn's test (Holm & BH-FDR)", _posthoc_dunn(names, glists, alpha=alpha)
 
-    if p_omni is not None and is_finite(p_omni) and p_omni >= alpha:
-        posthoc_note = (
-            f"Omnibus test was not statistically significant (p={_format_p(p_omni)} >= {alpha}); "
-            "pairwise estimates are shown for transparency only and should NOT be interpreted as confirmatory."
-        )
-    else:
-        posthoc_note = f"Omnibus test significant (p={_format_p(p_omni)} < {alpha}); pairwise multiplicity controlled via {posthoc_method}."
-
-    alt_key = "kruskal_wallis" if primary_key != "kruskal_wallis" else "welch_anova"
-    eta2 = anova_res.get("eta_squared")
-    omega2 = anova_res.get("omega_squared")
-    eps2 = kw_res.get("epsilon_squared")
-
+    eta2, om2, ep2 = ar.get("eta_squared"), ar.get("omega_squared"), kr.get("epsilon_squared")
     return {
-        "design": "k_independent_groups",
-        "status": "ok" if primary.get("status") == "ok" else "partial_degenerate",
-        "groups": names,
-        "outcome": outcome_name,
-        "unit": unit_str,
-        "alpha": alpha,
-        "seed": seed,
-        "descriptives": desc,
-        "assumptions": assumptions,
-        "decision_trace": decision_trace,
-        "primary_test_key": primary_key,
-        "primary_test": primary,
-        "sensitivity_counterpart_key": alt_key,
-        "all_tests": tests_map,
+        "design": "k_independent_groups", "status": "ok" if tmap[pk].get("status") == "ok" else "partial_degenerate",
+        "groups": names, "outcome": outcome_name, "unit": us, "alpha": alpha, "seed": seed, "descriptives": desc,
+        "assumptions": assump, "decision_trace": dt, "primary_test_key": pk, "primary_test": tmap[pk],
+        "sensitivity_counterpart_key": "kruskal_wallis" if pk != "kruskal_wallis" else "welch_anova", "all_tests": tmap,
         "effect_sizes": {
-            "eta_squared": {
-                "estimate": eta2,
-                "magnitude": _effect_label_eta2(float(eta2)) if is_finite(eta2) else "uncomputable",
-            },
-            "omega_squared": {
-                "estimate": omega2,
-                "ci95_bootstrap": [_round_opt(om_lo), _round_opt(om_hi)],
-                "magnitude": _effect_label_eta2(float(omega2)) if is_finite(omega2) else "uncomputable",
-                "note": "Less biased estimate of population variance explained than eta^2.",
-            },
-            "epsilon_squared_kruskal": {
-                "estimate": eps2,
-                "ci95_bootstrap": [_round_opt(ep_lo), _round_opt(ep_hi)],
-                "magnitude": _effect_label_eta2(float(eps2)) if is_finite(eps2) else "uncomputable",
-            },
-            "eta_squared_H_kruskal": kw_res.get("eta_squared_H"),
+            "eta_squared": {"estimate": eta2, "magnitude": _mag(eta2, _ME, "large (>=0.14)")},
+            "omega_squared": {"estimate": om2, "ci95_bootstrap": _ci(omlo, omhi), "magnitude": _mag(om2, _ME, "large (>=0.14)")},
+            "epsilon_squared_kruskal": {"estimate": ep2, "ci95_bootstrap": _ci(eplo, ephi), "magnitude": _mag(ep2, _ME, "large (>=0.14)")},
+            "eta_squared_H_kruskal": kr.get("eta_squared_H"),
         },
-        "post_hoc": {
-            "method": posthoc_method,
-            "n_comparisons": len(posthoc_pairs),
-            "note": posthoc_note,
-            "pairs": posthoc_pairs,
-        },
+        "post_hoc": {"method": phm, "n_comparisons": len(php), "pairs": php},
     }
-
-
-# ---------------------------------------------------------------------------
-# 7. Correlation analysis (Pearson, Spearman, Kendall + CI + multiplicity)
-# ---------------------------------------------------------------------------
 
 
 def _pearson_core(x: Sequence[float], y: Sequence[float], alpha: float = 0.05) -> Dict[str, Any]:
     n = len(x)
     if n < 3:
         return {"test": "Pearson correlation", "status": "insufficient_n", "n": n}
-    mx, my = mean(x), mean(y)
-    sxx = math.fsum((a - mx) ** 2 for a in x)
-    syy = math.fsum((b - my) ** 2 for b in y)
+    ax, ay = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    dx, dy = ax - ax.mean(), ay - ay.mean()
+    sxx, syy = float(np.dot(dx, dx)), float(np.dot(dy, dy))
     if sxx <= 1e-18 or syy <= 1e-18:
         return {"test": "Pearson correlation", "status": "degenerate_zero_variance", "n": n, "r": None, "p_value": None}
-    sxy = math.fsum((a - mx) * (b - my) for a, b in zip(x, y))
-    r = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
-    df = n - 2
+    r, df = max(-1.0, min(1.0, float(np.dot(dx, dy)) / math.sqrt(sxx * syy))), n - 2
     if abs(r) >= 1.0 - 1e-15:
-        t_val, p_val = float("inf"), 0.0
-        ci = [r, r]
+        tv, pv, ci = float("inf"), 0.0, [r, r]
     else:
-        t_val = r * math.sqrt(df / (1.0 - r * r))
-        p_val = t_sf_two_sided(t_val, df)
-        if n > 3:
-            z = 0.5 * math.log((1.0 + r) / (1.0 - r))
-            se_z = 1.0 / math.sqrt(n - 3.0)
-            zc = norm_ppf(1.0 - alpha / 2.0)
-            ci = [math.tanh(z - zc * se_z), math.tanh(z + zc * se_z)]
-        else:
-            ci = [None, None]
-    return {
-        "test": "Pearson correlation",
-        "status": "ok",
-        "n": n,
-        "r": _round_opt(r),
-        "statistic": _round_opt(r),
-        "r_squared": _round_opt(r * r),
-        "t": _round_opt(t_val) if math.isfinite(t_val) else None,
-        "df": df,
-        "p_value": _round_p(p_val),
-        "ci95_fisher_z": [_round_opt(ci[0]), _round_opt(ci[1])],
-        "magnitude": _effect_label_r(abs(r)),
-        "ci_p_consistency": _ci_p_consistency(ci[0], ci[1], p_val, 0.0, alpha),
-    }
+        tv = r * math.sqrt(df / (1.0 - r * r))
+        pv = t_sf_two_sided(tv, df)
+        z, hw = (0.5 * math.log((1.0 + r) / (1.0 - r)), norm_ppf(1.0 - alpha / 2.0) / math.sqrt(n - 3.0)) if n > 3 else (0.0, 0.0)
+        ci = [math.tanh(z - hw), math.tanh(z + hw)] if n > 3 else [None, None]
+    return {"test": "Pearson correlation", "status": "ok", "n": n, "r": _ro(r), "statistic": _ro(r), "r_squared": _ro(r * r), "t": _ro(tv) if math.isfinite(tv) else None, "df": df, "p_value": _rp(pv), "ci95_fisher_z": _ci(ci[0], ci[1]), "magnitude": _mag(r, _MR, "strong (>=0.5)"), "ci_p_consistency": _ci_p_ok(ci[0], ci[1], pv, alpha)}
 
 
 def _spearman_core(x: Sequence[float], y: Sequence[float], alpha: float = 0.05, seed: int = 42, n_boot: int = 1000) -> Dict[str, Any]:
     n = len(x)
     if n < 3:
         return {"test": "Spearman rank correlation", "status": "insufficient_n", "n": n}
-    rx, _ = rankdata(x)
-    ry, _ = rankdata(y)
-    pr = _pearson_core(rx, ry, alpha=alpha)
+    pr = _pearson_core(rankdata(x)[0], rankdata(y)[0], alpha=alpha)
     if pr.get("status") != "ok":
-        return {"test": "Spearman rank correlation", "status": pr.get("status"), "n": n, "rho": None, "statistic": None, "p_value": None}
-    rho = float(pr["r"])
-    p_val = float(pr["p_value"])
-    if sp_stats is not None:
-        try:
-            res = sp_stats.spearmanr(x, y)
-            if math.isfinite(float(res.statistic)) and math.isfinite(float(res.pvalue)):
-                rho = float(res.statistic)
-                p_val = float(res.pvalue)
-        except Exception:
-            pass
-    lo, hi, _ = bootstrap_ci(
-        lambda a, b: float(_pearson_core(rankdata(a)[0], rankdata(b)[0]).get("r") or float("nan")),
-        [x, y],
-        n_boot=min(n_boot, 800),
-        alpha=alpha,
-        seed=seed + 60,
-        paired=True,
-    )
-    return {
-        "test": "Spearman rank correlation",
-        "status": "ok",
-        "n": n,
-        "rho": _round_opt(rho),
-        "statistic": _round_opt(rho),
-        "df": n - 2,
-        "p_value": _round_p(p_val),
-        "ci95_bootstrap": [_round_opt(lo), _round_opt(hi)],
-        "magnitude": _effect_label_r(abs(rho)),
-        "ci_p_consistency": _ci_p_consistency(lo, hi, p_val, 0.0, alpha),
-    }
+        return {"test": "Spearman rank correlation", "status": pr.get("status"), "n": n, "rho": None, "p_value": None}
+    res = sp_stats.spearmanr(x, y)
+    rho = float(res.statistic) if math.isfinite(float(res.statistic)) else float(pr["r"])
+    pv = float(res.pvalue) if math.isfinite(float(res.pvalue)) else float(pr["p_value"])
+    lo, hi, _ = bootstrap_ci(lambda a, b: float(_pearson_core(rankdata(a)[0], rankdata(b)[0]).get("r") or float("nan")), [x, y], n_boot=min(n_boot, 800), alpha=alpha, seed=seed + 60, paired=True)
+    extra: Dict[str, Any] = {}
+    if 4 <= n < 30:
+        ra, rb = sp_stats.rankdata(x), sp_stats.rankdata(y)
+        ra, rb = ra - ra.mean(), rb - rb.mean()
+        obs = abs(float(np.dot(ra, rb)))
+        rng, B = np.random.default_rng(seed + 73), 4999
+        hits = sum(abs(float(np.dot(ra, rng.permutation(rb)))) >= obs - 1e-12 for _ in range(B))
+        extra = {"permutation_p": _rp((hits + 1) / (B + 1)), "n_permutations": B}
+    return {"test": "Spearman rank correlation", "status": "ok", "n": n, "rho": _ro(rho), "statistic": _ro(rho), "df": n - 2, "p_value": _rp(pv), "ci95_bootstrap": _ci(lo, hi), "magnitude": _mag(rho, _MR, "strong (>=0.5)"), "ci_p_consistency": _ci_p_ok(lo, hi, pv, alpha), **extra}
 
 
-def _kendall_tau_b(x: Sequence[float], y: Sequence[float]) -> Dict[str, Any]:
-    n = len(x)
-    if n < 3:
-        return {"test": "Kendall tau-b", "status": "insufficient_n", "n": n}
-    if sp_stats is not None:
-        try:
-            res = sp_stats.kendalltau(x, y, variant="b")
-            return {
-                "test": "Kendall tau-b",
-                "status": "ok",
-                "n": n,
-                "tau_b": _round_opt(float(res.statistic)),
-                "statistic": _round_opt(float(res.statistic)),
-                "p_value": _round_p(float(res.pvalue)),
-            }
-        except Exception:
-            pass
-    if n > 1500:
-        return {"test": "Kendall tau-b", "status": "skipped_large_n_without_scipy", "n": n}
-    conc = disc = tx = ty = 0
-    for i in range(n):
-        for j in range(i + 1, n):
-            dx = x[i] - x[j]
-            dy = y[i] - y[j]
-            if dx == 0 and dy == 0:
-                continue
-            elif dx == 0:
-                tx += 1
-            elif dy == 0:
-                ty += 1
-            elif dx * dy > 0:
-                conc += 1
-            else:
-                disc += 1
-    denom = math.sqrt((conc + disc + tx) * (conc + disc + ty))
-    if denom <= 0:
-        return {"test": "Kendall tau-b", "status": "degenerate_zero_variance", "n": n}
-    tau = (conc - disc) / denom
-    # Normal approx variance (classic Kendall)
-    v0 = n * (n - 1) * (2 * n + 5) / 18.0
-    z = (conc - disc) / math.sqrt(max(1e-18, v0))
-    p = 2.0 * norm_sf(abs(z))
-    return {"test": "Kendall tau-b", "status": "ok", "n": n, "tau_b": _round_opt(tau), "statistic": _round_opt(tau), "p_value": _round_p(p)}
+def correlation_analysis(x_name: str, x_raw: Sequence[Any], y_name: str, y_raw: Sequence[Any], x_unit: Optional[str] = None, y_unit: Optional[str] = None, alpha: float = 0.05, seed: int = 42, n_boot: int = 1000, forced_method: Optional[str] = None) -> Dict[str, Any]:
+    nr = min(len(x_raw), len(y_raw))
+    pts = [(a, b) for i in range(nr) for a, b in [(_clean_float(x_raw[i]), _clean_float(y_raw[i]))] if a is not None and b is not None]
+    xc, yc = [p[0] for p in pts], [p[1] for p in pts]
+    nv = len(xc)
+    dx, dy = describe_vector(xc, name=x_name, unit=x_unit, alpha=alpha, seed=seed, n_boot=min(n_boot, 600)), describe_vector(yc, name=y_name, unit=y_unit, alpha=alpha, seed=seed + 1, n_boot=min(n_boot, 600))
+    if nv < 3:
+        return {"design": "bivariate_correlation", "status": "blocked_insufficient_n", "variables": [x_name, y_name], "n_total_rows": nr, "n_complete_pairs": nv, "descriptives": {x_name: dx, y_name: dy}, "error": f"Need >=3 pairs (n={nv})."}
+
+    pear, spear = _pearson_core(xc, yc, alpha=alpha), _spearman_core(xc, yc, alpha=alpha, seed=seed, n_boot=n_boot)
+    kr = sp_stats.kendalltau(xc, yc, variant="b")
+    kend = {"test": "Kendall tau-b", "status": "ok", "n": nv, "tau_b": _ro(float(kr.statistic)), "statistic": _ro(float(kr.statistic)), "p_value": _rp(float(kr.pvalue))} if math.isfinite(float(kr.statistic)) else {"test": "Kendall tau-b", "status": "degenerate_zero_variance", "n": nv}
+    both_n = bool(dx.get("normality", {}).get("practically_normal") and dy.get("normality", {}).get("practically_normal"))
+    fm = _norm_forced(forced_method, {"pearson": "pearson", "spearman": "spearman"})
+    pk, dt = (fm, [f"Forced '{fm}'."]) if fm else (("pearson", ["Normal -> Pearson r."]) if (pear.get("status") == "ok" and both_n) else ("spearman", ["Non-normal/degen -> Spearman rho."]))
+    tmap = {"pearson": pear, "spearman": spear, "kendall": kend}
+    return {"design": "bivariate_correlation", "status": "ok" if tmap[pk].get("status") == "ok" else "partial_degenerate", "variables": [x_name, y_name], "units": {x_name: x_unit or "unspecified", y_name: y_unit or "unspecified"}, "n_total_rows": nr, "n_complete_pairs": nv, "n_incomplete_pairs_dropped": nr - nv, "alpha": alpha, "seed": seed, "descriptives": {x_name: dx, y_name: dy}, "decision_trace": dt, "primary_test_key": pk, "primary_test": tmap[pk], "sensitivity_counterpart_key": "spearman" if pk == "pearson" else "pearson", "all_tests": tmap}
 
 
-def correlation_analysis(
-    x_name: str,
-    x_raw: Sequence[Any],
-    y_name: str,
-    y_raw: Sequence[Any],
-    x_unit: Optional[str] = None,
-    y_unit: Optional[str] = None,
-    alpha: float = 0.05,
-    seed: int = 42,
-    n_boot: int = 1000,
-) -> Dict[str, Any]:
-    """Bivariate correlation with normality/outlier routing, Pearson + Spearman + Kendall."""
-    n_rows = min(len(x_raw), len(y_raw))
-    xc, yc = [], []
-    for i in range(n_rows):
-        a, b = _clean_float(x_raw[i]), _clean_float(y_raw[i])
-        if a is not None and b is not None:
-            xc.append(a)
-            yc.append(b)
-    n_valid = len(xc)
-    dx = describe_vector(xc, name=x_name, unit=x_unit, alpha=alpha, seed=seed, n_boot=min(n_boot, 600))
-    dy = describe_vector(yc, name=y_name, unit=y_unit, alpha=alpha, seed=seed + 1, n_boot=min(n_boot, 600))
-
-    if n_valid < 3:
-        return {
-            "design": "bivariate_correlation",
-            "status": "blocked_insufficient_n",
-            "variables": [x_name, y_name],
-            "n_total_rows": n_rows,
-            "n_complete_pairs": n_valid,
-            "descriptives": {x_name: dx, y_name: dy},
-            "error": f"At least 3 complete pairs required; found {n_valid}.",
-        }
-
-    pearson = _pearson_core(xc, yc, alpha=alpha)
-    spearman = _spearman_core(xc, yc, alpha=alpha, seed=seed, n_boot=n_boot)
-    kendall = _kendall_tau_b(xc, yc)
-
-    both_normal = bool(dx.get("normality", {}).get("practically_normal") and dy.get("normality", {}).get("practically_normal"))
-    decision_trace: List[str] = []
-    if pearson.get("status") != "ok":
-        primary_key = "spearman"
-        decision_trace.append("Pearson undefined (e.g. zero variance) -> checking Spearman.")
-    elif both_normal:
-        primary_key = "pearson"
-        decision_trace.append(
-            "Both variables satisfy practical normality -> routing to Pearson r (with Fisher-z 95% CI); "
-            "Spearman rho and Kendall tau-b retained for monotonic/outlier sensitivity."
-        )
-    else:
-        primary_key = "spearman"
-        decision_trace.append(
-            "At least one variable is skewed/non-normal -> routing to Spearman rank correlation rho "
-            "(with bootstrap 95% CI); Pearson r retained for linear sensitivity."
-        )
-
-    tests_map = {"pearson": pearson, "spearman": spearman, "kendall": kendall}
-    return {
-        "design": "bivariate_correlation",
-        "status": "ok" if tests_map[primary_key].get("status") == "ok" else "partial_degenerate",
-        "variables": [x_name, y_name],
-        "units": {x_name: x_unit or "unspecified", y_name: y_unit or "unspecified"},
-        "n_total_rows": n_rows,
-        "n_complete_pairs": n_valid,
-        "n_incomplete_pairs_dropped": n_rows - n_valid,
-        "alpha": alpha,
-        "seed": seed,
-        "descriptives": {x_name: dx, y_name: dy},
-        "decision_trace": decision_trace,
-        "primary_test_key": primary_key,
-        "primary_test": tests_map[primary_key],
-        "sensitivity_counterpart_key": "spearman" if primary_key == "pearson" else "pearson",
-        "all_tests": tests_map,
-    }
+def describe_categorical(raw_values: Sequence[Any], name: str = "category", alpha: float = 0.05) -> Dict[str, Any]:
+    nt, valid = len(raw_values), [str(v).strip() for v in raw_values if v is not None and str(v).strip() != ""]
+    nv, cnts = len(valid), Counter(valid)
+    lvls = [{"level": lv, "count": c, "proportion": _ro(c / nv) if nv else None, "pct": _ro(100.0 * c / nv, 4) if nv else None, "ci95_wilson": _ci(lo, hi)} for lv, c in sorted(cnts.items(), key=lambda kv: (-kv[1], kv[0])) for lo, hi in [wilson_ci(c, nv, alpha=alpha) if nv else (float("nan"), float("nan"))]]
+    return {"variable": name, "n_total": nt, "n_valid": nv, "n_missing": nt - nv, "missing_pct": round(100.0 * (nt - nv) / nt, 4) if nt else 0.0, "n_unique": len(cnts), "levels": lvls}
 
 
-# ---------------------------------------------------------------------------
-# 8. Simple & Multiple OLS Regression (HC3 robust SE, VIF, Breusch-Pagan, Cook D)
-# ---------------------------------------------------------------------------
-
-
-def describe_categorical(
-    raw_values: Sequence[Any],
-    name: str = "category",
-    alpha: float = 0.05,
-) -> Dict[str, Any]:
-    """Frequency table with proportions and Wilson 95% CIs for a categorical variable."""
-    n_total = len(raw_values)
-    valid = [str(v).strip() for v in raw_values if v is not None and str(v).strip() != ""]
-    n_valid = len(valid)
-    n_missing = n_total - n_valid
-    counts = Counter(valid)
-    levels = []
-    for lvl, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
-        lo, hi = wilson_ci(cnt, n_valid, alpha=alpha) if n_valid > 0 else (float("nan"), float("nan"))
-        levels.append(
-            {
-                "level": lvl,
-                "count": cnt,
-                "proportion": _round_opt(cnt / n_valid) if n_valid > 0 else None,
-                "pct": _round_opt(100.0 * cnt / n_valid, 4) if n_valid > 0 else None,
-                "ci95_wilson": [_round_opt(lo), _round_opt(hi)],
-            }
-        )
-    return {
-        "variable": name,
-        "n_total": n_total,
-        "n_valid": n_valid,
-        "n_missing": n_missing,
-        "missing_pct": round(100.0 * n_missing / n_total, 4) if n_total > 0 else 0.0,
-        "n_unique": len(counts),
-        "levels": levels,
-    }
-
-
-def correlation_matrix(
-    rows: Sequence[Dict[str, Any]],
-    numeric_cols: Sequence[str],
-    alpha: float = 0.05,
-    max_cols: int = 15,
-) -> Dict[str, Any]:
-    """Compute pairwise Pearson & Spearman correlation matrices with Holm & BH-FDR adjustments."""
+def correlation_matrix(rows: Sequence[Dict[str, Any]], numeric_cols: Sequence[str], alpha: float = 0.05, max_cols: int = 15) -> Dict[str, Any]:
     cols = list(numeric_cols)[:max_cols]
     k = len(cols)
     if k < 2:
         return {"status": "insufficient_numeric_columns", "columns": cols, "pairs": []}
-
-    pearson_mat: List[List[Optional[float]]] = [[1.0 if i == j else None for j in range(k)] for i in range(k)]
-    spearman_mat: List[List[Optional[float]]] = [[1.0 if i == j else None for j in range(k)] for i in range(k)]
-    pairs: List[Dict[str, Any]] = []
-    p_pearson_raw: List[float] = []
-    p_spearman_raw: List[float] = []
-
+    pmat: List[List[Optional[float]]] = [[1.0 if i == j else None for j in range(k)] for i in range(k)]
+    smat: List[List[Optional[float]]] = [[1.0 if i == j else None for j in range(k)] for i in range(k)]
+    pairs, ppr, psr = [], [], []
     for i in range(k):
         for j in range(i + 1, k):
             c1, c2 = cols[i], cols[j]
-            xc: List[float] = []
-            yc: List[float] = []
+            pts = [(a, b) for r in rows for a, b in [(_clean_float(r.get(c1)), _clean_float(r.get(c2)))] if a is not None and b is not None]
+            xc, yc = [p[0] for p in pts], [p[1] for p in pts]
+            pr = _pearson_core(xc, yc, alpha=alpha) if len(xc) >= 3 else {"status": "insufficient_n"}
+            srho = spv = None
+            if len(xc) >= 3 and _pearson_core(rankdata(xc)[0], rankdata(yc)[0], alpha=alpha).get("status") == "ok":
+                sr = sp_stats.spearmanr(xc, yc)
+                if math.isfinite(float(sr.statistic)):
+                    srho, spv = _ro(float(sr.statistic)), _rp(float(sr.pvalue))
+            rv, pv = pr.get("r"), pr.get("p_value")
+            pmat[i][j] = pmat[j][i], smat[i][j] = rv, srho
+            smat[j][i] = srho
+            ppr.append(float(pv) if (pv is not None and is_finite(pv)) else float("nan"))
+            psr.append(float(spv) if (spv is not None and is_finite(spv)) else float("nan"))
+            pairs.append({"var1": c1, "var2": c2, "n_complete": len(xc), "pearson_r": rv, "pearson_ci95": pr.get("ci95_fisher_z"), "pearson_p_raw": pv, "spearman_rho": srho, "spearman_p_raw": spv})
+
+    for e, pph, ppbh, psh, psbh in zip(pairs, adjust_pvalues(ppr, "holm"), adjust_pvalues(ppr, "bh"), adjust_pvalues(psr, "holm"), adjust_pvalues(psr, "bh")):
+        e.update({"pearson_p_holm": _rp(pph), "pearson_p_bh_fdr": _rp(ppbh), "spearman_p_holm": _rp(psh), "spearman_p_bh_fdr": _rp(psbh)})
+    return {"status": "ok", "columns": cols, "n_columns": k, "n_pairs": len(pairs), "alpha": alpha, "pearson_matrix": pmat, "spearman_matrix": smat, "top_pairs_by_abs_spearman": sorted([p for p in pairs if p.get("spearman_rho") is not None], key=lambda it: abs(float(it["spearman_rho"])), reverse=True)[:10], "pairs": pairs}
+
+
+def within_group_correlation_audit(rows: Sequence[Dict[str, Any]], numeric_cols: Sequence[str], group_col: str, alpha: float = 0.05, max_cols: int = 20) -> Dict[str, Any]:
+    cols = list(numeric_cols)[:max_cols]
+    if len(cols) < 2 or not group_col:
+        return {"status": "not_applicable", "group_column": group_col, "pairs": [], "checked_pairs": 0}
+    notable, checked = [], 0
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            c1, c2 = cols[i], cols[j]
+            by_g: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+            xa, ya = [], []
             for r in rows:
-                a, b = _clean_float(r.get(c1)), _clean_float(r.get(c2))
-                if a is not None and b is not None:
-                    xc.append(a)
-                    yc.append(b)
-            n_pair = len(xc)
-            pr = _pearson_core(xc, yc, alpha=alpha) if n_pair >= 3 else {"status": "insufficient_n"}
-            if n_pair >= 3:
-                rx, _ = rankdata(xc)
-                ry, _ = rankdata(yc)
-                sr_pr = _pearson_core(rx, ry, alpha=alpha)
-                sp_rho = sr_pr.get("r")
-                sp_p = sr_pr.get("p_value")
-                if sp_stats is not None and sr_pr.get("status") == "ok":
-                    try:
-                        sres = sp_stats.spearmanr(xc, yc)
-                        if math.isfinite(float(sres.statistic)) and math.isfinite(float(sres.pvalue)):
-                            sp_rho = _round_opt(float(sres.statistic))
-                            sp_p = _round_p(float(sres.pvalue))
-                    except Exception:
-                        pass
-            else:
-                sp_rho, sp_p = None, None
-
-            r_val = pr.get("r")
-            p_val = pr.get("p_value")
-            pearson_mat[i][j] = pearson_mat[j][i] = r_val
-            spearman_mat[i][j] = spearman_mat[j][i] = sp_rho
-            p_pearson_raw.append(float(p_val) if p_val is not None and is_finite(p_val) else float("nan"))
-            p_spearman_raw.append(float(sp_p) if sp_p is not None and is_finite(sp_p) else float("nan"))
-            pairs.append(
-                {
-                    "var1": c1,
-                    "var2": c2,
-                    "n_complete": n_pair,
-                    "pearson_r": r_val,
-                    "pearson_ci95": pr.get("ci95_fisher_z"),
-                    "pearson_p_raw": p_val,
-                    "spearman_rho": sp_rho,
-                    "spearman_p_raw": sp_p,
-                }
-            )
-
-    p_p_holm = adjust_pvalues(p_pearson_raw, "holm")
-    p_p_bh = adjust_pvalues(p_pearson_raw, "bh")
-    p_s_holm = adjust_pvalues(p_spearman_raw, "holm")
-    p_s_bh = adjust_pvalues(p_spearman_raw, "bh")
-
-    for entry, pph, ppbh, psh, psbh in zip(pairs, p_p_holm, p_p_bh, p_s_holm, p_s_bh):
-        entry["pearson_p_holm"] = _round_p(pph)
-        entry["pearson_p_bh_fdr"] = _round_p(ppbh)
-        entry["spearman_p_holm"] = _round_p(psh)
-        entry["spearman_p_bh_fdr"] = _round_p(psbh)
-        entry["pearson_significant_holm"] = bool(is_finite(pph) and pph < alpha)
-        entry["spearman_significant_holm"] = bool(is_finite(psh) and psh < alpha)
-
-    top_pairs = sorted(
-        [p for p in pairs if p.get("spearman_rho") is not None],
-        key=lambda item: abs(float(item["spearman_rho"])),
-        reverse=True,
-    )[:10]
-
-    return {
-        "status": "ok",
-        "columns": cols,
-        "n_columns": k,
-        "n_pairs": len(pairs),
-        "alpha": alpha,
-        "multiplicity_methods": ["holm", "bh_fdr"],
-        "pearson_matrix": pearson_mat,
-        "spearman_matrix": spearman_mat,
-        "top_pairs_by_abs_spearman": top_pairs,
-        "pairs": pairs,
-    }
+                g, a, b = r.get(group_col), _clean_float(r.get(c1)), _clean_float(r.get(c2))
+                if g is not None and str(g).strip() != "" and a is not None and b is not None:
+                    by_g[str(g).strip()].append((a, b))
+                    xa.append(a)
+                    ya.append(b)
+            vg = {g: pts for g, pts in by_g.items() if len(pts) >= 3}
+            if len(vg) < 2 or len(xa) < 10:
+                continue
+            checked += 1
+            pr_p = _pearson_core(xa, ya, alpha=alpha)
+            rp = pr_p.get("r")
+            if rp is None or not is_finite(rp):
+                continue
+            dxw, dyw, pgr = [], [], {}
+            for g in sorted(vg):
+                gx, gy = [p[0] for p in vg[g]], [p[1] for p in vg[g]]
+                mx, my = mean(gx), mean(gy)
+                dxw.extend(v - mx for v in gx)
+                dyw.extend(v - my for v in gy)
+                pgr[g] = _pearson_core(gx, gy, alpha=alpha).get("r")
+            pr_w = _pearson_core(dxw, dyw, alpha=alpha)
+            rw = pr_w.get("r")
+            if rw is None or not is_finite(rw):
+                continue
+            rpf, rwf, pw = float(rp), float(rw), pr_w.get("p_value")
+            sc = bool(rpf * rwf < 0.0 and abs(rpf) >= 0.10 and ((abs(rwf) >= 0.15 and pw is not None and is_finite(pw) and float(pw) < alpha) or abs(rwf) >= 0.25))
+            if sc or (abs(rpf) >= 0.25 and abs(rwf - rpf) >= 0.25):
+                notable.append({"var1": c1, "var2": c2, "n_complete": len(xa), "n_groups": len(vg), "pooled_r": _ro(rpf), "pooled_p": pr_p.get("p_value"), "within_group_r": _ro(rwf), "within_group_p": pw, "delta_r": _ro(rwf - rpf), "sign_changed": sc, "per_group_r": pgr})
+    notable.sort(key=lambda it: (-abs(float(it["delta_r"] or 0.0)), 0 if it["sign_changed"] else 1))
+    return {"status": "ok", "group_column": group_col, "checked_pairs": checked, "notable_count": len(notable), "opposite_sign_count": sum(1 for f in notable if f["sign_changed"]), "pairs": notable[:12]}
 
 
 def ols_regression(
-    rows: Sequence[Dict[str, Any]],
-    outcome: str,
-    predictors: Sequence[str],
-    units: Optional[Dict[str, str]] = None,
-    alpha: float = 0.05,
+    rows: Sequence[Dict[str, Any]], outcome: str, predictors: Sequence[str], units: Optional[Dict[str, str]] = None,
+    alpha: float = 0.05, categorical_predictors: Optional[Sequence[str]] = None, reference_levels: Optional[Dict[str, str]] = None,
+    _allow_influence_refit: bool = True,
 ) -> Dict[str, Any]:
-    """OLS linear regression with classic + HC3 robust SEs, standardized beta, VIF, BP & Cook D."""
-    units = units or {}
-    y_vec: List[float] = []
-    X_raw: List[List[float]] = []
-    kept_indices: List[int] = []
-    dropped_indices: List[int] = []
+    units, exp_cat, ref_map = units or {}, set(categorical_predictors or []), dict(reference_levels or {})
+    preds_norm: List[str] = []
+    for raw_pr in predictors:
+        s_pr = str(raw_pr).strip()
+        if "*" in s_pr:
+            pts = [p.strip() for p in s_pr.split("*") if p.strip()]
+            preds_norm.extend(pts + ([":".join(pts)] if len(pts) >= 2 else []))
+        elif s_pr:
+            preds_norm.append(s_pr)
+    preds_norm = list(dict.fromkeys(preds_norm))
+    base_cols = list(dict.fromkeys(pt.strip() for pr in preds_norm for pt in pr.split(":") if pt.strip()))
+    pmodes = {pr: ("categorical" if (pr in exp_cat or (nn and sum(1 for v in nn if _clean_float(v) is not None) < 0.8 * len(nn))) else "numeric") for pr in base_cols for nn in [[r.get(pr) for r in rows if r.get(pr) is not None and str(r.get(pr)).strip() != ""]]}
 
+    comp: List[Tuple[int, float, Dict[str, Any]]] = []
     for idx, r in enumerate(rows):
         yv = _clean_float(r.get(outcome))
-        xv = [_clean_float(r.get(p)) for p in predictors]
-        if yv is not None and all(v is not None for v in xv):
-            y_vec.append(yv)
-            X_raw.append([float(v) for v in xv])  # type: ignore[arg-type]
-            kept_indices.append(r.get("_raw_row_index", idx))
+        if yv is None:
+            continue
+        vr: Dict[str, Any] = {}
+        ok = True
+        for pr in base_cols:
+            rv = r.get(pr)
+            if pmodes[pr] == "numeric":
+                fv = _clean_float(rv)
+                if fv is None:
+                    ok = False
+                    break
+                vr[pr] = fv
+            else:
+                if rv is None or str(rv).strip() == "":
+                    ok = False
+                    break
+                vr[pr] = str(rv).strip()
+        if ok:
+            comp.append((r.get("_raw_row_index", idx), yv, vr))
+
+    n_drop = len(rows) - len(comp)
+    cat_lvls, cat_enc, col_factors = {}, {}, {}
+    for pr in base_cols:
+        if pmodes[pr] == "numeric":
+            col_factors[pr] = [(pr, lambda vr, k=pr: float(vr[k]))]
         else:
-            dropped_indices.append(r.get("_raw_row_index", idx))
+            lvls = sorted({vr[pr] for _, _, vr in comp})
+            if len(lvls) < 2:
+                return {"design": "ols_regression", "status": "blocked_constant_predictor", "outcome": outcome, "predictors": list(preds_norm), "constant_predictors": [pr], "error": f"Categorical predictor '{pr}' has <2 levels."}
+            ref = ref_map[pr] if ref_map.get(pr) in lvls else lvls[0]
+            nref = [lv for lv in lvls if lv != ref]
+            cat_lvls[pr], cat_enc[pr] = nref, {"reference_level": ref, "dummy_levels": nref}
+            col_factors[pr] = [(f"{pr}[T.{lv}]", lambda vr, k=pr, l=lv: 1.0 if vr[k] == l else 0.0) for lv in nref]
 
-    n = len(y_vec)
-    p = len(predictors)
+    term_specs: List[Tuple[str, Any]] = []
+    seen_t = set()
+    for pr in preds_norm:
+        parts = [pt.strip() for pt in pr.split(":") if pt.strip()]
+        combos: List[Tuple[str, Any]] = col_factors[parts[0]]
+        for nxt in parts[1:]:
+            combos = [(f"{n1}:{n2}", lambda vr, f1=fn1, f2=fn2: f1(vr) * f2(vr)) for n1, fn1 in combos for n2, fn2 in col_factors[nxt]]
+        for tnm, fn in combos:
+            if tnm not in seen_t:
+                seen_t.add(tnm)
+                term_specs.append((tnm, fn))
+    exp_names = [tnm for tnm, _ in term_specs]
+
+    n, p = len(comp), len(exp_names)
     if n <= p + 2:
-        return {
-            "design": "ols_regression",
-            "status": "blocked_insufficient_n",
-            "outcome": outcome,
-            "predictors": list(predictors),
-            "n_total_rows": len(rows),
-            "n_complete": n,
-            "n_dropped_missing": len(dropped_indices),
-            "error": f"Insufficient complete observations (n={n}) for {p} predictor(s) + intercept.",
-        }
+        return {"design": "ols_regression", "status": "blocked_insufficient_n", "outcome": outcome, "predictors": list(preds_norm), "expanded_predictors": exp_names, "n_total_rows": len(rows), "n_complete": n, "n_dropped_missing": n_drop, "error": f"Insufficient complete observations (n={n}) for {p} terms."}
 
-    # Check constant predictors
-    const_preds = [
-        predictors[j]
-        for j in range(p)
-        if stdev([X_raw[i][j] for i in range(n)], ddof=1) <= 1e-18
-    ]
-    if const_preds:
-        return {
-            "design": "ols_regression",
-            "status": "blocked_constant_predictor",
-            "outcome": outcome,
-            "predictors": list(predictors),
-            "constant_predictors": const_preds,
-            "error": f"Predictor(s) {const_preds} have zero variance; design matrix is singular.",
-        }
+    kept_idx = [ri for ri, _, _ in comp]
+    y_arr = np.asarray([yv for _, yv, _ in comp], dtype=float)
+    X_arr = np.asarray([[fn(vr) for _, fn in term_specs] for _, _, vr in comp], dtype=float)
+    c_means, c_sds = X_arr.mean(axis=0), X_arr.std(axis=0, ddof=1)
+    const_p = [exp_names[j] for j in range(p) if not math.isfinite(float(c_sds[j])) or float(c_sds[j]) == 0.0]
+    if const_p:
+        return {"design": "ols_regression", "status": "blocked_constant_predictor", "outcome": outcome, "predictors": list(predictors), "constant_predictors": const_p, "error": f"Zero-variance predictor(s): {const_p}."}
 
-    X = [[1.0] + row for row in X_raw]
-    Xt = mat_transpose(X)
-    XtX = mat_mul(Xt, X)
-    XtX_inv = mat_invert(XtX)
-    if XtX_inv is None:
-        return {
-            "design": "ols_regression",
-            "status": "blocked_collinear_singular_matrix",
-            "outcome": outcome,
-            "predictors": list(predictors),
-            "error": "Design matrix X'X is singular (exact multicollinearity among predictors).",
-        }
+    ym, sdy = float(y_arr.mean()), float(y_arr.std(ddof=1))
+    ysc = sdy if (math.isfinite(sdy) and sdy > 0.0) else 1.0
+    ystd = (y_arr - ym) / ysc
+    Z = np.column_stack([np.ones(n, dtype=float), (X_arr - c_means) / c_sds])
+    ZtZ_inv_l = mat_invert((Z.T @ Z).tolist())
+    if ZtZ_inv_l is None:
+        return {"design": "ols_regression", "status": "blocked_collinear_singular_matrix", "outcome": outcome, "predictors": list(predictors), "expanded_predictors": exp_names, "error": "Design matrix X'X is singular."}
+    ZtZ_inv = np.asarray(ZtZ_inv_l, dtype=float)
 
-    Xty = mat_mul(Xt, [[v] for v in y_vec])
-    beta = [row[0] for row in mat_mul(XtX_inv, Xty)]
-    y_hat = [math.fsum(X[i][j] * beta[j] for j in range(p + 1)) for i in range(n)]
-    resid = [y_vec[i] - y_hat[i] for i in range(n)]
+    gamma = ZtZ_inv @ (Z.T @ ystd)
+    res_s = ystd - Z @ gamma
+    beta = np.zeros(p + 1, dtype=float)
+    beta[1:] = gamma[1:] * (ysc / c_sds)
+    beta[0] = ym + float(gamma[0]) * ysc - float(np.dot(beta[1:], c_means))
 
-    y_mean = mean(y_vec)
-    ss_tot = math.fsum((v - y_mean) ** 2 for v in y_vec)
-    ss_res = math.fsum(e * e for e in resid)
-    ss_reg = max(0.0, ss_tot - ss_res)
-    df_model = p
-    df_resid = n - p - 1
-    r2 = (1.0 - ss_res / ss_tot) if ss_tot > 1e-18 else 0.0
-    adj_r2 = 1.0 - (1.0 - r2) * (n - 1.0) / df_resid
-    mse = ss_res / df_resid
-    rmse = math.sqrt(max(0.0, mse))
-    f_stat = ((ss_reg / df_model) / mse) if mse > 1e-18 else float("inf")
-    f_p = f_sf(f_stat, df_model, df_resid) if math.isfinite(f_stat) else 0.0
+    sst_s, ssr_s = float(np.dot(ystd, ystd)), float(np.dot(res_s, res_s))
+    df_m, df_r, ysc2 = p, n - p - 1, ysc * ysc
+    r2 = (1.0 - ssr_s / sst_s) if sst_s > 0.0 else 0.0
+    adj_r2, mse_s = 1.0 - (1.0 - r2) * (n - 1.0) / df_r, ssr_s / df_r
+    f_st = ((max(0.0, sst_s - ssr_s) / df_m) / mse_s) if mse_s > 0.0 else float("inf")
 
-    # Hat diagonal h_ii and HC3 meat: X' diag(e_i^2 / (1-h_ii)^2) X
-    h_diag: List[float] = []
-    cook_d: List[Tuple[int, float]] = []
-    hc3_meat = [[0.0] * (p + 1) for _ in range(p + 1)]
-    for i in range(n):
-        xi = X[i]
-        # h_ii = x_i' (X'X)^-1 x_i
-        tmp = [math.fsum(XtX_inv[a][b] * xi[b] for b in range(p + 1)) for a in range(p + 1)]
-        hi = math.fsum(xi[a] * tmp[a] for a in range(p + 1))
-        hi_clamped = min(hi, 0.999999)
-        h_diag.append(hi)
-        w_i = (resid[i] / (1.0 - hi_clamped)) ** 2
-        for a in range(p + 1):
-            for b in range(p + 1):
-                hc3_meat[a][b] += w_i * xi[a] * xi[b]
-        if mse > 1e-18 and hi_clamped < 0.999999:
-            di = ((resid[i] ** 2) / ((p + 1) * mse)) * (hi_clamped / ((1.0 - hi_clamped) ** 2))
-            cook_d.append((kept_indices[i], di))
+    h_diag = np.einsum("ij,jk,ik->i", Z, ZtZ_inv, Z)
+    ulev = [kept_idx[i] for i in range(n) if 1.0 - float(h_diag[i]) <= 1e-12]
+    if ulev:
+        return {"design": "ols_regression", "status": "blocked_unit_leverage", "outcome": outcome, "predictors": list(predictors), "expanded_predictors": exp_names, "unit_leverage_rows": ulev[:20], "error": f"Unit leverage (h_ii >= 1) at row(s) {ulev[:10]}."}
 
-    cov_hc3 = mat_mul(mat_mul(XtX_inv, hc3_meat), XtX_inv)
-    tcrit = t_ppf(1.0 - alpha / 2.0, df_resid)
+    omh = 1.0 - h_diag
+    hc3_z = ZtZ_inv @ ((Z * ((res_s / omh) ** 2)[:, None]).T @ Z) @ ZtZ_inv
+    wald_f = wald_p = float("nan")
+    v_inv = mat_invert(hc3_z[1:, 1:].tolist())
+    if v_inv is not None:
+        ws = float(gamma[1:] @ np.asarray(v_inv, dtype=float) @ gamma[1:])
+        if math.isfinite(ws) and ws >= 0.0:
+            wald_f, wald_p = ws / float(p), f_sf(ws / float(p), df_m, df_r)
 
-    # Residual diagnostics: normality + Breusch-Pagan heteroscedasticity
-    res_sw_w, res_sw_p = shapiro_wilk(resid) if 3 <= n <= 5000 else (float("nan"), float("nan"))
-    res_skew = skewness_g1(resid)
-    res_kurt = excess_kurtosis_g2(resid) if n >= 4 else float("nan")
-    res_norm_ok, res_norm_note = _practical_normality(n, res_sw_p, res_skew, res_kurt, alpha=alpha)
+    T = np.zeros((p + 1, p + 1), dtype=float)
+    T[0, 0], T[0, 1:], T[1:, 1:] = 1.0, -c_means / c_sds, np.diag(1.0 / c_sds)
+    cov_ols, cov_hc3 = ysc2 * (T @ (mse_s * ZtZ_inv) @ T.T), ysc2 * (T @ hc3_z @ T.T)
 
-    # Breusch-Pagan test: regress e_i^2 on X, LM = n * R^2_aux ~ chi2(p)
-    e2 = [e * e for e in resid]
-    e2_mean = mean(e2)
-    ss_e2_tot = math.fsum((v - e2_mean) ** 2 for v in e2)
-    if ss_e2_tot > 1e-18:
-        b_bp = [row[0] for row in mat_mul(XtX_inv, mat_mul(Xt, [[v] for v in e2]))]
-        e2_hat = [math.fsum(X[i][j] * b_bp[j] for j in range(p + 1)) for i in range(n)]
-        ss_e2_res = math.fsum((e2[i] - e2_hat[i]) ** 2 for i in range(n))
-        r2_bp = max(0.0, 1.0 - ss_e2_res / ss_e2_tot)
-        bp_lm = n * r2_bp
-        bp_p = chi2_sf(bp_lm, p)
-    else:
-        bp_lm, bp_p = 0.0, 1.0
-    heteroscedastic = bool(is_finite(bp_p) and bp_p < alpha)
+    rlist = res_s.tolist()
+    rsw_w, rsw_p = shapiro_wilk(rlist) if 3 <= n <= 5000 else (float("nan"), float("nan"))
+    rsk, rku = skewness_g1(rlist), (excess_kurtosis_g2(rlist) if n >= 4 else float("nan"))
+    rn_ok, rn_note = _practical_normality(n, rsw_p, rsk, rku, alpha=alpha)
 
-    # VIF for each predictor when p >= 2
-    vifs: Dict[str, Optional[float]] = {}
-    if p == 1:
-        vifs[predictors[0]] = 1.0
-    else:
-        for j, pname in enumerate(predictors):
-            yj = [X_raw[i][j] for i in range(n)]
-            Xj = [[1.0] + [X_raw[i][k] for k in range(p) if k != j] for i in range(n)]
-            Xjt = mat_transpose(Xj)
-            inv_j = mat_invert(mat_mul(Xjt, Xj))
-            if inv_j is None:
-                vifs[pname] = float("inf")
-                continue
-            bj = [row[0] for row in mat_mul(inv_j, mat_mul(Xjt, [[v] for v in yj]))]
-            yj_hat = [math.fsum(Xj[i][m] * bj[m] for m in range(p)) for i in range(n)]
-            ym_j = mean(yj)
-            sst_j = math.fsum((v - ym_j) ** 2 for v in yj)
-            ssr_j = math.fsum((yj[i] - yj_hat[i]) ** 2 for i in range(n))
-            r2_j = max(0.0, 1.0 - ssr_j / sst_j) if sst_j > 1e-18 else 0.0
-            vifs[pname] = (1.0 / (1.0 - r2_j)) if r2_j < 0.999999 else float("inf")
+    e2 = res_s ** 2
+    sse2_t = float(np.sum((e2 - e2.mean()) ** 2))
+    bp_lm = (n * max(0.0, 1.0 - float(np.sum((e2 - Z @ (ZtZ_inv @ (Z.T @ e2))) ** 2)) / sse2_t)) if sse2_t > 0.0 else 0.0
+    bp_p = chi2_sf(bp_lm, p) if sse2_t > 0.0 else 1.0
+    het = bool(is_finite(bp_p) and bp_p < alpha)
 
-    sd_y = stdev(y_vec, ddof=1)
-    y_unit = units.get(outcome, "unspecified")
-    coef_table: List[Dict[str, Any]] = []
-    term_names = ["(Intercept)"] + list(predictors)
-    for j, tname in enumerate(term_names):
-        b = beta[j]
-        se_ols = math.sqrt(max(0.0, mse * XtX_inv[j][j]))
-        se_hc3 = math.sqrt(max(0.0, cov_hc3[j][j]))
-        t_ols = b / se_ols if se_ols > 1e-18 else float("nan")
-        p_ols = t_sf_two_sided(t_ols, df_resid) if is_finite(t_ols) else float("nan")
-        t_hc3 = b / se_hc3 if se_hc3 > 1e-18 else float("nan")
-        p_hc3 = t_sf_two_sided(t_hc3, df_resid) if is_finite(t_hc3) else float("nan")
-        se_rec = se_hc3 if heteroscedastic else se_ols
-        p_rec = p_hc3 if heteroscedastic else p_ols
-        ci_rec = [b - tcrit * se_rec, b + tcrit * se_rec]
+    vifs = {exp_names[0]: 1.0} if p == 1 else {nm: float(ZtZ_inv[j + 1, j + 1] * (n - 1)) for j, nm in enumerate(exp_names)}
+    yu, tc = units.get(outcome, "unspecified"), t_ppf(1.0 - alpha / 2.0, df_r)
+    coefs: List[Dict[str, Any]] = []
+    for j, tnm in enumerate(["(Intercept)"] + exp_names):
+        b = float(beta[j])
+        so, sh = math.sqrt(max(0.0, float(cov_ols[j, j]))), math.sqrt(max(0.0, float(cov_hc3[j, j])))
+        to, th = (b / so if so > 0 else float("nan")), (b / sh if sh > 0 else float("nan"))
+        po, ph = (t_sf_two_sided(to, df_r) if is_finite(to) else float("nan")), (t_sf_two_sided(th, df_r) if is_finite(th) else float("nan"))
+        sr, prv = (sh, ph) if het else (so, po)
+        ci = [b - tc * sr, b + tc * sr]
+        udesc = yu if j == 0 else (f"{yu} (interaction)" if ":" in tnm else (f"{yu} (vs ref={cat_enc[tnm.split('[T.', 1)[0]]['reference_level']})" if "[T." in tnm else f"{yu} per 1 {units.get(tnm, 'unspecified')}"))
+        vv = vifs.get(tnm) if j > 0 else None
+        coefs.append({
+            "term": tnm, "estimate_B": _ro(b), "unit": udesc, "standardized_beta": _ro(float(gamma[j]) if (j > 0 and is_finite(sdy) and sdy > 0.0) else None),
+            "se_ols": _ro(so), "t_ols": _ro(to), "p_ols": _rp(po), "se_hc3_robust": _ro(sh), "t_hc3_robust": _ro(th), "p_hc3_robust": _rp(ph),
+            "recommended_se_type": "HC3_robust" if het else "OLS_classical", "recommended_p": _rp(prv), "recommended_ci95": _ci(ci[0], ci[1]),
+            "vif": _ro(vv, 4) if (vv is not None and is_finite(vv)) else None, "ci_p_consistency": _ci_p_ok(ci[0], ci[1], prv, alpha),
+        })
 
-        std_beta = None
-        unit_desc = y_unit
-        vif_val = None
-        if j > 0:
-            sd_x = stdev([X_raw[i][j - 1] for i in range(n)], ddof=1)
-            std_beta = (b * sd_x / sd_y) if (sd_y > 1e-18 and is_finite(sd_x)) else None
-            x_unit = units.get(tname, "unspecified")
-            unit_desc = f"{y_unit} per 1 {x_unit}"
-            vif_val = vifs.get(tname)
+    c_thr = 4.0 / n
+    c_arr = (((res_s ** 2) / ((p + 1) * mse_s)) * (h_diag / (omh ** 2))) if mse_s > 0.0 else np.zeros(n)
+    ord_c = [int(i) for i in np.argsort(-c_arr)]
+    infl_idx = [i for i in ord_c if float(c_arr[i]) > c_thr]
+    mc_idx = kept_idx[ord_c[0]] if ord_c else None
+    mc_val = float(c_arr[ord_c[0]]) if ord_c else None
+    hvif = {k: round(v, 3) for k, v in vifs.items() if v is not None and v > 5.0}
 
-        coef_table.append(
-            {
-                "term": tname,
-                "estimate_B": _round_opt(b),
-                "unit": unit_desc,
-                "standardized_beta": _round_opt(std_beta),
-                "se_ols": _round_opt(se_ols),
-                "t_ols": _round_opt(t_ols),
-                "p_ols": _round_p(p_ols),
-                "se_hc3_robust": _round_opt(se_hc3),
-                "t_hc3_robust": _round_opt(t_hc3),
-                "p_hc3_robust": _round_p(p_hc3),
-                "recommended_se_type": "HC3_robust" if heteroscedastic else "OLS_classical",
-                "recommended_p": _round_p(p_rec),
-                "recommended_ci95": [_round_opt(ci_rec[0]), _round_opt(ci_rec[1])],
-                "vif": _round_opt(vif_val, 4) if (vif_val is not None and is_finite(vif_val)) else None,
-                "ci_p_consistency": _ci_p_consistency(ci_rec[0], ci_rec[1], p_rec, 0.0, alpha),
-            }
-        )
-
-    cook_thresh = 4.0 / n
-    influential = sorted([(idx, d) for idx, d in cook_d if d > cook_thresh], key=lambda kv: -kv[1])
-    high_vif = {k: round(v, 3) for k, v in vifs.items() if v is not None and v > 5.0}
+    hi_refit: Optional[Dict[str, Any]] = None
+    all_cooks_refit: Optional[Dict[str, Any]] = None
+    infl_raw = [kept_idx[i] for i in infl_idx]
+    if _allow_influence_refit and infl_idx and mc_idx is not None and mc_val is not None and mc_val > max(c_thr, 0.05) and n > p + 4:
+        rf = ols_regression([r for ir, r in enumerate(rows) if r.get("_raw_row_index", ir) != mc_idx], outcome, predictors, units=units, alpha=alpha, categorical_predictors=categorical_predictors, reference_levels=reference_levels, _allow_influence_refit=False)
+        if rf.get("status") == "ok":
+            osig = {c["term"]: (c["recommended_p"] is not None and float(c["recommended_p"]) < alpha) for c in coefs if c["term"] != "(Intercept)"}
+            oc_m = {c["term"]: c for c in coefs}
+            flips = [{"term": rc["term"], "p_original": oc_m[rc["term"]]["recommended_p"], "p_without_top": rc["recommended_p"], "became_significant": ns} for rc in rf.get("coefficients", []) if rc["term"] in osig for ns in [bool(rc["recommended_p"] is not None and float(rc["recommended_p"]) < alpha)] if ns != osig[rc["term"]]]
+            r2_nt = (rf.get("model_fit") or {}).get("r_squared")
+            hi_refit = {"dropped_raw_row_0based": mc_idx, "dropped_raw_row_1based": mc_idx + 1, "dropped_cooks_d": _ro(mc_val, 6), "n_without_top": rf.get("n_complete"), "r_squared_without_top": r2_nt, "delta_r_squared": _ro(float(r2_nt) - r2, 6) if r2_nt is not None else None, "f_p_without_top": (rf.get("model_fit") or {}).get("p_value"), "terms_significance_changed": flips}
+    if _allow_influence_refit and infl_raw and (n - len(infl_raw)) > p + 3:
+        iset = set(infl_raw)
+        rf_all = ols_regression([r for ir, r in enumerate(rows) if r.get("_raw_row_index", ir) not in iset], outcome, predictors, units=units, alpha=alpha, categorical_predictors=categorical_predictors, reference_levels=reference_levels, _allow_influence_refit=False)
+        if rf_all.get("status") == "ok":
+            r2_a = (rf_all.get("model_fit") or {}).get("r_squared")
+            all_cooks_refit = {"n_dropped": len(infl_raw), "dropped_raw_rows_1based": [x + 1 for x in infl_raw[:20]], "n_remaining": rf_all.get("n_complete"), "r_squared_without_cooks": r2_a, "delta_r_squared": _ro(float(r2_a) - r2, 6) if r2_a is not None else None, "f_p_without_cooks": (rf_all.get("model_fit") or {}).get("p_value")}
 
     return {
-        "design": "ols_regression",
-        "status": "ok",
-        "outcome": outcome,
-        "predictors": list(predictors),
-        "n_total_rows": len(rows),
-        "n_complete": n,
-        "n_dropped_missing": len(dropped_indices),
-        "alpha": alpha,
-        "model_fit": {
-            "r_squared": _round_opt(r2),
-            "adjusted_r_squared": _round_opt(adj_r2),
-            "f_statistic": _round_opt(f_stat) if math.isfinite(f_stat) else None,
-            "df_model": df_model,
-            "df_resid": df_resid,
-            "p_value": _round_p(f_p),
-            "residual_se_rmse": _round_opt(rmse),
-            "ss_model": _round_opt(ss_reg),
-            "ss_residual": _round_opt(ss_res),
-            "ss_total": _round_opt(ss_tot),
-        },
+        "design": "ols_regression", "status": "ok", "outcome": outcome, "predictors": list(predictors), "expanded_predictors": exp_names,
+        "categorical_encodings": cat_enc, "n_total_rows": len(rows), "n_complete": n, "n_dropped_missing": n_drop, "alpha": alpha,
+        "model_fit": {"r_squared": _ro(r2), "adjusted_r_squared": _ro(adj_r2), "f_statistic": _ro(f_st) if math.isfinite(f_st) else None, "df_model": df_m, "df_resid": df_r, "p_value": _rp(f_sf(f_st, df_m, df_r) if math.isfinite(f_st) else 0.0), "wald_hc3_f_statistic": _ro(wald_f) if is_finite(wald_f) else None, "wald_hc3_p_value": _rp(wald_p) if is_finite(wald_p) else None, "residual_se_rmse": _ro(math.sqrt(max(0.0, mse_s * ysc2)))},
         "diagnostics": {
-            "residual_normality": {
-                "W": _round_opt(res_sw_w),
-                "p_value": _round_p(res_sw_p),
-                "skewness_g1": _round_opt(res_skew),
-                "excess_kurtosis_g2": _round_opt(res_kurt),
-                "practically_normal": res_norm_ok,
-                "note": res_norm_note,
-            },
-            "heteroscedasticity_breusch_pagan": {
-                "LM_chi2": _round_opt(bp_lm),
-                "df": p,
-                "p_value": _round_p(bp_p),
-                "heteroscedasticity_detected": heteroscedastic,
-                "action": "Recommended HC3 heteroscedasticity-robust SEs and CIs." if heteroscedastic else "Classical OLS SEs adequate; HC3 also reported.",
-            },
-            "multicollinearity_vif": {k: (_round_opt(v, 4) if (v is not None and is_finite(v)) else "inf") for k, v in vifs.items()},
-            "high_vif_warnings_gt5": high_vif,
+            "residual_normality": {"W": _ro(rsw_w), "p_value": _rp(rsw_p), "skewness_g1": _ro(rsk), "excess_kurtosis_g2": _ro(rku), "practically_normal": rn_ok, "note": rn_note},
+            "heteroscedasticity_breusch_pagan": {"LM_chi2": _ro(bp_lm), "df": p, "p_value": _rp(bp_p), "heteroscedasticity_detected": het},
+            "multicollinearity_vif": {k: (_ro(v, 4) if (v is not None and is_finite(v)) else "inf") for k, v in vifs.items()},
+            "high_vif_warnings_gt5": hvif,
             "influential_points_cooks_d": {
-                "threshold_4_over_n": _round_opt(cook_thresh, 6),
-                "count_exceeding_threshold": len(influential),
-                "top_records": [{"row_index": idx, "cooks_d": _round_opt(d, 6)} for idx, d in influential[:15]],
+                "threshold_4_over_n": _ro(c_thr, 6), "count_exceeding_threshold": len(infl_idx), "count_exceeding_1": sum(1 for i in infl_idx if float(c_arr[i]) > 1.0),
+                "max_cooks_d": _ro(mc_val, 6), "max_cooks_d_row_0based": mc_idx, "max_cooks_d_row_1based": (mc_idx + 1) if mc_idx is not None else None,
+                "top_records": [{"row_index": kept_idx[i], "raw_row_number": kept_idx[i] + 1, "cooks_d": _ro(float(c_arr[i]), 6), "leverage_h_ii": _ro(float(h_diag[i]), 4)} for i in infl_idx[:10]],
+                "high_influence_refit": hi_refit,
+                "all_cooks_gt_4_n_refit": all_cooks_refit,
             },
         },
-        "coefficients": coef_table,
-        "decision_trace": [
-            f"Fitted OLS on n={n} complete cases (dropped {len(dropped_indices)} incomplete rows).",
-            f"Breusch-Pagan p={_format_p(bp_p)} -> primary coefficient inference uses {'HC3 robust SE' if heteroscedastic else 'classical OLS SE'}.",
-            f"Multicollinearity check: {'VIF > 5 flagged for ' + str(high_vif) if high_vif else 'all VIF <= 5'}.",
-        ],
+        "coefficients": coefs,
+        "decision_trace": [f"OLS n={n} (dropped {n_drop}); BP p={_fp(bp_p)} -> {'HC3 robust SE' if het else 'classical OLS SE'}; VIF {'flagged ' + str(hvif) if hvif else '<=5'}."],
     }
 
 
-# ---------------------------------------------------------------------------
-# 9. Categorical contingency table analysis (Chi2, Fisher exact, Cramer V, OR)
-# ---------------------------------------------------------------------------
-
-
-def contingency_analysis(
-    rows: Sequence[Dict[str, Any]],
-    row_var: str,
-    col_var: str,
-    alpha: float = 0.05,
-    seed: int = 42,
-    n_boot: int = 1000,
-    yates_correction: bool = False,
-) -> Dict[str, Any]:
-    """R x C contingency table analysis with expected-count guard, Fisher 2x2, Cramer's V, OR."""
-    pairs = []
-    n_missing = 0
+def contingency_analysis(rows: Sequence[Dict[str, Any]], row_var: str, col_var: str, alpha: float = 0.05, seed: int = 42, n_boot: int = 1000, yates_correction: bool = False) -> Dict[str, Any]:
+    pairs, n_miss = [], 0
     for r in rows:
         a, b = r.get(row_var), r.get(col_var)
         if a is None or b is None or str(a).strip() == "" or str(b).strip() == "":
-            n_missing += 1
-            continue
-        pairs.append((str(a).strip(), str(b).strip()))
-
-    n = len(pairs)
-    row_levels = sorted({a for a, _ in pairs})
-    col_levels = sorted({b for _, b in pairs})
-    r_cnt, c_cnt = len(row_levels), len(col_levels)
-    if n < 2 or r_cnt < 2 or c_cnt < 2:
-        return {
-            "design": "categorical_contingency",
-            "status": "blocked_insufficient_levels",
-            "variables": [row_var, col_var],
-            "n_complete": n,
-            "n_missing": n_missing,
-            "row_levels": row_levels,
-            "col_levels": col_levels,
-            "error": f"Need at least 2 levels in both variables; got {r_cnt} x {c_cnt}.",
-        }
-
-    counts = [[0] * c_cnt for _ in range(r_cnt)]
-    r_idx = {v: i for i, v in enumerate(row_levels)}
-    c_idx = {v: j for j, v in enumerate(col_levels)}
-    for a, b in pairs:
-        counts[r_idx[a]][c_idx[b]] += 1
-
-    row_totals = [sum(row) for row in counts]
-    col_totals = [sum(counts[i][j] for i in range(r_cnt)) for j in range(c_cnt)]
-    expected = [[row_totals[i] * col_totals[j] / n for j in range(c_cnt)] for i in range(r_cnt)]
-
-    n_cells = r_cnt * c_cnt
-    low_exp_lt5 = sum(1 for i in range(r_cnt) for j in range(c_cnt) if expected[i][j] < 5.0)
-    low_exp_lt1 = sum(1 for i in range(r_cnt) for j in range(c_cnt) if expected[i][j] < 1.0)
-    chi2_valid = (low_exp_lt1 == 0) and (low_exp_lt5 / n_cells <= 0.20)
-
-    chi2_pearson = math.fsum(
-        ((counts[i][j] - expected[i][j]) ** 2) / expected[i][j]
-        for i in range(r_cnt)
-        for j in range(c_cnt)
-        if expected[i][j] > 0
-    )
-    df = (r_cnt - 1) * (c_cnt - 1)
-    p_chi2_pearson = chi2_sf(chi2_pearson, df)
-
-    chi2_yates = None
-    p_chi2_yates = None
-    if r_cnt == 2 and c_cnt == 2:
-        chi2_yates = math.fsum(
-            (max(0.0, abs(counts[i][j] - expected[i][j]) - 0.5) ** 2) / expected[i][j]
-            for i in range(2)
-            for j in range(2)
-            if expected[i][j] > 0
-        )
-        p_chi2_yates = chi2_sf(chi2_yates, 1)
-
-    use_yates = bool(yates_correction and r_cnt == 2 and c_cnt == 2 and chi2_yates is not None)
-    chi2_stat = chi2_yates if use_yates else chi2_pearson
-    p_chi2 = p_chi2_yates if use_yates else p_chi2_pearson
-
-    # Cramer's V and Bergsma bias-corrected Cramer's V
-    min_dim = min(r_cnt - 1, c_cnt - 1)
-    cramers_v = math.sqrt(chi2_stat / (n * min_dim)) if (n * min_dim) > 0 else 0.0
-    phi2_corr = max(0.0, chi2_stat / n - ((r_cnt - 1) * (c_cnt - 1)) / max(1, n - 1))
-    r_corr = r_cnt - ((r_cnt - 1) ** 2) / max(1, n - 1)
-    c_corr = c_cnt - ((c_cnt - 1) ** 2) / max(1, n - 1)
-    denom_corr = min(r_corr - 1.0, c_corr - 1.0)
-    cramers_v_corr = math.sqrt(phi2_corr / denom_corr) if denom_corr > 1e-12 else 0.0
-
-    # Bootstrap CI for Cramer's V
-    rng = random.Random(seed)
-    boot_vs: List[float] = []
-    for _ in range(min(n_boot, 800)):
-        b_counts = [[0] * c_cnt for _ in range(r_cnt)]
-        for _k in range(n):
-            a, b = pairs[rng.randrange(n)]
-            b_counts[r_idx[a]][c_idx[b]] += 1
-        brt = [sum(row) for row in b_counts]
-        bct = [sum(b_counts[i][j] for i in range(r_cnt)) for j in range(c_cnt)]
-        bchi = 0.0
-        for i in range(r_cnt):
-            for j in range(c_cnt):
-                be = brt[i] * bct[j] / n
-                if be > 0:
-                    bchi += ((b_counts[i][j] - be) ** 2) / be
-        boot_vs.append(math.sqrt(bchi / (n * min_dim)))
-    boot_vs.sort()
-    cv_ci = [_round_opt(quantile(boot_vs, alpha / 2.0)), _round_opt(quantile(boot_vs, 1.0 - alpha / 2.0))]
-
-    fisher_res = None
-    two_by_two_effects = None
-    if r_cnt == 2 and c_cnt == 2:
-        a, b = counts[0][0], counts[0][1]
-        c, d = counts[1][0], counts[1][1]
-        or_val, p_fish = fisher_exact_2x2(counts)
-        fisher_res = {
-            "test": "Fisher's exact test (2x2 two-sided)",
-            "status": "ok",
-            "odds_ratio": _round_opt(or_val) if is_finite(or_val) else "inf",
-            "p_value": _round_p(p_fish),
-        }
-        # Woolf CI (with Haldane-Anscombe 0.5 continuity correction if any cell == 0)
-        aa, bb, cc, dd = float(a), float(b), float(c), float(d)
-        haldane = min(a, b, c, d) == 0
-        if haldane:
-            aa, bb, cc, dd = aa + 0.5, bb + 0.5, cc + 0.5, dd + 0.5
-        or_ci_est = (aa * dd) / (bb * cc)
-        se_ln_or = math.sqrt(1.0 / aa + 1.0 / bb + 1.0 / cc + 1.0 / dd)
-        zc = norm_ppf(1.0 - alpha / 2.0)
-        or_ci = [math.exp(math.log(or_ci_est) - zc * se_ln_or), math.exp(math.log(or_ci_est) + zc * se_ln_or)]
-        p1 = a / max(1, a + b)
-        p2 = c / max(1, c + d)
-        rd = p1 - p2
-        se_rd = math.sqrt(p1 * (1.0 - p1) / max(1, a + b) + p2 * (1.0 - p2) / max(1, c + d))
-        two_by_two_effects = {
-            "odds_ratio": {
-                "estimate": _round_opt(or_val) if is_finite(or_val) else "inf",
-                "ci95_woolf": [_round_opt(or_ci[0]), _round_opt(or_ci[1])],
-                "haldane_0_5_applied": haldane,
-            },
-            "risk_difference_col0": {
-                "direction": f"P({col_levels[0]}|{row_levels[0]}) - P({col_levels[0]}|{row_levels[1]})",
-                "estimate": _round_opt(rd),
-                "ci95": [_round_opt(rd - zc * se_rd), _round_opt(rd + zc * se_rd)],
-            },
-        }
-
-    # Row-wise proportions with Wilson 95% CIs
-    row_proportions: Dict[str, Dict[str, Any]] = {}
-    for i, rlab in enumerate(row_levels):
-        row_proportions[rlab] = {}
-        for j, clab in enumerate(col_levels):
-            lo, hi = wilson_ci(counts[i][j], row_totals[i], alpha=alpha)
-            row_proportions[rlab][clab] = {
-                "count": counts[i][j],
-                "row_total": row_totals[i],
-                "proportion": _round_opt(counts[i][j] / row_totals[i]),
-                "ci95_wilson": [_round_opt(lo), _round_opt(hi)],
-            }
-
-    has_observed_zero_cell = r_cnt == 2 and c_cnt == 2 and any(
-        counts[i][j] == 0 for i in range(2) for j in range(2)
-    )
-    decision_trace: List[str] = []
-    if r_cnt == 2 and c_cnt == 2 and (not chi2_valid or n < 40):
-        primary_key = "fisher_exact"
-        decision_trace.append(
-            f"2x2 table with sparse expected counts ({low_exp_lt5}/{n_cells} cells < 5) or small n={n} -> "
-            "routing to Fisher's exact test."
-        )
-    else:
-        primary_key = "pearson_chi2"
-        if not chi2_valid:
-            decision_trace.append(
-                f"Warning: {low_exp_lt5}/{n_cells} cells have expected count < 5 (min < 1 count: {low_exp_lt1}); "
-                "asymptotic chi-square p-value may be inaccurate — consider exact/Monte-Carlo test or category pooling."
-            )
+            n_miss += 1
         else:
-            decision_trace.append("Expected cell counts satisfy chi-square assumptions -> routing to Pearson chi-square test.")
-        if has_observed_zero_cell and fisher_res is not None:
-            decision_trace.append(
-                f"2x2 table contains an observed zero cell despite min_expected >= 5; Fisher's exact test "
-                f"(two-sided p={_format_p(fisher_res.get('p_value'))}) is attached alongside Pearson chi-square for exact verification."
-            )
+            pairs.append((str(a).strip(), str(b).strip()))
 
-    chi2_res = {
-        "test": "Pearson chi-square test of independence (Yates-corrected)" if use_yates else "Pearson chi-square test of independence",
-        "status": "ok" if chi2_valid else "caution_sparse_expected_counts",
-        "chi2": _round_opt(chi2_stat),
-        "df": df,
-        "p_value": _round_p(p_chi2),
-        "yates_correction": use_yates,
-    }
-    if r_cnt == 2 and c_cnt == 2:
-        chi2_res["chi2_uncorrected"] = _round_opt(chi2_pearson)
-        chi2_res["p_value_uncorrected"] = _round_p(p_chi2_pearson)
-        chi2_res["chi2_yates"] = _round_opt(chi2_yates)
-        chi2_res["p_value_yates"] = _round_p(p_chi2_yates)
-        if has_observed_zero_cell and fisher_res is not None:
-            chi2_res["observed_zero_cell_present"] = True
-            chi2_res["fisher_exact_supplement"] = dict(fisher_res)
-    tests_map: Dict[str, Any] = {"pearson_chi2": chi2_res}
-    if fisher_res is not None:
-        tests_map["fisher_exact"] = fisher_res
+    n, rlvls, clvls = len(pairs), sorted({a for a, _ in pairs}), sorted({b for _, b in pairs})
+    rc, cc = len(rlvls), len(clvls)
+    if n < 2 or rc < 2 or cc < 2:
+        return {"design": "categorical_contingency", "status": "blocked_insufficient_levels", "variables": [row_var, col_var], "n_complete": n, "n_missing": n_miss, "row_levels": rlvls, "col_levels": clvls, "error": f"Need >=2 levels in both variables; got {rc}x{cc}."}
+
+    r_i, c_i = {v: i for i, v in enumerate(rlvls)}, {v: j for j, v in enumerate(clvls)}
+    obs = np.zeros((rc, cc), dtype=int)
+    for a, b in pairs:
+        obs[r_i[a], c_i[b]] += 1
+    rtot, ctot = obs.sum(axis=1), obs.sum(axis=0)
+    exp = np.outer(rtot, ctot) / float(n)
+
+    n_cells, lt5, lt1 = rc * cc, int(np.sum(exp < 5.0)), int(np.sum(exp < 1.0))
+    c2_ok = (lt1 == 0) and (lt5 / n_cells <= 0.20)
+    c2_p, df = float(np.sum(((obs - exp) ** 2) / np.maximum(exp, 1e-30))), (rc - 1) * (cc - 1)
+    p_c2_p = chi2_sf(c2_p, df)
+    c2_y = float(np.sum((np.maximum(0.0, np.abs(obs - exp) - 0.5) ** 2) / np.maximum(exp, 1e-30))) if (rc == 2 and cc == 2) else None
+    p_c2_y = chi2_sf(c2_y, 1) if c2_y is not None else None
+    use_y = bool(yates_correction and c2_y is not None)
+    c2_st, p_c2 = (c2_y, p_c2_y) if use_y else (c2_p, p_c2_p)
+
+    mdim = min(rc - 1, cc - 1)
+    cv = math.sqrt(c2_st / (n * mdim)) if (n * mdim) > 0 else 0.0
+    phi2_c = max(0.0, c2_st / n - df / max(1, n - 1))
+    den_c = min(rc - ((rc - 1) ** 2) / max(1, n - 1) - 1.0, cc - ((cc - 1) ** 2) / max(1, n - 1) - 1.0)
+    cv_corr = math.sqrt(phi2_c / den_c) if den_c > 1e-12 else 0.0
+
+    bd = np.random.default_rng(seed).multinomial(n, obs.ravel() / float(n), size=min(n_boot, 800)).reshape(-1, rc, cc)
+    be = (bd.sum(axis=2, keepdims=True) * bd.sum(axis=1, keepdims=True)) / float(n)
+    bvs = sorted(np.sqrt(np.sum(np.where(be > 0, ((bd - be) ** 2) / np.maximum(be, 1e-30), 0.0), axis=(1, 2)) / (n * mdim)).tolist())
+    cv_ci = _ci(quantile(bvs, alpha / 2.0), quantile(bvs, 1.0 - alpha / 2.0))
+
+    counts = obs.tolist()
+    fisher_res = tbt = None
+    if rc == 2 and cc == 2:
+        a, b, c, d = counts[0][0], counts[0][1], counts[1][0], counts[1][1]
+        or_v, pf = fisher_exact_2x2(counts)
+        fisher_res = {"test": "Fisher's exact test (2x2 two-sided)", "status": "ok", "odds_ratio": _ro(or_v) if is_finite(or_v) else "inf", "p_value": _rp(pf)}
+        hal = min(a, b, c, d) == 0
+        aa, bb, cc_, dd = (a + 0.5, b + 0.5, c + 0.5, d + 0.5) if hal else (float(a), float(b), float(c), float(d))
+        lor, hw = math.log((aa * dd) / (bb * cc_)), norm_ppf(1.0 - alpha / 2.0) * math.sqrt(1.0 / aa + 1.0 / bb + 1.0 / cc_ + 1.0 / dd)
+        rd, rlo, rhi = newcombe_wilson_rd_ci(a, a + b, c, c + d, alpha=alpha)
+        rci = _ci(rlo, rhi)
+        tbt = {"odds_ratio": {"estimate": _ro(or_v) if is_finite(or_v) else "inf", "ci95_woolf": _ci(math.exp(lor - hw), math.exp(lor + hw)), "haldane_0_5_applied": hal}, "risk_difference_col0": {"direction": f"P({clvls[0]}|{rlvls[0]}) - P({clvls[0]}|{rlvls[1]})", "estimate": _ro(rd), "ci95": rci, "ci95_newcombe_wilson": rci}}
+
+    pw_supps: List[Dict[str, Any]] = []
+    if cc == 2 and 3 <= rc <= 8 and np.any(obs == 0):
+        ti = next((j for j, cl in enumerate(clvls) if cl.lower() in ("pass", "yes", "true", "1", "success", "positive")), 0)
+        oi, rps = 1 - ti, []
+        for i1 in range(rc):
+            for i2 in range(i1 + 1, rc):
+                a2, b2, c2, d2 = counts[i1][ti], counts[i1][oi], counts[i2][ti], counts[i2][oi]
+                or2, pf2 = fisher_exact_2x2([[a2, b2], [c2, d2]])
+                rd2, rlo2, rhi2 = newcombe_wilson_rd_ci(a2, a2 + b2, c2, c2 + d2, alpha=alpha)
+                rps.append(pf2)
+                pw_supps.append({"pair": f"{rlvls[i1]} vs {rlvls[i2]}", "target_outcome": clvls[ti], "table_2x2": [[a2, b2], [c2, d2]], "has_zero_cell": min(a2, b2, c2, d2) == 0, "fisher_exact_p": _rp(pf2), "odds_ratio": _ro(or2) if is_finite(or2) else "inf", "risk_difference": _ro(rd2), "rd_ci95_newcombe_wilson": _ci(rlo2, rhi2)})
+        for it2, ph2 in zip(pw_supps, adjust_pvalues(rps, "holm")):
+            it2["fisher_p_holm"] = _rp(ph2)
+
+    rprops = {rl: {cl: {"count": counts[i][j], "row_total": int(rtot[i]), "proportion": _ro(counts[i][j] / float(rtot[i])), "ci95_wilson": _ci(*wilson_ci(counts[i][j], int(rtot[i]), alpha=alpha))} for j, cl in enumerate(clvls)} for i, rl in enumerate(rlvls)}
+    z2x2 = rc == 2 and cc == 2 and bool(np.any(obs == 0))
+    pk, dt = ("fisher_exact", [f"2x2 sparse ({lt5}/{n_cells} < 5) or n={n}<40 -> Fisher's exact test."]) if (rc == 2 and cc == 2 and (not c2_ok or n < 40)) else ("pearson_chi2", [f"Expected counts ({lt5}/{n_cells} < 5) -> Pearson chi-square test."])
+    c2_res: Dict[str, Any] = {"test": "Pearson chi-square test of independence (Yates-corrected)" if use_y else "Pearson chi-square test of independence", "status": "ok" if c2_ok else "caution_sparse_expected_counts", "chi2": _ro(c2_st), "df": df, "p_value": _rp(p_c2), "yates_correction": use_y}
+    if rc == 2 and cc == 2:
+        c2_res.update({"chi2_uncorrected": _ro(c2_p), "p_value_uncorrected": _rp(p_c2_p), "chi2_yates": _ro(c2_y), "p_value_yates": _rp(p_c2_y), **({"observed_zero_cell_present": True, "fisher_exact_supplement": dict(fisher_res)} if (z2x2 and fisher_res) else {})})
+    tmap: Dict[str, Any] = {"pearson_chi2": c2_res, **({"fisher_exact": fisher_res} if fisher_res else {})}
 
     return {
-        "design": "categorical_contingency",
-        "status": "ok" if (primary_key == "fisher_exact" or chi2_valid) else "partial_assumption_warning",
-        "variables": [row_var, col_var],
-        "n_complete": n,
-        "n_missing": n_missing,
-        "row_levels": row_levels,
-        "col_levels": col_levels,
-        "observed_counts": counts,
-        "expected_counts": [[_round_opt(v, 4) for v in row] for row in expected],
-        "row_proportions_wilson_ci": row_proportions,
-        "assumptions": {
-            "cells_expected_lt_5": low_exp_lt5,
-            "cells_expected_lt_1": low_exp_lt1,
-            "observed_zero_cell_in_2x2": has_observed_zero_cell,
-            "total_cells": n_cells,
-            "chi2_assumption_met": chi2_valid,
-        },
-        "decision_trace": decision_trace,
-        "primary_test_key": primary_key,
-        "primary_test": tests_map[primary_key],
-        "all_tests": tests_map,
-        "effect_sizes": {
-            "cramers_v": {
-                "estimate": _round_opt(cramers_v),
-                "bias_corrected_bergsma": _round_opt(cramers_v_corr),
-                "ci95_bootstrap": cv_ci,
-            },
-            "two_by_two": two_by_two_effects,
-        },
+        "design": "categorical_contingency", "status": "ok" if (pk == "fisher_exact" or c2_ok) else "partial_assumption_warning",
+        "variables": [row_var, col_var], "n_complete": n, "n_missing": n_miss, "row_levels": rlvls, "col_levels": clvls,
+        "observed_counts": counts, "expected_counts": [[_ro(float(v), 4) for v in row] for row in exp], "row_proportions_wilson_ci": rprops,
+        "assumptions": {"cells_expected_lt_5": lt5, "cells_expected_lt_1": lt1, "observed_zero_cell_in_2x2": z2x2, "total_cells": n_cells, "chi2_assumption_met": c2_ok},
+        "decision_trace": dt, "primary_test_key": pk, "primary_test": tmap[pk], "all_tests": tmap,
+        "effect_sizes": {"cramers_v": {"estimate": _ro(cv), "bias_corrected_bergsma": _ro(cv_corr), "ci95_bootstrap": cv_ci}, "two_by_two": tbt, "pairwise_2x2_zero_cell_supplements": pw_supps},
     }
 
 
-# ---------------------------------------------------------------------------
-# 10. Sensitivity matrix & calibrated scientific interpretation
-# ---------------------------------------------------------------------------
+def _design_eff(design: Optional[str], key: str, es: Dict[str, Any], to: Dict[str, Any]) -> Tuple[Any, Any, Any]:
+    if design == "two_independent_groups":
+        hl, md = es.get("hodges_lehmann_shift") or {}, es.get("mean_difference") or {}
+        return (hl.get("estimate"), (es.get("cliffs_delta") or {}).get("estimate"), hl.get("ci95_order_stat") or hl.get("ci95_bootstrap")) if key == "mann_whitney_u" else (to.get("mean_diff", md.get("estimate")), (es.get("hedges_g_welch") or {}).get("estimate"), to.get("mean_diff_ci") or md.get("ci95"))
+    if design == "paired_two_conditions":
+        hlp, mp = es.get("hodges_lehmann_pseudomedian") or {}, es.get("mean_paired_difference") or {}
+        return (hlp.get("estimate"), es.get("matched_rank_biserial_r"), hlp.get("ci95_order_stat") or hlp.get("ci95_bootstrap")) if key == "wilcoxon_signed_rank" else (to.get("mean_diff", mp.get("estimate")), (es.get("cohens_dz") or {}).get("estimate"), to.get("mean_diff_ci") or mp.get("ci95"))
+    if design == "k_independent_groups":
+        src = (es.get("epsilon_squared_kruskal") if key == "kruskal_wallis" else es.get("omega_squared")) or {}
+        return src.get("estimate"), src.get("estimate"), src.get("ci95_bootstrap")
+    if design == "bivariate_correlation":
+        est = to.get("r") if to.get("r") is not None else to.get("rho")
+        return est, est, to.get("ci95_fisher_z") or to.get("ci95_bootstrap")
+    if design == "one_sample_test":
+        return (to.get("hodges_lehmann_shift"), to.get("matched_rank_biserial_r"), to.get("ci95_order_stat")) if key == "wilcoxon_signed_rank" else (to.get("mean_diff"), (es.get("cohens_d") or {}).get("estimate"), to.get("mean_diff_ci"))
+    return to.get("mean_diff"), None, to.get("mean_diff_ci") or to.get("ci95_bootstrap")
 
 
-def build_sensitivity_matrix(
-    primary_result: Dict[str, Any],
-    cleaned_rows: Sequence[Dict[str, Any]],
-    deduplicated_rows: Sequence[Dict[str, Any]],
-    outlier_indices: Sequence[int],
-    analysis_spec: Dict[str, Any],
-    alpha: float = 0.05,
-    seed: int = 42,
-) -> Dict[str, Any]:
-    """Compare primary result against alternative method, outlier-excluded, and deduplicated runs."""
+def build_sensitivity_matrix(primary_result: Dict[str, Any], cleaned_rows: Sequence[Dict[str, Any]], deduplicated_rows: Sequence[Dict[str, Any]], outlier_indices: Sequence[int], analysis_spec: Dict[str, Any], alpha: float = 0.05, seed: int = 42) -> Dict[str, Any]:
     design = primary_result.get("design")
-    p_main = primary_result.get("primary_test", {}).get("p_value")
-    if p_main is None and design == "ols_regression":
-        p_main = primary_result.get("model_fit", {}).get("p_value")
-    sig_main = bool(p_main is not None and is_finite(p_main) and float(p_main) < alpha)
+    p_main = (primary_result.get("primary_test") or primary_result.get("model_fit") or {}).get("p_value")
+    sig_m = bool(p_main is not None and is_finite(p_main) and float(p_main) < alpha)
 
-    scenarios: List[Dict[str, Any]] = [
-        {
-            "scenario": "primary",
-            "method": primary_result.get("primary_test", {}).get("test")
-            or primary_result.get("primary_test_key")
-            or ("OLS Regression" if design == "ols_regression" else design),
-            "n_used": sum(primary_result.get("assumptions", {}).get("group_sizes", {}).values())
-            if design in ("two_independent_groups", "k_independent_groups")
-            else primary_result.get("n_complete_pairs") or primary_result.get("n_complete"),
-            "p_value": p_main,
-            "r_squared": primary_result.get("model_fit", {}).get("r_squared") if design == "ols_regression" else None,
-            "significant_at_alpha": sig_main,
-        }
-    ]
+    def _met(ro: Dict[str, Any]) -> Dict[str, Any]:
+        des = ro.get("design")
+        if des == "ols_regression":
+            mf = ro.get("model_fit") or {}
+            r2 = mf.get("r_squared")
+            return {"n_used": ro.get("n_complete"), "method": "OLS Regression", "p_value": mf.get("p_value"), "r_squared": r2, "point_estimate": r2, "effect_size": _ro(r2 / max(1e-12, 1.0 - r2)) if (r2 is not None and is_finite(r2) and r2 < 1.0) else None, "ci95": None}
+        pt, pk = ro.get("primary_test") or {}, str(ro.get("primary_test_key") or "")
+        nu = sum((ro.get("assumptions") or {}).get("group_sizes", {}).values()) if des in ("two_independent_groups", "k_independent_groups") else (ro.get("n_complete_pairs") or ro.get("n_complete"))
+        pe, ev, ci = _design_eff(des, pk, ro.get("effect_sizes") or {}, pt)
+        return {"n_used": nu, "method": str(pt.get("test") or pk or des or "unknown"), "p_value": pt.get("p_value"), "point_estimate": pe, "effect_size": ev, "ci95": ci}
 
-    # 1. Alternative parametric <-> non-parametric counterpart on same data
-    alt_key = primary_result.get("sensitivity_counterpart_key")
-    if alt_key and alt_key in primary_result.get("all_tests", {}):
-        alt_test = primary_result["all_tests"][alt_key]
-        p_alt = alt_test.get("p_value")
-        scenarios.append(
-            {
-                "scenario": "alternative_method_same_data",
-                "method": alt_test.get("test") or alt_key,
-                "p_value": p_alt,
-                "significant_at_alpha": bool(p_alt is not None and is_finite(p_alt) and float(p_alt) < alpha),
-                "agrees_with_primary": (
-                    bool(p_alt is not None and is_finite(p_alt) and (float(p_alt) < alpha) == sig_main)
-                    if p_alt is not None
-                    else None
-                ),
-            }
-        )
+    pm = _met(primary_result)
+    scens: List[Dict[str, Any]] = [{"scenario": "primary", **pm, "significant_at_alpha": sig_m}]
+    p_pe, p_ci = pm.get("point_estimate"), pm.get("ci95")
 
-    def _rerun(subset_rows: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        outcome = analysis_spec.get("outcome")
-        group_col = analysis_spec.get("group")
-        if design in ("two_independent_groups", "k_independent_groups") and outcome and group_col:
-            grp_map: Dict[str, List[Any]] = defaultdict(list)
-            for r in subset_rows:
-                gv = r.get(group_col)
-                if gv is not None and str(gv).strip() != "":
-                    grp_map[str(gv)].append(r.get(outcome))
-            ordered = {k: grp_map[k] for k in sorted(grp_map.keys())}
-            return compare_k_groups(ordered, outcome_name=outcome, unit=analysis_spec.get("unit"), alpha=alpha, seed=seed, n_boot=300)
-        if design == "bivariate_correlation":
-            xv, yv = analysis_spec.get("x"), analysis_spec.get("y")
-            if xv and yv:
-                return correlation_analysis(xv, [r.get(xv) for r in subset_rows], yv, [r.get(yv) for r in subset_rows], alpha=alpha, seed=seed, n_boot=300)
-        if design == "paired_two_conditions":
-            c1, c2 = analysis_spec.get("col1"), analysis_spec.get("col2")
-            if c1 and c2:
-                return compare_paired(c1, [r.get(c1) for r in subset_rows], c2, [r.get(c2) for r in subset_rows], alpha=alpha, seed=seed, n_boot=300)
-        if design == "ols_regression":
-            out_col = analysis_spec.get("outcome")
-            preds = analysis_spec.get("predictors") or []
-            if out_col and preds:
-                return ols_regression(subset_rows, out_col, preds, alpha=alpha)
-        return None
+    def _push(snm: str, md: Dict[str, Any], **ex: Any) -> None:
+        pv, ape = md.get("p_value"), md.get("point_estimate")
+        sig = bool(pv is not None and is_finite(pv) and float(pv) < alpha)
+        dflip = bool(p_pe is not None and ape is not None and is_finite(p_pe) and is_finite(ape) and float(p_pe) * float(ape) < 0.0)
+        out_ci = bool(ape is not None and is_finite(ape) and isinstance(p_ci, list) and len(p_ci) == 2 and is_finite(p_ci[0]) and is_finite(p_ci[1]) and (float(ape) < float(p_ci[0]) or float(ape) > float(p_ci[1])))
+        scens.append({"scenario": snm, **ex, **md, "significant_at_alpha": sig, "agrees_with_primary": (sig == sig_m) if (pv is not None and is_finite(pv)) else None, "direction_flip": dflip, "outside_primary_ci": out_ci})
 
-    def _extract_p_and_method(res_obj: Dict[str, Any]) -> Tuple[Optional[float], str, Optional[float]]:
-        if res_obj.get("design") == "ols_regression":
-            return (
-                res_obj.get("model_fit", {}).get("p_value"),
-                "OLS Regression",
-                res_obj.get("model_fit", {}).get("r_squared"),
-            )
-        pt = res_obj.get("primary_test") or {}
-        return pt.get("p_value"), str(pt.get("test") or res_obj.get("primary_test_key") or "unknown"), None
+    ak = primary_result.get("sensitivity_counterpart_key")
+    if ak and ak in primary_result.get("all_tests", {}):
+        at = primary_result["all_tests"][ak]
+        pe, ev, ci = _design_eff(design, str(ak), primary_result.get("effect_sizes") or {}, at)
+        _push("alternative_method_same_data", {"n_used": pm.get("n_used"), "method": at.get("test") or ak, "p_value": at.get("p_value"), "point_estimate": pe, "effect_size": ev, "ci95": ci})
 
-    # 2. Outlier-excluded sensitivity
-    out_set = set(outlier_indices)
-    if out_set:
-        no_out_rows = [r for r in cleaned_rows if r.get("_raw_row_index") not in out_set]
-        res_no_out = _rerun(no_out_rows)
-        if res_no_out and res_no_out.get("status") == "ok":
-            p_no, m_no, r2_no = _extract_p_and_method(res_no_out)
-            scenarios.append(
-                {
-                    "scenario": "outliers_excluded",
-                    "n_outliers_removed": len(out_set),
-                    "method": m_no,
-                    "p_value": p_no,
-                    "r_squared": r2_no,
-                    "significant_at_alpha": bool(p_no is not None and is_finite(p_no) and float(p_no) < alpha),
-                    "agrees_with_primary": (
-                        bool(p_no is not None and is_finite(p_no) and (float(p_no) < alpha) == sig_main)
-                        if p_no is not None
-                        else None
-                    ),
-                }
-            )
+    fm_spec = analysis_spec.get("method")
 
-    # 3. Exact-duplicate-excluded sensitivity (if cleaned_rows retained exact duplicates)
+    def _rerun(sub: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        oc, gc = analysis_spec.get("outcome"), analysis_spec.get("group")
+        if design in ("two_independent_groups", "k_independent_groups") and oc and gc:
+            gm: Dict[str, List[Any]] = defaultdict(list)
+            for r in sub:
+                if r.get(gc) is not None and str(r.get(gc)).strip() != "":
+                    gm[str(r.get(gc))].append(r.get(oc))
+            go = analysis_spec.get("group_order")
+            ko = ([str(g) for g in go if str(g) in gm] + [k for k in sorted(gm) if k not in set(map(str, go))]) if go else sorted(gm)
+            return compare_k_groups({k: gm[k] for k in ko}, outcome_name=oc, unit=analysis_spec.get("unit"), alpha=alpha, seed=seed, n_boot=300, forced_method=fm_spec)
+        if design == "bivariate_correlation" and analysis_spec.get("x") and analysis_spec.get("y"):
+            return correlation_analysis(analysis_spec["x"], [r.get(analysis_spec["x"]) for r in sub], analysis_spec["y"], [r.get(analysis_spec["y"]) for r in sub], alpha=alpha, seed=seed, n_boot=300, forced_method=fm_spec)
+        if design == "paired_two_conditions" and analysis_spec.get("col1") and analysis_spec.get("col2"):
+            return compare_paired(analysis_spec["col1"], [r.get(analysis_spec["col1"]) for r in sub], analysis_spec["col2"], [r.get(analysis_spec["col2"]) for r in sub], alpha=alpha, seed=seed, n_boot=300, forced_method=fm_spec)
+        if design == "one_sample_test" and oc and analysis_spec.get("mu0") is not None:
+            return one_sample_test([r.get(oc) for r in sub], outcome_name=oc, mu0=float(analysis_spec["mu0"]), unit=analysis_spec.get("unit"), alpha=alpha, seed=seed, n_boot=300, forced_method=fm_spec)
+        return ols_regression(sub, oc, analysis_spec["predictors"], alpha=alpha) if (design == "ols_regression" and oc and analysis_spec.get("predictors")) else None
+
+    oset = set(outlier_indices)
+    if oset:
+        rn = _rerun([r for r in cleaned_rows if r.get("_raw_row_index") not in oset])
+        if rn and rn.get("status") == "ok":
+            _push("outliers_excluded", _met(rn), n_outliers_removed=len(oset))
+    if design == "ols_regression":
+        acr = ((primary_result.get("diagnostics") or {}).get("influential_points_cooks_d") or {}).get("all_cooks_gt_4_n_refit")
+        if isinstance(acr, dict) and acr.get("r_squared_without_cooks") is not None:
+            r2c = float(acr["r_squared_without_cooks"])
+            _push("cooks_d_gt_4n_removed", {"n_used": acr.get("n_remaining"), "method": "OLS Regression", "p_value": acr.get("f_p_without_cooks"), "r_squared": r2c, "point_estimate": r2c, "effect_size": _ro(r2c / max(1e-12, 1.0 - r2c)) if r2c < 1.0 else None, "ci95": None}, n_cooks_removed=acr.get("n_dropped"))
     if len(deduplicated_rows) < len(cleaned_rows):
-        res_dedup = _rerun(deduplicated_rows)
-        if res_dedup and res_dedup.get("status") == "ok":
-            p_dd, m_dd, r2_dd = _extract_p_and_method(res_dedup)
-            scenarios.append(
-                {
-                    "scenario": "exact_duplicates_removed",
-                    "n_duplicates_removed": len(cleaned_rows) - len(deduplicated_rows),
-                    "method": m_dd,
-                    "p_value": p_dd,
-                    "r_squared": r2_dd,
-                    "significant_at_alpha": bool(p_dd is not None and is_finite(p_dd) and float(p_dd) < alpha),
-                    "agrees_with_primary": (
-                        bool(p_dd is not None and is_finite(p_dd) and (float(p_dd) < alpha) == sig_main)
-                        if p_dd is not None
-                        else None
-                    ),
-                }
-            )
+        rd = _rerun(deduplicated_rows)
+        if rd and rd.get("status") == "ok":
+            _push("exact_duplicates_removed", _met(rd), n_duplicates_removed=len(cleaned_rows) - len(deduplicated_rows))
 
-    disagreements = [s["scenario"] for s in scenarios[1:] if s.get("agrees_with_primary") is False]
-    if p_main is None or not is_finite(p_main):
-        verdict = "inconclusive_blocked"
-    elif not disagreements:
-        verdict = "robust"
-    elif disagreements == ["outliers_excluded"]:
-        verdict = "sensitive_to_outliers"
-    elif disagreements == ["alternative_method_same_data"]:
-        verdict = "sensitive_to_method"
-    elif disagreements == ["exact_duplicates_removed"]:
-        verdict = "sensitive_to_duplicates"
-    else:
-        verdict = "mixed_sensitivity"
+    dis = [s["scenario"] for s in scens[1:] if s.get("agrees_with_primary") is False]
+    out_cis = [s["scenario"] for s in scens[1:] if s.get("outside_primary_ci") is True]
+    vmap = {("outliers_excluded",): "sensitive_to_outliers", ("alternative_method_same_data",): "sensitive_to_method", ("exact_duplicates_removed",): "sensitive_to_duplicates", ("cooks_d_gt_4n_removed",): "sensitive_to_outliers"}
+    verd = "inconclusive_blocked" if (p_main is None or not is_finite(p_main)) else ("robust" if not dis else vmap.get(tuple(dis), "mixed_sensitivity"))
+    return {"alpha": alpha, "scenarios": scens, "disagreeing_scenarios": dis, "outside_primary_ci_scenarios": out_cis, "robustness_verdict": verd, "note": f"Consistent at alpha={alpha}." if verd == "robust" else f"Sensitivity divergence ({verd}: {dis})."}
 
-    return {
-        "alpha": alpha,
-        "scenarios": scenarios,
-        "disagreeing_scenarios": disagreements,
-        "robustness_verdict": verdict,
-        "note": (
-            "All sensitivity specifications agree in statistical decision at alpha="
-            f"{alpha}; finding is robust to method/outlier/duplicate perturbations."
-            if verdict == "robust"
-            else f"Sensitivity divergence detected ({verdict}: {disagreements}); treat primary conclusion with caution and inspect subgroup/outlier mechanisms."
-        ),
-    }
+
+_REJ_TABLE = {
+    "k_independent_groups": (("Unadjusted pairwise t-tests", "Inflates Type I error."), {"kruskal_wallis": ("Parametric ANOVA", "Non-normal/zero-var."), "welch_anova": ("Classic ANOVA + Tukey", "Levene p<alpha."), "*": ("Uncorrected Fisher LSD", "Tukey HSD controls FWER.")}),
+    "two_independent_groups": (("Paired test", "Groups independent."), {"mann_whitney_u": ("Parametric t-test", "Non-normal/zero-var."), "*": ("Pooled Student t", "Welch avoids equal-var.")}),
+    "paired_two_conditions": (("Independent two-sample test", "Ignores pairing."), {"wilcoxon_signed_rank": ("Paired t-test", "Diffs non-normal."), "*": ("Marginal normality", "Need diff normality.")}),
+}
 
 
 def build_rejected_methods(result: Dict[str, Any]) -> List[Dict[str, str]]:
-    """Explicitly document common mistaken tests rejected for this design and why."""
-    design = result.get("design", "unknown")
-    status = str(result.get("status", ""))
-    pk = str(result.get("primary_test_key") or "")
-    rejected: List[Dict[str, str]] = []
-
-    if status.startswith("blocked"):
-        rejected.append(
-            {
-                "rejected_method": "Forced parametric or non-parametric p-value computation",
-                "reason": f"Preconditions failed ({status}); computing or fabricating p-values on invalid/insufficient data is scientifically invalid.",
-            }
-        )
-        return rejected
-
-    if design == "k_independent_groups":
-        n_grp = len(result.get("groups") or [])
-        rejected.append(
-            {
-                "rejected_method": f"Multiple uncorrected pairwise two-sample t-tests across {n_grp} groups",
-                "reason": "Applying unadjusted two-sample t-tests to k>=3 groups severely inflates familywise Type I error and ignores multi-group variance structure.",
-            }
-        )
-        if pk == "kruskal_wallis":
-            rejected.append(
-                {
-                    "rejected_method": "Classic one-way ANOVA / Welch's ANOVA (as primary)",
-                    "reason": "Group distributions failed practical normality or contained zero-variance groups; rank-based Kruskal-Wallis with Dunn Holm/BH-FDR post-hoc is required.",
-                }
-            )
-        elif pk == "welch_anova":
-            rejected.append(
-                {
-                    "rejected_method": "Classic equal-variance one-way ANOVA + Tukey HSD",
-                    "reason": "Brown-Forsythe Levene test detected heteroscedasticity (p < alpha); equal-variance ANOVA yields distorted Type I error under unequal variances/sizes, so Welch ANOVA + Games-Howell is used.",
-                }
-            )
-        else:
-            rejected.append(
-                {
-                    "rejected_method": "Uncorrected Fisher's LSD pairwise comparisons",
-                    "reason": "Multiplicity must be controlled via Tukey-Kramer HSD rather than uncorrected pairwise t-tests.",
-                }
-            )
-    elif design == "two_independent_groups":
-        rejected.append(
-            {
-                "rejected_method": "Paired t-test / Wilcoxon signed-rank test",
-                "reason": "Observations come from independent groups without subject-level pairing.",
-            }
-        )
-        if pk == "mann_whitney_u":
-            rejected.append(
-                {
-                    "rejected_method": "Student's pooled t-test / Welch's t-test (as primary)",
-                    "reason": "Group normality assumption was violated or zero-variance group detected; Mann-Whitney U with Cliff's delta and Hodges-Lehmann shift is more appropriate.",
-                }
-            )
-        else:
-            rejected.append(
-                {
-                    "rejected_method": "Student's equal-variance pooled t-test (as unconditional default)",
-                    "reason": "Welch's t-test preserves Type I error without relying on fragile equal-variance assumptions (Student's t is still reported alongside for transparency).",
-                }
-            )
-    elif design == "paired_two_conditions":
-        rejected.append(
-            {
-                "rejected_method": "Independent two-sample t-test / Mann-Whitney U",
-                "reason": "Treating paired repeated measurements as independent discards within-subject covariance and produces biased standard errors.",
-            }
-        )
-        if pk == "wilcoxon_signed_rank":
-            rejected.append(
-                {
-                    "rejected_method": "Paired t-test (as primary)",
-                    "reason": "Paired differences d_i = x1 - x2 violated practical normality or exhibited zero variance; exact/tie-corrected Wilcoxon signed-rank is required.",
-                }
-            )
-        else:
-            rejected.append(
-                {
-                    "rejected_method": "Marginal-only normality check ignoring paired differences",
-                    "reason": "Paired parametric validity depends on normality of within-pair differences d_i, not merely marginal distributions.",
-                }
-            )
-    elif design == "bivariate_correlation":
-        if pk == "spearman":
-            rejected.append(
-                {
-                    "rejected_method": "Pearson linear r (as primary)",
-                    "reason": "Skewness, non-normality, or outliers make Pearson r sensitive to extreme leverage; rank-based Spearman rho (with Kendall tau-b) is preferred.",
-                }
-            )
-        rejected.append(
-            {
-                "rejected_method": "Arbitrary median-split dichotomization into bar/t-test groups",
-                "reason": "Dichotomizing continuous predictors discards information, distorts effect size, and inflates false positives; observational correlation also cannot support causal claims.",
-            }
-        )
-    elif design == "ols_regression":
-        bp = (result.get("diagnostics") or {}).get("heteroscedasticity_breusch_pagan") or {}
-        if bp.get("heteroscedasticity_detected"):
-            rejected.append(
-                {
-                    "rejected_method": "Classical homoscedastic OLS standard errors alone",
-                    "reason": "Breusch-Pagan test detected heteroscedasticity (p < alpha), rendering classical OLS SE/CIs unreliable; HC3 heteroscedasticity-consistent SEs are enforced.",
-                }
-            )
-        else:
-            rejected.append(
-                {
-                    "rejected_method": "Unchecked OLS without heteroscedasticity (Breusch-Pagan), collinearity (VIF), or Cook's D diagnostics",
-                    "reason": "Reporting raw regression coefficients without residual, VIF, and influence diagnostics risks misleading inference.",
-                }
-            )
-        rejected.append(
-            {
-                "rejected_method": "Separate bivariate screenings ignoring confounding and multicollinearity",
-                "reason": "Joint multivariable OLS with VIF auditing is required to isolate adjusted partial effects.",
-            }
-        )
-    elif design == "categorical_contingency":
-        pt = result.get("primary_test") or {}
-        if pk == "fisher_exact" or pt.get("observed_zero_cell_present"):
-            rejected.append(
-                {
-                    "rejected_method": "Uncorrected asymptotic Pearson chi-square test alone",
-                    "reason": "Sparse expected cell counts (E_min < 5 or n < 40) or an observed zero cell degrades the asymptotic chi-square approximation; exact Fisher p-value is required.",
-                }
-            )
-        rejected.append(
-            {
-                "rejected_method": "Parametric continuous t-test / ANOVA on nominal contingency counts",
-                "reason": "Nominal categorical frequencies require contingency/exact tests with Cramér's V and Wilson proportion CIs.",
-            }
-        )
-    return rejected
+    des, st, pk = str(result.get("design", "unknown")), str(result.get("status", "")), str(result.get("primary_test_key") or "")
+    mk = lambda pairs: [{"rejected_method": m, "reason": r} for m, r in pairs]
+    if st.startswith("blocked"):
+        return mk([("Forced p-value", f"Blocked ({st}).")])
+    if des in _REJ_TABLE:
+        b0, by_k = _REJ_TABLE[des]
+        return mk([b0, by_k.get(pk, by_k["*"])])
+    if des == "bivariate_correlation":
+        return mk(([("Pearson r", "Non-normal -> Spearman.")] if pk == "spearman" else []) + [("Median split", "Discards info.")])
+    if des == "ols_regression":
+        het = bool(((result.get("diagnostics") or {}).get("heteroscedasticity_breusch_pagan") or {}).get("heteroscedasticity_detected"))
+        return mk([("Classical SE alone", "BP p<alpha -> HC3.") if het else ("OLS without diagnostics", "Need VIF/Cook."), ("Univariable screen", "Need multivariable OLS.")])
+    if des == "categorical_contingency":
+        return mk(([("Chi-square alone", "Sparse/zero cell -> Fisher.")] if (pk == "fisher_exact" or (result.get("primary_test") or {}).get("observed_zero_cell_present")) else []) + [("Parametric on counts", "Need contingency test.")])
+    return mk([("Unchecked parametric", "Audit required.")])
 
 
-def interpret_analysis(
-    result: Dict[str, Any],
-    sensitivity: Optional[Dict[str, Any]] = None,
-    human_confirmations: Optional[Sequence[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
-    """Translate statistical outputs into calibrated, non-overstated scientific interpretation."""
-    design = result.get("design", "unknown")
-    alpha = result.get("alpha", 0.05)
-    status = result.get("status", "unknown")
-    rejected_methods = build_rejected_methods(result)
-    if status.startswith("blocked"):
-        return {
-            "headline": f"Analysis blocked ({status}): {result.get('error', 'insufficient/invalid data')}.",
-            "statistical_vs_practical": "No inferential conclusion can be claimed from the current data.",
-            "ci_interpretation_guard": "No valid CI computed.",
-            "robustness_statement": "Not applicable (primary analysis blocked).",
-            "rejected_methods": rejected_methods,
-            "limitations_and_scope": [
-                "Inferential analysis halted honestly because required statistical preconditions were not met."
-            ],
-            "human_confirmation_required": list(human_confirmations or []),
-        }
+def interpret_analysis(result: Dict[str, Any], sensitivity: Optional[Dict[str, Any]] = None, human_confirmations: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    des, alpha, st = result.get("design", "unknown"), result.get("alpha", 0.05), str(result.get("status", "unknown"))
+    rej = build_rejected_methods(result)
+    if st.startswith("blocked"):
+        return {"headline": f"Blocked ({st}): {result.get('error', 'invalid data')}.", "robustness_statement": "Not applicable.", "robustness_verdict": (sensitivity or {}).get("robustness_verdict", "inconclusive_blocked"), "rejected_methods": rej, "limitations_and_scope": ["Preconditions failed."], "human_confirmation_required": list(human_confirmations or [])}
 
-    primary = result.get("primary_test", {})
-    p_val = primary.get("p_value")
-    test_name = primary.get("test") or result.get("primary_test_key")
-    sig = bool(p_val is not None and is_finite(p_val) and float(p_val) < alpha)
-    unit = result.get("unit") or ""
+    pt, es, unit = result.get("primary_test") or {}, result.get("effect_sizes") or {}, result.get("unit") or ""
+    pv, tnm = pt.get("p_value"), pt.get("test") or result.get("primary_test_key")
+    sig = bool(pv is not None and is_finite(pv) and float(pv) < alpha)
 
-    if design == "two_independent_groups":
+    if des == "two_independent_groups":
         g1, g2 = result["groups"]
-        es = result["effect_sizes"]
-        md = es["mean_difference"]["estimate"]
-        md_ci = es["mean_difference"]["ci95"]
-        hg = es["hedges_g_welch"]["estimate"]
-        cd = es["cliffs_delta"]["estimate"]
-        hl = es["hodges_lehmann_shift"]["estimate"]
-        hl_ci = es["hodges_lehmann_shift"]["ci95_bootstrap"]
-        if result["primary_test_key"] == "mann_whitney_u":
-            est_phrase = (
-                f"Hodges-Lehmann location shift ({g1} - {g2}) = {hl} {unit} "
-                f"(95% bootstrap CI {hl_ci}), Cliff's delta = {cd} ({es['cliffs_delta']['magnitude']})"
-            )
-        else:
-            est_phrase = (
-                f"mean difference ({g1} - {g2}) = {md} {unit} (95% CI {md_ci}), "
-                f"Hedges' g = {hg} ({es['hedges_g_welch']['magnitude']})"
-            )
-        headline = (
-            f"Using {test_name}, there is {'statistically discernible evidence of a difference' if sig else 'insufficient statistical evidence to reject equal distributions'} "
-            f"in {result['outcome']} between {g1} and {g2} (p = {_format_p(p_val)}, alpha = {alpha}; {est_phrase})."
-        )
-    elif design == "k_independent_groups":
-        es = result["effect_sizes"]
-        if result["primary_test_key"] == "kruskal_wallis":
-            es_str = f"epsilon^2 = {es['epsilon_squared_kruskal']['estimate']} (95% CI {es['epsilon_squared_kruskal']['ci95_bootstrap']}, {es['epsilon_squared_kruskal']['magnitude']})"
-        else:
-            es_str = f"omega^2 = {es['omega_squared']['estimate']} (95% CI {es['omega_squared']['ci95_bootstrap']}, {es['omega_squared']['magnitude']})"
-        sig_pairs = [p["pair"] for p in result.get("post_hoc", {}).get("pairs", []) if p.get("significant")]
-        headline = (
-            f"Using {test_name}, omnibus comparison of {result['outcome']} across {len(result['groups'])} groups "
-            f"{'detected a statistically significant overall difference' if sig else 'did not detect a statistically significant overall difference'} "
-            f"(p = {_format_p(p_val)}, {es_str}). "
-            f"Post-hoc ({result['post_hoc']['method']}): {len(sig_pairs)}/{result['post_hoc']['n_comparisons']} pairs significant"
-            + (f" ({', '.join(sig_pairs[:6])}{'...' if len(sig_pairs) > 6 else ''})." if sig_pairs else ".")
-        )
-    elif design == "paired_two_conditions":
+        est = f"HL={es['hodges_lehmann_shift']['estimate']} {unit}, delta={es['cliffs_delta']['estimate']}" if result["primary_test_key"] == "mann_whitney_u" else f"diff={es['mean_difference']['estimate']} {unit} (CI {es['mean_difference']['ci95']}), g={es['hedges_g_welch']['estimate']}"
+        hl = f"{tnm} ({result['outcome']}: {g1} vs {g2}): p={_fp(pv)} ({'significant' if sig else 'non-significant'} at alpha={alpha}; {est})."
+    elif des == "k_independent_groups":
+        ess = f"eps^2={es['epsilon_squared_kruskal']['estimate']}" if result["primary_test_key"] == "kruskal_wallis" else f"omega^2={es['omega_squared']['estimate']}"
+        ns = sum(1 for p in result.get("post_hoc", {}).get("pairs", []) if p.get("significant"))
+        hl = f"{tnm} ({result['outcome']}, {len(result['groups'])} groups): p={_fp(pv)}, {ess}; post-hoc ({result['post_hoc']['method']}): {ns}/{result['post_hoc']['n_comparisons']} sig."
+    elif des == "paired_two_conditions":
         c1, c2 = result["conditions"]
-        es = result["effect_sizes"]
-        if result.get("primary_test_key") == "wilcoxon_signed_rank":
-            hlp = es["hodges_lehmann_pseudomedian"]
-            pair_phrase = (
-                f"Hodges-Lehmann pseudomedian = {hlp['estimate']} {unit} (95% bootstrap CI {hlp['ci95_bootstrap']}), "
-                f"matched rank-biserial r = {es['matched_rank_biserial_r']}; "
-                f"for reference, mean diff = {es['mean_paired_difference']['estimate']} {unit} (95% CI {es['mean_paired_difference']['ci95']})"
-            )
-        else:
-            pair_phrase = (
-                f"mean diff = {es['mean_paired_difference']['estimate']} {unit} (95% CI {es['mean_paired_difference']['ci95']}), "
-                f"Cohen's dz = {es['cohens_dz']['estimate']} (95% CI {es['cohens_dz']['ci95_bootstrap']})"
-            )
-        headline = (
-            f"Using {test_name} on n={result['n_complete_pairs']} complete pairs ({result['n_incomplete_pairs_dropped']} incomplete dropped), "
-            f"paired comparison ({c1} - {c2}) {'showed statistically discernible change' if sig else 'did not show statistically discernible change'} "
-            f"(p = {_format_p(p_val)}; {pair_phrase})."
-        )
-    elif design == "bivariate_correlation":
+        est = f"HL={es['hodges_lehmann_pseudomedian']['estimate']} {unit}" if result.get("primary_test_key") == "wilcoxon_signed_rank" else f"diff={es['mean_paired_difference']['estimate']} {unit}, dz={es['cohens_dz']['estimate']}"
+        hl = f"{tnm} ({c1} - {c2}, n={result['n_complete_pairs']} pairs): p={_fp(pv)} ({est})."
+    elif des == "bivariate_correlation":
         v1, v2 = result["variables"]
-        est = primary.get("r") if "r" in primary else primary.get("rho")
-        ci = primary.get("ci95_fisher_z") or primary.get("ci95_bootstrap")
-        headline = (
-            f"Using {test_name} on n={result['n_complete_pairs']} complete pairs, association between {v1} and {v2} is "
-            f"{est} (95% CI {ci}, {primary.get('magnitude')}, p = {_format_p(p_val)}). "
-            "Correlation indicates association, not causation."
-        )
-    elif design == "ols_regression":
+        hl = f"{tnm} ({v1} vs {v2}, n={result['n_complete_pairs']}): est={pt.get('r') if 'r' in pt else pt.get('rho')} (p={_fp(pv)})."
+    elif des == "ols_regression":
         mf = result["model_fit"]
-        headline = (
-            f"Multiple/Simple OLS predicting {result['outcome']} from {len(result['predictors'])} predictor(s) (n={result['n_complete']}) "
-            f"explained R^2 = {mf['r_squared']} (adjusted R^2 = {mf['adjusted_r_squared']}, F({mf['df_model']}, {mf['df_resid']}) = {mf['f_statistic']}, "
-            f"p = {_format_p(mf['p_value'])}). Heteroscedasticity check: {result['diagnostics']['heteroscedasticity_breusch_pagan']['action']}"
-        )
-    elif design == "categorical_contingency":
+        hl = f"OLS ({result['outcome']} ~ {len(result['predictors'])} preds, n={result['n_complete']}): R^2={mf['r_squared']} (adj {mf['adjusted_r_squared']}), F({mf['df_model']},{mf['df_resid']})={mf['f_statistic']}, p={_fp(mf['p_value'])}."
+    elif des == "categorical_contingency":
         v1, v2 = result["variables"]
-        cv = result["effect_sizes"]["cramers_v"]
-        headline = (
-            f"Using {test_name} on n={result['n_complete']} complete observations, association between {v1} and {v2} "
-            f"yielded p = {_format_p(p_val)} with Cramer's V = {cv['estimate']} (bias-corrected {cv['bias_corrected_bergsma']}, 95% CI {cv['ci95_bootstrap']})."
-        )
+        hl = f"{tnm} ({v1} x {v2}, n={result['n_complete']}): p={_fp(pv)}, Cramer's V={es['cramers_v']['estimate']}."
+    elif des == "one_sample_test":
+        est = f"HL={es['hodges_lehmann_shift']['estimate']} {unit}" if result.get("primary_test_key") == "wilcoxon_signed_rank" else f"diff={es['mean_difference']['estimate']} {unit} (CI {es['mean_difference']['ci95']}), d={es['cohens_d']['estimate']}"
+        hl = f"{tnm} ({result['outcome']} vs mu0={result['mu0']}, n={result['n_complete']}): p={_fp(pv)} ({est})."
+    elif des == "one_sample_proportion":
+        hl = f"{tnm} ({result['outcome']}=='{result['success_level']}' vs p0={result['p0']}, n={result['n_complete']}): obs={es['observed_proportion']['estimate']} (Wilson CI {es['observed_proportion']['ci95_wilson']}), p={_fp(pv)}."
+    elif des == "repeated_k_conditions":
+        ns = sum(1 for p in result.get("post_hoc", {}).get("pairs", []) if p.get("significant"))
+        hl = f"{tnm} ({result['outcome']}, {len(result['conditions'])} conds, n={result['n_complete_subjects']} blocks): p={_fp(pv)}, W={es['kendalls_w']['estimate']}; post-hoc: {ns}/{result['post_hoc']['n_comparisons']} sig."
     else:
-        headline = f"Completed {design} analysis (p = {_format_p(p_val)})."
+        hl = f"{des}: p={_fp(pv)}."
 
-    stat_vs_prac = (
-        "Statistical significance (p < alpha) reflects incompatibility with the null hypothesis under stated assumptions, "
-        "NOT proof of causal efficacy or domain importance; judge practical relevance using the reported effect size and 95% CI bounds in original units."
-        if sig
-        else (
-            "A non-significant p-value (p >= alpha) does NOT prove 'no effect' or equivalence; "
-            "inspect the width and endpoints of the 95% CI to see whether scientifically meaningful differences remain compatible with the data."
-        )
-    )
+    lims = ["Associations do not prove causality.", "95% CIs bound parameter precision, not individual spread."]
+    if result.get("primary_test_key") in ("mann_whitney_u", "kruskal_wallis"):
+        lims.append("Rank tests compare distributions; do not interpret as median difference if group shapes differ.")
+    return {"headline": hl, "robustness_statement": (sensitivity or {}).get("note", "N/A"), "robustness_verdict": (sensitivity or {}).get("robustness_verdict", "not_evaluated"), "rejected_methods": rej, "limitations_and_scope": lims, "human_confirmation_required": list(human_confirmations or [])}
 
-    limitations = [
-        "Observational/secondary tabular data establish statistical association or group differences, not causal mechanisms, unless randomized experimental design is documented.",
-        "Confidence intervals quantify estimation uncertainty of population parameters, not the dispersion of individual measurements.",
-        "Complete-case analysis assumes missingness is ignorable (MCAR/MAR); if missingness is outcome-dependent (MNAR), estimates may be biased.",
-    ]
-    if "unspecified" in str(unit).lower():
-        limitations.append("Measurement unit is unspecified in provided files and must be confirmed against laboratory/source documentation.")
 
-    return {
-        "headline": headline,
-        "statistical_vs_practical": stat_vs_prac,
-        "ci_interpretation_guard": (
-            "The 95% confidence interval reflects precision of the estimated parameter under repeated sampling, "
-            "NOT the interval containing 95% of individual observations."
-        ),
-        "robustness_statement": (sensitivity or {}).get("note", "Sensitivity analysis not run."),
-        "robustness_verdict": (sensitivity or {}).get("robustness_verdict", "not_evaluated"),
-        "rejected_methods": rejected_methods,
-        "limitations_and_scope": limitations,
-        "human_confirmation_required": list(human_confirmations or []),
-    }
+def build_nested_ols_comparisons(analyses: Sequence[Dict[str, Any]], alpha: float = 0.05) -> List[Dict[str, Any]]:
+    ols_ok = [a for a in analyses if isinstance(a, dict) and isinstance(a.get("result"), dict) and a["result"].get("design") == "ols_regression" and a["result"].get("status") == "ok"]
+    comps, seen = [], set()
+    for i, a_s in enumerate(ols_ok):
+        rs = a_s["result"]
+        out_s, ps_s = rs.get("outcome"), set(rs.get("predictors") or [])
+        if not ps_s:
+            continue
+        for j, a_b in enumerate(ols_ok):
+            rb = a_b["result"]
+            ps_b, pk = set(rb.get("predictors") or []), (a_s.get("name"), a_b.get("name"))
+            if i == j or rb.get("outcome") != out_s or not (ps_s < ps_b) or pk in seen:
+                continue
+            seen.add(pk)
+            csm, cbm = {c["term"]: c for c in (rs.get("coefficients") or []) if c.get("term") != "(Intercept)"}, {c["term"]: c for c in (rb.get("coefficients") or []) if c.get("term") != "(Intercept)"}
+            r2s, r2b = float((rs.get("model_fit") or {}).get("r_squared") or 0.0), float((rb.get("model_fit") or {}).get("r_squared") or 0.0)
+            for term, cs in csm.items():
+                cb = cbm.get(term)
+                if cb and is_finite(cs.get("estimate_B")) and is_finite(cb.get("estimate_B")):
+                    bsf, bbf = float(cs["estimate_B"]), float(cb["estimate_B"])
+                    ps, pb = cs.get("recommended_p"), cb.get("recommended_p")
+                    comps.append({
+                        "outcome": out_s, "base_model": a_s.get("name"), "expanded_model": a_b.get("name"), "added_covariates": sorted(ps_b - ps_s), "term": term,
+                        "n_base": rs.get("n_complete"), "n_expanded": rb.get("n_complete"), "beta_base": cs["estimate_B"], "p_base": ps, "p_hc3_base": cs.get("p_hc3_robust"),
+                        "beta_expanded": cb["estimate_B"], "p_expanded": pb, "p_hc3_expanded": cb.get("p_hc3_robust"), "delta_beta": round(bbf - bsf, 6),
+                        "delta_beta_pct": round((100.0 * (bbf - bsf) / abs(bsf)) if abs(bsf) > 1e-12 else 0.0, 2), "direction_changed": bool(bsf * bbf < 0.0),
+                        "significance_changed": bool((ps is not None and is_finite(ps) and float(ps) < alpha) != (pb is not None and is_finite(pb) and float(pb) < alpha)),
+                        "vif_expanded": cb.get("vif"), "r2_base": round(r2s, 6), "r2_expanded": round(r2b, 6), "delta_r_squared": round(r2b - r2s, 6),
+                    })
+    return comps
