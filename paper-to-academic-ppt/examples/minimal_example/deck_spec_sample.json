@@ -56,6 +56,17 @@
       ],
       "claim": "Polymer encapsulation shifts selectivity decisively from H2 to CO without generating formate.",
       "sources": ["material_sample.txt (Abstract & Methods)"],
+      "evidence": [
+        {
+          "source": "material_sample.txt",
+          "page": 1,
+          "locator": "Abstract",
+          "quote": "increases CO Faradaic efficiency from 54.0% (baseline M-L) to 91.2% (+/- 1.5%, n=3) at -1.10 V vs. RHE",
+          "kind": "text",
+          "confidence": "high",
+          "supports": "Primary CO FE gain (+37.2 pp) over bare M-L baseline"
+        }
+      ],
       "seconds": 100,
       "notes_structured": {
         "transition": "Moving from the high-level takeaway to the quantitative comparison between bare M-L and the encapsulated system.",
@@ -89,6 +100,17 @@
       ],
       "claim": "Current proof supports neutral 2-h selectivity gains; scale-up requires 100-h GDE durability validation.",
       "sources": ["material_sample.txt (Limitations)"],
+      "evidence": [
+        {
+          "source": "material_sample.txt",
+          "page": 1,
+          "locator": "Limitations",
+          "quote": "long-term 100-hour stability in gas-diffusion electrodes remains unverified",
+          "kind": "limitation",
+          "confidence": "high",
+          "supports": "Explicit experimental scope boundary"
+        }
+      ],
       "seconds": 80,
       "notes_structured": {
         "transition": "To close, let us separate what the evidence establishes from what remains outside current experimental scope.",

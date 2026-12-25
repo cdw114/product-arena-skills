@@ -1,26 +1,27 @@
-# Paper to Academic Presentation (`paper-to-academic-ppt` v6)
+# Paper to Academic Presentation (`paper-to-academic-ppt` v7)
 
-Convert a research paper and presentation constraints (optional `.pptx`/`.potx` template, optional `starting-deck.pptx`, companion Supporting Information / Author Corrections, audience, duration, slide bounds) into an **editable, evidence-mapped, publication-grade academic presentation**.
+Convert a research paper and presentation constraints (optional `.pptx`/`.potx` template, optional `starting-deck.pptx`, companion Supporting Information / Author Corrections, audience, duration, slide bounds, strict nested output contracts) into an **editable, evidence-mapped, publication-grade academic presentation**.
 
-## Architecture (4 Core Modules, Pure Stdlib OOXML Engine)
+## Architecture (4 Orthogonal Modules, Pure Stdlib OOXML Engine)
 
-1. **`probe.py`** — One-call intelligence extractor:
-   - Extracts physical-page-numbered text (`sources/pages.txt`) + concise `paper_digest.md` (8–15 KB).
-   - Auto-crops all captioned figures at **300 DPI** (caption-excluded, whitespace-trimmed, supports *Nature* pipe `Fig. 1 |`, *Science*, *Lancet*, `Extended Data`, `Supplementary`), and auto-classifies each figure as `schematic_or_diagram` vs `experimental_or_quantitative_plot`.
-   - Extracts genuine tables via physical y-coordinate 1-to-1 row alignment (`tables.json`), excludes figure-internal tables (attaching forest plot rows to `fig["embedded_rows"]`), and rejects page-1 two-column author-header false tables.
-   - Isolates multi-PDF inputs (`doc_001` / `doc_002`), auto-detects `Author Correction / Erratum` companion PDFs, parses non-PDF sources (`.xml`, `.docx`, `.csv`, `.md`), inspects `.pptx`/`.potx` templates & `starting-deck.pptx`, and writes an honest `status="refused"` checkpoint on encrypted/corrupt PDFs without fabricating slides.
-2. **`visual_components.py`** — 9 native OOXML visual layouts (`cover`, `kpi_cards`, `two_col_cards`, `three_col_cards`, `stacked_rows`, `process_flow`, `figure_split`, `two_figures`, `table_split`, plus 3-zone `figure_table_cards_split` / `figure_top_table_cards`) with zero silent dropping, WCAG AA >= 4.5:1 auto-contrast, zero-preserving table serialization (`0`/`0.0`/`False`), chemical/math subscripts/superscripts, dark/light auto-adaptation, and `[Schematic]`/`[示意图]` visual tagging.
-3. **`deck.py`** — Pure stdlib OOXML builder + scientific red-line quality gate:
-   - Rejects generic topic-only titles, phantom figure/table refs, schematic-as-data mislabeling, parroted speaker notes (`>82%` overlap), placeholder strings, and underfilled slides.
-   - Supports `.pptx`/`.potx` master inheritance (SHA-256 verified), built-in clean 16:9 academic fallback template when no template is provided, and sequential zero-duplicate-ZIP-entry `keep_existing_slide` adapt mode.
-   - Outputs `presentation.pptx`, `presentation.pdf`, `preview-*.png` (via real LibreOffice when installed), `evidence_map.md`, `evidence_map.json`, `speaker_notes.md`, `render_and_version_log.json`, `validation.json`, and contract-projected `result.json`.
-4. **`verify.py`** — Independent auditor checking contract compliance, zero duplicate ZIP entries, template master/layout/theme SHA-256 fidelity, XML `<a:tbl>` & `<p:pic>` readback parity, `content_completeness`, WCAG AA contrast, companion deliverables, honest refusal behavior, and PDF text recall parity.
+1. **`probe.py`** — One-call source intelligence extractor:
+   - Extracts physical-page-numbered text (`sources/pages.txt`) + concise `paper_digest.md`, with optional container `tesseract` OCR fallback for scanned image-only PDFs and native LaTeX `.tex` / `.tar.gz` parsing alongside `.xml`, `.docx`, `.csv`, and `.md`.
+   - Auto-crops captioned figures at **300 DPI** (caption-excluded, bottom axis labels preserved, whitespace-trimmed) and exposes `probe.py crop --pdf ... --page N --bbox x0,y0,x1,y1 --out ...` (sub-panel / garbled formula zoom) and `probe.py page --pdf ... --page N --out ...` (full-page render).
+   - Extracts tables via physical y-coordinate row alignment (`tables.json`), isolates multi-PDF bundles (`doc_001` / `doc_002`), flags companion `Author Correction / Erratum` updates, inspects `.pptx`/`.potx` templates & `starting-deck.pptx`, prints full strict/nested `output_contract` requirements, and detects encrypted/corrupt/truncated PDFs (including MuPDF page-tree errors) to emit an honest refusal with zero fabricated slides.
+2. **`visual_components.py`** — Native OOXML visual component engine:
+   - 9+ publication layouts (`cover`, `kpi_cards`, `two_col_cards`, `three_col_cards`, `stacked_rows`, `process_flow`, `figure_split`, `two_figures`, `table_split`, 3-zone combos) with zero silent dropping and dynamic compact inline card-header expansion.
+   - Master/layout non-placeholder safe-zone detection (automatically avoids overlapping top conference ribbons and master footers), per-figure `crop_frac` sub-panel zoom, verified tabular `chart` primitive (with lossless native-table fallback), language-clean visible footers for non-Latin companion filenames, smooth 4:3/compact table scaling (`min_pt=7.5`), WCAG AA `>= 4.5:1` auto-contrast, and zero-preserving cell serialization (`0`/`0.0`).
+3. **`deck.py`** — Pure stdlib OOXML builder, verbatim provenance & one-shot `deliver` pipeline:
+   - `deck.py deliver DECK_SPEC CASE_JSON REV_DIR OUT_DIR [--existing-pdf PATH]` executes `build -> render -> finalize --deliver -> verify.py` in a single command, with conditional visual QA (`visual_qa_recommended: true` on `rev1` when real `preview-*.png` exist; immediate `STOP_NOW: true` when no previews or on `rev2+`) and automatic cross-revision `revision_history` tracking.
+   - Verifies structured verbatim `evidence[]` quotes against extracted source pages (`quote_grounding`), emitting full quotes/locators/caveats into `evidence_map.md` and compact verified provenance into `result.json`.
+   - Supports `.pptx`/`.potx` master inheritance (SHA-256 verified), clean built-in 16:9 academic template (with detected container Latin + CJK fonts), sequential `keep_existing_slide` migration, `extra_result_fields` (with recursive strict `additionalProperties: false` schema projection), `extra_files` atomic delivery, and slim duplicate-free `result.json` + clean `OUT_DIR`.
+4. **`verify.py`** — Independent structural, contract & fidelity auditor:
+   - Supports `--work-dir REV_DIR` (and SHA-256 auto-discovery) for slim `OUT_DIR` verification and surfaces `quote_grounding` coverage.
+   - Recursively validates nested JSON contracts (`required`, `properties`, `additionalProperties: false`, `enum`, `const`, `type`, `minItems`), verifies zero duplicate ZIP entries, unique `cNvPr/@id`, canvas bounds, template SHA-256 fidelity, XML `<a:tbl>`/`<p:pic>`/notes parity, live input hashes, and honest refusal against live unreadable sources.
 
 ## Quick Run (Minimal Illustrative Example)
 
 ```bash
 python3 -B probe.py examples/minimal_example /tmp/demo_work --out /tmp/demo_out
-python3 -B deck.py build examples/minimal_example/deck_spec_sample.json /tmp/demo_work/rev1 --case examples/minimal_example/case_sample.json
-python3 -B deck.py finalize examples/minimal_example/case_sample.json /tmp/demo_work/rev1 --render
-python3 -B verify.py examples/minimal_example/case_sample.json /tmp/demo_work/rev1
+python3 -B deck.py deliver examples/minimal_example/deck_spec_sample.json examples/minimal_example/case_sample.json /tmp/demo_work/rev1 /tmp/demo_out
 ```

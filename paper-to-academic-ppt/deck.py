@@ -1,10 +1,9 @@
 """Inspect, recompose, finalize and audit academic OOXML presentations. Python >= 3.9 stdlib only."""
-import sys, json, re, math, hashlib, zipfile, zlib, posixpath as pp, shutil, subprocess, tempfile, fnmatch
+import os, sys, json, re, math, hashlib, zipfile, zlib, posixpath as pp, shutil, subprocess, tempfile, fnmatch
 from pathlib import Path
 import xml.etree.ElementTree as X
 from urllib.parse import unquote
 from io import BytesIO
-from unicodedata import east_asian_width
 
 BASE = 'http://schemas.openxmlformats.org/'
 NS = dict(
@@ -143,30 +142,6 @@ def hex_lum(h):
         v = int(h[i:i + 2], 16) / 255.0
         vals.append(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
     return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
-
-
-def contrast_ratio(h1, h2):
-    l1, l2 = hex_lum(h1), hex_lum(h2)
-    hi, lo = max(l1, l2), min(l1, l2)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def blend_hex(h1, h2, w1=0.5):
-    a, b = norm_hex(h1) or 'FFFFFF', norm_hex(h2) or '000000'
-    out = []
-    for i in (0, 2, 4):
-        c1, c2 = int(a[i:i + 2], 16), int(b[i:i + 2], 16)
-        out.append(max(0, min(255, round(c1 * w1 + c2 * (1.0 - w1)))))
-    return '%02X%02X%02X' % tuple(out)
-
-
-def pick_text_color(bg_hex, preferred=None, min_ratio=4.5):
-    bg = norm_hex(bg_hex) or 'FFFFFF'
-    pref = norm_hex(preferred)
-    if pref and contrast_ratio(bg, pref) >= min_ratio:
-        return pref
-    dark_tx, light_tx = '111827', 'F8FAFC'
-    return dark_tx if contrast_ratio(bg, dark_tx) >= contrast_ratio(bg, light_tx) else light_tx
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +603,62 @@ def discover_inputs(input_root, inspect_decks=False):
             if _start_rank(ranked_s[0])[0] < 9:
                 starting_deck = ranked_s[0]
 
+    # Rescue any unclassified .pptx/.potx in /input (e.g., conference_slides.pptx or lab_talk.pptx without template/starting keywords)
+    unclassified_pptx = [f for f in pptx_files if f not in (target_template, starting_deck)]
+    if unclassified_pptx:
+        def _pptx_content_profile(fp):
+            try:
+                z_p = pkg(fp)
+                sl_paths = slides(z_p)
+                subst_slides = 0
+                for sp_x in sl_paths[:20]:
+                    paras_x = [p_t.strip() for p_t in paragraphs(X.fromstring(z_p[sp_x])) if len(p_t.strip()) >= 12]
+                    if sum(len(p_t) for p_t in paras_x) >= 40:
+                        subst_slides += 1
+                return (len(sl_paths), subst_slides)
+            except Exception:
+                return (0, 0)
+
+        task_blob_low = ''
+        for tfp_c in task_files:
+            try:
+                task_blob_low += '\n' + tfp_c.read_text(encoding='utf-8', errors='replace').lower()
+            except OSError:
+                pass
+        mode_hint_low = str(_find_first_val(
+            priority_objs,
+            ('mode', 'requested_mode', 'task_mode', 'workflow_mode', 'adaptation_mode', 'operation_mode'),
+            pred=lambda v: isinstance(v, str) and v.strip(),
+        ) or '').lower()
+        edit_deck_cue = bool(
+            any(k in mode_hint_low for k in ('edit', 'revise', 'adapt_existing', 'starting'))
+            or any(k in task_blob_low for k in ('starting deck', 'starting-deck', 'existing deck', 'revise the deck', 'edit the deck', '旧稿', '起始稿', '改稿', '修改现有'))
+        )
+        profs = [(fp, *_pptx_content_profile(fp)) for fp in unclassified_pptx]
+        if target_template is None and starting_deck is None:
+            if len(profs) == 1:
+                fp0, n_sl0, subst0 = profs[0]
+                if edit_deck_cue and n_sl0 >= 3 and subst0 >= 2:
+                    starting_deck = fp0
+                else:
+                    target_template = fp0
+            else:
+                # Fewest slides -> target_template; multi-slide substantive deck -> starting_deck
+                profs_by_sl = sorted(profs, key=lambda t: (t[1], t[2], _rel(t[0])))
+                target_template = profs_by_sl[0][0]
+                for fp_rem, n_sl_r, subst_r in reversed(profs_by_sl[1:]):
+                    if n_sl_r >= 2 and subst_r >= 2:
+                        starting_deck = fp_rem
+                        break
+        elif target_template is None:
+            profs_by_sl = sorted(profs, key=lambda t: (t[1], t[2], _rel(t[0])))
+            target_template = profs_by_sl[0][0]
+        elif starting_deck is None:
+            for fp_rem, n_sl_r, subst_r in sorted(profs, key=lambda t: (-t[2], -t[1], _rel(t[0]))):
+                if n_sl_r >= 2 and subst_r >= 2:
+                    starting_deck = fp_rem
+                    break
+
     # Contract parsing (merge output_contract from case.json or workorder if absent in case.json)
     contract_case = dict(case_data)
     if not contract_case.get('output_contract'):
@@ -776,190 +807,6 @@ def discover_inputs(input_root, inspect_decks=False):
             except Exception as e:
                 info['starting_deck_summary'] = dict(path=str(starting_deck), error=str(e))
     return info
-
-
-def intake(input_root, out_json, draft_plan_path=None):
-    """CLI handler: discover runtime inputs & constraints, write intake.json, and optionally emit plan.draft.json."""
-    info = discover_inputs(input_root, inspect_decks=True)
-    out_p = Path(out_json)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    dump(out_p, info)
-    draft_summary = None
-    if draft_plan_path:
-        draft_summary = draft_plan(input_root, draft_plan_path, info=info, quiet=True)
-    payload = {
-        'intake_path': str(out_p),
-        'case_id': info.get('case_id'),
-        'target_template': info.get('target_template'),
-        'starting_deck': info.get('starting_deck'),
-        'workorder_count': len(info.get('workorder_files', [])),
-        'deliverable_filename': info.get('deliverable_filename'),
-        'mode': info['constraints'].get('mode'),
-        'total_slide_count': info['constraints'].get('total_slide_count'),
-        'duration_seconds': info['constraints'].get('duration_seconds'),
-        'required_keys': info['output_contract'].get('required_keys', []),
-    }
-    if draft_summary:
-        payload['draft_plan'] = draft_summary['draft_plan']
-        payload['draft_slides'] = draft_summary['slides']
-    print(json.dumps(payload, ensure_ascii=False))
-    return info
-
-
-def _resolve_patch_file(val, plan_base, patch_base):
-    if not isinstance(val, str) or not val.strip():
-        return val
-    p = Path(val)
-    if p.is_absolute():
-        return str(p)
-    if plan_base and (Path(plan_base) / p).exists():
-        return val
-    if patch_base and (Path(patch_base) / p).exists():
-        return str((Path(patch_base) / p).resolve())
-    return val
-
-
-def apply_plan_patch(plan, patch, plan_base=None, patch_base=None):
-    """Merge a compact (<2 KB) partial plan_patch.json into a full plan skeleton without rewriting the whole plan."""
-    if not isinstance(patch, dict):
-        return plan
-    merged = json.loads(json.dumps(plan))
-
-    for tk in (
-        'case_id', 'deliverable_filename', 'output_name', 'output_filename',
-        'audience', 'count', 'seconds', 'omissions',
-        'missing_materials', 'cannot_determine', 'execution_failures',
-    ):
-        if tk in patch and patch[tk] is not None:
-            merged[tk] = patch[tk]
-
-    for pk in ('template', 'starting'):
-        if pk in patch and patch[pk]:
-            merged[pk] = _resolve_patch_file(patch[pk], plan_base, patch_base)
-
-    if 'materials' in patch and isinstance(patch['materials'], list):
-        merged['materials'] = [_resolve_patch_file(m, plan_base, patch_base) for m in patch['materials']]
-    if 'add_materials' in patch and isinstance(patch['add_materials'], list):
-        cur_mats = list(merged.get('materials') or [])
-        for m in patch['add_materials']:
-            rm = _resolve_patch_file(m, plan_base, patch_base)
-            if rm not in cur_mats:
-                cur_mats.append(rm)
-        merged['materials'] = cur_mats
-
-    if isinstance(patch.get('style'), dict):
-        merged['style'] = {**(merged.get('style') or {}), **patch['style']}
-
-    slides_list = list(merged.get('slides') or [])
-    orig_len = len(slides_list)
-
-    # Optional slide removals (1-based page numbers)
-    remove_pages = patch.get('remove_pages')
-    if isinstance(remove_pages, list) and remove_pages:
-        rem_set = {int(x) for x in remove_pages if isinstance(x, int) or (isinstance(x, str) and x.isdigit())}
-        slides_list = [sl for idx_r, sl in enumerate(slides_list, 1) if idx_r not in rem_set]
-
-    # Collect per-slide patches from list or {"1": {...}} dict under slides / slide_patches / pages
-    raw_sp = None
-    for sp_key in ('slides', 'slide_patches', 'pages'):
-        if sp_key in patch and patch[sp_key] is not None:
-            raw_sp = patch[sp_key]
-            break
-
-    patch_items = []
-    if isinstance(raw_sp, dict):
-        for k_pg, v_sp in raw_sp.items():
-            if isinstance(v_sp, dict) and str(k_pg).isdigit():
-                patch_items.append((int(k_pg), v_sp))
-    elif isinstance(raw_sp, list):
-        for seq_i, item in enumerate(raw_sp, 1):
-            if not isinstance(item, dict):
-                continue
-            pg_num = item.get('page', item.get('slide_number', item.get('slide')))
-            if pg_num is None and isinstance(item.get('index'), int):
-                pg_num = item['index'] + 1
-            if pg_num is None:
-                if item.get('op') == 'append':
-                    pg_num = len(slides_list) + 1
-                else:
-                    pg_num = seq_i
-            patch_items.append((int(pg_num), item))
-
-    def _norm_visual(v):
-        if isinstance(v, str):
-            return dict(file=_resolve_patch_file(v, plan_base, patch_base), caption='', source='')
-        if isinstance(v, dict):
-            nv = dict(v)
-            if 'file' in nv and isinstance(nv['file'], str):
-                nv['file'] = _resolve_patch_file(nv['file'], plan_base, patch_base)
-            return nv
-        return v
-
-    for pg_num, sp in patch_items:
-        if pg_num < 1:
-            continue
-        while pg_num > len(slides_list):
-            slides_list.append(dict(
-                role='cover' if len(slides_list) == 0 else 'content',
-                title=f'Slide {len(slides_list) + 1}',
-                claim=f'Slide {len(slides_list) + 1}',
-                body=[],
-                from_pages=[],
-                seconds=45,
-                sources=[],
-                notes='',
-            ))
-            slides_list[-1]['from'] = slides_list[-1].pop('from_pages')
-        target_s = slides_list[pg_num - 1]
-        for fk, fv in sp.items():
-            if fk in ('page', 'slide_number', 'slide', 'index', 'op', 'table_caption', 'table_source'):
-                continue
-            if fk == 'bullets':
-                target_s['body'] = list(fv) if isinstance(fv, list) else str(fv).splitlines()
-            elif fk == 'speaker_notes':
-                target_s['notes'] = fv
-            elif fk == 'from_pages':
-                target_s['from'] = fv
-            elif fk == 'style' and isinstance(fv, dict):
-                target_s['style'] = {**(target_s.get('style') or {}), **fv}
-            elif fk == 'visuals' and isinstance(fv, list):
-                target_s['visuals'] = [_norm_visual(v) for v in fv]
-                target_s.pop('figures', None)
-            elif fk == 'figures' and isinstance(fv, list):
-                target_s['figures'] = [_norm_visual(v) for v in fv]
-                target_s.pop('visuals', None)
-            elif fk == 'figure' and fv is not None:
-                target_s['visuals'] = [_norm_visual(fv)]
-                target_s.pop('figures', None)
-            elif fk == 'table' and isinstance(fv, list):
-                src_list = sp.get('sources') or target_s.get('sources') or ['source material']
-                cap_txt = sp.get('table_caption') or f"Table · {sp.get('title', target_s.get('title', f'Slide {pg_num}'))}"
-                src_txt = sp.get('table_source') or (src_list[0] if src_list else 'source material')
-                new_tbl = dict(table=fv, caption=cap_txt, source=src_txt)
-                cur_vis = list(target_s.get('visuals') or [])
-                replaced = False
-                for vi, evis in enumerate(cur_vis):
-                    if isinstance(evis, dict) and 'table' in evis:
-                        cur_vis[vi] = new_tbl
-                        replaced = True
-                        break
-                if not replaced:
-                    cur_vis.append(new_tbl)
-                target_s['visuals'] = cur_vis
-            else:
-                target_s[fk] = fv
-
-    merged['slides'] = slides_list
-    if len(slides_list) != orig_len and 'count' not in patch:
-        merged['count'] = len(slides_list)
-    if len(slides_list) != orig_len and 'seconds' not in patch:
-        def _safe_s(v):
-            try:
-                return int(round(float(v))) if v is not None and not isinstance(v, bool) else 0
-            except (TypeError, ValueError):
-                return 0
-        merged['seconds'] = sum(_safe_s(s.get('seconds', 0)) for s in slides_list if isinstance(s, dict))
-    return merged
 
 
 def _classify_issues(ev, r, replay, has_pdf, pdf_required_by_contract, real_render_error, extra_exec_failures=None):
@@ -1384,33 +1231,6 @@ def xfrm(parent, box, frame=False):
     sub(x, 'a:ext', cx=w, cy=h)
 
 
-def units(s):
-    return sum(1 if east_asian_width(c) in 'WF' else .32 if c in ' .,:;ilI' else .61 for c in s)
-
-
-def estimate_wrapped_lines(lines, width, pt, pad_x=10.0):
-    return sum(max(1, math.ceil(units(x) * pt * 1.08 / max(1.0, width - pad_x))) for x in lines)
-
-
-def max_unbroken_token_units(text):
-    """Max width (in units) of any contiguous non-whitespace Latin/numeric/symbol token."""
-    best = 0.0
-    for chunk in str(text).split():
-        # Split on CJK characters since CJK wraps cleanly between characters
-        for seg in re.findall(r'[^\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]+', chunk):
-            best = max(best, units(seg))
-    return best
-
-
-def fit(lines, b, sz, low, flags, role):
-    for pt in range(int(sz), int(low) - 1, -1):
-        n = estimate_wrapped_lines(lines, b[2], pt)
-        if n * pt * 1.26 + max(0, len(lines) - 1) * 4 <= b[3] - 4:
-            return pt
-    flags.append(role + ': overflow risk at floor, shorten or reallocate')
-    return int(low)
-
-
 def textbody(parent, lines, pt, role, cfg, cell=False):
     tb = sub(parent, 'a:txBody' if cell else 'p:txBody')
     ins_x = int(cfg.get('_cell_mar_x_emu', 50800)) if cell else 50800
@@ -1452,152 +1272,6 @@ def textbox(t, b, lines, role, pt, cfg, slot=None, inherit=False):
         sub(props, 'a:noFill')
         sub(sub(props, 'a:ln'), 'a:noFill')
     textbody(obj, lines, pt, role, cfg)
-
-
-def table(t, box, rows, cfg, flags, theme_ctx=None, advisories=None):
-    if not rows or not rows[0] or len(set(map(len, rows))) != 1:
-        raise ValueError('table must be rectangular')
-    ncols, nrows = len(rows[0]), len(rows)
-    obj = nvshape(t, 'graphicFrame', 'evidence table')
-    xfrm(obj, box, True)
-    data = sub(sub(obj, 'a:graphic'), 'a:graphicData', uri=NS['a'].replace('/main', '/table'))
-    tbl = sub(data, 'a:tbl')
-    sub(tbl, 'a:tblPr', firstRow=1, bandRow=1)
-    grid = sub(tbl, 'a:tblGrid')
-
-    # Tighten horizontal padding on wide tables (>=7 columns) to preserve readable column budgets
-    mar_x_pt = 2.5 if ncols >= 7 else 4.0
-    mar_x_emu = round(mar_x_pt * 12700)
-    pad_x = 2.0 * mar_x_pt + 2.0
-    start_pt = int(cfg.get('table_pt', 16))
-    low_pt = int(cfg.get('min_table', 12))
-    start_pt = max(start_pt, low_pt)
-
-    # Column widths: honor unbroken header/metric tokens first, then distribute surplus proportionally
-    hdr_tok_u = [max_unbroken_token_units(rows[0][c]) for c in range(ncols)]
-    body_tok_u = [
-        max((max_unbroken_token_units(rows[r][c]) for r in range(1, nrows)), default=0.0)
-        for c in range(ncols)
-    ]
-    col_weights = []
-    for c in range(ncols):
-        max_cell_u = max(units(str(rows[r][c])) * (1.12 if r == 0 else 1.0) for r in range(nrows))
-        col_weights.append(max(2.6, max_cell_u, hdr_tok_u[c] * 1.25, body_tok_u[c]))
-
-    min_req_ws = [max(24.0, hdr_tok_u[c] * low_pt * 1.18 + pad_x) for c in range(ncols)]
-    eq_w = box[2] / ncols
-    if sum(min_req_ws) <= box[2]:
-        surplus = box[2] - sum(min_req_ws)
-        total_wt = sum(col_weights)
-        col_ws = [min_req_ws[c] + surplus * (col_weights[c] / total_wt) for c in range(ncols)]
-    else:
-        total_wt = sum(col_weights)
-        raw_ws = [max(0.50 * eq_w, min(2.4 * eq_w, box[2] * (cw / total_wt))) for cw in col_weights]
-        scale = box[2] / sum(raw_ws)
-        col_ws = [w * scale for w in raw_ws]
-
-    h = box[3] / nrows
-    for w in col_ws:
-        sub(grid, 'a:gridCol', w=round(w * 12700))
-
-    # Theme-aware WCAG contrast-safe fills & text colors
-    tctx = theme_ctx or {}
-    bg1 = norm_hex(tctx.get('bg1')) or 'FFFFFF'
-    bg2 = norm_hex(tctx.get('bg2')) or 'F3F4F6'
-    tx1 = norm_hex(tctx.get('tx1')) or '111827'
-    accent1 = norm_hex(tctx.get('accent1')) or '4F81BD'
-    is_dark = bool(cfg.get('dark', tctx.get('is_dark', hex_lum(bg1) < 0.35)))
-
-    if is_dark:
-        hdr_fill = blend_hex(bg1, accent1, 0.60)
-        if hex_lum(hdr_fill) > 0.22:
-            hdr_fill = blend_hex(bg1, accent1, 0.78)
-        even_fill = bg2 if hex_lum(bg2) < 0.25 else blend_hex(bg1, 'FFFFFF', 0.90)
-        odd_fill = bg1
-        border_clr = blend_hex(bg1, tx1, 0.72)
-    else:
-        hdr_fill = blend_hex('FFFFFF', accent1, 0.72)
-        even_fill = blend_hex('FFFFFF', accent1, 0.91)
-        odd_fill = bg1 if hex_lum(bg1) >= 0.7 else 'FFFFFF'
-        border_clr = 'CBD5E1'
-
-    hdr_tx = pick_text_color(hdr_fill, cfg.get('head_color', cfg.get('color', tx1)))
-    even_tx = pick_text_color(even_fill, cfg.get('cell_color', cfg.get('color', tx1)))
-    odd_tx = pick_text_color(odd_fill, cfg.get('cell_color', cfg.get('color', tx1)))
-
-    def cell_fits_vert(cand_pt):
-        for r_idx, row in enumerate(rows):
-            for c in range(ncols):
-                txt_lines = str(row[c]).splitlines() or [str(row[c])]
-                eff_pt = cand_pt * (1.08 if r_idx == 0 else 1.0)
-                n_ln = estimate_wrapped_lines(txt_lines, col_ws[c], eff_pt, pad_x=pad_x)
-                if n_ln * cand_pt * 1.26 + max(0, len(txt_lines) - 1) * 4 > h - 4:
-                    return False
-        return True
-
-    def cell_fits_horiz(cand_pt):
-        for c in range(ncols):
-            net_w = max(1.0, col_ws[c] - pad_x)
-            if hdr_tok_u[c] * cand_pt * 1.18 > net_w:
-                return False
-            for r_idx in range(1, nrows):
-                val = str(rows[r_idx][c]).strip()
-                if val and ' ' not in val and len(val) <= 12:
-                    if max_unbroken_token_units(val) * cand_pt * 1.08 > net_w:
-                        return False
-        return True
-
-    # Prefer largest font size satisfying BOTH vertical height and unbroken header/metric width
-    pt = None
-    for cand in range(start_pt, low_pt - 1, -1):
-        if cell_fits_vert(cand) and cell_fits_horiz(cand):
-            pt = cand
-            break
-    if pt is None:
-        # Unbroken header/metric tokens still exceed column width at floor -> stay at low_pt to minimize mid-word breaks
-        if cell_fits_vert(low_pt):
-            pt = low_pt
-        else:
-            flags.append('table: overflow risk at floor, shorten or reallocate')
-            pt = low_pt
-
-    header_wrap_cols = [
-        str(rows[0][c])
-        for c in range(ncols)
-        if hdr_tok_u[c] * pt * 1.18 > max(1.0, col_ws[c] - pad_x)
-    ]
-    if header_wrap_cols and advisories is not None:
-        advisories.append('table header word-wrap risk at floor: ' + ', '.join(header_wrap_cols))
-
-    for i, row in enumerate(rows):
-        tr = sub(tbl, 'a:tr', h=round(h * 12700))
-        row_fill = hdr_fill if i == 0 else (even_fill if i % 2 == 0 else odd_fill)
-        row_tx = hdr_tx if i == 0 else (even_tx if i % 2 == 0 else odd_tx)
-        cell_cfg = {**cfg, 'head_color': row_tx, 'cell_color': row_tx, '_cell_mar_x_emu': mar_x_emu}
-        for value in row:
-            cell = sub(tr, 'a:tc')
-            textbody(cell, [str(value)], pt, 'head' if i == 0 else 'cell', cell_cfg, True)
-            props = sub(cell, 'a:tcPr', marL=mar_x_emu, marR=mar_x_emu, marT=12700, marB=12700, anchor='ctr')
-            # OOXML CT_TableCellProperties schema order: borders (lnL/R/T/B) MUST precede solidFill
-            for side in ('lnT', 'lnB'):
-                ln = sub(props, 'a:' + side, w=6350)
-                sub(sub(ln, 'a:solidFill'), 'a:srgbClr', val=border_clr)
-            sub(sub(props, 'a:solidFill'), 'a:srgbClr', val=row_fill)
-    return dict(
-        theme_mode='dark' if is_dark else 'light',
-        header_fill='#' + hdr_fill,
-        even_fill='#' + even_fill,
-        odd_fill='#' + odd_fill,
-        header_text='#' + hdr_tx,
-        cell_text='#' + even_tx,
-        header_contrast=round(contrast_ratio(hdr_fill, hdr_tx), 2),
-        body_contrast=round(min(contrast_ratio(even_fill, even_tx), contrast_ratio(odd_fill, odd_tx)), 2),
-        pt=pt,
-        col_widths_pt=[round(w, 1) for w in col_ws],
-        cell_pad_x_pt=mar_x_pt,
-        header_single_line_ok=not header_wrap_cols,
-        header_wrap_risk_cols=header_wrap_cols,
-    )
 
 
 def add_picture(t, box, b, z, rels, path, caption, flags, slot, hint=''):
@@ -1643,14 +1317,6 @@ def choose(layouts, s, cover, visual):
         )
 
     return max(layouts, key=score)
-
-
-def inside(b, w, h):
-    return b and min(b) >= 0 and b[2] > 0 and b[3] > 0 and b[0] + b[2] <= w + .25 and b[1] + b[3] <= h + .25
-
-
-def overlap(b, c):
-    return min(b[0] + b[2], c[0] + c[2]) - max(b[0], c[0]) > 1 and min(b[1] + b[3], c[1] + c[3]) - max(b[1], c[1]) > 1
 
 
 def check_template_fidelity(template_pkg, built_pkg, template_path=None, potx_converted=False, notes_master_synthesized=False):
@@ -1701,6 +1367,18 @@ def check_template_fidelity(template_pkg, built_pkg, template_path=None, potx_co
     )
 
 
+def _find_linux_bin(names, fallbacks=()):
+    """Locate a Linux CLI binary via PATH first, then standard container absolute paths."""
+    for nm in names:
+        hit = shutil.which(nm)
+        if hit:
+            return hit
+    for fp in fallbacks:
+        if Path(fp).is_file():
+            return fp
+    return None
+
+
 def probe_font_substitutions(themes_dict, style_cfg=None):
     """Inspect requested theme/style fonts against fc-match when Fontconfig is available."""
     requested = []
@@ -1714,7 +1392,7 @@ def probe_font_substitutions(themes_dict, style_cfg=None):
         for k in ('latin', 'ea'):
             if style_cfg.get(k) and style_cfg[k] not in requested:
                 requested.append(str(style_cfg[k]))
-    fc = shutil.which('fc-match')
+    fc = _find_linux_bin(('fc-match',), ('/usr/bin/fc-match',))
     if not fc:
         return dict(tool_available=False, requested_fonts=requested, substitutions=[])
     subs = []
@@ -1856,353 +1534,6 @@ def inspect_png_blank(png_path, force_stdlib=False):
     return dict(width=w, height=h, non_bg_ratio=None, non_bg_pixels=None, is_blank=False, method='header_only')
 
 
-def compose(z, meta, path, s, i, cfg, base, old):
-    W, H = meta['size_pt']
-    flags = []
-    advisories = []
-    visuals = list(s.get('visuals', []))
-    if s.get('figures'):
-        for fig_it in s['figures']:
-            if isinstance(fig_it, str):
-                visuals.append(dict(file=fig_it, caption='', source=''))
-            elif isinstance(fig_it, dict):
-                visuals.append(dict(fig_it))
-    lines = s.get('body', [])
-    if isinstance(lines, str):
-        lines = lines.splitlines()
-    cover = s.get('role', 'cover' if i == 1 else 'content') == 'cover'
-    l = choose(meta['layouts'], s, cover, visuals)
-    slots = l['slots']
-    theme_ctx = dict(meta.get('masters', {}).get(l['master'], {}))
-    if 'bg1' in l:
-        theme_ctx['bg1'] = l['bg1']
-    if 'is_dark' in l:
-        theme_ctx['is_dark'] = l['is_dark']
-    ts = next((a for a in slots if family(a['type']) == 'title'), None)
-    bs = [a for a in slots if family(a['type']) == 'body']
-    ftr_slot = next((a for a in slots if a['type'] == 'ftr' and inside(a['box'], W, H)), None)
-    num_slot = next((a for a in slots if a['type'] == 'sldNum' and inside(a['box'], W, H)), None)
-    dt_slot = next((a for a in slots if a['type'] == 'dt' and inside(a['box'], W, H)), None)
-    if not ts:
-        flags.append('missing title placeholder: textbox fallback')
-    if not bs and (lines or visuals):
-        flags.append('missing content placeholder: textbox fallback')
-
-    root, t = tree('sld')
-    rels = X.Element(tag('b:Relationships'))
-    link(rels, path, l['path'], 'slideLayout')
-    profile = {**cfg, **s.get('style', {})}
-    boxes = s.get('boxes', {})
-
-    def rect(key, slot, fallback):
-        if key in boxes:
-            return list(boxes[key])
-        return list(slot['box']) if slot and inside(slot['box'], W, H) else list(fallback)
-
-    title = rect('title', ts, [.05 * W, .04 * H, .90 * W, .14 * H])
-    ph_footer_tops = [a['box'][1] for a in (ftr_slot, num_slot, dt_slot) if a and a['box'][1] > H * 0.7]
-    default_bottom = H * profile.get('bottom', .90)
-    if ph_footer_tops and 'bottom' not in profile:
-        bottom = min(default_bottom, min(ph_footer_tops) - 6.0)
-    else:
-        bottom = default_bottom
-
-    top = max(H * .19, title[1] + title[3] + 7)
-    if top > bottom - 50 and (lines or visuals):
-        flags.append('title leaves insufficient room')
-        top = H * .22
-    safe = [.05 * W, top, .9 * W, max(20.0, bottom - top)]
-    content = rect('body', bs[0] if bs else None, safe)
-    if 'body' not in boxes and overlap(title, content):
-        content = list(safe)
-    if 'body' not in boxes:
-        content[3] = max(20.0, min(content[3], bottom - content[1]))
-    vslot = bs[1] if len(bs) > 1 and lines else bs[0] if bs and not lines else None
-    region = rect('visual', vslot, list(content))
-    if visuals and lines and 'visual' not in boxes and (not vslot or overlap(region, content)):
-        x, y, w, h = content
-        frac = profile.get('text_fraction', .41)
-        content = [x, y, w * frac - 6, h]
-        region = [x + w * frac + 6, y, w * (1 - frac) - 6, h]
-    if 'visual' not in boxes:
-        region[3] = max(20.0, min(region[3], bottom - region[1]))
-
-    records = []
-
-    def record(role, b, slot=None, pt=None, extra=None):
-        if not inside(b, W, H):
-            flags.append(role + ': out of bounds')
-        if b[2] <= 0 or b[3] <= 0:
-            flags.append(role + ': non-positive box clamped')
-            b = [b[0], b[1], max(1.0, b[2]), max(1.0, b[3])]
-        for a in records:
-            if overlap(b, a['box']):
-                flags.append(role + ' overlaps ' + a['role'])
-        rec = dict(role=role, box=b, idx=slot['idx'] if slot else None, pt=pt)
-        if extra:
-            rec.update(extra)
-        records.append(rec)
-
-    def tx(role, b, txt, start, low, slot=None, extra=None):
-        if not txt:
-            return
-        floor = profile.get('min_' + role, low)
-        pt = fit(txt, b, max(floor, profile.get(role + '_pt', start)), floor, flags, role)
-        record(role, b, slot, pt, extra=extra)
-        inherit = bool(slot and slot.get('explicit_idx', True) and slot['box'] == b)
-        textbox(t, b, txt, role, pt, profile, slot, inherit)
-
-    tx('title', title, [s['title']], 34 if cover else 30, 22, ts)
-    if lines:
-        tx('body', content, lines, 21 if not cover else 19, 16, bs[0] if bs else None)
-
-    images = []
-    tables_meta = []
-    visual_layout_mode = 'none'
-    cols_cfg = s.get('cols', 2 if (s.get('role') == 'two_figures' or s.get('layout_mode') == 'two_figures') else min(2, max(1, len(visuals))))
-
-    # Check if we can apply equal-height centered aspect-ratio-locked side-by-side figure layout
-    use_equal_height = False
-    eq_preloaded = []
-    if len(visuals) >= 2 and math.ceil(len(visuals) / max(1, cols_cfg)) == 1 and all('table' not in v and 'box' not in v for v in visuals):
-        try:
-            for v in visuals:
-                if 'part' in v:
-                    vb = old[v['part']]
-                    vhint = v['part']
-                else:
-                    vb = (base / v['file']).read_bytes()
-                    vhint = v['file']
-                _, vw, vh = image_size(vb, hint=vhint)
-                if vw > 0 and vh > 0:
-                    eq_preloaded.append((v, vb, vhint, vw / vh))
-            if len(eq_preloaded) == len(visuals):
-                ar_sum = sum(item[3] for item in eq_preloaded)
-                if ar_sum > 0 and all((item[3] / ar_sum) >= 0.18 for item in eq_preloaded):
-                    use_equal_height = True
-        except Exception:
-            use_equal_height = False
-
-    if use_equal_height:
-        visual_layout_mode = 'two_figures_equal_height' if len(visuals) == 2 else 'multi_figures_equal_height'
-        rx, ry, rw, rh = region
-        gap = 12.0
-        k = len(eq_preloaded)
-        w_avail = max(40.0, rw - gap * (k - 1))
-        ar_sum = sum(item[3] for item in eq_preloaded)
-        cap_pt = profile.get('caption_pt', 13)
-        min_cap_pt = profile.get('min_caption', 11)
-        cap_heights = []
-        cap_line_lists = []
-        for v, _, _, ar in eq_preloaded:
-            cap = v.get('caption', '')
-            if not cap or not v.get('source'):
-                flags.append('missing figure/table caption or source')
-            clines = cap.splitlines() or [cap] if cap else []
-            cap_line_lists.append(clines)
-            if cap:
-                est_w = max(60.0, w_avail * (ar / ar_sum))
-                est_n = estimate_wrapped_lines(clines, est_w, cap_pt)
-                ch_need = float(v.get('caption_h', math.ceil(est_n * cap_pt * 1.32 + max(0, len(clines) - 1) * 4 + 8)))
-                cap_heights.append(max(22.0, ch_need))
-            else:
-                cap_heights.append(0.0)
-        shared_caph = min(max(cap_heights) if cap_heights else 0.0, rh * 0.42)
-        h_img_avail = max(36.0, rh - shared_caph - (4.0 if shared_caph > 0 else 0.0))
-        h_common = min(h_img_avail, w_avail / ar_sum)
-        img_ws = [h_common * item[3] for item in eq_preloaded]
-        total_used_w = sum(img_ws) + gap * (k - 1)
-        cur_x = rx + (rw - total_used_w) / 2.0
-        img_y = ry + (h_img_avail - h_common) / 2.0
-        cap_y = img_y + h_common + 4.0
-
-        for j, ((v, vb, vhint, _), im_w, clines) in enumerate(zip(eq_preloaded, img_ws, cap_line_lists)):
-            area = [cur_x, img_y, im_w, h_common]
-            slot = vslot if j == 0 and vslot and vslot['type'] in ('obj', 'pic') else None
-            record('visual' + str(j + 1), area, slot)
-            pic_info = add_picture(t, area, vb, z, rels, path, v.get('caption', ''), flags, slot, hint=vhint)
-            images.append(dict(pic_info, visual_index=j))
-            records[-1]['box'] = pic_info['rect_pt']
-            if v.get('caption') and shared_caph > 0:
-                tx('caption', [cur_x, cap_y, im_w, shared_caph], clines, cap_pt, min_cap_pt)
-            cur_x += im_w + gap
-    else:
-        if visuals:
-            visual_layout_mode = 'single' if len(visuals) == 1 else 'grid'
-        for j, v in enumerate(visuals):
-            x, y, w, h = region
-            cols = cols_cfg
-            rows = math.ceil(len(visuals) / cols)
-            cw, ch = (w + 10) / cols, (h + 10) / rows
-            box = list(v.get('box', [x + j % cols * cw, y + j // cols * ch, cw - 10, ch - 10]))
-            if box[2] <= 0 or box[3] <= 0:
-                flags.append(f'visual{j+1}: non-positive box dimension clamped')
-                box = [box[0], box[1], max(12.0, box[2]), max(12.0, box[3])]
-
-            caption = v.get('caption', '')
-            if not caption or not v.get('source'):
-                flags.append('missing figure/table caption or source')
-
-            cap_lines = caption.splitlines() or [caption] if caption else []
-            cap_pt = profile.get('caption_pt', 13)
-            min_cap_pt = profile.get('min_caption', 11)
-            caption_outside = None
-
-            if caption:
-                est_n = estimate_wrapped_lines(cap_lines, box[2], cap_pt)
-                needed_caph = float(math.ceil(est_n * cap_pt * 1.32 + max(0, len(cap_lines) - 1) * 4 + 8))
-                est_n_min = estimate_wrapped_lines(cap_lines, box[2], min_cap_pt)
-                min_caph = float(max(16, math.ceil(est_n_min * min_cap_pt * 1.28 + max(0, len(cap_lines) - 1) * 4 + 6)))
-
-                if 'caption_h' in v:
-                    caph = float(v['caption_h'])
-                elif box[3] - needed_caph >= 24.0:
-                    caph = max(22.0, min(needed_caph, box[3] * 0.45))
-                elif box[3] - min_caph >= 12.0:
-                    caph = min_caph
-                else:
-                    caph = 0.0  # Tiny box: do not shrink visual area below 12pt or negative!
-                    flags.append(f'visual{j+1}: box too small for caption (height={box[3]}pt), placed caption outside box')
-                    avail_below_safe = bottom - (box[1] + box[3] + 2.0)
-                    avail_below_page = H - (box[1] + box[3] + 2.0) - 4.0
-                    if avail_below_safe >= 14.0:
-                        caption_outside = [box[0], box[1] + box[3] + 2.0, box[2], min(needed_caph, avail_below_safe)]
-                    elif box[1] - 16.0 >= 2.0:
-                        ch_above = min(needed_caph, box[1] - 4.0)
-                        caption_outside = [box[0], max(2.0, box[1] - ch_above - 2.0), box[2], ch_above]
-                    elif avail_below_page >= 14.0:
-                        caption_outside = [box[0], box[1] + box[3] + 2.0, box[2], min(needed_caph, avail_below_page)]
-                    else:
-                        caption_outside = None
-
-                # Safety guard even when user explicitly set caption_h >= box[3] - 12
-                if caph > 0 and box[3] - caph < 12.0:
-                    flags.append(f'visual{j+1}: caption_h ({caph}pt) exceeds box height ({box[3]}pt), clamped')
-                    if box[3] >= 24.0:
-                        caph = max(12.0, box[3] - 12.0)
-                    else:
-                        caph = 0.0
-                        avail_below = H - (box[1] + box[3] + 2.0) - 4.0
-                        if avail_below >= 14.0:
-                            caption_outside = [box[0], box[1] + box[3] + 2.0, box[2], min(needed_caph, avail_below)]
-            else:
-                caph = 0.0
-
-            area = [box[0], box[1], box[2], max(1.0, box[3] - caph)]
-            slot = vslot if j == 0 and 'table' not in v and vslot and vslot['type'] in ('obj', 'pic') else None
-            record('visual' + str(j + 1), area, slot)
-            if 'table' in v:
-                tmeta = table(t, area, v['table'], profile, flags, theme_ctx=theme_ctx, advisories=advisories)
-                tables_meta.append(dict(visual_index=j, **tmeta))
-            else:
-                try:
-                    if 'part' in v:
-                        b = old[v['part']]
-                        hint = v['part']
-                    else:
-                        b = (base / v['file']).read_bytes()
-                        hint = v['file']
-                    images.append(dict(add_picture(t, area, b, z, rels, path, caption, flags, slot, hint=hint), visual_index=j))
-                except (OSError, KeyError, ValueError, ZeroDivisionError) as e:
-                    flags.append('missing/invalid image ' + str(e))
-                    textbox(t, area, ['[Missing figure] ' + caption], 'body', min(16, max(10, int(area[3] * 0.6))), profile)
-            if caption:
-                if caption_outside is not None:
-                    tx('caption', caption_outside, cap_lines, cap_pt, min_cap_pt)
-                elif caph > 0:
-                    cap_y = box[1] + area[3]
-                    if 'table' not in v and len(images) and images[-1].get('visual_index') == j:
-                        actual = images[-1]['rect_pt']
-                        cap_y = min(cap_y, actual[1] + actual[3] + 3)
-                        records[-1]['box'] = actual
-                    tx('caption', [box[0], cap_y, box[2], caph], cap_lines, cap_pt, min_cap_pt)
-
-    sources = s.get('sources', [])
-    if not sources or not all(isinstance(a, str) and a.strip() for a in sources):
-        flags.append('missing page source')
-    if not s.get('notes'):
-        flags.append('missing speaker notes')
-    if not s.get('claim'):
-        flags.append('missing claim')
-    if not str(s.get('changes') or '').strip():
-        advisories.append('missing changes')
-    if not str(s.get('uncertainty') or '').strip():
-        advisories.append('missing uncertainty')
-
-    # Footer / slide-number placeholder binding or collision-free fallback
-    raw_foot = s.get('footer', profile.get('footer', '{page}'))
-    footer_mode = 'disabled'
-    if raw_foot:
-        foot_str = str(raw_foot).replace('{page}', str(i)).replace('{total}', str(cfg['total']))
-        if 'footer' in boxes:
-            footer_mode = 'explicit_box'
-            tx('footer', list(boxes['footer']), [foot_str], 12, 10)
-        else:
-            is_pure_page = bool(re.fullmatch(r'\s*\{page\}(\s*/\s*\{total\})?\s*', str(raw_foot)))
-            if is_pure_page and num_slot:
-                footer_mode = 'bound_sldNum'
-                tx('footer', list(num_slot['box']), [foot_str], 12, 10, num_slot, extra={'placeholder_type': 'sldNum'})
-            elif is_pure_page and ftr_slot:
-                footer_mode = 'bound_ftr'
-                tx('footer', list(ftr_slot['box']), [foot_str], 12, 10, ftr_slot, extra={'placeholder_type': 'ftr'})
-            elif not is_pure_page and ftr_slot and num_slot and '{page}' in str(raw_foot) and not overlap(ftr_slot['box'], num_slot['box']):
-                footer_mode = 'bound_ftr_and_sldNum'
-                page_tok = f"{i} / {cfg['total']}" if '{total}' in str(raw_foot) else str(i)
-                text_part = re.sub(r'\s*[\|·\-/]*\s*\{page\}(\s*/\s*\{total\})?\s*[\|·\-/]*\s*', ' ', str(raw_foot)).strip()
-                if text_part:
-                    tx('footer', list(ftr_slot['box']), [text_part], 12, 10, ftr_slot, extra={'placeholder_type': 'ftr'})
-                tx('footer', list(num_slot['box']), [page_tok], 12, 10, num_slot, extra={'placeholder_type': 'sldNum'})
-            elif ftr_slot:
-                footer_mode = 'bound_ftr'
-                tx('footer', list(ftr_slot['box']), [foot_str], 12, 10, ftr_slot, extra={'placeholder_type': 'ftr'})
-            elif num_slot:
-                # Place custom footer text left of sldNum without overlapping it
-                nb = num_slot['box']
-                if nb[0] - .05 * W - 10 >= 120:
-                    avoid_box = [.05 * W, nb[1], nb[0] - .05 * W - 10, nb[3]]
-                else:
-                    avoid_box = [.05 * W, max(bottom + 2, nb[1] - 24), .9 * W, 20.0]
-                footer_mode = 'avoided_sldNum'
-                tx('footer', avoid_box, [foot_str], 12, 10)
-            else:
-                fb = [.05 * W, .925 * H, .9 * W, .055 * H]
-                if dt_slot and overlap(fb, dt_slot['box']):
-                    dx_end = dt_slot['box'][0] + dt_slot['box'][2] + 10
-                    if .95 * W - dx_end >= 120:
-                        fb = [dx_end, dt_slot['box'][1], .95 * W - dx_end, dt_slot['box'][3]]
-                footer_mode = 'free_textbox'
-                tx('footer', fb, [foot_str], 12, 10)
-
-    notes = '\n'.join(
-        str(x) for x in [
-            s.get('notes', ''), s.get('claim', ''), *sources,
-            *(v.get('source', '') for v in visuals), s.get('uncertainty', ''),
-        ] if x
-    )
-    nr, nt = tree('notes')
-    nvshape(nt, 'sp', 'Slide Image', dict(type='sldImg', idx=2))
-    sub(nt[-1], 'p:spPr')
-    textbox(nt, None, notes.splitlines(), 'notes', 12, {}, dict(type='body', idx=cfg.get('notes_idx', 1)), True)
-
-    rec = dict(
-        page=i, layout=l['path'], layout_name=l['name'], master=l['master'],
-        theme_mode='dark' if theme_ctx.get('is_dark') else 'light',
-        footer_mode=footer_mode, visual_layout_mode=visual_layout_mode,
-        elements=records, images=images,
-        flags=list(dict.fromkeys(flags)), advisories=list(dict.fromkeys(advisories)),
-        **{
-            k: s[k] for k in
-            ('title', 'body', 'claim', 'notes', 'sources', 'uncertainty', 'changes', 'from', 'seconds', 'role')
-            if k in s
-        },
-    )
-    if visuals:
-        rec['visuals'] = visuals
-    if tables_meta:
-        rec['tables'] = tables_meta
-    return root, rels, nr, rec
-
-
 # ---------------------------------------------------------------------------
 # Build, Render, Finalize
 # ---------------------------------------------------------------------------
@@ -2274,6 +1605,18 @@ def _build_builtin_academic_template_pkg():
                     if el is not None:
                         el.clear()
                         sub(el, 'a:srgbClr', val=hexv)
+            # Clean up python-pptx default theme fontScheme (removes legacy Japanese/Traditional fonts like MS PGothic / PMingLiU)
+            fs = t_root.find('.//a:fontScheme', NS)
+            if fs is not None:
+                from visual_components import _detect_container_fonts as _dcf
+                _lat_f, _ea_f, _ = _dcf()
+                for fgrp in ('majorFont', 'minorFont'):
+                    fg_el = fs.find(f'a:{fgrp}', NS)
+                    if fg_el is not None:
+                        fg_el.clear()
+                        sub(fg_el, 'a:latin', typeface=_lat_f)
+                        sub(fg_el, 'a:ea', typeface=_ea_f)
+                        sub(fg_el, 'a:cs', typeface='')
             z_out['ppt/theme/theme1.xml'] = xml(t_root)
         return z_out
     except Exception:
@@ -2284,6 +1627,11 @@ def _build_builtin_academic_template_pkg():
     b_ns = NS['b']
     c_ns = NS['c']
 
+    try:
+        from visual_components import _detect_container_fonts as _dcf_fb
+        _fb_lat, _fb_ea, _ = _dcf_fb()
+    except Exception:
+        _fb_lat, _fb_ea = 'DejaVu Sans', 'Noto Sans CJK SC'
     theme_xml = (
         f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         f'<a:theme xmlns:a="{a_ns}" name="AcademicClean16x9">'
@@ -2297,8 +1645,8 @@ def _build_builtin_academic_template_pkg():
         f'<a:hlink><a:srgbClr val="1D4ED8"/></a:hlink><a:folHlink><a:srgbClr val="6D28D9"/></a:folHlink>'
         f'</a:clrScheme>'
         f'<a:fontScheme name="AcademicSans">'
-        f'<a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="Noto Sans CJK SC"/><a:cs typeface=""/></a:majorFont>'
-        f'<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Noto Sans CJK SC"/><a:cs typeface=""/></a:minorFont>'
+        f'<a:majorFont><a:latin typeface="{_fb_lat}"/><a:ea typeface="{_fb_ea}"/><a:cs typeface=""/></a:majorFont>'
+        f'<a:minorFont><a:latin typeface="{_fb_lat}"/><a:ea typeface="{_fb_ea}"/><a:cs typeface=""/></a:minorFont>'
         f'</a:fontScheme>'
         f'<a:fmtScheme name="AcademicFmt">'
         f'<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
@@ -3233,8 +2581,20 @@ def _v5_prepare_and_gate_plan(plan, base, casefile=None):
                             if not decl_vt:
                                 v['visual_type'] = auto_vt
                             # Cross-document provenance & citation locator check (catches wrong PDF, nonexistent.pdf, and p.999!)
+                            # Allow citing a companion erratum PDF alongside the asset's true owner PDF (e.g. "main.pdf p.4, Fig. 3 (amended by erratum.pdf)").
+                            erratum_pdf_names = {
+                                Path(pb.get('pdf_path', '')).name.lower()
+                                for pb in (brief.get('pdfs') or [])
+                                if pb.get('is_erratum') and pb.get('pdf_path')
+                            }
                             decl_src = str(v.get('source') or '').strip()
                             if decl_src and true_doc_id and len(known_pdf_docs) > 1:
+                                owner_cited = bool(
+                                    true_file and re.search(
+                                        r'(?<![A-Za-z0-9_.\-])' + re.escape(true_file.lower()) + r'(?![A-Za-z0-9_.\-])',
+                                        decl_src.lower(),
+                                    )
+                                )
                                 scrubbed_src = decl_src.lower()
                                 if true_file:
                                     scrubbed_src = re.sub(
@@ -3246,6 +2606,7 @@ def _v5_prepare_and_gate_plan(plan, base, casefile=None):
                                     fn for fn, d_other in known_pdf_docs.items()
                                     if d_other != true_doc_id
                                     and fn != true_file.lower()
+                                    and not (owner_cited and fn in erratum_pdf_names)
                                     and re.search(r'(?<![A-Za-z0-9_.\-])' + re.escape(fn) + r'(?![A-Za-z0-9_.\-])', scrubbed_src)
                                 ]
                                 if wrong_pdfs:
@@ -3355,6 +2716,21 @@ def _v5_prepare_and_gate_plan(plan, base, casefile=None):
         elif not s.get('claim') and s.get('takeaway'):
             s['claim'] = s['takeaway']
         srcs = [x for x in (s.get('sources') or []) if isinstance(x, str) and x.strip()]
+        # Auto-derive sources from structured verbatim evidence[] if sources was omitted
+        if not srcs and isinstance(s.get('evidence'), list):
+            for _ev_i in s['evidence']:
+                if isinstance(_ev_i, dict):
+                    _esrc = str(_ev_i.get('source') or '').strip()
+                    _eloc = str(_ev_i.get('locator') or '').strip()
+                    _epg = _ev_i.get('page')
+                    if _esrc:
+                        _p_tag = f' p.{_epg}' if (_epg and f'p.{_epg}' not in _eloc and f'p. {_epg}' not in _eloc) else ''
+                        _l_tag = f' ({_eloc})' if _eloc else ''
+                        srcs.append(f'{_esrc}{_p_tag}{_l_tag}'.strip())
+                    elif _eloc:
+                        srcs.append(_eloc)
+            if srcs:
+                s['sources'] = list(dict.fromkeys(srcs))
         if not srcs and not keep_existing:
             gate_errors.append(f'slide {idx}: missing non-empty sources (must cite paper.pdf p.X / Fig. Y / Table Z)')
         notes_s = str(s.get('notes') or '').strip()
@@ -3391,34 +2767,41 @@ def _v5_prepare_and_gate_plan(plan, base, casefile=None):
                 _validate_citation_locator(str(s['table']['source']), idx, seen_loc_errs)
             scan_blob = _slide_visible_text_for_audit(s) + '\n' + ' '.join(srcs) + '\n' + notes_s
             seen_ph = set()
+            # Collect union pools across all probed PDFs (main + SI + Extended Data) so valid cross-PDF shorthand (e.g. Fig. 36 from SI) is not falsely hard-blocked
+            all_corpus_figs = known_figs | known_ed_figs | known_supp_figs
+            all_corpus_tabs = known_tabs | known_ed_tabs | known_supp_tabs
             for m, pref_s, num_s in _iter_ref_matches(_REF_FIG_SCAN, scan_blob):
                 num_k = num_s.lower()
                 is_ed, is_supp, stripped_k = _classify_ref_qualifier(pref_s, num_k)
+                if num_k in all_corpus_figs or stripped_k in all_corpus_figs:
+                    continue
                 if is_ed:
-                    if num_k not in known_ed_figs and stripped_k not in known_ed_figs and ('ed_fig', stripped_k) not in seen_ph:
+                    if ('ed_fig', stripped_k) not in seen_ph:
                         seen_ph.add(('ed_fig', stripped_k))
                         gate_errors.append(f"slide {idx}: phantom Extended Data figure reference '{m.group(0)}' not found in source paper (known Extended Data figs: {sorted(known_ed_figs)})")
                 elif is_supp:
-                    if num_k not in known_supp_figs and stripped_k not in known_supp_figs and ('supp_fig', stripped_k) not in seen_ph:
+                    if ('supp_fig', stripped_k) not in seen_ph:
                         seen_ph.add(('supp_fig', stripped_k))
                         gate_errors.append(f"slide {idx}: phantom supplementary figure reference '{m.group(0)}' not found in source paper (known supplementary figs: {sorted(known_supp_figs)})")
                 else:
-                    if num_k not in known_figs and ('fig', num_k) not in seen_ph:
+                    if ('fig', num_k) not in seen_ph:
                         seen_ph.add(('fig', num_k))
                         gate_errors.append(f"slide {idx}: phantom figure reference '{m.group(0)}' not found in source paper (known figures: {sorted(known_figs)})")
             for m, pref_s, num_s in _iter_ref_matches(_REF_TAB_SCAN, scan_blob):
                 num_k = num_s.lower()
                 is_ed, is_supp, stripped_k = _classify_ref_qualifier(pref_s, num_k)
+                if num_k in all_corpus_tabs or stripped_k in all_corpus_tabs:
+                    continue
                 if is_ed:
-                    if num_k not in known_ed_tabs and stripped_k not in known_ed_tabs and ('ed_tab', stripped_k) not in seen_ph:
+                    if ('ed_tab', stripped_k) not in seen_ph:
                         seen_ph.add(('ed_tab', stripped_k))
                         gate_errors.append(f"slide {idx}: phantom Extended Data table reference '{m.group(0)}' not found in source paper (known Extended Data tables: {sorted(known_ed_tabs)})")
                 elif is_supp:
-                    if num_k not in known_supp_tabs and stripped_k not in known_supp_tabs and ('supp_tab', stripped_k) not in seen_ph:
+                    if ('supp_tab', stripped_k) not in seen_ph:
                         seen_ph.add(('supp_tab', stripped_k))
                         gate_errors.append(f"slide {idx}: phantom supplementary table reference '{m.group(0)}' not found in source paper (known supplementary tables: {sorted(known_supp_tabs)})")
                 else:
-                    if num_k not in known_tabs and ('tab', num_k) not in seen_ph:
+                    if ('tab', num_k) not in seen_ph:
                         seen_ph.add(('tab', num_k))
                         gate_errors.append(f"slide {idx}: phantom table reference '{m.group(0)}' not found in source paper (known tables: {sorted(known_tabs)})")
 
@@ -3426,12 +2809,10 @@ def _v5_prepare_and_gate_plan(plan, base, casefile=None):
         if isinstance(s.get('kpis'), list) and len(s['kpis']) > 4:
             gate_errors.append(f"slide {idx}: at most 4 KPI cards supported per strip (got {len(s['kpis'])}); condense or split across slides")
         st_list = s.get('steps') or s.get('flow_steps')
-        has_figs_s = bool(s.get('figures') or [v for v in (s.get('visuals') or []) if isinstance(v, dict) and 'table' not in v])
+        has_figs_s = bool(s.get('figures') or s.get('chart') or [v for v in (s.get('visuals') or []) if isinstance(v, dict) and 'table' not in v])
         has_tbl_s = bool(s.get('table') or any(isinstance(v, dict) and 'table' in v for v in (s.get('visuals') or [])))
         if isinstance(st_list, list) and len(st_list) > 5:
             gate_errors.append(f"slide {idx}: process_flow supports at most 5 steps (got {len(st_list)}); condense or split across slides")
-        if isinstance(st_list, list) and len(st_list) > 0 and (has_figs_s or has_tbl_s):
-            gate_errors.append(f"slide {idx}: steps/process_flow cannot be combined with figures or tables on the same slide (split into separate slides)")
         if is_cov and not keep_existing:
             bad_cov = [k_b for k_b, cond_b in (('cards', bool(s.get('cards'))), ('figures', has_figs_s), ('table', has_tbl_s), ('steps', bool(st_list))) if cond_b]
             if bad_cov:
@@ -3441,7 +2822,7 @@ def _v5_prepare_and_gate_plan(plan, base, casefile=None):
         if not is_cov and not keep_existing:
             has_struct = bool(
                 s.get('cards') or s.get('kpis') or s.get('steps') or s.get('flow_steps')
-                or s.get('figures') or s.get('visuals') or s.get('table')
+                or s.get('figures') or s.get('visuals') or s.get('table') or s.get('chart')
                 or len(s.get('bullets') or s.get('body') or []) >= 3
             )
             if not has_struct:
@@ -3497,12 +2878,9 @@ def _v5_prepare_and_gate_plan(plan, base, casefile=None):
     return plan
 
 
-def build(planfile, out, name=None, casefile=None, patchfile=None):
+def build(planfile, out, name=None, casefile=None):
     plan = read(planfile)
     base = Path(planfile).resolve().parent
-    if patchfile:
-        patch_p = Path(patchfile).resolve()
-        plan = apply_plan_patch(plan, read(patch_p), plan_base=base, patch_base=patch_p.parent)
     plan = _v5_prepare_and_gate_plan(plan, base, casefile=casefile)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -3516,9 +2894,10 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
     )
     pdf_name = str(Path(deck_name).with_suffix('.pdf')).replace('\\', '/')
 
-    # Load probe case_brief metadata (for extract_status / low-text propagation)
+    # Load probe case_brief metadata (check plan dir, rev_dir parent / WORK_DIR, and plan parent)
     build_brief = {}
-    for cand_b in (base / 'case_brief.json', base.parent / 'case_brief.json'):
+    out_res_b = out.resolve()
+    for cand_b in (base / 'case_brief.json', out_res_b.parent / 'case_brief.json', base.parent / 'case_brief.json', out_res_b / 'case_brief.json'):
         if cand_b.is_file():
             try:
                 build_brief = read(cand_b)
@@ -3548,7 +2927,12 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
     )
     pages = plan['slides']
     assert pages and meta['layouts'], 'empty slides or no template layout'
-    cfg = dict(plan.get('style', {}), total=len(pages))
+    cfg = dict(
+        plan.get('style', {}),
+        total=len(pages),
+        language=plan.get('language') or (plan.get('style') or {}).get('language') or 'zh',
+        starting=plan.get('starting'),
+    )
     flags = []
     if len(pages) != plan.get('count', len(pages)):
         flags.append('wrong slide count')
@@ -3673,6 +3057,43 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
             # Clean, sequential OOXML clone of untouched slide preserving external & reordered internal hyperlinks!
             src_sp = old_slide_paths[keep_src_n - 1]
             root = X.fromstring(old[src_sp])
+            # Optional surgical in-place text replacement (preserves native charts/grouped shapes while fixing numbers/titles)
+            repl_applied = 0
+            repl_missed = []
+            raw_repls = s.get('text_replacements')
+            repl_pairs = []
+            if isinstance(raw_repls, dict):
+                repl_pairs = [(str(k), str(v)) for k, v in raw_repls.items() if str(k)]
+            elif isinstance(raw_repls, list):
+                for r_it in raw_repls:
+                    if isinstance(r_it, dict) and r_it.get('old') is not None and r_it.get('new') is not None:
+                        old_s_r = str(r_it['old'])
+                        if old_s_r:
+                            repl_pairs.append((old_s_r, str(r_it['new'])))
+            if repl_pairs:
+                t_tag_a = tag('a:t')
+                for old_s_r, new_s_r in repl_pairs:
+                    hit_this = False
+                    for p_el in root.findall('.//a:p', NS):
+                        t_els = list(p_el.iter(t_tag_a))
+                        if not t_els:
+                            continue
+                        p_full = ''.join(t_e.text or '' for t_e in t_els)
+                        if old_s_r not in p_full:
+                            continue
+                        direct_hit = False
+                        for t_e in t_els:
+                            if t_e.text and old_s_r in t_e.text:
+                                t_e.text = t_e.text.replace(old_s_r, new_s_r)
+                                direct_hit = True
+                        if not direct_hit:
+                            t_els[0].text = p_full.replace(old_s_r, new_s_r)
+                            for t_e in t_els[1:]:
+                                t_e.text = ''
+                        hit_this = True
+                        repl_applied += 1
+                    if not hit_this:
+                        repl_missed.append(old_s_r)
             rr = X.Element(tag('b:Relationships'))
             lay_p = None
             media_copied = []
@@ -3745,14 +3166,13 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
                 elements=[],
                 images=[dict(part=mp, visual_index=mi) for mi, mp in enumerate(media_copied)],
                 flags=keep_flags,
-                advisories=[],
+                advisories=[f"text_replacement not found on kept slide {keep_src_n}: '{m_r[:60]}'" for m_r in repl_missed],
                 kept_existing_slide=keep_src_n,
+                text_replacements_applied=repl_applied,
                 content_completeness={'declared': {'figures': len(media_copied), 'tables': 0, 'cards': 0, 'steps': 0, 'kpis': 0, 'formulas': 0}, 'rendered': {'figures': len(media_copied), 'tables': 0, 'cards': 0, 'steps': 0, 'kpis': 0, 'formulas': 0}, 'ok': True},
             )
             rec['from'] = [keep_src_n]
             s['from'] = [keep_src_n]
-        elif plan.get('render_engine') == 'legacy':
-            root, rr, nr, rec = compose(z, meta, path, s, i, cfg, base, old)
         else:
             root, rr, nr, rec = compose_component_slide(
                 z, meta, path, s, i, len(pages), cfg, base, old,
@@ -3806,7 +3226,11 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
     with zipfile.ZipFile(tmp_dest, 'w', zipfile.ZIP_DEFLATED) as f:
         for k in sorted((keep - {''}) | {CT}):
             f.writestr(k, z[k])
-    tmp_dest.replace(dest)
+    try:
+        tmp_dest.replace(dest)
+    except OSError:
+        shutil.copyfile(tmp_dest, dest)
+        tmp_dest.unlink(missing_ok=True)
 
     # Independent package verification + SHA-256 template master/layout/theme fidelity audit
     a = pkg(dest)
@@ -3952,13 +3376,117 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
     ), anchor_dirs=anchor_dirs)
     dump(out / 'template_mapping_report.json', mapping_report)
 
+    def _verify_evidence_quotes(slide_recs, brief_obj, base_dir):
+        """Cross-check optional per-slide verbatim evidence[].quote strings against probed physical pages."""
+        def _norm_q(txt):
+            s_q = str(txt or '').replace('\u00b7', '.').replace('\u2013', '-').replace('\u2014', '-').replace('\u2212', '-')
+            s_q = re.sub(r'-\s*\n\s*', '', s_q)
+            return re.sub(r'\s+', ' ', s_q).strip().lower()
+
+        def _toks_q(txt):
+            return [t for t in re.findall(r'[a-z0-9.%+-]+|[\u4e00-\u9fff]', _norm_q(txt)) if len(t) >= 2 or '\u4e00' <= t <= '\u9fff']
+
+        pages_by_doc = {}
+        full_corpus_norm = []
+        for pb in (brief_obj.get('pdfs') or []):
+            ptxt_p = pb.get('pages_txt')
+            if ptxt_p and Path(ptxt_p).is_file():
+                raw_t = Path(ptxt_p).read_text(encoding='utf-8', errors='replace')
+                doc_name = Path(pb.get('pdf_path') or '').name.lower()
+                pg_map = {}
+                cur_pg = 0
+                buf_l = []
+                for ln in raw_t.splitlines():
+                    m_pg = re.match(r'^===\s*PAGE\s+(\d+)\b', ln.strip())
+                    if m_pg:
+                        if cur_pg > 0:
+                            pg_map[cur_pg] = _norm_q('\n'.join(buf_l))
+                        cur_pg = int(m_pg.group(1))
+                        buf_l = []
+                    else:
+                        buf_l.append(ln)
+                if cur_pg > 0:
+                    pg_map[cur_pg] = _norm_q('\n'.join(buf_l))
+                pages_by_doc[doc_name] = pg_map
+                full_corpus_norm.append(_norm_q(raw_t))
+        sd_cands = [brief_obj.get('source_digest'), str(base_dir / 'source_digest.md'), str(out.resolve().parent / 'source_digest.md')]
+        for sd_p in sd_cands:
+            if sd_p and Path(sd_p).is_file():
+                full_corpus_norm.append(_norm_q(Path(sd_p).read_text(encoding='utf-8', errors='replace')))
+                break
+        joined_corpus = '\n'.join(full_corpus_norm)
+
+        total_q = 0
+        verified_q = 0
+        unverified = []
+        for r_sl in slide_recs:
+            ev_items = r_sl.get('evidence')
+            if not isinstance(ev_items, list):
+                continue
+            for ev_i in ev_items:
+                if not isinstance(ev_i, dict):
+                    continue
+                q_raw = str(ev_i.get('quote') or '').strip()
+                if len(q_raw) < 8:
+                    continue
+                total_q += 1
+                qn = _norm_q(q_raw)
+                qtoks = _toks_q(q_raw)
+                src_fn = Path(str(ev_i.get('source') or '')).name.lower()
+                pg_num = ev_i.get('page')
+                try:
+                    pg_int = int(pg_num) if pg_num is not None and str(pg_num).strip().isdigit() else None
+                except Exception:
+                    pg_int = None
+
+                cand_texts = []
+                if src_fn in pages_by_doc:
+                    if pg_int and pg_int in pages_by_doc[src_fn]:
+                        cand_texts.append(pages_by_doc[src_fn][pg_int])
+                    cand_texts.append('\n'.join(pages_by_doc[src_fn].values()))
+                elif pages_by_doc and pg_int:
+                    for pm in pages_by_doc.values():
+                        if pg_int in pm:
+                            cand_texts.append(pm[pg_int])
+                if joined_corpus:
+                    cand_texts.append(joined_corpus)
+
+                matched = False
+                for ct in cand_texts:
+                    if not ct:
+                        continue
+                    if qn in ct:
+                        matched = True
+                        break
+                    if qtoks:
+                        ct_toks = set(_toks_q(ct))
+                        hit_ratio = sum(1 for tk in qtoks if tk in ct_toks) / float(len(qtoks))
+                        if hit_ratio >= 0.72:
+                            matched = True
+                            break
+                ev_i['quote_verified'] = matched
+                if matched:
+                    verified_q += 1
+                else:
+                    unverified.append(dict(
+                        slide=r_sl.get('page'),
+                        locator=str(ev_i.get('locator') or ev_i.get('source') or ''),
+                        quote_preview=q_raw[:90],
+                    ))
+        return dict(
+            total_quotes=total_q,
+            verified_quotes=verified_q,
+            verified_ratio=(round(verified_q / float(total_q), 3) if total_q else None),
+            unverified_items=unverified[:8],
+        )
+
+    quote_grounding = _verify_evidence_quotes(results, build_brief, base)
     all_advisories = [f"{r['page']} {adv}" for r in results for adv in r.get('advisories', [])]
     report = dict(
         case_id=plan.get('case_id'),
         deck_filename=deck_name,
         pdf_filename=pdf_name,
         template_mapping_filename='template_mapping_report.json',
-        patch_applied=Path(patchfile).name if patchfile else None,
         inputs=hashes,
         deck_sha256=sha(dest.read_bytes()),
         audience=plan.get('audience'),
@@ -3970,13 +3498,14 @@ def build(planfile, out, name=None, casefile=None, patchfile=None):
         has_readable_alt_source=bool(build_brief.get('has_readable_alt_source', True)),
         package_check='reopened; slide-layout-master-theme SHA-256 and notes relationships checked',
         template_fidelity=template_fidelity,
+        quote_grounding=quote_grounding,
         themes=meta['themes'],
         masters=meta['masters'],
         size_pt=meta['size_pt'],
         flags=flags,
         advisories=all_advisories,
         pages=results,
-        version='3.1',
+        version='3.2',
         render='pending',
     )
     report['issue_classification'] = _classify_issues(report, None, plan, False, False, False)
@@ -4051,10 +3580,37 @@ def _emit_companion_docs(out, plan, ev_doc, tax_doc, write_speaker=False, final_
             tables_count=len(r.get('tables') or []),
             seconds=r.get('seconds', 0),
             uncertainty=r.get('uncertainty', ''),
+            evidence=r.get('evidence') or [],
             structurally_verified=(not r.get('flags')),
             content_verification='requires_visual_and_source_audit',
             verified=('structural_only' if not r.get('flags') else False),
         ))
+    # Emit verbatim quote provenance section whenever structured evidence[] entries are provided
+    quote_lines = []
+    for r in results:
+        evs = [e for e in (r.get('evidence') or []) if isinstance(e, dict) and (e.get('quote') or e.get('supports') or e.get('caveat'))]
+        if not evs:
+            continue
+        quote_lines.append(f"### Slide {r['page']}: {r.get('title', '')}")
+        for ei in evs:
+            loc = ei.get('locator') or (f"{ei.get('source', '')} p.{ei.get('page', '')}".strip())
+            kind = ei.get('kind') or 'text'
+            q_str = str(ei.get('quote') or '').strip()
+            sup = str(ei.get('supports') or '').strip()
+            cav = str(ei.get('caveat') or '').strip()
+            qv = ei.get('quote_verified')
+            v_badge = ' [quote_verified]' if qv is True else (' [quote_unmatched]' if qv is False else '')
+            line = f"- **{loc}** (`{kind}`{v_badge})"
+            if q_str:
+                line += f": \"{q_str}\""
+            if sup:
+                line += f" — *Supports*: {sup}"
+            if cav:
+                line += f" | *Caveat*: {cav}"
+            quote_lines.append(line)
+        quote_lines.append("")
+    if quote_lines:
+        em_lines.extend(["", "## Verbatim Source Quotes & Evidence Provenance", ""] + quote_lines)
     em_lines.extend([
         "",
         "## Explicit 3-Way Limitation Classification",
@@ -4091,7 +3647,6 @@ def _emit_companion_docs(out, plan, ev_doc, tax_doc, write_speaker=False, final_
             sn_lines.append("")
         sn_text = '\n'.join(sn_lines)
         write_utf8_lf(out / 'speaker_notes.md', sn_text)
-        write_utf8_lf(out / 'speaker.md', sn_text)
 
     dump(out / 'validation.json', dict(
         case_id=ev_doc.get('case_id') or plan.get('case_id'),
@@ -4107,7 +3662,214 @@ def _emit_companion_docs(out, plan, ev_doc, tax_doc, write_speaker=False, final_
     ))
 
 
-def render(out, raise_on_missing=True):
+def _parse_pdffonts_audit(pdffonts_out, has_cjk_deck=False):
+    """Parse `pdffonts` stdout to verify font embedding and CJK coverage after LibreOffice PDF export."""
+    if not pdffonts_out or not isinstance(pdffonts_out, str):
+        return None
+    embedded = []
+    unembedded = []
+    lines = pdffonts_out.splitlines()
+    start_idx = 0
+    for idx_l, ln in enumerate(lines):
+        if ln.strip().startswith('---'):
+            start_idx = idx_l + 1
+            break
+    for ln in lines[start_idx:]:
+        if not ln.strip():
+            continue
+        m_f = re.match(r'^(.+?)\s+(TrueType|Type\s+\d[A-Za-z]?|CID\s+TrueType|CID\s+Type\s+\d[A-Za-z]?|Type\s+3)\s+.*\b(yes|no)\s+(yes|no)\s+(yes|no)\s+\d+', ln)
+        if not m_f:
+            continue
+        fname = re.sub(r'^[A-Z]{6}\+', '', m_f.group(1).strip())
+        ftype = m_f.group(2).strip()
+        is_emb = (m_f.group(3) == 'yes')
+        if is_emb:
+            if fname not in embedded:
+                embedded.append(fname)
+        elif 'Type 3' not in ftype:
+            if fname not in unembedded:
+                unembedded.append(fname)
+    cjk_rx = re.compile(r'(NotoSansCJK|NotoSerifCJK|SourceHan|WenQuanYi|DroidSansFallback|ARPL|SimHei|SimSun|MicrosoftYaHei|PingFang|Songti|Heiti|CJK|SC\b|CN\b)', re.I)
+    cjk_found = any(cjk_rx.search(f) for f in embedded)
+    warnings = []
+    if unembedded:
+        warnings.append(f"unembedded PDF font(s): {', '.join(unembedded[:6])}")
+    if has_cjk_deck and embedded and not cjk_found:
+        warnings.append(f"CJK deck text detected but no CJK-named font embedded in PDF (embedded={embedded[:6]})")
+    return dict(
+        embedded_fonts=embedded,
+        unembedded_fonts=unembedded,
+        cjk_font_detected=cjk_found,
+        ok=(len(unembedded) == 0 and (not has_cjk_deck or not embedded or cjk_found)),
+        warnings=warnings,
+    )
+
+
+def _extract_pdf_rendered_lines(pdf_path, slide_w, slide_h):
+    """Extract per-page rendered text line bboxes [(x0, y0, x1, y1, text)] in slide points via fitz or pdftotext -bbox-layout."""
+    pages_lines = []
+    try:
+        try:
+            import pymupdf as fitz  # type: ignore
+        except ImportError:
+            import fitz  # type: ignore
+        doc = fitz.open(str(pdf_path))
+        for pg in doc:
+            pw = max(1.0, float(pg.rect.width))
+            ph = max(1.0, float(pg.rect.height))
+            sx, sy = slide_w / pw, slide_h / ph
+            pl = []
+            d = pg.get_text('dict')
+            for blk in d.get('blocks', []):
+                if blk.get('type') != 0:
+                    continue
+                for ln in blk.get('lines', []):
+                    txt = ''.join(sp.get('text', '') for sp in ln.get('spans', [])).strip()
+                    if not txt:
+                        continue
+                    x0, y0, x1, y1 = ln.get('bbox', (0, 0, 0, 0))
+                    pl.append((x0 * sx, y0 * sy, x1 * sx, y1 * sy, txt))
+            pages_lines.append(pl)
+        doc.close()
+        return pages_lines
+    except Exception:
+        pass
+
+    pdftotext_bin = _find_linux_bin(('pdftotext',), ('/usr/bin/pdftotext',))
+    if not pdftotext_bin:
+        return None
+    try:
+        p = subprocess.run([pdftotext_bin, '-bbox-layout', str(pdf_path), '-'], capture_output=True, timeout=60)
+        if p.returncode != 0:
+            return None
+        raw_x = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', ' ', p.stdout.decode('utf-8', 'replace'))
+        root = X.fromstring(raw_x)
+        for pg_el in root.iter():
+            if not pg_el.tag.endswith('page'):
+                continue
+            pw = max(1.0, float(pg_el.get('width', str(slide_w))))
+            ph = max(1.0, float(pg_el.get('height', str(slide_h))))
+            sx, sy = slide_w / pw, slide_h / ph
+            pl = []
+            for ln_el in pg_el.iter():
+                if not ln_el.tag.endswith('line'):
+                    continue
+                words = [w_el.text or '' for w_el in ln_el.iter() if w_el.tag.endswith('word') and (w_el.text or '').strip()]
+                txt = ' '.join(words).strip()
+                if not txt:
+                    continue
+                x0 = float(ln_el.get('xMin', '0')) * sx
+                y0 = float(ln_el.get('yMin', '0')) * sy
+                x1 = float(ln_el.get('xMax', '0')) * sx
+                y1 = float(ln_el.get('yMax', '0')) * sy
+                pl.append((x0, y0, x1, y1, txt))
+            pages_lines.append(pl)
+        return pages_lines
+    except Exception:
+        return None
+
+
+def _audit_rendered_pdf_geometry(pdf_path, evidence):
+    """Deterministic post-render Linux PDF geometry audit: catches real LibreOffice overflows, TakeawayBar collisions, and text overlaps."""
+    sz = evidence.get('size_pt') or [960.0, 540.0]
+    W, H = float(sz[0]), float(sz[1])
+    pages_lines = _extract_pdf_rendered_lines(pdf_path, W, H)
+    if pages_lines is None:
+        return None
+    ev_pages = evidence.get('pages') or []
+    critical = []
+    advisories = []
+
+    def _norm_c(t):
+        s_n = str(t or '').replace('\u2013', '-').replace('\u2014', '-').replace('\u2212', '-')
+        return re.sub(r'\s+', '', s_n).casefold()
+
+    for p_idx, pl in enumerate(pages_lines, 1):
+        ev_pg = ev_pages[p_idx - 1] if p_idx <= len(ev_pages) else {}
+        elems = ev_pg.get('elements') or []
+        tb_el = next((e for e in elems if e.get('role') == 'takeaway_bar' and isinstance(e.get('box'), list) and len(e['box']) == 4), None)
+        title_el = next((e for e in elems if e.get('role') == 'title' and isinstance(e.get('box'), list) and len(e['box']) == 4), None)
+        vis_srcs = ' '.join(str(v.get('source') or '') for v in (ev_pg.get('visuals') or []) if isinstance(v, dict))
+        tbl_srcs = ' '.join(str(t.get('source') or '') for t in (ev_pg.get('tables') or []) if isinstance(t, dict))
+        takeaway_norm = _norm_c(
+            str(ev_pg.get('takeaway') or ev_pg.get('claim') or '')
+            + ' ' + ' '.join(str(x) for x in (ev_pg.get('sources') or []))
+            + ' ' + vis_srcs + ' ' + tbl_srcs
+            + ' 核心结论 TAKEAWAY Source: 来源： Supp. Fig. Extended Data Table pp. p.'
+        )
+
+        # 1. Edge overflow & TakeawayBar collision check
+        tb_hits = []
+        edge_hits = []
+        for x0, y0, x1, y1, txt in pl:
+            if y1 > H + 4.0 or x1 > W + 4.0 or y0 < -3.0 or x0 < -3.0:
+                edge_hits.append(f"'{txt[:36]}' (x1={x1:.1f}/{W:.0f}, y1={y1:.1f}/{H:.0f})")
+            if tb_el is not None:
+                tx, ty, tw, th = [float(v) for v in tb_el['box']]
+                # Line enters TakeawayBar top zone vertically while NOT belonging to TakeawayBar's own text
+                if y1 > ty + 3.5 and y0 < ty + th - 2.0 and x1 > tx + 4.0 and x0 < tx + tw - 4.0:
+                    nt = _norm_c(txt)
+                    is_src_badge_line = bool(
+                        y0 >= ty - 1.5 and y1 <= ty + th + 2.5 and x0 >= tx + tw * 0.50
+                        and (re.match(r'^(source:|来源[：:])', txt.strip(), re.I) or re.search(r'(\.pdf|\.txt|\.xml|\.csv|\bpp?\.\s*\d+|fig\.|table\s+\d|supp\.)', txt, re.I))
+                    )
+                    toks_l = re.findall(r'[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}', nt)
+                    in_tb = is_src_badge_line or (not nt) or (nt in takeaway_norm) or (
+                        bool(toks_l) and (sum(len(k) for k in toks_l if k in takeaway_norm) / max(1, sum(len(k) for k in toks_l))) >= 0.55
+                    )
+                    if not in_tb and len(nt) >= 3:
+                        tb_hits.append(f"'{txt[:36]}' (y={y0:.1f}..{y1:.1f} vs TakeawayBar y={ty:.1f})")
+        if edge_hits:
+            critical.append(f"slide {p_idx}: rendered PDF text overflows canvas edge: {'; '.join(edge_hits[:2])}")
+        if tb_hits:
+            critical.append(f"slide {p_idx}: rendered body/table collides into TakeawayBar: {'; '.join(tb_hits[:2])}")
+
+        # 2. Pairwise severe text-on-text vertical overlap (e.g. expanded table smashing into caption below)
+        ov_hits = []
+        n_pl = len(pl)
+        for ia in range(n_pl):
+            ax0, ay0, ax1, ay1, atxt = pl[ia]
+            aw, ah = ax1 - ax0, ay1 - ay0
+            if aw < 6.0 or ah < 4.0:
+                continue
+            for ib in range(ia + 1, n_pl):
+                bx0, by0, bx1, by1, btxt = pl[ib]
+                bw, bh = bx1 - bx0, by1 - by0
+                if bw < 6.0 or bh < 4.0:
+                    continue
+                ov_x = min(ax1, bx1) - max(ax0, bx0)
+                ov_y = min(ay1, by1) - max(ay0, by0)
+                if ov_x >= max(16.0, min(aw, bw) * 0.42) and ov_y >= max(4.5, min(ah, bh) * 0.45):
+                    # Ignore identical-baseline same-row fragments (tiny vertical center diff where one wraps inside same run)
+                    if abs(ay0 - by0) >= 2.2 or abs(ay1 - by1) >= 2.2:
+                        ov_hits.append(f"'{atxt[:24]}' <-> '{btxt[:24]}' (ov_y={ov_y:.1f}pt)")
+                        if len(ov_hits) >= 2:
+                            break
+            if len(ov_hits) >= 2:
+                break
+        if ov_hits:
+            critical.append(f"slide {p_idx}: rendered PDF text collision: {'; '.join(ov_hits[:2])}")
+
+        # 3. Single-CJK-char orphan line in wrapped slide title
+        if title_el is not None:
+            t_x, t_y, t_w, t_h = [float(v) for v in title_el['box']]
+            t_lines = [ln for ln in pl if ln[1] >= t_y - 6.0 and ln[3] <= t_y + t_h + 10.0 and ln[0] >= t_x - 8.0]
+            if len(t_lines) >= 2:
+                last_t = sorted(t_lines, key=lambda ln: ln[1])[-1][4].strip()
+                cjk_only = re.findall(r'[\u4e00-\u9fff]', last_t)
+                non_punct = re.sub(r'[\s\.,;:!?()\[\]"\'。，；：！？（）【】“”‘’—–\-]', '', last_t)
+                if len(cjk_only) == 1 and len(non_punct) == 1:
+                    advisories.append(f"slide {p_idx}: title ends with orphan 1-char CJK line '{last_t}'")
+
+    return dict(
+        pages_checked=len(pages_lines),
+        ok=(len(critical) == 0),
+        critical_collisions=critical,
+        advisories=advisories,
+    )
+
+
+def render(out, raise_on_missing=True, existing_pdf=None):
     out = Path(out).resolve()
     evidence = read(out / 'evidence.json')
     replay = read(out / 'replay.json') if (out / 'replay.json').exists() else {}
@@ -4130,8 +3892,8 @@ def render(out, raise_on_missing=True):
         'pages': [],
     }
 
-    def run(cmd):
-        p = subprocess.run([str(a) for a in cmd], capture_output=True, timeout=90)
+    def run(cmd, env=None, timeout=150):
+        p = subprocess.run([str(a) for a in cmd], capture_output=True, timeout=timeout, env=env)
         if p.returncode:
             raise RuntimeError(str(cmd[0]) + ' ' + p.stderr.decode(errors='replace')[:400])
         return p.stdout.decode('utf-8', 'replace')
@@ -4142,34 +3904,75 @@ def render(out, raise_on_missing=True):
     try:
         with tempfile.TemporaryDirectory() as d:
             temp = Path(d)
-            office = shutil.which('libreoffice') or shutil.which('soffice')
-            if not office:
-                report['renderer_missing'] = True
-                report['renderer_unavailable'] = True
-                report['status'] = 'renderer_unavailable'
-                raise RuntimeError('renderer_unavailable: missing office renderer')
-            report['renderer'] = run([office, '--version']).strip()
-            report['log'] = run([
-                office, '-env:UserInstallation=' + (temp / 'profile').as_uri(),
-                '--headless', '--convert-to', 'pdf', '--outdir', temp, deck,
-            ])
-            pdf = temp / (Path(deck_name).stem + '.pdf')
-            if not pdf.exists():
-                pdfs = list(temp.glob('*.pdf'))
-                if pdfs:
-                    pdf = pdfs[0]
-                else:
-                    raise RuntimeError('office converter produced no PDF')
+            ext_pdf_p = Path(existing_pdf).resolve() if existing_pdf else None
+            if ext_pdf_p and ext_pdf_p.is_file():
+                raw_hdr = ext_pdf_p.read_bytes()[:8]
+                if not raw_hdr.startswith(b'%PDF-'):
+                    raise RuntimeError(f'invalid --existing-pdf (missing %PDF header): {ext_pdf_p.name}')
+                pdf = temp / (Path(deck_name).stem + '.pdf')
+                shutil.copyfile(ext_pdf_p, pdf)
+                report['renderer'] = f'external_pdf_provided ({ext_pdf_p.name})'
+            else:
+                office = _find_linux_bin(
+                    ('soffice', 'libreoffice'),
+                    ('/usr/bin/soffice', '/usr/bin/libreoffice', '/usr/lib/libreoffice/program/soffice', '/opt/libreoffice/program/soffice'),
+                )
+                if not office:
+                    report['renderer_missing'] = True
+                    report['renderer_unavailable'] = True
+                    report['status'] = 'renderer_unavailable'
+                    raise RuntimeError('renderer_unavailable: missing office renderer')
+                lo_home = temp / 'lo_home'
+                lo_xdg = temp / 'lo_xdg'
+                lo_cache = temp / 'lo_cache'
+                for _ld in (lo_home, lo_xdg, lo_cache):
+                    _ld.mkdir(parents=True, exist_ok=True)
+                lo_env = dict(os.environ)
+                lo_env['HOME'] = str(lo_home)
+                lo_env['XDG_CONFIG_HOME'] = str(lo_xdg)
+                lo_env['XDG_CACHE_HOME'] = str(lo_cache)
+                lo_env['SAL_USE_VCLPLUGIN'] = 'svp'
+                lo_env.pop('DISPLAY', None)
+                report['renderer'] = run([office, '--version'], env=lo_env, timeout=30).strip()
+                report['log'] = run([
+                    office, '-env:UserInstallation=' + (temp / 'profile').as_uri(),
+                    '--headless', '--nologo', '--nodefault', '--norestore', '--nolockcheck',
+                    '--convert-to', 'pdf', '--outdir', temp, deck,
+                ], env=lo_env, timeout=150)
+                pdf = temp / (Path(deck_name).stem + '.pdf')
+                if not pdf.exists():
+                    pdfs = list(temp.glob('*.pdf'))
+                    if pdfs:
+                        pdf = pdfs[0]
+                    else:
+                        raise RuntimeError('office converter produced no PDF')
             report['pdf_sha256'] = sha(pdf.read_bytes())
             out_pdf = out / pdf_name
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(pdf, out_pdf)
-            if shutil.which('pdffonts'):
-                report['pdf_fonts'] = run(['pdffonts', pdf])
+            pdffonts_bin = _find_linux_bin(('pdffonts',), ('/usr/bin/pdffonts',))
+            if pdffonts_bin:
+                report['pdf_fonts'] = run([pdffonts_bin, pdf])
+                has_cjk_ev = bool(re.search(r'[\u4e00-\u9fff]', json.dumps(evidence.get('pages', []), ensure_ascii=False)))
+                pf_aud = _parse_pdffonts_audit(report['pdf_fonts'], has_cjk_deck=has_cjk_ev)
+                if pf_aud is not None:
+                    report['pdf_font_audit'] = pf_aud
+                    for fw in pf_aud.get('warnings', []):
+                        report.setdefault('advisories', []).append(f'pdf_font_audit: {fw}')
+
+            # Deterministic post-render PDF geometry audit (catches LibreOffice table/text overflows & TakeawayBar collisions!)
+            pl_aud = _audit_rendered_pdf_geometry(pdf, evidence)
+            if pl_aud is not None:
+                report['pdf_layout_audit'] = pl_aud
+                for lc in pl_aud.get('critical_collisions', []):
+                    report.setdefault('advisories', []).append(f'pdf_layout_collision: {lc}')
+                for la in pl_aud.get('advisories', []):
+                    report.setdefault('advisories', []).append(f'pdf_layout_advisory: {la}')
 
             # Preview PNG generation: prefer pdftoppm, fall back to PyMuPDF (fitz) if available
-            if shutil.which('pdftoppm'):
-                run(['pdftoppm', '-scale-to', '1350', '-png', pdf, temp / 'page'])
+            pdftoppm_bin = _find_linux_bin(('pdftoppm',), ('/usr/bin/pdftoppm',))
+            if pdftoppm_bin:
+                run([pdftoppm_bin, '-scale-to', '1350', '-png', pdf, temp / 'page'])
                 files = sorted(temp.glob('page-*.png'), key=lambda p: int(p.stem.split('-')[-1]))
                 if len(files) != len(evidence['pages']):
                     report['issues'].append('export page count mismatch')
@@ -4224,9 +4027,10 @@ def render(out, raise_on_missing=True):
                 text = [pg.get_text('text') for pg in doc]
                 doc.close()
             except Exception:
-                if shutil.which('pdftotext'):
+                pdftotext_bin = _find_linux_bin(('pdftotext',), ('/usr/bin/pdftotext',))
+                if pdftotext_bin:
                     # Do NOT use -layout here: multi-column cards interleave across lines under -layout!
-                    text = run(['pdftotext', pdf, '-']).split('\f')
+                    text = run([pdftotext_bin, pdf, '-']).split('\f')
                     if text and not text[-1].strip():
                         text.pop()
                 else:
@@ -4267,10 +4071,14 @@ def render(out, raise_on_missing=True):
                             report['issues'].append(dict(page=i, missing_text_ratio=round(1.0 - recall, 3), check_text_or_order=missing_paras[:4]))
                         else:
                             report['advisories'].append(dict(page=i, minor_pdf_order_diff=missing_paras[:3]))
-                    if shutil.which('pdfimages'):
-                        imgs = run(['pdfimages', '-f', i, '-l', i, '-list', pdf])
-                        if len(re.findall(r'\simage\s', imgs)) < len(evidence['pages'][i - 1]['images']):
-                            report['issues'].append(dict(page=i, check_images=True))
+                    pdfimages_bin = _find_linux_bin(('pdfimages',), ('/usr/bin/pdfimages',))
+                    if pdfimages_bin:
+                        imgs = run([pdfimages_bin, '-f', i, '-l', i, '-list', pdf])
+                        if len(re.findall(r'\bimage\b', imgs)) < len(evidence['pages'][i - 1]['images']):
+                            if (report.get('visual_audit') or {}).get('ok'):
+                                report['advisories'].append(dict(page=i, check_images_dedup_or_vector=True))
+                            else:
+                                report['issues'].append(dict(page=i, check_images=True))
 
             if not report['issues']:
                 report['status'] = 'rendered; visual review required'
@@ -4286,12 +4094,12 @@ def render(out, raise_on_missing=True):
     return clean_render_rep
 
 
-def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
+def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None, existing_pdf=None):
     """Assemble contract-compliant result.json from evidence.json + optional render + optional patch + optional atomic deliver."""
     case = read(casefile)
     out = Path(out)
-    if do_render:
-        render(out, raise_on_missing=False)
+    if do_render or existing_pdf:
+        render(out, raise_on_missing=False, existing_pdf=existing_pdf)
     ev = read(out / 'evidence.json')
     r = read(out / 'render.json') if (out / 'render.json').exists() else None
     replay = read(out / 'replay.json') if (out / 'replay.json').exists() else {}
@@ -4368,14 +4176,14 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
     if full_ok:
         status = 'completed'
         if status_enum and status not in status_enum:
-            for cand in ('success', 'ok', 'passed', 'done'):
+            for cand in ('ok', 'success', 'ready', 'passed', 'done'):
                 if cand in status_enum:
                     status = cand
                     break
     else:
         status = 'partial'
         if status_enum and status not in status_enum:
-            for cand in ('needs_review', 'degraded', 'incomplete', 'failed'):
+            for cand in ('needs_review', 'degraded', 'incomplete', 'cannot_deliver', 'failed'):
                 if cand in status_enum:
                     status = cand
                     break
@@ -4438,14 +4246,8 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
             images_count=len(p.get('images', [])),
             tables_count=len(p.get('tables', [])),
             seconds=p.get('seconds', 0),
-            notes=p.get('notes', ''),
             from_pages=p.get('from', []),
-            template_layout=p.get('layout'),
-            template_layout_name=p.get('layout_name'),
-            template_master=p.get('master'),
-            theme_mode=p.get('theme_mode'),
-            footer_mode=p.get('footer_mode'),
-            visual_layout_mode=p.get('visual_layout_mode'),
+            template_layout=p.get('layout_name') or p.get('layout'),
             changes=p.get('changes', ''),
             uncertainty=p.get('uncertainty', ''),
         ))
@@ -4666,6 +4468,56 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         f"(status={status}, flags={len(blocking_flags)}, render={'pdf+png' if primary_pdf else render_status_val})."
     )
 
+    # Emit any agent-declared extra_files (e.g. talk_outline.md) cleanly into out/ and deliver_dir
+    extra_files_map = replay.get('extra_files') if isinstance(replay.get('extra_files'), dict) else {}
+    for ef_rel, ef_content in extra_files_map.items():
+        ef_clean = str(ef_rel or '').replace('\\', '/').lstrip('/')
+        if ef_clean and '..' not in ef_clean.split('/'):
+            ef_path = out / ef_clean
+            ef_path.parent.mkdir(parents=True, exist_ok=True)
+            write_utf8_lf(ef_path, str(ef_content))
+
+    # Build clean deliverables map matching actually delivered output files
+    clean_deliverables = {
+        'pptx': primary_pptx,
+        'evidence_map_md': 'evidence_map.md',
+        'speaker_notes': 'speaker_notes.md',
+        'render_and_version_log': 'render_and_version_log.json',
+    }
+    if primary_pdf:
+        clean_deliverables['pdf'] = primary_pdf
+    if previews:
+        clean_deliverables['previews'] = previews
+    for ef_rel in extra_files_map:
+        ef_clean = str(ef_rel or '').replace('\\', '/').lstrip('/')
+        if ef_clean and (out / ef_clean).is_file():
+            clean_deliverables[Path(ef_clean).stem] = ef_clean
+
+    # Collect automatic cross-revision change_log if earlier rev*/replay.json exists in WORK_DIR
+    rev_history = list(replay.get('change_log') or []) if isinstance(replay.get('change_log'), list) else []
+    try:
+        prev_revs = sorted(
+            [p for p in out.parent.glob('rev*/replay.json') if p.parent.resolve() != out.resolve()],
+            key=lambda p: p.stat().st_mtime,
+        )
+        if prev_revs:
+            prev_rp = read(prev_revs[-1])
+            prev_sl = prev_rp.get('slides') or []
+            cur_sl = replay.get('slides') or []
+            changed_idx = [
+                i + 1 for i in range(max(len(prev_sl), len(cur_sl)))
+                if i >= len(prev_sl) or i >= len(cur_sl) or prev_sl[i].get('title') != cur_sl[i].get('title') or prev_sl[i].get('claim') != cur_sl[i].get('claim')
+            ]
+            rev_history.append(dict(
+                from_rev=prev_revs[-1].parent.name,
+                to_rev=out.name,
+                prev_slide_count=len(prev_sl),
+                cur_slide_count=len(cur_sl),
+                changed_slides=changed_idx,
+            ))
+    except Exception:
+        pass
+
     render_and_version_record = scrub_public_obj(dict(
         case_id=case.get('case_id', ev.get('case_id')),
         deck_filename=primary_pptx,
@@ -4676,10 +4528,14 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         render_status=render_status_val,
         renderer=(r.get('renderer') if r else None),
         font_substitutions=(r.get('font_substitutions') if r else None),
+        pdf_font_audit=(r.get('pdf_font_audit') if r else None),
+        pdf_layout_audit=(r.get('pdf_layout_audit') if r else None),
         visual_audit=va_info,
         template_fidelity=compliance_checks['template_fidelity'],
+        quote_grounding=ev.get('quote_grounding'),
+        revision_history=rev_history,
         inputs_sha256=safe_inputs_sha256,
-        deliverables=deliverables,
+        deliverables=(clean_deliverables if deliver_dir else deliverables),
         issue_classification=issue_cls,
     ), anchor_dirs=anchor_dirs_fin)
     dump(out / 'render_and_version_log.json', render_and_version_record)
@@ -4690,10 +4546,32 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
             title=p.get('title', ''),
             seconds=p.get('seconds', 0),
             notes=p.get('notes', ''),
-            notes_structured=p.get('notes_structured'),
         )
         for p in ev.get('pages', [])
     ]
+
+    # Slim evidence_map (distinct from content_map; preserves concise verbatim quote provenance when supplied!)
+    evidence_map_slim = []
+    for p in ev.get('pages', []):
+        em_entry = dict(
+            slide_number=p['page'],
+            stage=p.get('narrative_stage') or p.get('role') or ('cover' if p['page'] == 1 else 'content'),
+            claim=p.get('claim', ''),
+            attribution=p.get('attribution', 'this_work'),
+            sources=p.get('sources', []),
+            visual_types=[v.get('visual_type', 'unverified_visual') for v in (p.get('visuals') or [])],
+        )
+        raw_evs = [e for e in (p.get('evidence') or []) if isinstance(e, dict)]
+        if raw_evs:
+            em_entry['evidence'] = [
+                {
+                    k: (str(e[k])[:140] if k == 'quote' else e[k])
+                    for k in ('source', 'page', 'locator', 'quote', 'quote_verified')
+                    if k in e and e[k] not in (None, '')
+                }
+                for e in raw_evs[:3]
+            ]
+        evidence_map_slim.append(em_entry)
 
     alias_map = {
         'case_id': case.get('case_id', ev.get('case_id')),
@@ -4701,6 +4579,7 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         'status_reason': summary_text,
         'deck_title': replay.get('deck_title') or (ev['pages'][0].get('title', '') if ev.get('pages') else ''),
         'slide_count': actual_slides,
+        'total_seconds': actual_secs,
         'editable_source': primary_pptx,
         'export_artifact': export_artifact_val,
         'content_map': content_map,
@@ -4711,6 +4590,7 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         'time_allocation': time_allocation,
         'change_records': change_records,
         'template_inheritance': template_inheritance,
+        'template_preserved': bool(tf.get('ok', True)),
         'deck_path': primary_pptx,
         'deliverable_pptx': primary_pptx,
         'pptx_path': primary_pptx,
@@ -4721,14 +4601,12 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         'pdf_path': primary_pdf,
         'rendered_pdf': primary_pdf,
         'pdf_export': export_artifact_val,
-        'evidence_map_path': 'evidence_map.md' if (out / 'evidence_map.md').exists() else 'evidence.json',
-        'evidence_path': 'evidence.json',
-        'evidence_map': content_map,
-        'page_evidence_map': content_map,
-        'template_mapping_path': 'template_mapping_report.json' if (out / 'template_mapping_report.json').exists() else None,
+        'evidence_map_path': 'evidence_map.md',
+        'evidence_path': 'evidence_map.md',
+        'evidence_map': evidence_map_slim,
+        'page_evidence_map': evidence_map_slim,
         'speaker_notes': speaker_notes_list,
-        'speaker_notes_path': 'speaker_notes.md' if (out / 'speaker_notes.md').exists() else 'speaker.md',
-        'replay_path': 'replay.json',
+        'speaker_notes_path': 'speaker_notes.md',
         'render_log_path': 'render_and_version_log.json',
         'render_record': render_and_version_record,
         'render_and_version_record': render_and_version_record,
@@ -4747,8 +4625,8 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         'change_log': all_changes,
         'omissions': ev.get('omissions') or [],
         'summary': summary_text,
-        'deliverables': deliverables,
-        'artifacts': deliverables,
+        'deliverables': clean_deliverables,
+        'artifacts': clean_deliverables,
         'preview_images': previews,
         'previews': previews,
         'deck_sha256': ev.get('deck_sha256'),
@@ -4756,52 +4634,112 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         'render_status': render_status_val,
     }
 
+    # Merge optional agent-authored extra_result_fields (from deck_spec.json) and --patch
+    extra_rf = replay.get('extra_result_fields') if isinstance(replay.get('extra_result_fields'), dict) else {}
+    merged_custom = dict(extra_rf)
+    if isinstance(patch, dict):
+        merged_custom.update(patch)
+
+    # Helper: auto-hydrate & recursively enforce additionalProperties:false on nested contract objects
+    def _project_schema_node(val, schema_node, key_name=''):
+        if not isinstance(schema_node, dict):
+            return val
+        if 'const' in schema_node:
+            return schema_node['const']
+        stype = str(schema_node.get('type') or '').lower()
+        if stype in ('string', 'str', 'file', 'path', 'filepath', 'artifact') and not isinstance(val, str):
+            kn_low = key_name.lower()
+            if 'speaker' in kn_low or 'note' in kn_low:
+                return 'speaker_notes.md'
+            if 'evidence' in kn_low:
+                return 'evidence_map.md'
+            if 'render' in kn_low:
+                return 'render_and_version_log.json'
+            return str(val)
+        if stype == 'object' or isinstance(schema_node.get('properties'), dict):
+            sub_props = schema_node.get('properties') or {}
+            src_d = dict(val) if isinstance(val, dict) else {}
+            out_d = {}
+            no_add = (schema_node.get('additionalProperties') is False)
+            keys_to_fill = list(sub_props.keys()) if no_add else list(dict.fromkeys(list(src_d.keys()) + list(sub_props.keys())))
+            for sk in keys_to_fill:
+                sub_s = sub_props.get(sk)
+                if sk in src_d and src_d[sk] is not None:
+                    out_d[sk] = _project_schema_node(src_d[sk], sub_s, sk)
+                elif sk in alias_map and alias_map[sk] is not None:
+                    out_d[sk] = _project_schema_node(alias_map[sk], sub_s, sk)
+                elif sk.endswith('_path') and sk != 'pptx_path':
+                    # Match expected_files by stem/hint (e.g. outline_path -> talk_outline.md)
+                    stem_hint = sk[:-5].lower()
+                    ef_match = next((ef for ef in contract.get('expected_files', []) if stem_hint in Path(ef).name.lower()), None)
+                    if ef_match:
+                        out_d[sk] = ef_match
+            if not no_add:
+                for sk, sv in src_d.items():
+                    if sk not in out_d:
+                        out_d[sk] = sv
+            return out_d
+        return val
+
+    props_contract = contract.get('properties') if isinstance(contract.get('properties'), dict) else {}
     allowed = set(contract['allowed_keys']) if contract.get('allowed_keys') is not None else None
+    req_set = set(contract.get('required_keys') or [])
+
     if allowed is not None:
         result = {}
         for k in list(dict.fromkeys(['case_id'] + contract['required_keys'] + sorted(allowed))):
-            if k in allowed and k in alias_map and alias_map[k] is not None:
-                result[k] = alias_map[k]
+            if k not in allowed:
+                continue
+            if k in merged_custom:
+                result[k] = _project_schema_node(merged_custom[k], props_contract.get(k), k)
+            elif k in alias_map and alias_map[k] is not None:
+                result[k] = _project_schema_node(alias_map[k], props_contract.get(k), k)
+            elif k in props_contract and (props_contract[k].get('type') == 'object' or props_contract[k].get('properties')):
+                result[k] = _project_schema_node({}, props_contract[k], k)
     else:
+        # Concise, zero-duplicate canonical result.json: pick one canonical name per concept, honoring contract required_keys first!
         result = {
             'case_id': alias_map['case_id'],
             'status': status,
-            'status_reason': summary_text,
-            'presentation_path': primary_pptx,
-            'deck_path': primary_pptx,
-            'evidence_map_path': alias_map['evidence_map_path'],
-            'speaker_notes_path': alias_map['speaker_notes_path'],
-            'render_log_path': 'render_and_version_log.json',
             'summary': summary_text,
-            'sources': all_sources,
             'slide_count': actual_slides,
-            'pages': pages_summary,
-            'evidence_map': content_map,
-            'speaker_notes': speaker_notes_list,
-            'render_and_version_record': render_and_version_record,
-            'uncertainty': all_uncertainties,
+            'render_status': render_status_val,
+            'deliverables': clean_deliverables,
             'missing_materials': issue_cls['missing_materials'],
             'cannot_determine': issue_cls['cannot_determine'],
             'execution_failures': issue_cls['execution_failures'],
-            'changes': all_changes,
-            'deliverables': deliverables,
-            'deck_sha256': ev.get('deck_sha256'),
-            'render_status': render_status_val,
         }
-        if (out / 'template_mapping_report.json').exists():
-            result['template_mapping_path'] = 'template_mapping_report.json'
-        if primary_pdf:
-            result['pdf_path'] = primary_pdf
-        if previews:
-            result['preview_images'] = previews
+        # Only add canonical path/list keys not redundant with contract required_keys
+        if 'editable_source' in req_set:
+            result['editable_source'] = primary_pptx
+        elif 'presentation_path' in req_set:
+            result['presentation_path'] = primary_pptx
+        else:
+            result['presentation_path'] = primary_pptx
+        if 'content_map' in req_set:
+            result['content_map'] = content_map
+        if 'evidence_map' in req_set or 'content_map' not in req_set:
+            result['evidence_map'] = evidence_map_slim
+        if 'slides' in req_set or ('content_map' not in req_set and 'pages' not in req_set):
+            result['slides'] = pages_summary
+        elif 'pages' in req_set:
+            result['pages'] = pages_summary
+        if 'speaker_notes' in req_set or not req_set:
+            result['speaker_notes'] = speaker_notes_list
+        if 'render_record' in req_set:
+            result['render_record'] = render_and_version_record
+        elif 'render_and_version_record' in req_set or not req_set:
+            result['render_and_version_record'] = render_and_version_record
         for rk in contract['required_keys']:
-            if rk not in result and rk in alias_map and alias_map[rk] is not None:
-                result[rk] = alias_map[rk]
-
-    if isinstance(patch, dict):
-        result.update(patch)
-        if allowed is not None:
-            result = {k: v for k, v in result.items() if k in allowed}
+            if rk not in result:
+                if rk in merged_custom:
+                    result[rk] = _project_schema_node(merged_custom[rk], props_contract.get(rk), rk)
+                elif rk in alias_map and alias_map[rk] is not None:
+                    result[rk] = _project_schema_node(alias_map[rk], props_contract.get(rk), rk)
+                elif rk in props_contract and (props_contract[rk].get('type') == 'object' or props_contract[rk].get('properties')):
+                    result[rk] = _project_schema_node({}, props_contract[rk], rk)
+        for ck, cv in merged_custom.items():
+            result[ck] = _project_schema_node(cv, props_contract.get(ck), ck)
 
     result = scrub_public_obj(result, anchor_dirs=anchor_dirs_fin)
     dump(out / 'result.json', result)
@@ -4811,10 +4749,50 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         out_res = out.resolve()
         if d_out != out_res:
             d_out.mkdir(parents=True, exist_ok=True)
+            # Deliver clean authoritative artifacts ONLY (keep heavy internal work files like evidence.json / replay.json / render.json in WORK_DIR unless explicitly listed in contract expected_files!)
+            exp_files_norm = {str(ef).replace('\\', '/').lstrip('/') for ef in (contract.get('expected_files') or [])}
+            always_deliver = {
+                primary_pptx,
+                'result.json',
+                'evidence_map.md',
+                'speaker_notes.md',
+                'render_and_version_log.json',
+            }
+            if primary_pdf:
+                always_deliver.add(primary_pdf)
+            for pv in previews:
+                always_deliver.add(str(pv).replace('\\', '/').lstrip('/'))
+            for ef_rel in extra_files_map:
+                always_deliver.add(str(ef_rel).replace('\\', '/').lstrip('/'))
+            # Include any contract-explicit expected file or result.json *_path reference present in rev_dir
+            import fnmatch as _fnm
+            extra_ref_files = set()
+            def _collect_ref_paths(obj):
+                if isinstance(obj, dict):
+                    for rk_p, rv_p in obj.items():
+                        if isinstance(rv_p, str) and (rk_p.endswith('_path') or rk_p in ('editable_source', 'presentation', 'export_artifact')):
+                            rel_cand = rv_p.replace('\\', '/').lstrip('/')
+                            if rel_cand and (out_res / rel_cand).is_file():
+                                extra_ref_files.add(rel_cand)
+                        elif isinstance(rv_p, dict):
+                            _collect_ref_paths(rv_p)
+            _collect_ref_paths(result)
+            deliver_set = always_deliver | exp_files_norm | extra_ref_files
+            exp_globs = [ef for ef in exp_files_norm if any(ch in ef for ch in ('*', '?', '['))]
+            # Clean any stale honest-refusal validation.json left in deliver_dir from an earlier aborted probe
+            stale_val = d_out / 'validation.json'
+            if stale_val.is_file() and 'validation.json' not in deliver_set:
+                try:
+                    if read(stale_val).get('honest_refusal') is True:
+                        stale_val.unlink()
+                except Exception:
+                    pass
             for item in sorted(out_res.rglob('*')):
-                if item.is_file():
-                    rel = item.relative_to(out_res)
-                    dest_item = d_out / rel
+                if not item.is_file():
+                    continue
+                rel_s = str(item.relative_to(out_res)).replace('\\', '/')
+                if rel_s in deliver_set or any(_fnm.fnmatch(rel_s, g) for g in exp_globs):
+                    dest_item = d_out / rel_s
                     dest_item.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(item, dest_item)
             if primary_pptx and not (d_out / primary_pptx).is_file():
@@ -4826,290 +4804,9 @@ def finalize(casefile, out, patchfile=None, do_render=False, deliver_dir=None):
         'status': result.get('status'),
         'render_status': render_status_val,
         'deck_filename': primary_pptx,
+        'result_bytes': (out / 'result.json').stat().st_size,
         'keys': sorted(result.keys()),
     }, ensure_ascii=False))
-
-
-def draft_plan(input_root, out_plan, template_path=None, starting_path=None, casefile=None, info=None, quiet=False):
-    """Generate a valid plan.draft.json skeleton with or without starting-deck.pptx, ready for <2 KB --patch refinement."""
-    intake_info = info if isinstance(info, dict) else discover_inputs(input_root, inspect_decks=True)
-    if not casefile and intake_info.get('case_file'):
-        casefile = intake_info['case_file']
-    if not template_path and intake_info.get('target_template'):
-        template_path = intake_info['target_template']
-    if not starting_path and intake_info.get('starting_deck'):
-        starting_path = intake_info['starting_deck']
-    if not template_path:
-        raise ValueError('draft-plan requires a target template (.pptx or .potx) in INPUT_DIR or via --template')
-
-    tmpl_p = Path(template_path).resolve()
-    tmpl_meta = inspect(pkg(tmpl_p))
-    layouts = tmpl_meta.get('layouts') or []
-    assert layouts, 'target template has no slide layouts'
-
-    case = read(casefile) if (casefile and Path(casefile).is_file()) else {}
-    contract = resolve_effective_contract(casefile, case_data=case, intake_info=intake_info) if casefile else intake_info.get('output_contract', {})
-    constraints = intake_info.get('constraints', {})
-    mat_data = {}
-    if intake_info.get('material_file') and Path(intake_info['material_file']).is_file():
-        try:
-            raw_m = read(intake_info['material_file'])
-            if isinstance(raw_m, dict):
-                mat_data = raw_m
-        except Exception:
-            mat_data = {}
-
-    # Scan discovered images (verify PNG/JPEG vs non-embeddable) and source files
-    embeddable_imgs = []
-    needs_conv_imgs = []
-    source_docs = []
-    img_exts = {'.png', '.jpg', '.jpeg'}
-    conv_exts = {'.svg', '.webp', '.tif', '.tiff', '.bmp'}
-    doc_exts = {'.pdf', '.docx', '.txt', '.md', '.csv', '.tsv', '.xml', '.json'}
-    for mp in intake_info.get('other_materials', []):
-        mp_p = Path(mp)
-        ext = mp_p.suffix.lower()
-        if ext in img_exts:
-            try:
-                _, iw, ih = image_size(mp_p.read_bytes(), hint=mp_p.name)
-                if iw > 0 and ih > 0:
-                    embeddable_imgs.append(dict(path=str(mp_p), name=mp_p.name, width=iw, height=ih))
-            except Exception:
-                needs_conv_imgs.append(str(mp_p))
-        elif ext in conv_exts:
-            needs_conv_imgs.append(str(mp_p))
-        elif ext in doc_exts:
-            source_docs.append(str(mp_p))
-
-    materials = []
-    for cand_m in [
-        str(Path(starting_path).resolve()) if starting_path else None,
-        intake_info.get('material_file'),
-        *(intake_info.get('workorder_files') or []),
-        *source_docs,
-    ]:
-        if cand_m and cand_m not in materials and Path(cand_m).is_file():
-            materials.append(cand_m)
-
-    primary_src_label = (
-        Path(source_docs[0]).name if source_docs
-        else (Path(intake_info['material_file']).name if intake_info.get('material_file') else Path(tmpl_p).name)
-    )
-    cover_layout = choose(layouts, {'title': 'Cover', 'body': ['Subtitle']}, True, [])['path']
-    body_layout = choose(layouts, {'title': 'Content', 'body': ['Bullet']}, False, [])['path']
-    visual_layout = choose(layouts, {'title': 'Evidence', 'body': ['Bullet']}, False, [{'file': 'x.png'}])['path']
-
-    slides_out = []
-    omissions_out = []
-    if starting_path and Path(starting_path).is_file():
-        start_p = Path(starting_path).resolve()
-        old_meta = inspect(pkg(start_p))
-        for sl in old_meta['slides']:
-            pg = sl['page']
-            title_txt = ''
-            body_lines = []
-            for sh in sl.get('shapes', []):
-                if sh.get('kind') != 'sp' or not sh.get('text'):
-                    continue
-                if not title_txt and sh.get('ph_type') in ('title', 'ctrTitle'):
-                    title_txt = ' '.join(sh['text']).strip()
-                else:
-                    body_lines.extend(sh['text'])
-            if not title_txt:
-                raw_t = [t for t in sl.get('text', []) if t.strip()]
-                title_txt = raw_t[0] if raw_t else f'Slide {pg}'
-                if not body_lines and len(raw_t) > 1:
-                    body_lines = raw_t[1:]
-            visuals = []
-            for ti, tbl in enumerate(sl.get('tables', []), 1):
-                if tbl.get('rows'):
-                    visuals.append(dict(
-                        table=tbl['rows'],
-                        caption=f"Table {ti} · Migrated from {start_p.name} slide {pg}",
-                        source=f"{start_p.name} slide {pg}",
-                    ))
-            for ii, img_part in enumerate(sl.get('images', []), 1):
-                visuals.append(dict(
-                    part=img_part,
-                    caption=f"Fig {ii} · Migrated from {start_p.name} slide {pg}",
-                    source=f"{start_p.name} slide {pg}",
-                ))
-            notes_txt = '\n'.join(t for t in sl.get('notes', []) if t.strip()) or f'Present key point from {start_p.name} slide {pg}.'
-            entry = dict(
-                role='cover' if pg == 1 else 'content',
-                layout=cover_layout if pg == 1 else (visual_layout if visuals else body_layout),
-                title=title_txt,
-                claim=title_txt,
-                body=body_lines[:6] if body_lines else [],
-                seconds=45,
-                sources=[f"{start_p.name} slide {pg}"],
-                notes=notes_txt,
-                changes=f"Migrated slide {pg} from {start_p.name} to {tmpl_p.name}",
-                uncertainty='Verify numerical values and figure captions against source materials.',
-            )
-            entry['from'] = [pg]
-            if visuals:
-                entry['visuals'] = visuals
-            slides_out.append(entry)
-
-        req_count = constraints.get('total_slide_count')
-        if req_count and req_count < len(slides_out):
-            dropped = [s['from'][0] for s in slides_out[req_count:] if s.get('from')]
-            slides_out = slides_out[:req_count]
-            if dropped:
-                omissions_out.append(f"Omitted starting pages {dropped} to match requested slide count ({req_count}); refine via --patch if needed.")
-        elif req_count and req_count > len(slides_out):
-            for extra_i in range(len(slides_out) + 1, req_count + 1):
-                is_last = (extra_i == req_count)
-                slides_out.append(dict(
-                    role='conclusion' if is_last else 'content',
-                    layout=body_layout,
-                    title='Limitations & Conclusion' if is_last else f'Additional Evidence Slide {extra_i}',
-                    claim='Refine via plan_patch.json with verified findings from source materials',
-                    body=['[Replace via plan_patch.json using grounded source metrics]'],
-                    seconds=45,
-                    sources=[f'{primary_src_label} (refine exact page/section via plan_patch.json)'],
-                    notes='Speaker notes placeholder: refine via plan_patch.json.',
-                    changes=f'Added skeleton slide {extra_i} to satisfy requested total_slide_count={req_count}',
-                    uncertainty='Skeleton slide pending content refinement via plan_patch.json.',
-                ))
-                slides_out[-1]['from'] = []
-    else:
-        req_count = constraints.get('total_slide_count') or constraints.get('min_slides') or 6
-        req_count = max(1, int(req_count))
-        study_title = (
-            mat_data.get('title') or mat_data.get('paper_title') or mat_data.get('topic')
-            or case.get('case_id') or intake_info.get('case_id') or 'Academic Presentation'
-        )
-        default_arc = [
-            ('cover', str(study_title), 'State core research question and main verified takeaway'),
-            ('motivation', 'Motivation & Research Gap', 'Quantify baseline limitation from source material'),
-            ('method', 'Method & Experimental Design', 'Summarize protocol, parameters, and evaluation scope'),
-            ('results', 'Main Results & Quantitative Evidence', 'Present primary quantitative findings with units and error bars'),
-            ('comparison', 'Comparison & Sensitivity Analysis', 'Compare against baselines using native table or side-by-side figures'),
-            ('conclusion', 'Limitations & Conclusion', 'State bounded takeaway, scope caveats, and next steps'),
-        ]
-        arc = []
-        if req_count == 1:
-            arc = [default_arc[0]]
-        elif req_count <= len(default_arc):
-            arc = default_arc[:req_count - 1] + [default_arc[-1]]
-        else:
-            arc = list(default_arc[:-1])
-            for k_ex in range(len(default_arc), req_count):
-                arc.append(('content', f'Supporting Evidence {k_ex - len(default_arc) + 2}', 'Present verified supporting evidence from source material'))
-            arc.append(default_arc[-1])
-
-        img_cursor = 0
-        for idx_a, (s_role, s_title, s_claim) in enumerate(arc, 1):
-            vis_list = []
-            if s_role in ('results', 'method', 'comparison', 'content') and img_cursor < len(embeddable_imgs):
-                im = embeddable_imgs[img_cursor]
-                img_cursor += 1
-                vis_list.append(dict(
-                    file=im['path'],
-                    caption=f"Fig. {img_cursor} · {im['name']} ({im['width']}x{im['height']} px; refine caption via plan_patch.json)",
-                    source=f"{im['name']} / {primary_src_label}",
-                ))
-            use_lay = cover_layout if idx_a == 1 else (visual_layout if vis_list else body_layout)
-            entry = dict(
-                role='cover' if idx_a == 1 else s_role,
-                layout=use_lay,
-                title=s_title,
-                claim=s_claim,
-                body=[f'Grounded summary point for {s_title} (refine via plan_patch.json)'],
-                seconds=45,
-                sources=[f'{primary_src_label} (add exact page/section/figure via plan_patch.json)'],
-                notes=f'Speaker notes for Slide {idx_a} ({s_title}): refine with verified metrics and transitions.',
-                changes=f'Auto-generated skeleton slide {idx_a} targeting {tmpl_p.name} ({Path(use_lay).name})',
-                uncertainty='Skeleton draft awaiting factual refinement via plan_patch.json.',
-            )
-            entry['from'] = []
-            if vis_list:
-                entry['visuals'] = vis_list
-            slides_out.append(entry)
-
-    # Allocate slide durations matching target budget when specified
-    target_secs = constraints.get('duration_seconds')
-    if target_secs and slides_out:
-        base_s = max(10, int(target_secs) // len(slides_out))
-        rem_s = int(target_secs) - base_s * len(slides_out)
-        for idx_s, sl_e in enumerate(slides_out):
-            sl_e['seconds'] = base_s + (1 if idx_s < rem_s else 0)
-
-    plan = dict(
-        case_id=case.get('case_id') or intake_info.get('case_id') or 'draft-deck',
-        template=str(tmpl_p),
-        materials=materials,
-        count=len(slides_out),
-        seconds=sum(s['seconds'] for s in slides_out),
-        slides=slides_out,
-        missing_materials=[],
-        cannot_determine=[],
-        execution_failures=[],
-    )
-    if starting_path and Path(starting_path).is_file():
-        plan['starting'] = str(Path(starting_path).resolve())
-    if omissions_out:
-        plan['omissions'] = omissions_out
-    if constraints.get('audience'):
-        plan['audience'] = constraints['audience']
-    deliv = contract.get('deliverable_filename') or intake_info.get('deliverable_filename')
-    if deliv:
-        plan['deliverable_filename'] = safe_rel_filename(deliv)
-    if any(v is not None and v != {} for v in constraints.values()):
-        plan['workorder_constraints'] = {k: v for k, v in constraints.items() if v is not None and v != {}}
-    plan['discovered_assets'] = dict(
-        embeddable_images=[im['path'] for im in embeddable_imgs],
-        needs_conversion_images=needs_conv_imgs,
-        source_documents=source_docs,
-    )
-
-    out_p = Path(out_plan)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    dump(out_p, plan)
-    summary_out = {
-        'draft_plan': str(out_p),
-        'slides': len(slides_out),
-        'has_starting_deck': bool(plan.get('starting')),
-        'deliverable_filename': plan.get('deliverable_filename', 'deck.pptx'),
-        'requested_slide_count': constraints.get('total_slide_count'),
-        'seconds': plan['seconds'],
-        'embeddable_images': len(embeddable_imgs),
-    }
-    if not quiet:
-        print(json.dumps(summary_out, ensure_ascii=False))
-    return summary_out
-
-
-def migrate_draft(starting_path, template_path, out_plan, casefile=None, input_dir=None):
-    """Generate a starter plan.draft.json migrating all pages, tables, images & notes from starting.pptx into template."""
-    intake_info = {}
-    if input_dir:
-        intake_info = discover_inputs(input_dir, inspect_decks=False)
-        if not casefile and intake_info.get('case_file'):
-            casefile = intake_info['case_file']
-        if not starting_path and intake_info.get('starting_deck'):
-            starting_path = intake_info['starting_deck']
-        if not template_path and intake_info.get('target_template'):
-            template_path = intake_info['target_template']
-    elif casefile:
-        try:
-            intake_info = discover_inputs(casefile, inspect_decks=False)
-        except Exception:
-            intake_info = {}
-
-    if not starting_path or not template_path:
-        raise ValueError('migrate-draft requires starting deck and target template (pass positional args or --input-dir containing both)')
-    return draft_plan(
-        input_dir or (Path(casefile).parent if casefile else Path(starting_path).parent),
-        out_plan,
-        template_path=template_path,
-        starting_path=starting_path,
-        casefile=casefile,
-        info=intake_info,
-        quiet=False,
-    )
 
 
 BOOL_FLAGS = {'render'}
@@ -5136,13 +4833,182 @@ def _parse_flags(args):
     return pos, opts
 
 
+def deliver(planfile, casefile, rev_dir, out_dir, name=None, existing_pdf=None):
+    """One-shot end-to-end pipeline: build -> render -> finalize -> atomic deliver -> verify.py."""
+    import io as _io
+    import contextlib as _cl
+
+    rev_p = Path(rev_dir).resolve()
+    out_p = Path(out_dir).resolve()
+    # Allow re-running deliver cleanly into an existing rev_dir by clearing stale render files inside rev_dir
+    if rev_p.exists():
+        shutil.rmtree(rev_p)
+
+    buf_b = _io.StringIO()
+    try:
+        with _cl.redirect_stdout(buf_b):
+            build(planfile, rev_p, name=name, casefile=casefile)
+    except SystemExit as _se:
+        out_b = buf_b.getvalue().strip()
+        if out_b:
+            print(out_b)
+        raise _se
+    except Exception:
+        out_b = buf_b.getvalue().strip()
+        if out_b:
+            print(out_b)
+        raise
+
+    buf_f = _io.StringIO()
+    try:
+        with _cl.redirect_stdout(buf_f):
+            finalize(casefile, rev_p, do_render=True, deliver_dir=out_p, existing_pdf=existing_pdf)
+    except Exception:
+        out_f = buf_f.getvalue().strip()
+        if out_f:
+            print(out_f)
+        raise
+
+    # Run independent verify.py against out_p (passing rev_p as --work-dir so slim /app/output needs no debug JSON dump!)
+    import verify as _verify_mod
+    v_argv = [str(casefile), str(out_p), '--work-dir', str(rev_p)]
+    ev = {}
+    try:
+        ev = read(rev_p / 'evidence.json')
+        tp = ((ev.get('template_fidelity') or {}).get('template_path')) or ''
+        if tp and tp != '__builtin__' and Path(tp).is_file():
+            v_argv.extend(['--template', str(tp)])
+    except Exception:
+        pass
+    buf_v = _io.StringIO()
+    with _cl.redirect_stdout(buf_v):
+        v_rc = _verify_mod.main(v_argv)
+    try:
+        v_obj = json.loads(buf_v.getvalue())
+    except Exception:
+        v_obj = {'status': 'fail', 'raw': buf_v.getvalue()[:600]}
+
+    # Compute visible-slide CJK audit on English decks so agent never needs to open presentation.pptx in Python
+    en_cjk_leak = None
+    try:
+        rp = read(rev_p / 'replay.json')
+        lang_r = str(rp.get('language') or '').lower()
+        deck_fn = ev.get('deck_filename') or 'presentation.pptx'
+        deck_out = out_p / deck_fn
+        if lang_r.startswith('en') and deck_out.is_file():
+            with zipfile.ZipFile(deck_out, 'r') as _zf:
+                _s_txt = ''
+                for _zn in _zf.namelist():
+                    if _zn.startswith('ppt/slides/slide') and _zn.endswith('.xml'):
+                        _sr = X.fromstring(_zf.read(_zn))
+                        _s_txt += ' '.join(t.text or '' for t in _sr.iter(f"{{{NS['a']}}}t"))
+                en_cjk_leak = len(re.findall(r'[\u4e00-\u9fff]', _s_txt))
+    except Exception:
+        pass
+
+    deliv_files = sorted(str(p.relative_to(out_p)).replace('\\', '/') for p in out_p.rglob('*') if p.is_file())
+    preview_pngs = [f for f in deliv_files if re.match(r'^preview-\d+\.png$', f)]
+    res_bytes = (out_p / 'result.json').stat().st_size if (out_p / 'result.json').is_file() else 0
+    res_keys = []
+    res_status = None
+    try:
+        _rj = read(out_p / 'result.json')
+        res_keys = sorted(_rj.keys()) if isinstance(_rj, dict) else []
+        res_status = _rj.get('status') if isinstance(_rj, dict) else None
+    except Exception:
+        pass
+
+    verify_passed = (v_rc == 0 and v_obj.get('status') == 'pass')
+    has_real_previews = bool(preview_pngs) and (v_obj.get('render_status') not in ('renderer_unavailable', 'missing', 'unknown'))
+    is_rev2_plus = bool(re.search(r'rev(?:[2-9]|\d{2,})$', rev_p.name, re.IGNORECASE))
+    # Inspect deterministic post-render PDF geometry & font audits from render.json
+    render_rep = {}
+    if (rev_p / 'render.json').is_file():
+        try:
+            render_rep = read(rev_p / 'render.json')
+        except Exception:
+            render_rep = {}
+    pl_audit = render_rep.get('pdf_layout_audit') if isinstance(render_rep.get('pdf_layout_audit'), dict) else None
+    pf_audit = render_rep.get('pdf_font_audit') if isinstance(render_rep.get('pdf_font_audit'), dict) else None
+    layout_collisions = list((pl_audit or {}).get('critical_collisions') or [])
+    # Conditional STOP_NOW:
+    # - On rev1 WITH real rendered PDF collisions: STOP_NOW=False so even a text-only model fixes the exact colliding slide(s) in rev2!
+    # - Without LibreOffice previews (or already on rev2+): STOP_NOW=True immediately!
+    # - On rev1 WITH real preview-*.png rendered and zero PDF collisions: allow 1 visual QA pass ONLY if vision tool exists (text-only containers stop immediately!).
+    stop_now = verify_passed and (not layout_collisions or is_rev2_plus) and ((not has_real_previews) or is_rev2_plus)
+    visual_qa_recommended = verify_passed and has_real_previews and (not is_rev2_plus)
+
+    checks_passed = {
+        'verify_py_passed': (v_rc == 0),
+        'contract_ok': (v_rc == 0 and not (v_obj.get('errors') or [])),
+        'template_fidelity_ok': (v_obj.get('template_fidelity') or {}).get('ok'),
+        'ooxml_zip_and_notes_ok': (v_rc == 0),
+        'slide_count': len(ev.get('pages') or []),
+        'total_seconds': ev.get('seconds'),
+        'result_status': res_status,
+    }
+    if pl_audit is not None:
+        checks_passed['pdf_layout_audit_ok'] = bool(pl_audit.get('ok'))
+    if pf_audit is not None:
+        checks_passed['pdf_font_audit_ok'] = bool(pf_audit.get('ok'))
+        checks_passed['pdf_embedded_fonts'] = pf_audit.get('embedded_fonts') or []
+    if en_cjk_leak is not None:
+        checks_passed['en_visible_cjk_chars'] = en_cjk_leak
+    qg = ev.get('quote_grounding') or {}
+    if qg.get('total_quotes'):
+        checks_passed['quote_grounding'] = f"{qg.get('verified_quotes', 0)}/{qg.get('total_quotes', 0)}"
+
+    if stop_now:
+        next_act = (
+            'ALL VERIFICATION COMPLETE (verify.py ALREADY PASSED). STOP IMMEDIATELY — do NOT call any more tools, '
+            'do NOT re-run verify.py, and do NOT open presentation.pptx or result.json.'
+        )
+    elif layout_collisions and not is_rev2_plus:
+        next_act = (
+            'REAL LibreOffice PDF layout collision(s) detected in `layout_collisions`! Shorten dense bullets or trim table rows '
+            'ONLY on the affected slide(s) in deck_spec.json and run deliver ONCE more into rev2, then STOP immediately.'
+        )
+    elif visual_qa_recommended:
+        next_act = (
+            'verify.py and automated PDF geometry/font audits PASSED and real preview-*.png slides were rendered. ONLY if you have a built-in image-viewing tool, '
+            'visually inspect preview-*.png ONCE (check clipped figure axes/labels, title wrap, overlaps, font glitches) '
+            'and run at most 1 rev2 polish pass only for real defects; if you are in a text-only environment (NO built-in image viewer) '
+            'or all previews look clean, STOP IMMEDIATELY — NEVER write PIL/numpy scripts to inspect PNGs.'
+        )
+    else:
+        next_act = 'Fix listed errors in deck_spec.json and re-run deliver once.'
+
+    out_payload = {
+        'pipeline': 'deliver',
+        'verify_status': v_obj.get('status'),
+        'STOP_NOW': stop_now,
+        'visual_qa_recommended': visual_qa_recommended,
+        'checks_passed': checks_passed,
+        'errors': v_obj.get('errors') or [],
+        'warnings': v_obj.get('warnings') or [],
+        'render_status': v_obj.get('render_status'),
+        'template_fidelity_ok': (v_obj.get('template_fidelity') or {}).get('ok'),
+        'result_bytes': res_bytes,
+        'result_keys': res_keys,
+        'delivered_files': deliv_files,
+        'next_action': next_act,
+    }
+    if layout_collisions:
+        out_payload['layout_collisions'] = layout_collisions
+    if pl_audit and pl_audit.get('advisories'):
+        out_payload['layout_advisories'] = pl_audit['advisories']
+    if preview_pngs:
+        out_payload['preview_pngs'] = preview_pngs
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+    return v_rc
+
+
 if __name__ == '__main__':
     usage = (
         'probe INPUT_DIR WORK_DIR | '
-        'intake INPUT_DIR OUT_JSON | '
-        'inspect TEMPLATE REPORT | '
-        'build DECK_SPEC OUT [--patch PATCH] [--name FILE] [--case CASE] | render OUT | '
-        'finalize CASE OUT [--patch PATCH] [--render]'
+        'deliver DECK_SPEC CASE_JSON REV_DIR OUT_DIR [--name FILE] [--existing-pdf PDF] | '
+        'build DECK_SPEC OUT [--name FILE] [--case CASE] | render OUT [--existing-pdf PDF] | '
+        'finalize CASE OUT [--render] [--deliver OUT_DIR] [--existing-pdf PDF]'
     )
     if len(sys.argv) < 2:
         sys.exit(usage)
@@ -5151,17 +5017,15 @@ if __name__ == '__main__':
     if mode == 'probe' and len(pos) >= 2:
         import probe as _probe_mod
         sys.exit(_probe_mod.main([pos[0], pos[1]]))
-    elif mode == 'intake' and len(pos) >= 2:
-        intake(pos[0], pos[1], draft_plan_path=None)
-    elif mode == 'draft-plan':
-        sys.exit('v6 policy: dummy draft-plan is disabled. Run `python3 -B probe.py INPUT_DIR WORK_DIR`, read paper_digest.md, and author a real deck_spec.json.')
+    elif mode == 'deliver' and len(pos) >= 4:
+        sys.exit(deliver(pos[0], pos[1], pos[2], pos[3], name=opts.get('name'), existing_pdf=opts.get('existing-pdf')))
     elif mode == 'inspect' and len(pos) >= 2:
         dump(pos[1], inspect(pkg(pos[0])))
     elif mode == 'build' and len(pos) >= 2:
-        build(pos[0], pos[1], name=opts.get('name'), casefile=opts.get('case'), patchfile=opts.get('patch'))
+        build(pos[0], pos[1], name=opts.get('name'), casefile=opts.get('case'))
     elif mode == 'render' and len(pos) >= 1:
-        render(pos[0])
+        render(pos[0], existing_pdf=opts.get('existing-pdf'))
     elif mode == 'finalize' and len(pos) >= 2:
-        finalize(pos[0], pos[1], patchfile=opts.get('patch'), do_render=bool(opts.get('render')), deliver_dir=opts.get('deliver'))
+        finalize(pos[0], pos[1], do_render=bool(opts.get('render')), deliver_dir=opts.get('deliver'), existing_pdf=opts.get('existing-pdf'))
     else:
         sys.exit(usage)

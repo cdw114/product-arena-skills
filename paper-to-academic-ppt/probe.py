@@ -21,6 +21,7 @@ import csv
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -55,8 +56,8 @@ TAB_CAP_RE = re.compile(
 )
 _SCHEMATIC_CUES = re.compile(
     r"\b(schematic|diagram|overview|workflow|pipeline|architecture|framework|illustration|cartoon|conceptual|proposed\s+mechanism|"
-    r"setup|apparatus|layout|structure\s+of|hardware|station|furnace|robot(?:ic)?|control\s+system|communication|network|interface|photograph|photo)\b|"
-    r"(示意图|结构图|流程图|架构图|机理示意|概念图|装置|设备|硬件|通信|控制架构|实物图|照片)",
+    r"setup|apparatus|layout|structure\s+of|block\s+diagram|system\s+design|photograph|photo)\b|"
+    r"(示意图|结构图|流程图|架构图|机理示意|概念图|装置|框架图|实物图|照片)",
     re.IGNORECASE,
 )
 _EXPLICIT_SCHEMATIC_CUES = re.compile(
@@ -65,10 +66,11 @@ _EXPLICIT_SCHEMATIC_CUES = re.compile(
     re.IGNORECASE,
 )
 _QUANT_PLOT_CUES = re.compile(
-    r"\b(plot|curve|spectra|spectrum|efficiency|accuracy|error\s+rate|vs\.?|versus|correlation|distribution|forest\s+plot|benchmark|ablation|kinetic|tafel|faradaic|"
-    r"mortality|hazard|rate\s+ratio|risk\s+ratio|probability|performance|throughput|latency|rmse|bleu|f1|auc|yield|selectivity|current\s+density|potential|measured|"
-    r"experimental\s+(?:data|results?|plot|curve|measurements?|values?))\b|"
-    r"(实验数据|曲线|光谱|效率|准确率|误差|对比|相关性|分布|消融|法拉第|动力学)",
+    r"\b(plots?|curves?|charts?|graphs?|histograms?|scatter|box\s+plot|bar\s+chart|spectra|spectrum|"
+    r"efficiency|accuracy|error\s+rates?|error\s+bars?|confidence\s+interval|loss|convergence|vs\.?|versus|correlation|"
+    r"distribution|benchmark|ablation|comparison|measured|median\s+of|performance|throughput|latency|"
+    r"experimental\s+(?:data|results?|plots?|curves?|measurements?|values?)|(?:training|test|validation)\s+set)\b|"
+    r"(实验数据|曲线|误差|对比|相关性|分布|消融|基准|统计)",
     re.IGNORECASE,
 )
 _ERRATUM_CUES = re.compile(
@@ -124,8 +126,8 @@ PROSE_VERB_START_RE = re.compile(
     re.IGNORECASE,
 )
 QUANT_RE = re.compile(
-    r"(?:\b\d+(?:\.\d+)?\s*(?:%|mA\s*cm|mV|V\s*vs|kJ|eV|nm|µm|um|ms|min|h\b|hours?|days?|×|x\b|fold|K\b|°C|pH|pD|M\b|mM)|"
-    r"\b(?:KIE|FE|TOF|TON|RMSE|ACC|R2|R²|p\s*[<≤=]\s*0\.\d+|Tafel)\b)",
+    r"(?:\b\d+(?:\.\d+)?\s*(?:%|±|\+/-|ms|min|h\b|hours?|days?|mm|cm|µm|um|nm|kg|mg|mL|kJ|eV|Hz|K\b|°C|×|x\b|fold)|"
+    r"\b(?:n\s*=\s*\d+|SD|SEM|CI|R2|R²|RMSE|MAE|p\s*[<≤=]\s*0\.\d+)\b)",
     re.IGNORECASE,
 )
 
@@ -169,7 +171,16 @@ def _is_light_bg_png(png_path: Path) -> bool:
 def _trim_white_margin(png_path: Path, pad_px: int = 12) -> tuple[int, int, float]:
     """Trim uniform white borders cleanly without touching figure content; return (w, h, ink_ratio)."""
     if Image is None:
-        return (0, 0, 0.0)
+        w, h = _png_or_img_size(png_path)
+        if w <= 0 or h <= 0:
+            return (0, 0, 0.0)
+        try:
+            from deck import inspect_png_blank
+            chk = inspect_png_blank(png_path, force_stdlib=True)
+            ratio = float(chk.get("non_bg_ratio") or 0.0)
+            return (w, h, round(ratio, 4))
+        except Exception:
+            return (w, h, 0.05)
     with Image.open(png_path) as im:
         rgb = im.convert("RGB")
         gray = rgb.convert("L")
@@ -233,8 +244,8 @@ def _is_prose_block(b: tuple, page_w: float, page_h: float) -> bool:
     bw = x1 - x0
     bh = y1 - y0
     words = txt.split()
-    # Long narrative paragraph in a column
-    if len(txt) >= 180 and len(words) >= 28 and bh >= 32:
+    # Long narrative paragraph in a column (never a narrow <24%-width figure legend / formula stack)
+    if len(txt) >= 180 and len(words) >= 28 and bw >= 0.24 * page_w and bh >= 32:
         return True
     if len(txt) >= 110 and len(words) >= 18 and bw >= 0.34 * page_w and bh >= 24:
         return True
@@ -350,11 +361,11 @@ def _extract_pdf_figures(doc: Any, assets_dir: Path, pdf_name: str) -> list[dict
                     continue
                 if r.width < 1.0 and r.height < 1.0:
                     continue
-                # Detect top running-header divider rules (e.g. Nature/Science "Article" rule at y ~ 45-55pt)
+                # Detect top running-header divider rules (full-width thin rule near top margin)
                 if r.height <= 3.0 and r.width >= 0.60 * pw and r.y1 <= 65.0:
                     header_rule_y = max(header_rule_y, float(r.y1))
                     continue
-                # Ignore Science/Nature 3-col vertical separator rules & full-width horizontal header/footer rules
+                # Ignore multi-column vertical separator rules & full-width horizontal header/footer rules
                 if (r.width <= 3.0 and r.height >= 120.0) or (r.height <= 3.0 and r.width >= 0.60 * pw):
                     continue
                 # Ignore running page header/footer hairlines
@@ -369,7 +380,7 @@ def _extract_pdf_figures(doc: Any, assets_dir: Path, pdf_name: str) -> list[dict
             draw_rects = [r for r in draw_rects if r[3] > page_y_ceil]
 
         _HEADER_TEXT_RE = re.compile(
-            r"^(?:Article|Letter|Review|Perspective|Analysis|Brief\s+Communication|Nature\s*\|)\b",
+            r"^(?:Article|Letter|Review|Perspective|Analysis|Brief\s+Communication|Research\s+Article|Original\s+Article|Short\s+Communication)\b",
             re.IGNORECASE,
         )
         prose_blocks = [b for b in raw_blocks if len(b) >= 5 and isinstance(b[4], str) and _is_prose_block(b, pw, ph)]
@@ -445,7 +456,7 @@ def _extract_pdf_figures(doc: Any, assets_dir: Path, pdf_name: str) -> list[dict
                         if has_vis_below:
                             y_ceil = max(y_ceil, pb_y1 + 4.0)
 
-                y_floor = cy0 - 3.0  # STRICTLY ABOVE CAPTION!
+                y_floor = cy0 - 1.5  # STRICTLY ABOVE CAPTION (keep bottom x-axis labels intact!)
 
                 # Science/Nature wide top-banner figure with a narrow single-column caption underneath:
                 # if no prose blocks live in the horizontal band [y_ceil, y_floor] across full page width,
@@ -499,23 +510,24 @@ def _extract_pdf_figures(doc: Any, assets_dir: Path, pdf_name: str) -> list[dict
             uy1 = min(y_floor, max(r[3] for r in vis_hits))
 
             # Expand to include adjacent figure-internal axis/panel labels (never caption or prose!)
+            # Allow multi-word axis titles sitting right above the caption top (y_floor = cy0 - 1.5).
             for sb in short_text_blocks:
                 bx0, by0, bx1, by1 = float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
-                if by0 < y_ceil - 2 or by1 > y_floor:
+                if by0 < y_ceil - 2.0 or by1 > cy0 - 0.5:
                     continue
-                if bx0 < sx0 - 14 or bx1 > sx1 + 14:
+                if bx0 < sx0 - 18.0 or bx1 > sx1 + 18.0:
                     continue
-                # Must be close to the graphic bounding box
-                if (bx0 <= ux1 + 38 and bx1 >= ux0 - 38 and by0 <= uy1 + 28 and by1 >= uy0 - 28):
+                # Must be close to the graphic bounding box (generous vertical reach for bottom x-axis labels)
+                if (bx0 <= ux1 + 42.0 and bx1 >= ux0 - 42.0 and by0 <= uy1 + 44.0 and by1 >= uy0 - 30.0):
                     ux0 = min(ux0, bx0)
                     uy0 = min(uy0, by0)
                     ux1 = max(ux1, bx1)
                     uy1 = max(uy1, by1)
 
-            clip_x0 = max(sx0 - 4.0, ux0 - 8.0)
+            clip_x0 = max(sx0 - 4.0, ux0 - 9.0)
             clip_y0 = max(y_ceil, uy0 - 8.0)
-            clip_x1 = min(sx1 + 4.0, ux1 + 8.0)
-            clip_y1 = min(y_floor, uy1 + 8.0)
+            clip_x1 = min(sx1 + 4.0, ux1 + 9.0)
+            clip_y1 = min(cy0 - 1.0, uy1 + 10.0)
             if (clip_x1 - clip_x0) < 60 or (clip_y1 - clip_y0) < 45:
                 continue
 
@@ -689,6 +701,377 @@ def _extract_pdf_tables(doc: Any, pdf_name: str, figures: list[dict[str, Any]] |
     return tables
 
 
+def _extract_tex_source(tex_path: Path) -> str:
+    """Stdlib-only LaTeX (.tex or .tar.gz) section, caption, and tabular extractor."""
+    import tarfile
+
+    out_lines = [f"## LaTeX Source: {tex_path.name}"]
+    tex_texts: list[tuple[str, str]] = []
+    try:
+        if tex_path.suffix.lower() == ".tex":
+            tex_texts.append((tex_path.name, tex_path.read_text(encoding="utf-8", errors="replace")))
+        elif tex_path.name.lower().endswith((".tar.gz", ".tgz")):
+            with tarfile.open(tex_path, "r:gz") as tf:
+                for mem in sorted(tf.getmembers(), key=lambda m: m.name):
+                    if mem.isfile() and mem.name.lower().endswith(".tex") and mem.size < 2_000_000:
+                        fobj = tf.extractfile(mem)
+                        if fobj:
+                            tex_texts.append((mem.name, fobj.read().decode("utf-8", errors="replace")))
+        for name_t, raw in tex_texts[:12]:
+            clean = re.sub(r"(?m)(?<!\\)%.*$", "", raw)
+            out_lines.append(f"### File: {name_t}")
+            for m in re.finditer(r"\\(?:title|section|subsection|caption)\*?\{([^{}]{4,400})\}", clean):
+                out_lines.append("- " + _clean_ws(m.group(1)))
+            for m in re.finditer(r"\\begin\{tabular\}.*?\\end\{tabular\}", clean, re.S):
+                out_lines.append("[LaTeX Table]")
+                for row_s in m.group(0).split(r"\\")[:12]:
+                    if "&" in row_s:
+                        cells = [_clean_ws(re.sub(r"\\[a-zA-Z]+\*?(\[[^\]]*\])?", "", c)) for c in row_s.split("&")]
+                        if any(cells):
+                            out_lines.append("| " + " | ".join(cells) + " |")
+            body_txt = _clean_ws(re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})?", " ", clean))
+            if body_txt:
+                out_lines.append(body_txt[:2200])
+    except Exception as e:
+        out_lines.append(f"[LaTeX read error: {e}]")
+    return "\n".join(out_lines[:240])
+
+
+def _try_ocr_pdf_pages(doc: Any = None, pdf_path: Path | None = None, page_count: int = 0, max_pages: int = 8) -> list[str]:
+    """Linux-first container tesseract OCR fallback for scanned image-only PDFs (works with fitz OR pure pdftoppm)."""
+    import tempfile as _tempfile
+
+    tess = shutil.which("tesseract") or ("/usr/bin/tesseract" if Path("/usr/bin/tesseract").is_file() else None)
+    if not tess:
+        return []
+    pdftoppm = shutil.which("pdftoppm") or ("/usr/bin/pdftoppm" if Path("/usr/bin/pdftoppm").is_file() else None)
+    n_pages = min(int(doc.page_count if doc is not None else page_count), max_pages)
+    if n_pages <= 0 or (doc is None and (pdf_path is None or not pdftoppm)):
+        return []
+    ocr_texts: list[str] = []
+    with _tempfile.TemporaryDirectory(prefix="ppt_ocr_") as td:
+        for i in range(n_pages):
+            img_p = Path(td) / f"p{i+1}.png"
+            try:
+                if doc is not None:
+                    pix = doc[i].get_pixmap(dpi=200)
+                    pix.save(str(img_p))
+                else:
+                    subprocess.run(
+                        [pdftoppm, "-png", "-r", "200", "-f", str(i + 1), "-l", str(i + 1), "-singlefile", str(pdf_path), str(img_p.with_suffix(""))],
+                        check=True, capture_output=True, timeout=30,
+                    )
+                if not img_p.is_file():
+                    ocr_texts.append("")
+                    continue
+                try:
+                    txt = subprocess.check_output(
+                        [tess, str(img_p), "stdout", "-l", "eng+chi_sim"],
+                        text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL, timeout=30,
+                    )
+                except Exception:
+                    txt = subprocess.check_output(
+                        [tess, str(img_p), "stdout"],
+                        text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL, timeout=30,
+                    )
+            except Exception:
+                txt = ""
+            ocr_texts.append(txt.strip())
+    return ocr_texts
+
+
+def _check_mupdf_fatal_warnings(warnings_str: str) -> bool:
+    low = (warnings_str or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "format error",
+            "non-page object",
+            "cannot find",
+            "broken",
+            "syntax error",
+            "corrupt",
+            "damaged",
+            "xref",
+            "trailer",
+            "eof",
+        )
+    )
+
+
+def _poppler_page_size_pt(pdf_path: Path, page_num: int) -> tuple[float, float]:
+    """Read PDF page dimensions in points via pdfinfo when PyMuPDF is absent."""
+    pdfinfo = shutil.which("pdfinfo") or ("/usr/bin/pdfinfo" if Path("/usr/bin/pdfinfo").is_file() else None)
+    if pdfinfo:
+        try:
+            out = subprocess.check_output(
+                [pdfinfo, "-f", str(page_num), "-l", str(page_num), str(pdf_path)],
+                text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL, timeout=15,
+            )
+            m = re.search(r"Page\s+\d+\s+size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts", out) or re.search(
+                r"Page\s+size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts", out
+            )
+            if m:
+                return (float(m.group(1)), float(m.group(2)))
+        except Exception:
+            pass
+    return (612.0, 792.0)
+
+
+def _extract_pdf_figures_poppler(pdf_path: Path, assets_dir: Path, pdf_name: str, dpi: int = 300) -> list[dict[str, Any]]:
+    """Pure-stdlib + Poppler (`pdftotext -bbox-layout` + `pdftoppm`) caption-anchored figure extractor when PyMuPDF is absent."""
+    pdftotext = shutil.which("pdftotext") or ("/usr/bin/pdftotext" if Path("/usr/bin/pdftotext").is_file() else None)
+    pdftoppm = shutil.which("pdftoppm") or ("/usr/bin/pdftoppm" if Path("/usr/bin/pdftoppm").is_file() else None)
+    if not pdftotext or not pdftoppm:
+        return []
+    try:
+        raw_xml = subprocess.check_output(
+            [pdftotext, "-bbox-layout", str(pdf_path), "-"],
+            text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL, timeout=60,
+        )
+    except Exception:
+        return []
+    clean_xml = re.sub(r"<!DOCTYPE[^>]*>", "", raw_xml, count=1)
+    clean_xml = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", clean_xml)
+    try:
+        root = ET.fromstring(clean_xml)
+    except Exception:
+        return []
+
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    extracted: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+    scale = float(dpi) / 72.0
+    pages_els = [el for el in root.iter() if el.tag.endswith("}page") or el.tag == "page"]
+
+    for page_idx, pg_el in enumerate(pages_els):
+        pw = float(pg_el.get("width") or 612.0)
+        ph = float(pg_el.get("height") or 792.0)
+        # Split horizontal gaps (>20pt) inside lines so wrapfigures & 2-col captions never merge with adjacent prose
+        segs: list[tuple[float, float, float, float, str]] = []
+        for ln in pg_el.iter():
+            if not (ln.tag.endswith("}line") or ln.tag == "line"):
+                continue
+            w_items: list[tuple[float, float, float, float, str]] = []
+            for w_el in ln:
+                if not (w_el.tag.endswith("}word") or w_el.tag == "word"):
+                    continue
+                wt = (w_el.text or "").strip()
+                if not wt:
+                    continue
+                try:
+                    w_items.append((
+                        float(w_el.get("xMin") or 0.0), float(w_el.get("yMin") or 0.0),
+                        float(w_el.get("xMax") or 0.0), float(w_el.get("yMax") or 0.0), wt,
+                    ))
+                except Exception:
+                    continue
+            if not w_items:
+                continue
+            w_items.sort(key=lambda t: t[0])
+            cur = [w_items[0]]
+            for wi in w_items[1:]:
+                hgap = wi[0] - cur[-1][2]
+                is_cap_tok = bool(re.match(r"^(?:Fig(?:ure)?\.?|Table|Extended|Supplementary)$", wi[4], re.I))
+                if hgap > 18.0 or (hgap > 7.5 and is_cap_tok):
+                    segs.append((
+                        min(t[0] for t in cur), min(t[1] for t in cur),
+                        max(t[2] for t in cur), max(t[3] for t in cur),
+                        " ".join(t[4] for t in cur),
+                    ))
+                    cur = [wi]
+                else:
+                    cur.append(wi)
+            segs.append((
+                min(t[0] for t in cur), min(t[1] for t in cur),
+                max(t[2] for t in cur), max(t[3] for t in cur),
+                " ".join(t[4] for t in cur),
+            ))
+
+        # Cluster vertically contiguous same-column segments into clean blocks (never crossing a new caption start!)
+        segs.sort(key=lambda t: (round(t[1], 1), round(t[0], 1)))
+        raw_blocks_mut: list[list[Any]] = []
+        for sx0_s, sy0_s, sx1_s, sy1_s, stxt in segs:
+            is_new_cap = bool(_match_caption(stxt, "fig") or _match_caption(stxt, "tab"))
+            placed = False
+            if not is_new_cap:
+                for blk in reversed(raw_blocks_mut):
+                    gap_v = sy0_s - blk[3]
+                    if -2.0 <= gap_v <= 9.5 and abs(sx0_s - blk[0]) <= 22.0 and (min(sx1_s, blk[2]) - max(sx0_s, blk[0])) > -10.0:
+                        blk[0] = min(blk[0], sx0_s)
+                        blk[2] = max(blk[2], sx1_s)
+                        blk[3] = max(blk[3], sy1_s)
+                        blk[4] = blk[4] + "\n" + stxt
+                        placed = True
+                        break
+            if not placed:
+                raw_blocks_mut.append([sx0_s, sy0_s, sx1_s, sy1_s, stxt, len(raw_blocks_mut), 0])
+        raw_blocks: list[tuple] = [tuple(b) for b in raw_blocks_mut]
+
+        caps = _merge_caption_blocks(raw_blocks, pw)
+        if not caps:
+            continue
+        prose_blocks = [b for b in raw_blocks if _is_prose_block(b, pw, ph)]
+        top_hdr_y = 36.0
+        for b in raw_blocks:
+            if b[3] <= 58.0 and re.match(r"^(?:Article|Letter|Review|Perspective|Analysis|Nature\s*\||\d+)$", _clean_ws(b[4]), re.I):
+                top_hdr_y = max(top_hdr_y, float(b[3]) + 4.0)
+
+        caps.sort(key=lambda c: c["rect"][1])
+        for c_idx, cap in enumerate(caps):
+            cx0, cy0, cx1, cy1 = cap["rect"]
+            norm_lbl = re.sub(r"\s+", "", cap["label"]).lower()
+            if norm_lbl in seen_labels:
+                continue
+            sx0 = max(18.0, cx0 - (14.0 if cap["is_full_width"] else 4.0))
+            sx1 = min(pw - 18.0, cx1 + (14.0 if cap["is_full_width"] else 6.0))
+            y_floor = cy0 - 2.5
+            y_ceil = top_hdr_y
+            for prev_c in caps[:c_idx]:
+                px0, py0, px1, py1 = prev_c["rect"]
+                if min(sx1, px1) - max(sx0, px0) > 40.0 and py1 < cy0:
+                    y_ceil = max(y_ceil, py1 + 5.0)
+            for pb in prose_blocks:
+                pb_x0, pb_y0, pb_x1, pb_y1 = pb[0], pb[1], pb[2], pb[3]
+                if min(sx1, pb_x1) - max(sx0, pb_x0) > 45.0 and pb_y1 <= y_floor - 55.0:
+                    y_ceil = max(y_ceil, pb_y1 + 5.0)
+            if not cap["is_full_width"]:
+                # Full-width prose lines (>50% page width) above a narrow wrapfigure strictly bound y_ceil
+                for seg_x0, seg_y0, seg_x1, seg_y1, seg_t in segs:
+                    if (seg_x1 - seg_x0) > 0.50 * pw and seg_y1 <= y_floor - 55.0 and len(seg_t.split()) >= 6:
+                        y_ceil = max(y_ceil, seg_y1 + 4.0)
+
+            if not cap["is_full_width"]:
+                band_prose = [pb for pb in prose_blocks if min(y_floor, pb[3]) - max(y_ceil, pb[1]) > 22.0]
+                side_segs = [
+                    (seg_x0, seg_y0, seg_x1, seg_y1)
+                    for seg_x0, seg_y0, seg_x1, seg_y1, seg_t in segs
+                    if min(y_floor, seg_y1) - max(y_ceil, seg_y0) > 4.0
+                    and (seg_x1 - seg_x0) >= 0.20 * pw
+                    and len(seg_t.split()) >= 5
+                    and (seg_x1 <= cx0 + 2.0 or seg_x0 >= cx1 - 2.0)
+                ]
+                if not band_prose and not side_segs:
+                    sx0, sx1 = 22.0, pw - 22.0
+                else:
+                    for pb in band_prose:
+                        pb_x0, pb_y0, pb_x1, pb_y1 = pb[0], pb[1], pb[2], pb[3]
+                        if pb_x0 > (sx0 + sx1) / 2.0 and pb_x0 < sx1:
+                            sx1 = min(sx1, pb_x0 - 6.0)
+                        elif pb_x1 < (sx0 + sx1) / 2.0 and pb_x1 > sx0:
+                            sx0 = max(sx0, pb_x1 + 6.0)
+                    for seg_x0, _, seg_x1, _ in side_segs:
+                        if seg_x1 <= cx0 + 2.0 and seg_x1 + 3.0 > sx0:
+                            sx0 = max(sx0, seg_x1 + 3.0)
+                        elif seg_x0 >= cx1 - 2.0 and seg_x0 - 3.0 < sx1:
+                            sx1 = min(sx1, seg_x0 - 3.0)
+
+            if (sx1 - sx0) < 60.0 or (y_floor - y_ceil) < 45.0:
+                continue
+
+            fig_num = re.search(r"[A-Za-z]?\d+[A-Za-z]?", cap["label"].split()[-1])
+            low_lbl = cap["label"].lower()
+            pref_id = "ed_fig_" if "extended" in low_lbl else ("supp_fig_" if "supp" in low_lbl else "fig_")
+            num_tok = fig_num.group(0) if fig_num else str(len(extracted) + 1)
+            fig_id = f"{pref_id}{num_tok.zfill(2) if num_tok.isdigit() else num_tok.lower()}"
+            out_prefix = assets_dir / fig_id
+            out_png = assets_dir / f"{fig_id}.png"
+
+            px_x = max(0, int(round(sx0 * scale)))
+            px_y = max(0, int(round(y_ceil * scale)))
+            px_w = max(16, int(round((sx1 - sx0) * scale)))
+            px_h = max(16, int(round((y_floor - y_ceil) * scale)))
+            try:
+                subprocess.run(
+                    [
+                        pdftoppm, "-png", "-r", str(int(dpi)),
+                        "-f", str(page_idx + 1), "-l", str(page_idx + 1), "-singlefile",
+                        "-x", str(px_x), "-y", str(px_y), "-W", str(px_w), "-H", str(px_h),
+                        str(pdf_path), str(out_prefix),
+                    ],
+                    check=True, capture_output=True, timeout=45,
+                )
+            except Exception:
+                continue
+            if not out_png.is_file():
+                continue
+            w_px, h_px, ink = _trim_white_margin(out_png, pad_px=12)
+            if w_px < 150 or h_px < 90 or ink < 0.004:
+                out_png.unlink(missing_ok=True)
+                continue
+            seen_labels.add(norm_lbl)
+            vtype = _classify_visual_type(cap["caption"])
+            extracted.append({
+                "id": fig_id,
+                "label": cap["label"],
+                "auto_visual_type": vtype,
+                "file": str(out_png.resolve()),
+                "rel_file": f"assets/{out_png.name}",
+                "page": page_idx + 1,
+                "bbox": [round(sx0, 1), round(y_ceil, 1), round(sx1, 1), round(y_floor, 1)],
+                "width_px": w_px,
+                "height_px": h_px,
+                "aspect_ratio": round(w_px / max(1, h_px), 3),
+                "ink_ratio": ink,
+                "is_light_bg": _is_light_bg_png(out_png),
+                "extract_mode": "poppler_above_caption",
+                "source": f"{pdf_name} p.{page_idx + 1} ({cap['label']})",
+                "caption": cap["caption"][:420],
+            })
+    return extracted
+
+
+def crop_pdf_region(pdf_path: Path, page_num: int, bbox_frac: list[float], out_path: Path, dpi: int = 300) -> dict[str, Any]:
+    """Precision 300-DPI fractional crop primitive for isolating sub-panels from dense multi-panel figures."""
+    x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in bbox_frac]
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(f"Invalid fractional bbox {bbox_frac}: expected x0<x1 and y0<y1 in [0,1]")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if fitz is not None:
+        with fitz.open(str(pdf_path)) as doc:
+            if page_num < 1 or page_num > doc.page_count:
+                raise ValueError(f"Page {page_num} out of range (1..{doc.page_count})")
+            pg = doc[page_num - 1]
+            pw, ph = float(pg.rect.width), float(pg.rect.height)
+            clip = fitz.Rect(x0 * pw, y0 * ph, x1 * pw, y1 * ph)
+            pix = pg.get_pixmap(clip=clip, dpi=int(dpi), alpha=False)
+            pix.save(str(out_path))
+    else:
+        pdftoppm = shutil.which("pdftoppm") or ("/usr/bin/pdftoppm" if Path("/usr/bin/pdftoppm").is_file() else None)
+        if not pdftoppm:
+            raise RuntimeError("Either PyMuPDF (fitz) or Poppler (pdftoppm) is required for PDF region cropping")
+        pw, ph = _poppler_page_size_pt(pdf_path, page_num)
+        scale = float(dpi) / 72.0
+        px_x = max(0, int(round(x0 * pw * scale)))
+        px_y = max(0, int(round(y0 * ph * scale)))
+        px_w = max(16, int(round((x1 - x0) * pw * scale)))
+        px_h = max(16, int(round((y1 - y0) * ph * scale)))
+        prefix = out_path.with_suffix("")
+        subprocess.run(
+            [
+                pdftoppm, "-png", "-r", str(int(dpi)),
+                "-f", str(page_num), "-l", str(page_num), "-singlefile",
+                "-x", str(px_x), "-y", str(px_y), "-W", str(px_w), "-H", str(px_h),
+                str(pdf_path), str(prefix),
+            ],
+            check=True, capture_output=True, timeout=45,
+        )
+        gen = prefix.with_suffix(".png")
+        if gen != out_path and gen.is_file():
+            gen.replace(out_path)
+    w_px, h_px, _ = _trim_white_margin(out_path, pad_px=10)
+    if not w_px or not h_px:
+        w_px, h_px = _png_or_img_size(out_path)
+    return {
+        "file": str(out_path.resolve()),
+        "page": page_num,
+        "bbox_frac": [x0, y0, x1, y1],
+        "width_px": w_px,
+        "height_px": h_px,
+        "aspect_ratio": round(w_px / max(1, h_px), 3),
+    }
+
+
 def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None) -> dict[str, Any]:
     """Extract clean page-numbered text, compact paper_digest.md, 300-DPI figures, and full structured tables.
     When doc_id is given (multi-PDF inputs), isolates outputs under sources/<doc_id>/ and assets/<doc_id>/."""
@@ -719,7 +1102,13 @@ def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None
     figure_extract_warning: str | None = None
     table_extract_warning: str | None = None
 
+    mupdf_warn_text = ""
+    ocr_used = False
     if fitz is not None:
+        try:
+            fitz.TOOLS.mupdf_warnings()  # clear previous warning buffer
+        except Exception:
+            pass
         try:
             doc = fitz.open(str(pdf_path))
         except Exception as exc:
@@ -748,11 +1137,15 @@ def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None
                             extract_status = "refused"
                             refusal_reason = f"empty_pdf_zero_pages ({pdf_path.name})"
                         else:
+                            has_any_raster_or_drawing = False
                             for i in range(page_count):
                                 try:
                                     pg_obj = doc[i]
                                     txt = pg_obj.get_text("text") or ""
                                     pages_text.append(txt)
+                                    if not has_any_raster_or_drawing:
+                                        if pg_obj.get_images(full=False) or pg_obj.get_drawings():
+                                            has_any_raster_or_drawing = True
                                 except Exception as exc:
                                     extract_status = "refused"
                                     refusal_reason = (
@@ -762,6 +1155,26 @@ def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None
                                     pages_text = []
                                     page_count = 0
                                     break
+                            try:
+                                mupdf_warn_text = str(fitz.TOOLS.mupdf_warnings() or "")
+                            except Exception:
+                                mupdf_warn_text = ""
+                            total_raw_chars = sum(len(t.strip()) for t in pages_text)
+                            if extract_status == "ok" and total_raw_chars < 20 and not has_any_raster_or_drawing:
+                                if _check_mupdf_fatal_warnings(mupdf_warn_text) or total_raw_chars == 0:
+                                    extract_status = "refused"
+                                    warn_hint = _clean_ws(mupdf_warn_text)[:120] if mupdf_warn_text else "zero_text_and_zero_graphics"
+                                    refusal_reason = f"corrupt_or_empty_pdf ({pdf_path.name}): {warn_hint}"
+                                    pages_text = []
+                                    page_count = 0
+                            elif extract_status == "ok" and total_raw_chars < 40 and has_any_raster_or_drawing:
+                                # Genuine scanned image-only PDF: try optional container tesseract OCR
+                                ocr_pgs = _try_ocr_pdf_pages(doc)
+                                if sum(len(x) for x in ocr_pgs) >= 80:
+                                    for idx_o, ot in enumerate(ocr_pgs):
+                                        if ot:
+                                            pages_text[idx_o] = f"[OCR]\n{ot}"
+                                    ocr_used = True
                 if extract_status == "ok":
                     # Separate image & table extraction error handling so page-readable docs never crash uncaught
                     try:
@@ -780,10 +1193,11 @@ def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None
                 except Exception:
                     pass
     else:
-        # Fallback to pdftotext (structured error codes only, zero raw host path leakage)
+        # Pure Linux Poppler fallback (structured error codes only, zero raw host path leakage)
+        pdftotext_bin = shutil.which("pdftotext") or ("/usr/bin/pdftotext" if Path("/usr/bin/pdftotext").is_file() else "pdftotext")
         try:
             out = subprocess.check_output(
-                ["pdftotext", "-layout", str(pdf_path), "-"],
+                [pdftotext_bin, "-layout", str(pdf_path), "-"],
                 text=True, encoding="utf-8", errors="replace", stderr=subprocess.STDOUT,
             )
             pages_text = out.split("\x0c")
@@ -793,6 +1207,19 @@ def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None
             if page_count <= 0:
                 extract_status = "refused"
                 refusal_reason = f"empty_pdf_zero_pages ({pdf_path.name})"
+            else:
+                if sum(len(t.strip()) for t in pages_text) < 40:
+                    ocr_pgs = _try_ocr_pdf_pages(doc=None, pdf_path=pdf_path, page_count=page_count)
+                    if sum(len(x) for x in ocr_pgs) >= 80:
+                        for idx_o, ot in enumerate(ocr_pgs):
+                            if ot:
+                                pages_text[idx_o] = f"[OCR]\n{ot}"
+                        ocr_used = True
+                try:
+                    figures = _extract_pdf_figures_poppler(pdf_path, assets_dir, pdf_path.name)
+                except Exception as exc:
+                    figures = []
+                    figure_extract_warning = f"poppler_figure_extraction_failed ({pdf_path.name}): {type(exc).__name__}"
         except Exception as exc:
             extract_status = "refused"
             refusal_reason = f"pdf_text_extraction_failed ({pdf_path.name}): {type(exc).__name__}"
@@ -800,12 +1227,10 @@ def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None
             page_count = 0
 
     if extract_status == "ok" and pages_text:
-        p1_head = pages_text[0][:1800]
-        if _ERRATUM_CUES.search(p1_head):
+        p1_head = pages_text[0][:2400]
+        if _ERRATUM_CUES.search(p1_head) or is_erratum:
             is_erratum = True
-            erratum_summary = _clean_ws(p1_head)[:360]
-        elif is_erratum:
-            erratum_summary = _clean_ws(p1_head)[:360]
+            erratum_summary = _clean_ws("\n".join(pages_text[:2]))[:1500]
         total_chars = sum(len(t.strip()) for t in pages_text)
         if total_chars < 40 and not figures:
             extract_status = "partial"
@@ -850,7 +1275,7 @@ def extract_pdf_bundle(pdf_path: Path, work_dir: Path, doc_id: str | None = None
         chunks.append(f"=== PAGE {i} ===\n{t.strip()}\n")
     pages_txt_path.write_text("\n".join(chunks), encoding="utf-8")
 
-    # Build compact, high-signal paper_digest.md so DeepSeek absorbs the paper in 1 turn
+    # Build compact, high-signal paper_digest.md for fast one-pass reading
     doc_tag = f" [{doc_id}]" if doc_id else ""
     digest_lines = [
         f"# Paper Digest{doc_tag}: {pdf_path.name} ({page_count} pages)",
@@ -1191,7 +1616,7 @@ def run_probe(input_dir: Path, work_dir: Path) -> dict[str, Any]:
     for md in meta_dicts_for_pdf:
         if not isinstance(md, dict):
             continue
-        for pk in ("source_paper", "primary_paper", "main_paper", "paper_pdf", "article_pdf"):
+        for pk in ("source_paper", "primary_paper", "main_paper", "paper_pdf", "article_pdf", "paper_path"):
             _reg_decl_pdf(md.get(pk), is_primary_hint=True)
         for lk in ("source_files", "required_files"):
             lv = md.get(lk)
@@ -1235,7 +1660,7 @@ def run_probe(input_dir: Path, work_dir: Path) -> dict[str, Any]:
         pdf_bundles.append(pb)
 
     errata_alerts = [
-        f"Author Correction / Erratum detected in {Path(pb['pdf_path']).name} ({pb['doc_id']}): {pb.get('erratum_summary', '')[:220]}"
+        f"Author Correction / Erratum detected in {Path(pb['pdf_path']).name} ({pb['doc_id']}): {pb.get('erratum_summary', '')[:900]}"
         for pb in pdf_bundles if pb.get("is_erratum")
     ]
 
@@ -1288,6 +1713,13 @@ def run_probe(input_dir: Path, work_dir: Path) -> dict[str, Any]:
             if body_lines:
                 extra_sections.append(txt)
             non_pdf_sources.append({"kind": "table", "file": str(p.resolve()), "chars": sum(len(x) for x in body_lines), "substantive": is_sub})
+        elif suf == ".tex" or name_l.endswith((".tar.gz", ".tgz")):
+            txt = _extract_tex_source(p)
+            body_only = "\n".join(txt.splitlines()[1:]).strip()
+            is_sub = len(body_only) >= 80 and not body_only.startswith("[LaTeX read error:")
+            if body_only:
+                extra_sections.append(txt)
+            non_pdf_sources.append({"kind": "latex", "file": str(p.resolve()), "chars": len(body_only), "substantive": is_sub})
         elif suf in (".md", ".txt") and name_l not in skip_text_names:
             raw = p.read_text(encoding="utf-8", errors="replace")[:5000]
             raw_clean = raw.strip()
@@ -1307,7 +1739,17 @@ def run_probe(input_dir: Path, work_dir: Path) -> dict[str, Any]:
             for ln in sl["body"]:
                 sd_parts.append(f"- {ln}")
             if sl["tables"]:
-                sd_parts.append(f"- [Contains {len(sl['tables'])} native table(s)]")
+                for t_idx_s, tbl_s in enumerate(sl["tables"], 1):
+                    t_rows_s = tbl_s.get("rows") if isinstance(tbl_s, dict) else (tbl_s if isinstance(tbl_s, list) else [])
+                    t_nm_s = (tbl_s.get("name") if isinstance(tbl_s, dict) else "") or f"Table {t_idx_s}"
+                    sd_parts.append(f"- **Old Native Table ({t_nm_s}, {len(t_rows_s)} rows)**:")
+                    for r_i_s, row_s in enumerate(t_rows_s[:20]):
+                        cells_s = [_clean_ws(str(c)).replace("|", "/") for c in row_s]
+                        sd_parts.append("  | " + " | ".join(cells_s) + " |")
+                        if r_i_s == 0:
+                            sd_parts.append("  | " + " | ".join("---" for _ in cells_s) + " |")
+            if sl.get("notes") and str(sl["notes"]).strip():
+                sd_parts.append(f"- **Old Speaker Notes**: {_clean_ws(str(sl['notes']))[:900]}")
             if sl["images"]:
                 sd_parts.append("- Extracted old images: " + ", ".join(Path(im["file"]).name for im in sl["images"]))
     for pb in pdf_bundles:
@@ -1372,12 +1814,16 @@ def run_probe(input_dir: Path, work_dir: Path) -> dict[str, Any]:
         primary_is_mandatory = (primary_name_low in declared_primary_pdfs) or (not substantive_non_pdf)
         if primary_pb.get("extract_status") == "refused":
             has_readable_alt_source = False
+            p_path_obj = Path(primary_pb["pdf_path"])
+            sz_note = f"{p_path_obj.stat().st_size} bytes" if p_path_obj.is_file() else "missing"
+            raw_r = primary_pb.get("refusal_reason") or "primary_pdf_unreadable"
+            rich_r = f"{raw_r} [{p_path_obj.name}, {sz_note}]" if p_path_obj.name not in str(raw_r) else f"{raw_r} ({sz_note})"
             if primary_is_mandatory:
                 extract_status = "refused"
-                refusal_reason = primary_pb.get("refusal_reason") or f"primary_pdf_unreadable ({Path(primary_pb['pdf_path']).name})"
+                refusal_reason = rich_r
             else:
                 extract_status = "partial"
-                partial_reason = primary_pb.get("refusal_reason") or f"primary_pdf_unreadable ({Path(primary_pb['pdf_path']).name})"
+                partial_reason = rich_r
         elif any(pb.get("extract_status") in ("partial", "refused") for pb in pdf_bundles):
             extract_status = "partial"
             partial_reasons = [
@@ -1404,6 +1850,9 @@ def run_probe(input_dir: Path, work_dir: Path) -> dict[str, Any]:
             extract_status = "refused"
             refusal_reason = "no_readable_source_material_found"
 
+    from deck import resolve_effective_contract as _rec
+    eff_contract = _rec(case_f, case_data=case_raw_obj, intake_info=disc) if case_f else (disc.get("output_contract") or {})
+
     brief = {
         "probe_status": "REFUSED_UNREADABLE_SOURCE" if extract_status == "refused" else "PROBE_ONLY_NO_OUTPUT_WRITTEN",
         "extract_status": extract_status,
@@ -1415,9 +1864,10 @@ def run_probe(input_dir: Path, work_dir: Path) -> dict[str, Any]:
         "errata_alerts": errata_alerts,
         "case_id": disc.get("case_id"),
         "case_json": case_f,
-        "deliverable_filename": disc.get("deliverable_filename") or "presentation.pptx",
+        "deliverable_filename": eff_contract.get("deliverable_filename") or disc.get("deliverable_filename") or "presentation.pptx",
         "constraints": eff_constraints,
-        "required_keys": (disc.get("output_contract") or {}).get("required_keys") or [],
+        "required_keys": eff_contract.get("required_keys") or [],
+        "output_contract": eff_contract,
         "material": material_data,
         "workorders": workorders,
         "target_template": template_info,
@@ -1461,11 +1911,17 @@ def write_refusal_outputs(brief: dict[str, Any], out_dir: Path) -> None:
     contract = resolve_effective_contract(brief.get("case_json"), case_data=case_obj) if brief.get("case_json") else {"required_keys": [], "allowed_keys": None, "status_enum": None}
     reason = _sanitize_reason_str(str(brief.get("refusal_reason") or "primary_source_unreadable"))
     status_val = "refused"
-    if contract.get("status_enum") and status_val not in contract["status_enum"]:
-        for cand in ("refused", "failed", "cannot_determine", "partial"):
-            if cand in contract["status_enum"]:
-                status_val = cand
+    st_enum = contract.get("status_enum")
+    if st_enum and status_val not in st_enum:
+        matched_st = None
+        for pat in ("refus", "cannot", "unavail", "reject", "fail", "abort", "error", "invalid", "partial"):
+            for cand in st_enum:
+                if pat in str(cand).lower():
+                    matched_st = str(cand)
+                    break
+            if matched_st:
                 break
+        status_val = matched_st or str(st_enum[-1])
 
     refused_inputs_sha256: dict[str, str] = {}
     for pb in brief.get("pdfs", []):
@@ -1519,6 +1975,8 @@ def write_refusal_outputs(brief: dict[str, Any], out_dir: Path) -> None:
         "case_id": case_id_val,
         "status": status_val,
         "status_reason": reason,
+        "reason": reason,
+        "fabricated_slides": False,
         "summary": f"Honest refusal without fabricated slides: {reason}.",
         "deck_title": f"Refused ({case_id_val})",
         "editable_source": None,
@@ -1561,8 +2019,8 @@ def write_refusal_outputs(brief: dict[str, Any], out_dir: Path) -> None:
         "change_log": [{"stage": "probe", "detail": f"Refused unreadable source: {reason}"}],
     }
 
-    def _coerce_refusal_val(key_name: str, val: Any) -> Any:
-        pspec = props.get(key_name)
+    def _coerce_refusal_val(key_name: str, val: Any, pspec: dict[str, Any] | None = None) -> Any:
+        pspec = pspec if isinstance(pspec, dict) else props.get(key_name)
         if not isinstance(pspec, dict):
             return val
         if "const" in pspec:
@@ -1572,12 +2030,21 @@ def write_refusal_outputs(brief: dict[str, Any], out_dir: Path) -> None:
             return val
         if key_name in ("editable_source", "presentation_path", "pptx_path") and val is None:
             return None
+        if t in ("object", "dict"):
+            sub_props = pspec.get("properties") if isinstance(pspec.get("properties"), dict) else {}
+            if sub_props:
+                sub_out: dict[str, Any] = {}
+                for sk, sv in sub_props.items():
+                    if sk in alias_map:
+                        sub_out[sk] = _coerce_refusal_val(sk, alias_map[sk], sv if isinstance(sv, dict) else None)
+                    elif sk in (pspec.get("required") or []):
+                        sub_out[sk] = _coerce_refusal_val(sk, f"refused: {reason}", sv if isinstance(sv, dict) else None)
+                return sub_out
+            return val if isinstance(val, dict) else {"refused": True, "reason": reason}
         if t in ("string", "str", "file", "path", "filepath", "artifact") and not isinstance(val, str):
             return f"refused: {reason}"
         if t in ("array", "list") and not isinstance(val, list):
             return []
-        if t in ("object", "dict") and not isinstance(val, dict):
-            return {"refused": True, "reason": reason}
         if t in ("integer", "int") and not (isinstance(val, int) and not isinstance(val, bool)):
             return 0
         if t in ("number", "float") and not (isinstance(val, (int, float)) and not isinstance(val, bool)):
@@ -1592,16 +2059,15 @@ def write_refusal_outputs(brief: dict[str, Any], out_dir: Path) -> None:
         for k in sorted(allowed):
             if k in alias_map:
                 result[k] = _coerce_refusal_val(k, alias_map[k])
-            elif k in contract.get("required_keys", []):
+            elif k in contract.get("required_keys", []) or k in props:
                 result[k] = _coerce_refusal_val(k, f"refused: {reason}")
     else:
         result = {
             k: _coerce_refusal_val(k, alias_map[k])
             for k in (
                 "case_id", "status", "status_reason", "summary", "editable_source", "export_artifact",
-                "deliverables", "content_map", "evidence_map", "slides", "speaker_notes",
-                "compliance_checks", "exceptions", "missing_materials", "cannot_determine",
-                "execution_failures", "sources", "uncertainty", "change_log",
+                "deliverables", "evidence_map", "slides", "speaker_notes",
+                "missing_materials", "cannot_determine", "execution_failures", "sources", "uncertainty",
             )
         }
         for rk in contract.get("required_keys", []):
@@ -1615,29 +2081,66 @@ def print_compact_stdout(brief: dict[str, Any], work_dir: Path, input_dir: Path,
     tmpl = brief.get("target_template") or {}
     start = brief.get("starting_deck")
     pdfs = brief.get("pdfs") or []
+    oc = brief.get("output_contract") or {}
+
+    use_env_vars = bool(os.environ.get("SKILL_DIR") and os.environ.get("WORK_DIR") and os.environ.get("INPUT_DIR"))
+    if use_env_vars:
+        skill_cmd = '"$SKILL_DIR"'
+        work_cmd = '"$WORK_DIR"'
+        in_cmd = '"$INPUT_DIR"'
+        out_cmd = '"$OUTPUT_DIR"' if os.environ.get("OUTPUT_DIR") else (f'"{out_dir.as_posix()}"' if out_dir else '"${OUTPUT_DIR:-/app/output}"')
+        verify_cmd = f'python3 -B "$SKILL_DIR/verify.py" "$INPUT_DIR/case.json" {out_cmd}'
+        deliver_cmd = f'python3 -B "$SKILL_DIR/deck.py" deliver "$WORK_DIR/deck_spec.json" "$INPUT_DIR/case.json" "$WORK_DIR/rev1" {out_cmd}'
+        spec_display = '$WORK_DIR/deck_spec.json'
+    else:
+        script_dir_posix = Path(__file__).resolve().parent.as_posix()
+        out_arg_posix = out_dir.as_posix() if out_dir else "${OUTPUT_DIR:-/app/output}"
+        case_arg_posix = (input_dir / "case.json").as_posix()
+        verify_cmd = f'python3 -B "{script_dir_posix}/verify.py" "{case_arg_posix}" "{out_arg_posix}"'
+        deliver_cmd = f'python3 -B "{script_dir_posix}/deck.py" deliver "{(work_dir / "deck_spec.json").as_posix()}" "{case_arg_posix}" "{(work_dir / "rev1").as_posix()}" "{out_arg_posix}"'
+        spec_display = (work_dir / "deck_spec.json").as_posix()
 
     print("=== [1] PROBE STATUS ===")
     print(f"status: {brief.get('probe_status')} | extract_status: {brief.get('extract_status')}")
     if brief.get("extract_status") == "refused":
         print(f"REFUSAL_REASON: {brief.get('refusal_reason')}")
-        print("STOP IMMEDIATELY: Do NOT fabricate slides or scientific metrics. Retain honest refused result.json.")
+        print("STOP_NOW: true (Honest contract-compliant refusal result.json + evidence_map.md written to OUTPUT_DIR with ZERO fabricated slides.)")
+        print(f'NEXT_ACTION: Run once and finish immediately (do NOT inspect files further): {verify_cmd}')
         return
-    print("output_dir: EMPTY (author deck_spec.json from real evidence, then run build -> finalize -> verify)")
-    print(f"case_brief: {work_dir / 'case_brief.json'}")
+    print("output_dir: EMPTY (author deck_spec.json from real evidence, then run `deck.py deliver`)")
     if brief.get("errata_alerts"):
-        print("ERRATA_ALERTS:")
+        print("ERRATA_ALERTS (MUST reflect & disclose in slides/caveats):")
         for ea in brief["errata_alerts"]:
             print(f"  [!] {ea}")
     print()
-    print("=== [2] HARD CONSTRAINTS & CONTRACT ===")
+    print("=== [2] HARD CONSTRAINTS & STRICT OUTPUT CONTRACT ===")
     print(f"case_id: {brief.get('case_id')} | deliverable: {brief.get('deliverable_filename')}")
     slide_spec = c.get("total_slide_count") or (
-        f"{c.get('slide_count_min')}-{c.get('slide_count_max')}" if (c.get("slide_count_min") or c.get("slide_count_max")) else "8-12 (recommended)"
+        f"{c.get('slide_count_min')}-{c.get('slide_count_max')}" if (c.get("slide_count_min") or c.get("slide_count_max")) else "7-10 (recommended)"
     )
     print(f"mode: {c.get('mode')} | slides: {slide_spec} | duration_s: {c.get('duration_seconds')} | lang: {c.get('language')} | audience: {c.get('audience')}")
     if c.get("preserve_terms"):
         print(f"preserve_terms: {', '.join(c['preserve_terms'])}")
-    print(f"required_result_keys: {brief.get('required_keys')}")
+    print(f"required_result_keys: {oc.get('required_keys') or brief.get('required_keys')}")
+    if oc.get("status_enum"):
+        print(f"status_enum: {oc['status_enum']}")
+    if oc.get("allowed_keys") is not None:
+        print(f"strict_additionalProperties_false_allowed_keys: {oc['allowed_keys']}")
+    if oc.get("expected_files"):
+        print(f"expected_files: {oc['expected_files']}")
+    # Print any non-standard nested object schema so Agent can populate extra_result_fields in one pass!
+    std_keys = {
+        "case_id", "status", "status_reason", "summary", "editable_source", "presentation_path", "deck_path",
+        "pptx_path", "export_artifact", "content_map", "evidence_map", "slides", "pages", "slide_count",
+        "speaker_notes", "render_record", "render_and_version_record", "compliance_checks", "exceptions",
+        "missing_materials", "cannot_determine", "execution_failures", "sources", "uncertainty", "changes",
+        "deliverables", "artifacts", "plan", "time_allocation", "template_inheritance",
+    }
+    props_oc = oc.get("properties") or {}
+    custom_props = {k: v for k, v in props_oc.items() if k not in std_keys}
+    if custom_props:
+        print("CUSTOM_CONTRACT_FIELDS (pass via deck_spec.json `extra_result_fields`):")
+        print("  " + json.dumps(custom_props, ensure_ascii=False))
     for wo in brief.get("workorders", []):
         wo_c = wo.get("content") or {}
         arc = wo_c.get("required_arc") or (wo_c.get("content") or {}).get("required_arc") or []
@@ -1654,38 +2157,37 @@ def print_compact_stdout(brief: dict[str, Any], work_dir: Path, input_dir: Path,
             f"{'DARK' if tmpl.get('is_dark') else 'LIGHT'} | bg={pal.get('bg')} accent1={pal.get('accent1')} accent2={pal.get('accent2')} | "
             f"layouts={tmpl.get('layout_count')}"
         )
-        if tmpl.get("narrow_4x3_placeholders_on_16x9"):
-            print("  [AUTO-FIX ENABLED] Template has narrow 4:3 placeholders on 16:9 canvas -> deck.py auto-expands visual components cleanly while preserving 100% SHA-256 master fidelity.")
     if start:
         print(f"starting_deck: {start.get('path')} ({start.get('slide_count')} slides, {start.get('size_pt')})")
         old_imgs = []
         for sl in start.get("slides", []):
             body_preview = " | ".join(str(b)[:60] for b in (sl.get("body") or [])[:2])
             extra_b = f" -> [{body_preview}]" if body_preview else ""
-            print(f"  old slide {sl['page']}: {sl['title']} (body={len(sl['body'])}, imgs={len(sl['images'])}){extra_b}")
+            n_tbl_s = len(sl.get("tables") or [])
+            n_not_s = len(str(sl.get("notes") or "").strip())
+            print(f"  old slide {sl['page']}: {sl['title']} (body={len(sl['body'])}, tables={n_tbl_s}, imgs={len(sl['images'])}, notes={n_not_s}c){extra_b}")
             for im in sl.get("images", []):
                 old_imgs.append((sl["page"], im))
         if old_imgs:
-            print(f"  EXTRACTED OLD-DECK IMAGES ({len(old_imgs)}, ready to embed via id or path):")
+            print(f"  EXTRACTED OLD-DECK IMAGES ({len(old_imgs)}, embed via id):")
             for pg, im in old_imgs:
                 dim = f", {im.get('width_px')}x{im.get('height_px')}, AR={im.get('aspect_ratio')}" if im.get("width_px") else ""
-                print(f"    - {im.get('id') or Path(im['file']).stem} (old slide {pg}{dim}): {im['file']}")
+                print(f"    - {im.get('id') or Path(im['file']).stem} (old slide {pg}{dim})")
     for pb in pdfs:
-        err_tag = " [ERRATUM]" if pb.get("is_erratum") else ""
-        print(f"PDF: {Path(pb['pdf_path']).name}{err_tag} ({pb['page_count']} pages) -> digest: {pb['paper_digest']} | full_text: {pb['pages_txt']}")
-        print(f"  READY-TO-EMBED FIGURES ({len(pb['figures'])} auto-cropped @ 300 DPI, caption-excluded — DO NOT re-crop manually!):")
-        for f in pb["figures"]:
-            vt = f.get("auto_visual_type", "unverified_visual")
-            vt_short = (
-                "schematic" if vt == "schematic_or_diagram"
-                else ("mixed_panels" if vt == "mixed_multi_panel" else ("data" if vt == "experimental_or_quantitative_plot" else "unverified"))
-            )
-            print(f"    - {f['id']} ({f['label']}, p.{f['page']}, [{vt_short}], {f['width_px']}x{f['height_px']}, AR={f['aspect_ratio']}): {f['file']}")
-            print(f"      cap: {f['caption'][:140]}")
+        err_tag = " [ERRATUM]" if pb.get("is_erratum") else (" [SI]" if pb.get("is_si") else "")
+        print(f"PDF [{pb.get('doc_id')}]: {Path(pb['pdf_path']).name}{err_tag} ({pb['page_count']} pages) -> pages_txt: {pb['pages_txt']}")
+        if pb["figures"]:
+            print(f"  FIGURES ({len(pb['figures'])} @ 300 DPI, caption-excluded — embed via `id` + optional `crop_frac`):")
+            for f in pb["figures"][:16]:
+                vt = f.get("auto_visual_type", "unverified_visual")
+                vt_short = "schematic" if vt == "schematic_or_diagram" else ("mixed_panels" if vt == "mixed_multi_panel" else ("data" if vt == "experimental_or_quantitative_plot" else "unverified"))
+                print(f"    - {f['id']} ({f['label']}, p.{f['page']}, [{vt_short}], {f['width_px']}x{f['height_px']}, AR={f['aspect_ratio']}): {f['caption'][:120]}")
+            if len(pb["figures"]) > 16:
+                print(f"    ... +{len(pb['figures']) - 16} more in case_brief.json")
         if pb["tables"]:
-            print(f"  EXTRACTED TABLES ({len(pb['tables'])}):")
-            for tb in pb["tables"]:
-                print(f"    - {tb['id']} ({tb['label']}, p.{tb['page']}, {tb['row_count']}x{tb['col_count']}): {tb['caption'][:100]}")
+            print(f"  TABLES ({len(pb['tables'])} in paper_digest.md / tables.json):")
+            for tb in pb["tables"][:12]:
+                print(f"    - {tb['id']} ({tb['label']}, p.{tb['page']}, {tb['row_count']}x{tb['col_count']}): {tb['caption'][:90]}")
     if brief.get("non_pdf_sources"):
         print(f"NON-PDF SOURCES ({len(brief['non_pdf_sources'])} parsed into source_digest.md):")
         for ns in brief["non_pdf_sources"]:
@@ -1693,34 +2195,53 @@ def print_compact_stdout(brief: dict[str, Any], work_dir: Path, input_dir: Path,
     if brief.get("loose_images"):
         print(f"LOOSE INPUT IMAGES ({len(brief['loose_images'])}):")
         for im in brief["loose_images"]:
-            print(f"  - {im['id']} ({im['width_px']}x{im['height_px']}, AR={im['aspect_ratio']}): {im['file']}")
-    if brief.get("svg_images"):
-        print(f"SVG IMAGES (convert to 300-DPI PNG before embedding): {brief['svg_images']}")
+            print(f"  - {im['id']} ({im['width_px']}x{im['height_px']}, AR={im['aspect_ratio']})")
     print()
-    print("=== [4] REQUIRED NEXT STEP ===")
-    digest_to_read = (work_dir / "paper_digest.md") if pdfs else (work_dir / "source_digest.md")
-    first_pages_txt = Path(pdfs[0]["pages_txt"]) if (pdfs and pdfs[0].get("pages_txt")) else (work_dir / "sources" / "pages.txt")
-    full_txt_hint = f" (and exact pages in {first_pages_txt} to verify every number/unit/limit)" if pdfs else ""
-    print(f"1. Read {digest_to_read}{full_txt_hint} (unified digest always at {work_dir / 'source_digest.md'}).")
-    print(f"2. Write a compact (3-6 KB) {work_dir / 'deck_spec.json'} with assertion titles, real quantitative evidence, visual_type/attribution, and non-repetitive presenter notes.")
-    print("   Supported `layout_type`: cover | kpi_cards | two_col_cards | three_col_cards | stacked_rows | process_flow | figure_split | two_figures | table_split")
-    print(f"3. Run:")
-    tmpl_arg = tmpl.get("path", "")
-    tmpl_flag = f' --template "{tmpl_arg}"' if (tmpl_arg and tmpl_arg != "__builtin__") else ""
-    out_arg = str(out_dir) if out_dir else "/app/output"
-    print(f'   python3 -B "$S/deck.py" build "{work_dir / "deck_spec.json"}" "{work_dir / "rev1"}" --case "{input_dir / "case.json"}" && \\')
-    print(f'   python3 -B "$S/deck.py" finalize "{input_dir / "case.json"}" "{work_dir / "rev1"}" --render --deliver "{out_arg}" && \\')
-    print(f'   python3 -B "$S/verify.py" "{input_dir / "case.json"}" "{out_arg}"{tmpl_flag}')
-    print("BUDGET GUARD: Do NOT read/grep *.py source files or unzip .pptx templates — probe.py already parsed everything. Go straight to digest/pages -> write deck_spec.json -> run the 3 commands above (target <= 15 tool calls).")
+    print("=== [4] NEXT STEPS (TARGET <= 10 TOOL CALLS TOTAL) ===")
+    digest_to_read = ((work_dir / "source_digest.md") if (start or not pdfs) else (work_dir / "paper_digest.md")).as_posix()
+    print(f"1. Read `{digest_to_read}` (and read relevant pages of `pages.txt` in 1-2 batched calls if needed).")
+    print(f"2. Write compact `{spec_display}` using the schema in SKILL.md (do NOT read references/, examples/, or *.py source files).")
+    print("3. Run ONE-SHOT deliver & verify:")
+    print(f"   {deliver_cmd}")
+    print('   When it prints `"STOP_NOW": true`, STOP IMMEDIATELY (verify.py ALREADY passed — do NOT call verify.py again or inspect presentation.pptx).')
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Pure Step-1 probe for paper-to-academic-ppt v6.")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "crop":
+        ap_c = argparse.ArgumentParser(description="Crop a fractional region from a PDF page at 300 DPI.")
+        ap_c.add_argument("--pdf", required=True)
+        ap_c.add_argument("--page", type=int, required=True)
+        ap_c.add_argument("--bbox", required=True, help="x0,y0,x1,y1 normalized in [0,1]")
+        ap_c.add_argument("--out", required=True)
+        ap_c.add_argument("--dpi", type=int, default=300)
+        ca = ap_c.parse_args(raw_argv[1:])
+        bbox = [float(x.strip()) for x in ca.bbox.split(",")]
+        info = crop_pdf_region(Path(ca.pdf), ca.page, bbox, Path(ca.out), dpi=ca.dpi)
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+    if raw_argv and raw_argv[0] == "page":
+        ap_p = argparse.ArgumentParser(description="Render one physical PDF page to PNG for direct visual layout/equation inspection.")
+        ap_p.add_argument("--pdf", required=True)
+        ap_p.add_argument("--page", type=int, required=True)
+        ap_p.add_argument("--out", required=True)
+        ap_p.add_argument("--dpi", type=int, default=200)
+        pa = ap_p.parse_args(raw_argv[1:])
+        info = crop_pdf_region(Path(pa.pdf), pa.page, [0.0, 0.0, 1.0, 1.0], Path(pa.out), dpi=pa.dpi)
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+    ap = argparse.ArgumentParser(description="Pure Step-1 probe for paper-to-academic-ppt v7.")
     ap.add_argument("input_dir", help="Input directory containing case.json, task.md, paper PDF, optional template/starting deck.")
     ap.add_argument("work_dir", help="Working directory (e.g. /app/work) for case_brief.json, paper_digest.md, assets/.")
     ap.add_argument("--out", help="Optional output directory; ONLY written if source extraction is refused (encrypted/corrupt PDF).")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_argv)
     in_dir = Path(args.input_dir).resolve()
+    if not in_dir.is_dir():
+        print(json.dumps({
+            "error": f"input_dir does not exist: {args.input_dir}",
+            "hint": "Pass the actual existing INPUT_DIR directory (e.g. \"$INPUT_DIR\"); never treat a missing directory path as a source refusal.",
+        }, ensure_ascii=False), file=sys.stderr)
+        return 1
     wk_dir = Path(args.work_dir).resolve()
     out_p = Path(args.out).resolve() if args.out else None
     brief = run_probe(in_dir, wk_dir)

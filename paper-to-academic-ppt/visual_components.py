@@ -12,7 +12,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import xml.etree.ElementTree as X
 from pathlib import Path
 from typing import Any
@@ -21,17 +20,14 @@ _FONT_CACHE: tuple[str, str, float] | None = None
 
 
 def _detect_container_fonts() -> tuple[str, str, float]:
-    """Detect actually installed sans-serif Latin + CJK fonts so Linux LibreOffice never suffers unexpected font-substitution overflow.
+    """Linux-first container font discovery via Fontconfig so LibreOffice never suffers unexpected font-substitution overflow.
     Returns (font_latin, font_ea, width_safety_mult)."""
     global _FONT_CACHE
     if _FONT_CACHE is not None:
         return _FONT_CACHE
-    if sys.platform == "win32":
-        _FONT_CACHE = ("Calibri", "Microsoft YaHei", 1.0)
-        return _FONT_CACHE
-    fc = shutil.which("fc-list")
+    fc = shutil.which("fc-list") or ("/usr/bin/fc-list" if Path("/usr/bin/fc-list").is_file() else None)
     if not fc:
-        _FONT_CACHE = ("DejaVu Sans", "Noto Sans CJK SC", 1.08)
+        _FONT_CACHE = ("Carlito", "Noto Sans CJK SC", 1.02)
         return _FONT_CACHE
     try:
         out = subprocess.check_output([fc, ":", "family"], text=True, encoding="utf-8", errors="replace", timeout=5)
@@ -41,30 +37,41 @@ def _detect_container_fonts() -> tuple[str, str, float]:
 
     latin_order = [
         ("Carlito", 1.00),
-        ("Calibri", 1.00),
         ("Liberation Sans", 1.04),
         ("Noto Sans", 1.05),
-        ("Arial", 1.04),
         ("DejaVu Sans", 1.12),
     ]
     ea_order = [
         ("Noto Sans CJK SC", 1.02),
+        ("Noto Sans SC", 1.02),
         ("Source Han Sans SC", 1.02),
-        ("Microsoft YaHei", 1.00),
         ("WenQuanYi Zen Hei", 1.06),
         ("WenQuanYi Micro Hei", 1.06),
         ("Droid Sans Fallback", 1.06),
+        ("AR PL UMing CN", 1.08),
     ]
     chosen_lat, w_lat = "DejaVu Sans", 1.10
     for name, w in latin_order:
         if name.lower() in fams:
             chosen_lat, w_lat = fams[name.lower()], w
             break
-    chosen_ea, w_ea = "Noto Sans CJK SC", 1.04
+    chosen_ea, w_ea = "", 1.04
     for name, w in ea_order:
         if name.lower() in fams:
             chosen_ea, w_ea = fams[name.lower()], w
             break
+    if not chosen_ea:
+        fc_m = shutil.which("fc-match") or ("/usr/bin/fc-match" if Path("/usr/bin/fc-match").is_file() else None)
+        if fc_m:
+            try:
+                m_out = subprocess.check_output([fc_m, "-f", "%{family}\n", ":lang=zh:sans-serif"], text=True, encoding="utf-8", errors="replace", timeout=5)
+                cand = (m_out.splitlines()[0].split(",")[0].strip() if m_out.strip() else "")
+                if cand:
+                    chosen_ea, w_ea = cand, 1.06
+            except Exception:
+                pass
+        if not chosen_ea:
+            chosen_ea, w_ea = "Noto Sans CJK SC", 1.04
     _FONT_CACHE = (chosen_lat, chosen_ea, max(w_lat, w_ea))
     return _FONT_CACHE
 
@@ -226,6 +233,12 @@ def derive_palette(theme_ctx: dict[str, Any], z: dict[str, bytes] | None = None)
         }
 
 
+def _has_cjk(lines: list[str] | str) -> bool:
+    if isinstance(lines, str):
+        return any(ord(ch) > 0x2E7F for ch in lines)
+    return any(ord(ch) > 0x2E7F for s in lines for ch in str(s or ""))
+
+
 def _vis_units(text: str) -> float:
     mult = _detect_container_fonts()[2]
     u = 0.0
@@ -317,76 +330,12 @@ def add_rect(
     return sp
 
 
-_SCI_SUB_MAP = {
-    "CO2": "CO₂", "H2O": "H₂O", "D2O": "D₂O", "H2": "H₂", "D2": "D₂",
-    "O2": "O₂", "N2": "N₂", "CH4": "CH₄", "NH3": "NH₃", "NH2": "NH₂",
-    "M-N4": "M–N₄", "M–N4": "M–N₄",
-}
-
-
-_SUB_DIGITS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
 _SUP_CHARS = str.maketrans("0123456789+-n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ")
-_VALID_ELEMENTS = frozenset({
-    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
-    "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
-    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
-    "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
-    "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
-    "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
-    "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
-    "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
-    "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
-    "Pa", "U",
-})
-_INORG_CAND_RE = re.compile(
-    r"(?<![A-Za-z0-9_./\-])"
-    r"((?:(?:[A-Z][a-z]?\d*)|(?:\((?:[A-Z][a-z]?\d*)+\)\d+)){2,})"
-    r"(?![A-Za-z0-9_.\-])"
-)
-_OXYANION_GROUP_RE = re.compile(r"\((?:PO4|PO3|P2O7|SO4|SO3|NO3|NO2|CO3|OH|SiO3|Si3O13|SbO6|GaO3|BO3|ClO4)\)\d+")
-
-
-def _sub_inorganic_formula(m: re.Match) -> str:
-    tok = m.group(1)
-    if not re.search(r"\d", tok):
-        return tok
-    has_oxyanion = bool(_OXYANION_GROUP_RE.search(tok))
-    ends_oxide = bool(re.search(r"O\d+$", tok))
-    if not (has_oxyanion or ends_oxide):
-        return tok
-    elems = re.findall(r"[A-Z][a-z]?", tok)
-    if len(set(elems)) < 2 or not all(el in _VALID_ELEMENTS for el in elems):
-        return tok
-    return re.sub(r"(?<=[A-Za-z\)])(\d+)", lambda dm: dm.group(1).translate(_SUB_DIGITS), tok)
 
 
 def normalize_sci_text(text: str) -> str:
-    """Apply consistent scientific subscripts/superscripts & symbols without altering math structure."""
+    """Normalize plain-text scientific unit exponents (e.g. cm^-2, s^-1, 10^-9) into clean Unicode superscripts without altering domain terms or formulas."""
     s = str(text or "")
-    # Chemical & clinical formulas as clean Unicode subscripts
-    s = re.sub(r"\bCO2(?=RR|\b|[^0-9])", "CO₂", s)
-    s = re.sub(r"(?:\b|(?<=[\dx·•]))H2O2\b", "H₂O₂", s)
-    s = re.sub(r"(?:\b|(?<=[\dx·•]))H2O\b", "H₂O", s)
-    s = re.sub(r"(?:\b|(?<=[\dx·•]))D2O\b", "D₂O", s)
-    s = re.sub(r"\bH2\b", "H₂", s)
-    s = re.sub(r"\bD2\b", "D₂", s)
-    s = re.sub(r"\bO2\b", "O₂", s)
-    s = re.sub(r"\bN2\b", "N₂", s)
-    s = re.sub(r"\bSpO2\b", "SpO₂", s)
-    s = re.sub(r"\bpO2\b", "pO₂", s)
-    s = re.sub(r"\bPO2\b", "PO₂", s)
-    s = re.sub(r"\bPCO2\b", "PCO₂", s)
-    s = re.sub(r"\bCH4\b", "CH₄", s)
-    s = re.sub(r"\bNH3\b", "NH₃", s)
-    s = re.sub(r"\bHNO3\b", "HNO₃", s)
-    s = re.sub(r"\bH2SO4\b", "H₂SO₄", s)
-    s = re.sub(r"\bZrOCl2\b", "ZrOCl₂", s)
-    s = re.sub(r"\bRuCl3\b", "RuCl₃", s)
-    s = re.sub(r"\bM[-–]N4\b", "M–N₄", s)
-    s = re.sub(r"(?<![A-Za-z0-9])H\+(?=[\s,.;:!?)\]/]|$)", "H⁺", s)
-    # Safe multi-element inorganic oxides & oxyanion salts (e.g. CaFe2P2O9, Ca3(PO4)2, Yb2O3)
-    s = _INORG_CAND_RE.sub(_sub_inorganic_formula, s)
-    # Clean scientific exponents: caret form (cm^-2, min^-1, s^-1, 10^-9) and Unicode-minus form (min−1, s−1, cm−2, 10−9)
     _unit_pat = (
         r"(?<![A-Za-z0-9])"
         r"(min|ms|cm|mm|nm|μm|µm|um|km|kg|mg|μg|µg|ug|mmol|μmol|µmol|mol|mL|μL|µL|day|hr|yr|atoms|atom|meV|eV|kJ|mA|mV|GHz|MHz|kHz|Hz|m|s|L|g|h|d|K|J|A|V|10)"
@@ -397,10 +346,9 @@ def normalize_sci_text(text: str) -> str:
 
 
 def _has_orphan_last_line(text: str, box_w: float, pt: float, pad_x: float = 8.0, bold: bool = True) -> bool:
-    """Detect awkward 1-4 character CJK orphan trailing wrap on titles/subtitles."""
+    """Detect awkward 1-4 character CJK orphan trailing wrap on titles/subtitles (calibrated to Linux Noto Sans CJK SC + Carlito)."""
     usable_w = max(24.0, box_w - pad_x)
-    # PowerPoint Microsoft YaHei Bold actual CJK glyph advance is ~1.02*pt; _vis_units uses 1.14 -> eff_w ≈ u * pt * 0.92
-    eff_w = _vis_units(text) * pt * (0.93 if bold else 0.88)
+    eff_w = _vis_units(text) * pt * (0.98 if bold else 0.93)
     if eff_w <= usable_w * 0.94:
         return False
     if eff_w <= usable_w * 1.24:
@@ -532,10 +480,10 @@ def compact_source_badge(sources: list[str], primary_sources: list[str] | None =
     )
 
     def _abbr_loc(s_loc: str) -> str:
-        s_loc = re.sub(r"\bSupplementary\s+Figs?\.?\b", "Supp. Fig.", s_loc, flags=re.IGNORECASE)
-        s_loc = re.sub(r"\bSupplementary\s+Tables?\b", "Supp. Table", s_loc, flags=re.IGNORECASE)
-        s_loc = re.sub(r"\bExtended\s+Data\s+Figs?\.?\b", "ED Fig.", s_loc, flags=re.IGNORECASE)
-        s_loc = re.sub(r"\bExtended\s+Data\s+Tables?\b", "ED Table", s_loc, flags=re.IGNORECASE)
+        s_loc = re.sub(r"\bSupplementary\s+Figs?\.?(?!\w)", "Supp. Fig.", s_loc, flags=re.IGNORECASE)
+        s_loc = re.sub(r"\bSupplementary\s+Tables?(?!\w)", "Supp. Table", s_loc, flags=re.IGNORECASE)
+        s_loc = re.sub(r"\bExtended\s+Data\s+Figs?\.?(?!\w)", "ED Fig.", s_loc, flags=re.IGNORECASE)
+        s_loc = re.sub(r"\bExtended\s+Data\s+Tables?(?!\w)", "ED Table", s_loc, flags=re.IGNORECASE)
         return s_loc
 
     def _dedup_anchors(alist: list[str]) -> list[str]:
@@ -685,7 +633,7 @@ def add_rich_textbox(
     leadin_color: str | None = None,
     pad_lr: float = 6.0,
     pad_tb: float = 4.0,
-    line_spc_pct: int = 122000,
+    line_spc_pct: int | None = None,
     spc_after_pt: float = 4.0,
     ph_slot: dict[str, Any] | None = None,
     name: str = "TextBox",
@@ -721,6 +669,10 @@ def add_rich_textbox(
     )
     _sub(tb, "a:lstStyle")
 
+    eff_line_spc = (
+        min(int(line_spc_pct), 114000) if (line_spc_pct is not None and _has_cjk(lines))
+        else (int(line_spc_pct) if line_spc_pct is not None else (108000 if _has_cjk(lines) else 118000))
+    )
     for raw in lines:
         s = str(raw or "").strip()
         if not s:
@@ -730,14 +682,14 @@ def add_rich_textbox(
             s = re.sub(r"^[•\-▪▸\*]\s+", "", s)
         p = _sub(tb, "a:p")
         pPr = _sub(p, "a:pPr", algn=align)
-        _sub(_sub(pPr, "a:lnSpc"), "a:spcPct", val=line_spc_pct)
+        _sub(_sub(pPr, "a:lnSpc"), "a:spcPct", val=eff_line_spc)
         if spc_after_pt > 0:
             _sub(_sub(pPr, "a:spcAft"), "a:spcPts", val=round(spc_after_pt * 100))
         if bullet:
-            _add_run(p, "▸ ", max(9.0, pt - 0.5), bullet_color or pal["accent1"], pal, bold=True)
+            _add_run(p, "▸\u00A0", max(9.0, pt - 0.5), bullet_color or pal["accent1"], pal, bold=True)
 
         if bold_leadin and not bold:
-            # Match Chinese fullwidth '：' or ASCII ': ' (requiring whitespace so ratios like 1:20, ZrOCl2:BA, HNO3:HCl never split)
+            # Match Chinese fullwidth '：' or ASCII ': ' (requiring whitespace so ratios like 1:20 or A:B never split)
             m = re.match(r"^([^:：(（]{2,26}(?:：\s*|:\s+))(.+)$", s)
             if m:
                 _add_run(p, m.group(1), pt, leadin_color or pal["title_fg"], pal, bold=True)
@@ -760,10 +712,223 @@ def add_pill_badge(
     pt: float = 9.5,
 ) -> None:
     add_rect(sp_tree, [x, y, w, h], fill_hex=fill_hex, border_hex=None, prst="roundRect", radius=50000, name="PillBadge")
-    add_rich_textbox(
-        sp_tree, [x, y, w, h], [text], pt=pt, color_hex=fg_hex, pal=pal,
-        bold=True, align="ctr", anchor="ctr", pad_lr=4.0, pad_tb=1.0, spc_after_pt=0.0, name="PillText",
+    p_pt = fit_pt(
+        [text], max(16.0, w - 6.0), max(10.0, h - 1.5),
+        start_pt=pt, min_pt=6.8, line_mult=1.35 if _has_cjk(text) else 1.12, pad_x=2.0, pad_y=0.5,
     )
+    add_rich_textbox(
+        sp_tree, [x, y, w, h], [text], pt=p_pt, color_hex=fg_hex, pal=pal,
+        bold=True, align="ctr", anchor="ctr", pad_lr=3.0, pad_tb=0.5,
+        line_spc_pct=100000, spc_after_pt=0.0, name="PillText",
+    )
+
+
+def detect_master_safe_zone(z: dict[str, bytes], master_path: str, layout_path: str, W: float, H: float) -> tuple[float, float]:
+    """Detect non-placeholder decorative top ribbons/logos and bottom footers on slideMaster/slideLayout
+    so generated content never overlaps institutional headers or footers. Returns (safe_top_pt, safe_bottom_pt)."""
+    safe_top = 0.0
+    safe_bottom = H - (34.0 if H >= 460.0 else 28.0)
+    for part in (master_path, layout_path):
+        if not part or part not in z:
+            continue
+        try:
+            root = X.fromstring(z[part])
+        except Exception:
+            continue
+        sp_tree = root.find(".//p:spTree", NS)
+        if sp_tree is None:
+            continue
+        for sp in list(sp_tree.findall("p:sp", NS)) + list(sp_tree.findall("p:pic", NS)):
+            nv_pr = sp.find("./p:nvSpPr/p:nvPr", NS)
+            ph = nv_pr.find("p:ph", NS) if nv_pr is not None else None
+            ph_type = ph.get("type", "") if ph is not None else ""
+            # Ignore title/body/obj/subTitle placeholders (those are content slots, not obstacles)
+            if ph is not None and ph_type not in ("ftr", "sldNum", "dt", "hdr"):
+                continue
+            xf = sp.find("./p:spPr/a:xfrm", NS)
+            if xf is None:
+                continue
+            off, ext = xf.find("a:off", NS), xf.find("a:ext", NS)
+            if off is None or ext is None:
+                continue
+            y0 = int(off.get("y", "0")) / EMU
+            y1 = y0 + int(ext.get("cy", "0")) / EMU
+            h_el = y1 - y0
+            w_el = int(ext.get("cx", "0")) / EMU
+            # Ignore full-slide background fills
+            if h_el > H * 0.40:
+                continue
+            # Top decorative band / logo (in top 15% of slide, height <= 14% of slide)
+            if y0 <= H * 0.08 and y1 <= H * 0.16 and h_el >= 8.0 and w_el >= 30.0:
+                safe_top = max(safe_top, y1)
+            # Bottom decorative rule / institutional footer (in bottom 16% of slide)
+            if y0 >= H * 0.84 and y1 <= H + 2.0 and w_el >= 30.0:
+                safe_bottom = min(safe_bottom, y0)
+    return (round(min(safe_top, H * 0.14), 1), round(max(safe_bottom, H * 0.84), 1))
+
+
+def sanitize_visible_source_for_lang(src_text: str, lang: str = "zh") -> str:
+    """Keep visible English slide footers free of CJK characters when an input companion filename contains CJK."""
+    if not src_text or str(lang).lower().startswith("zh"):
+        return src_text
+    if not re.search(r"[\u4e00-\u9fff]", src_text):
+        return src_text
+
+    def _clean_pdf_tok(m: re.Match) -> str:
+        tok = m.group(0)
+        if not re.search(r"[\u4e00-\u9fff]", tok):
+            return tok
+        low = tok.lower()
+        stem = re.sub(r"[_\-\s]*[\u4e00-\u9fff]+[\w\u4e00-\u9fff\-]*", "", Path(tok).stem).strip(" _-")
+        if any(k in tok for k in ("更正", "勘误")):
+            tag_e = "Author Correction"
+        elif any(k in tok for k in ("补充", "附图", "附表", "附件")):
+            tag_e = "SI"
+        else:
+            tag_e = "Supplement"
+        return f"{stem} ({tag_e})" if stem else tag_e
+
+    out = re.sub(r"[A-Za-z0-9_.\-\u4e00-\u9fff]+\.pdf", _clean_pdf_tok, src_text, flags=re.I)
+    out = re.sub(r"[\u4e00-\u9fff]+", "", out)
+    return re.sub(r"\s{2,}", " ", out).strip(" ;,")
+
+
+def crop_image_bytes(img_bytes: bytes, crop_frac: list[float]) -> bytes:
+    """Crop PNG/JPEG bytes by normalized [x0, y0, x1, y1] fractions in [0, 1]."""
+    from io import BytesIO
+    try:
+        from PIL import Image
+    except Exception:
+        return img_bytes
+    x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in crop_frac]
+    if x1 <= x0 or y1 <= y0:
+        return img_bytes
+    with Image.open(BytesIO(img_bytes)) as im:
+        w, h = im.size
+        box = (int(round(x0 * w)), int(round(y0 * h)), max(int(round(x0 * w)) + 4, int(round(x1 * w))), max(int(round(y0 * h)) + 4, int(round(y1 * h))))
+        cropped = im.convert("RGB").crop(box)
+        buf = BytesIO()
+        cropped.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+
+def render_data_chart_png(chart_spec: dict[str, Any], pal: dict[str, Any]) -> tuple[bytes | None, dict[str, Any] | None]:
+    """Render a publication-grade 300-DPI chart from verified numeric arrays (bar / grouped_bar / line).
+    If matplotlib is unavailable, returns (None, fallback_table_spec) for lossless native-table fallback."""
+    cats = [str(c) for c in (chart_spec.get("categories") or chart_spec.get("labels") or chart_spec.get("x") or [])]
+    series_raw = chart_spec.get("series") or []
+    if not cats or not series_raw:
+        return (None, None)
+    x_lbl = chart_spec.get("x_label") or chart_spec.get("xlabel") or ""
+    y_lbl = chart_spec.get("y_label") or chart_spec.get("ylabel") or ""
+    # Build lossless fallback table spec upfront
+    hdrs = [str(x_lbl or "Category")] + [str(sr.get("name") or f"S{i+1}") for i, sr in enumerate(series_raw)]
+    t_rows = [hdrs]
+    for ci, cat in enumerate(cats):
+        row = [cat]
+        for sr in series_raw:
+            vals = sr.get("values") or []
+            errs = sr.get("errors") or []
+            v = vals[ci] if ci < len(vals) else ""
+            e = errs[ci] if ci < len(errs) and errs[ci] is not None else None
+            row.append(f"{v} ± {e}" if (e is not None and str(v) != "") else _cell_str(v))
+        t_rows.append(row)
+    fallback_tbl = {
+        "rows": t_rows,
+        "headers": hdrs,
+        "_headers_merged": True,
+        "caption": str(chart_spec.get("caption") or chart_spec.get("title") or ""),
+        "source": str(chart_spec.get("source") or ""),
+        "highlight_rows": [],
+        "baseline_rows": [],
+    }
+    try:
+        import tempfile as _tf
+        os.environ.setdefault("MPLCONFIGDIR", str(Path(_tf.gettempdir()) / "mpl_cache"))
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from io import BytesIO
+        cjk_f = pal.get("font_ea") or _detect_container_fonts()[1]
+        lat_f = pal.get("font_latin") or _detect_container_fonts()[0]
+        plt.rcParams["font.sans-serif"] = list(dict.fromkeys([cjk_f, lat_f, "Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "DejaVu Sans"]))
+        plt.rcParams["axes.unicode_minus"] = False
+    except Exception:
+        return (None, fallback_tbl)
+
+    try:
+        ctype = str(chart_spec.get("type") or "bar").lower().strip()
+        colors = [f"#{pal['accent1']}", f"#{pal['accent2']}", f"#{pal['accent3']}", "#7C3AED", "#DC2626"]
+        fig, ax = plt.subplots(figsize=(6.4, 3.8), dpi=300)
+        fig.patch.set_facecolor("#FFFFFF")
+        ax.set_facecolor("#FFFFFF")
+        n_s = len(series_raw)
+        xs = list(range(len(cats)))
+
+        if ctype == "barh":
+            total_h = 0.72
+            bh = total_h / max(1, n_s)
+            for si, sr in enumerate(series_raw):
+                vals = [float(v) for v in (sr.get("values") or [])[:len(cats)]]
+                errs = sr.get("errors")
+                offs = [x - total_h / 2.0 + (si + 0.5) * bh for x in xs[:len(vals)]]
+                col = colors[si % len(colors)]
+                xerr = [float(e or 0) for e in errs[:len(vals)]] if (errs and len(errs) >= len(vals)) else None
+                bars = ax.barh(offs, vals, height=bh * 0.9, color=col, xerr=xerr, capsize=3, edgecolor="none", label=str(sr.get("name") or f"Series {si+1}"))
+                if len(vals) * n_s <= 14:
+                    for b_el, v_el in zip(bars, vals):
+                        ax.text(b_el.get_width(), b_el.get_y() + b_el.get_height() / 2.0, f" {v_el:g}", ha="left", va="center", fontsize=7.5, color="#1E293B")
+            ax.set_yticks(xs)
+            ax.set_yticklabels(cats, fontsize=9)
+            ax.invert_yaxis()
+        elif ctype == "line":
+            for si, sr in enumerate(series_raw):
+                vals = [float(v) for v in (sr.get("values") or [])[:len(cats)]]
+                errs = sr.get("errors")
+                col = colors[si % len(colors)]
+                if errs and len(errs) >= len(vals):
+                    ax.errorbar(xs[:len(vals)], vals, yerr=[float(e or 0) for e in errs[:len(vals)]], marker="o", linewidth=2.0, capsize=3, color=col, label=str(sr.get("name") or f"Series {si+1}"))
+                else:
+                    ax.plot(xs[:len(vals)], vals, marker="o", linewidth=2.0, color=col, label=str(sr.get("name") or f"Series {si+1}"))
+            ax.set_xticks(xs)
+            ax.set_xticklabels(cats, fontsize=9)
+        else:
+            total_w = 0.72
+            bw = total_w / max(1, n_s)
+            for si, sr in enumerate(series_raw):
+                vals = [float(v) for v in (sr.get("values") or [])[:len(cats)]]
+                errs = sr.get("errors")
+                offs = [x - total_w / 2.0 + (si + 0.5) * bw for x in xs[:len(vals)]]
+                col = colors[si % len(colors)]
+                yerr = [float(e or 0) for e in errs[:len(vals)]] if (errs and len(errs) >= len(vals)) else None
+                bars = ax.bar(offs, vals, width=bw * 0.9, color=col, yerr=yerr, capsize=3, edgecolor="none", label=str(sr.get("name") or f"Series {si+1}"))
+                if len(vals) * n_s <= 14:
+                    for b_el, v_el in zip(bars, vals):
+                        ax.text(b_el.get_x() + b_el.get_width() / 2.0, b_el.get_height(), f"{v_el:g}", ha="center", va="bottom", fontsize=7.5, color="#1E293B")
+            ax.set_xticks(xs)
+            ax.set_xticklabels(cats, fontsize=9)
+
+        if y_lbl:
+            ax.set_ylabel(str(y_lbl), fontsize=9.5, fontweight="bold", color="#0F172A")
+        if x_lbl:
+            ax.set_xlabel(str(x_lbl), fontsize=9.5, color="#334155")
+        if chart_spec.get("title"):
+            ax.set_title(str(chart_spec["title"]), fontsize=10.5, fontweight="bold", color="#0F172A", pad=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#94A3B8")
+        ax.spines["bottom"].set_color("#94A3B8")
+        ax.grid(axis="y", linestyle="--", alpha=0.35, color="#CBD5E1")
+        ax.set_axisbelow(True)
+        if n_s > 1:
+            ax.legend(frameon=False, fontsize=8.5, loc="best")
+        fig.tight_layout(pad=0.8)
+        buf = BytesIO()
+        fig.savefig(buf, format="png", dpi=300, facecolor="#FFFFFF")
+        plt.close(fig)
+        return (buf.getvalue(), None)
+    except Exception:
+        return (None, fallback_tbl)
 
 
 def draw_slide_header(
@@ -774,30 +939,43 @@ def draw_slide_header(
     pal: dict[str, Any],
     title_slot: dict[str, Any] | None,
     records: list[dict[str, Any]],
+    safe_top: float = 0.0,
 ) -> float:
-    """Render crisp academic header: kicker badge + full-width bold title + accent rule. Adapts cleanly to 16:9 and 4:3."""
+    """Render crisp academic header: kicker badge + full-width bold title + accent rule. Adapts cleanly to 16:9, 4:3, and branded top ribbons."""
     mx = 26.0 if W < 820.0 else 40.0
     uw = W - 2 * mx
+    base_y = max(14.0, safe_top + 6.0)
+    is_cjk_t = _has_cjk(title_text)
     if kicker:
         kw = min(uw * 0.48, max(90.0, _vis_units(kicker) * 9.5 + 26.0))
-        add_pill_badge(sp_tree, mx, 16.0, kw, 19.0, kicker, pal["banner_bg"], pal["accent1"], pal, pt=9.5)
-        ty, th = 38.0, 38.0
+        add_pill_badge(sp_tree, mx, base_y, kw, 18.0, kicker, pal["banner_bg"], pal["accent1"], pal, pt=9.2)
+        ty = base_y + 21.0
+        th = 36.0 if safe_top >= 18.0 else 38.0
+        if is_cjk_t and _est_wrapped_lines([title_text], uw, 18.0, pad_x=6.0) >= 2:
+            th = 44.0 if safe_top >= 18.0 else 46.0
     else:
-        ty, th = 22.0, 44.0
+        ty = base_y + 4.0
+        th = 48.0 if (is_cjk_t and _est_wrapped_lines([title_text], uw, 18.0, pad_x=6.0) >= 2) else 42.0
 
     tbox = [mx, ty, uw, th]
-    tpt = fit_pt_no_orphan([title_text], uw, th, start_pt=23.5, min_pt=17.0, line_mult=1.18, pad_x=6.0, pad_y=2.0)
+    if is_cjk_t:
+        tpt = fit_pt_no_orphan([title_text], uw, th, start_pt=22.5, min_pt=13.5, line_mult=1.50, pad_x=6.0, pad_y=2.0)
+        t_spc = 102000
+    else:
+        tpt = fit_pt_no_orphan([title_text], uw, th, start_pt=23.0, min_pt=16.5, line_mult=1.18, pad_x=6.0, pad_y=2.0)
+        t_spc = 116000
     add_rich_textbox(
         sp_tree, tbox, [title_text], pt=tpt, color_hex=pal["title_fg"], pal=pal,
-        bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=1.0, spc_after_pt=0.0,
+        bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=1.0,
+        line_spc_pct=t_spc, spc_after_pt=0.0,
         ph_slot=title_slot, name="SlideTitle",
     )
     records.append({"role": "title", "box": tbox, "idx": title_slot["idx"] if title_slot else None, "pt": tpt})
 
-    rule_y = ty + th + 3.0
+    rule_y = ty + th + (4.0 if is_cjk_t else 3.0)
     add_rect(sp_tree, [mx, rule_y, uw, 1.2], fill_hex=pal["card_border"], name="HeaderRule")
     add_rect(sp_tree, [mx, rule_y, 72.0, 2.2], fill_hex=pal["accent1"], name="HeaderAccentBar")
-    return rule_y + 10.0
+    return rule_y + 9.0
 
 
 def draw_takeaway_bar(
@@ -825,18 +1003,30 @@ def draw_takeaway_bar(
     src_w = min(max_src_w, max(120.0, _vis_units(source_text) * 9.0 + 20.0)) if source_text else 0.0
     claim_x = mx + 10.0 + pill_w + 10.0
     claim_w = max(120.0, uw - (pill_w + 26.0) - (src_w + 12.0 if src_w else 6.0))
-    cpt = fit_pt_no_orphan([claim_text], claim_w, h - 4.0, start_pt=12.0, min_pt=9.5, line_mult=1.18, pad_x=4.0, pad_y=2.0, max_step_down=2.0)
+    is_cjk_c = _has_cjk(claim_text)
+    cpt = fit_pt_no_orphan(
+        [claim_text], claim_w, h - 4.0,
+        start_pt=12.0, min_pt=7.8 if is_cjk_c else 9.5,
+        line_mult=1.48 if is_cjk_c else 1.18, pad_x=4.0, pad_y=2.0, max_step_down=2.0,
+    )
     add_rich_textbox(
         sp_tree, [claim_x, y + 2.0, claim_w, h - 4.0], [claim_text], pt=cpt, color_hex=pal["title_fg"], pal=pal,
-        bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=1.0, spc_after_pt=0.0, name="TakeawayClaim",
+        bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=1.0,
+        line_spc_pct=102000 if is_cjk_c else 114000, spc_after_pt=0.0, name="TakeawayClaim",
     )
     if src_w > 0:
         src_x = mx + uw - src_w - 8.0
         # Never truncate with ugly '...' or drop secondary source filenames; allow clean 2-line wrap when needed!
-        spt = fit_pt([source_text], src_w, h - 4.0, start_pt=9.6, min_pt=8.0, line_mult=1.14, pad_x=4.0, pad_y=1.5)
+        is_cjk_s = _has_cjk(source_text)
+        spt = fit_pt(
+            [source_text], src_w, h - 4.0,
+            start_pt=9.6, min_pt=7.5 if is_cjk_s else 8.0,
+            line_mult=1.44 if is_cjk_s else 1.14, pad_x=4.0, pad_y=1.5,
+        )
         add_rich_textbox(
             sp_tree, [src_x, y + 2.0, src_w, h - 4.0], [source_text], pt=spt, color_hex=pal["muted_fg"], pal=pal,
-            bold=False, align="r", anchor="ctr", pad_lr=2.0, pad_tb=1.0, spc_after_pt=0.0, name="TakeawaySource",
+            bold=False, align="r", anchor="ctr", pad_lr=2.0, pad_tb=1.0,
+            line_spc_pct=102000 if is_cjk_s else 112000, spc_after_pt=0.0, name="TakeawaySource",
         )
     records.append({"role": "takeaway_bar", "box": bar_box, "pt": cpt})
 
@@ -884,21 +1074,23 @@ def draw_kpi_strip(
         lbl_txt = _first_present_str(k, "label", "title")
         sub_txt = _first_present_str(k, "sub", "delta", "detail")
 
-        vpt = fit_pt([val_txt], cw - 16.0, vh, start_pt=24.0 if h >= 82.0 else 19.0, min_pt=12.0, line_mult=1.1, pad_x=4.0, pad_y=2.0)
-        lpt = fit_pt([lbl_txt], cw - 16.0, lh, start_pt=11.5 if h >= 82.0 else 10.0, min_pt=8.0, line_mult=1.15, pad_x=4.0, pad_y=1.0)
+        vpt = fit_pt([val_txt], cw - 16.0, vh, start_pt=24.0 if h >= 82.0 else 19.0, min_pt=12.0, line_mult=1.42 if _has_cjk(val_txt) else 1.1, pad_x=4.0, pad_y=2.0)
+        l_cjk = _has_cjk(lbl_txt)
+        lpt = fit_pt([lbl_txt], cw - 16.0, lh, start_pt=11.5 if h >= 82.0 else 10.0, min_pt=7.8 if l_cjk else 8.0, line_mult=1.48 if l_cjk else 1.15, pad_x=6.0, pad_y=1.0)
         add_rich_textbox(
             sp_tree, [cx + 8.0, y + top_pad, cw - 16.0, vh], [val_txt], pt=vpt, color_hex=ac, pal=pal,
-            bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=0.0, spc_after_pt=0.0, name=f"KpiVal{idx+1}",
+            bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=0.0, line_spc_pct=104000, spc_after_pt=0.0, name=f"KpiVal{idx+1}",
         )
         add_rich_textbox(
             sp_tree, [cx + 8.0, y + top_pad + vh, cw - 16.0, lh], [lbl_txt], pt=lpt, color_hex=pal["title_fg"], pal=pal,
-            bold=True, align="l", anchor="t", pad_lr=2.0, pad_tb=0.0, spc_after_pt=0.0, name=f"KpiLbl{idx+1}",
+            bold=True, align="l", anchor="t", pad_lr=2.0, pad_tb=0.0, line_spc_pct=104000 if l_cjk else 110000, spc_after_pt=0.0, name=f"KpiLbl{idx+1}",
         )
         if sub_txt:
-            spt = fit_pt([sub_txt], cw - 16.0, sh, start_pt=10.0 if h >= 82.0 else 8.8, min_pt=7.5, line_mult=1.12, pad_x=4.0, pad_y=0.0)
+            s_cjk = _has_cjk(sub_txt)
+            spt = fit_pt([sub_txt], cw - 16.0, sh, start_pt=10.0 if h >= 82.0 else 8.8, min_pt=7.2 if s_cjk else 7.5, line_mult=1.48 if s_cjk else 1.15, pad_x=6.0, pad_y=1.0)
             add_rich_textbox(
                 sp_tree, [cx + 8.0, y + top_pad + vh + lh, cw - 16.0, sh], [sub_txt], pt=spt, color_hex=pal["muted_fg"], pal=pal,
-                bold=False, align="l", anchor="t", pad_lr=2.0, pad_tb=0.0, spc_after_pt=0.0, name=f"KpiSub{idx+1}",
+                bold=False, align="l", anchor="t", pad_lr=2.0, pad_tb=0.0, line_spc_pct=103000 if s_cjk else 110000, spc_after_pt=0.0, name=f"KpiSub{idx+1}",
             )
         records.append({"role": f"kpi_{idx+1}", "box": cbox, "pt": vpt})
 
@@ -937,19 +1129,29 @@ def draw_card(
 
     cur_y = iy
     inline_tag_hdr = bool(tag_txt and hdr and (compact or h < 126.0))
+    hdr_cjk = _has_cjk(hdr)
     if inline_tag_hdr:
         tag_h = 16.0
         tw = min(iw * 0.36, max(44.0, _vis_units(tag_txt) * 8.0 + 14.0))
-        add_pill_badge(sp_tree, ix, cur_y + 1.5, tw, tag_h, tag_txt, accent_hex, pal["pill_fg"], pal, pt=8.0)
         hx = ix + tw + 6.0
         hw = max(40.0, iw - tw - 6.0)
-        hh = 19.0
-        hpt = fit_pt([hdr], hw, hh, start_pt=13.0, min_pt=10.0, line_mult=1.15, pad_x=4.0, pad_y=1.0)
+        # Dynamically expand inline header box when compact card title wraps to 2 lines so it NEVER touches the separator rule
+        hlm = 1.48 if hdr_cjk else 1.18
+        hpt = fit_pt([hdr], hw, 26.0 if hdr_cjk else 24.0, start_pt=12.4 if hdr_cjk else 12.6, min_pt=8.8 if hdr_cjk else 9.4, line_mult=hlm, pad_x=4.0, pad_y=1.0)
+        n_hdr_ln = _est_wrapped_lines([hdr], hw, hpt, pad_x=4.0)
+        if n_hdr_ln >= 2:
+            hh = min(max(26.0, h * 0.34), max(26.0, round(n_hdr_ln * hpt * (1.50 if hdr_cjk else 1.22) + 3.0, 1)))
+            hpt = fit_pt([hdr], hw, hh, start_pt=hpt, min_pt=8.4 if hdr_cjk else 9.0, line_mult=hlm, pad_x=4.0, pad_y=1.0)
+        else:
+            hh = 19.0
+        pill_y = cur_y + max(0.5, (hh - tag_h) / 2.0)
+        add_pill_badge(sp_tree, ix, pill_y, tw, tag_h, tag_txt, accent_hex, pal["pill_fg"], pal, pt=8.0)
         add_rich_textbox(
             sp_tree, [hx, cur_y, hw, hh], [hdr], pt=hpt, color_hex=pal["title_fg"], pal=pal,
-            bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=0.0, spc_after_pt=0.0, name=f"{role_name}_hdr",
+            bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=0.0,
+            line_spc_pct=103000 if hdr_cjk else 114000, spc_after_pt=0.0, name=f"{role_name}_hdr",
         )
-        cur_y += hh + 2.5
+        cur_y += hh + 3.5
         add_rect(sp_tree, [ix, cur_y, iw, 0.75], fill_hex=pal["card_border"], name=f"{role_name}_sep")
         cur_y += 3.5
     else:
@@ -961,10 +1163,11 @@ def draw_card(
 
         if hdr:
             hh = 19.5 if compact else 25.0
-            hpt = fit_pt([hdr], iw, hh, start_pt=13.5 if compact else 15.5, min_pt=10.5, line_mult=1.15, pad_x=4.0, pad_y=1.0)
+            hpt = fit_pt([hdr], iw, hh, start_pt=13.5 if compact else 15.5, min_pt=9.5 if hdr_cjk else 10.5, line_mult=1.48 if hdr_cjk else 1.15, pad_x=4.0, pad_y=1.0)
             add_rich_textbox(
                 sp_tree, [ix, cur_y, iw, hh], [hdr], pt=hpt, color_hex=pal["title_fg"], pal=pal,
-                bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=0.0, spc_after_pt=0.0, name=f"{role_name}_hdr",
+                bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=0.0,
+                line_spc_pct=103000 if hdr_cjk else 114000, spc_after_pt=0.0, name=f"{role_name}_hdr",
             )
             cur_y += hh + 2.0
             add_rect(sp_tree, [ix, cur_y, iw, 0.75], fill_hex=pal["card_border"], name=f"{role_name}_sep")
@@ -983,17 +1186,29 @@ def draw_card(
         records.append({"role": f"{role_name}_formula", "box": fbox, "pt": fpt})
         cur_y += fh + 5.0
 
-    rem_h = max(14.0, (y + h - 6.0) - cur_y)
+    rem_h = max(14.0, (y + h - 7.0) - cur_y)
     if items:
-        tight = compact and rem_h < 82.0
-        start_b = 11.8 if tight else (12.2 if compact else (14.5 if rem_h >= 150.0 and len(items) <= 3 else 13.5))
-        bpt = fit_pt(items, iw, rem_h, start_pt=start_b, min_pt=8.4 if tight else 9.2, line_mult=1.35, pad_x=12.0, pad_y=4.0 if tight else 6.0, bullet_extra=2.0)
+        has_cjk_items = _has_cjk(items)
+        tight = compact and rem_h < 96.0
+        start_b = 11.6 if tight else (12.0 if compact else (14.5 if rem_h >= 150.0 and len(items) <= 3 else 13.5))
+        if has_cjk_items:
+            lspc_card = 104000 if tight else (106000 if compact else (114000 if rem_h >= 140.0 else 110000))
+            lm_card = 1.56 if tight else (1.60 if compact else (1.68 if rem_h >= 140.0 else 1.64))
+            py_card = 6.0 if tight else 8.0
+            min_b = 7.4 if tight else (8.0 if compact else 8.8)
+            sa_card = 1.2 if tight else (2.0 if compact else (5.5 if rem_h >= 140.0 else 3.8))
+        else:
+            lspc_card = 114000 if tight else (124000 if (not compact and rem_h >= 140.0) else (118000 if compact else 120000))
+            lm_card = 1.38
+            py_card = 4.0 if tight else 6.0
+            min_b = 8.0 if tight else 8.8
+            sa_card = 1.5 if tight else (2.5 if compact else (6.5 if rem_h >= 140.0 else 4.5))
+        bpt = fit_pt(items, iw, rem_h, start_pt=start_b, min_pt=min_b, line_mult=lm_card, pad_x=12.0, pad_y=py_card, bullet_extra=2.2)
         add_rich_textbox(
             sp_tree, [ix, cur_y, iw, rem_h], items, pt=bpt, color_hex=pal["body_fg"], pal=pal,
             bold=False, align="l", anchor="t", bullet=True, bullet_color=accent_hex,
             bold_leadin=True, leadin_color=pal["title_fg"], pad_lr=1.0, pad_tb=1.0,
-            line_spc_pct=114000 if tight else (124000 if (not compact and rem_h >= 140.0) else (118000 if compact else 120000)),
-            spc_after_pt=1.5 if tight else (2.5 if compact else (6.5 if rem_h >= 140.0 else 4.5)), name=f"{role_name}_body",
+            line_spc_pct=lspc_card, spc_after_pt=sa_card, name=f"{role_name}_body",
         )
         records.append({"role": role_name, "box": box, "pt": bpt})
     else:
@@ -1016,8 +1231,9 @@ def _estimate_card_natural_height(card: dict[str, Any], card_w: float, compact: 
     items = [str(it).strip() for it in raw_items if str(it).strip()]
     if items:
         pt = 12.0 if compact else 14.0
-        n_ln = _est_wrapped_lines(items, iw, pt, pad_x=12.0, bullet_extra=2.0)
-        h += n_ln * pt * 1.42 + max(0, len(items) - 1) * 6.5 + 16.0
+        n_ln = _est_wrapped_lines(items, iw, pt, pad_x=12.0, bullet_extra=2.2)
+        lm_est = 1.60 if _has_cjk(items) else 1.42
+        h += n_ln * pt * lm_est + max(0, len(items) - 1) * 6.5 + 16.0
     return h
 
 
@@ -1046,20 +1262,24 @@ def draw_horizontal_band_card(
     tag_txt = str(card.get("tag") or "").strip()
     hdr = str(card.get("title") or card.get("header") or "").strip()
     lx, lw = x + 14.0, left_w - 14.0
+    hdr_cjk_b = _has_cjk(hdr)
     if tag_txt and hdr:
         tw = min(lw, max(54.0, _vis_units(tag_txt) * 8.5 + 18.0))
-        top_blk = max(y + 10.0, y + (h - 54.0) / 2.0)
+        hdr_box_h = max(34.0, min(52.0, h - 38.0))
+        top_blk = max(y + 8.0, y + (h - (22.0 + hdr_box_h)) / 2.0)
         add_pill_badge(sp_tree, lx, top_blk, tw, 18.0, tag_txt, accent_hex, pal["pill_fg"], pal, pt=8.5)
-        hpt = fit_pt([hdr], lw, 34.0, start_pt=15.0, min_pt=11.5, line_mult=1.18, pad_x=4.0, pad_y=1.0)
+        hpt = fit_pt([hdr], lw, hdr_box_h, start_pt=14.5 if hdr_cjk_b else 15.0, min_pt=10.5 if hdr_cjk_b else 11.5, line_mult=1.48 if hdr_cjk_b else 1.18, pad_x=4.0, pad_y=1.0)
         add_rich_textbox(
-            sp_tree, [lx, top_blk + 22.0, lw, 34.0], [hdr], pt=hpt, color_hex=pal["title_fg"], pal=pal,
-            bold=True, align="l", anchor="t", pad_lr=1.0, pad_tb=0.0, spc_after_pt=0.0, name=f"{role_name}_hdr",
+            sp_tree, [lx, top_blk + 22.0, lw, hdr_box_h], [hdr], pt=hpt, color_hex=pal["title_fg"], pal=pal,
+            bold=True, align="l", anchor="t", pad_lr=1.0, pad_tb=0.0,
+            line_spc_pct=104000 if hdr_cjk_b else 114000, spc_after_pt=0.0, name=f"{role_name}_hdr",
         )
     elif hdr:
-        hpt = fit_pt([hdr], lw, h - 16.0, start_pt=15.5, min_pt=11.5, line_mult=1.2, pad_x=4.0, pad_y=2.0)
+        hpt = fit_pt([hdr], lw, h - 16.0, start_pt=15.0 if hdr_cjk_b else 15.5, min_pt=10.5 if hdr_cjk_b else 11.5, line_mult=1.48 if hdr_cjk_b else 1.2, pad_x=4.0, pad_y=2.0)
         add_rich_textbox(
             sp_tree, [lx, y + 8.0, lw, h - 16.0], [hdr], pt=hpt, color_hex=pal["title_fg"], pal=pal,
-            bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=1.0, spc_after_pt=0.0, name=f"{role_name}_hdr",
+            bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=1.0,
+            line_spc_pct=104000 if hdr_cjk_b else 114000, spc_after_pt=0.0, name=f"{role_name}_hdr",
         )
 
     formula_txt = _cell_str(card.get("formula"))
@@ -1084,12 +1304,20 @@ def draw_horizontal_band_card(
         cur_ry += fh + 4.0
         rem_rh = max(14.0, (y + h - 7.0) - cur_ry)
     if items:
-        bpt = fit_pt(items, rw, rem_rh, start_pt=14.0 if not formula_txt else 12.5, min_pt=9.5, line_mult=1.28, pad_x=10.0, pad_y=4.0, bullet_extra=2.0)
+        is_cjk_bi = _has_cjk(items)
+        bpt = fit_pt(
+            items, rw, rem_rh,
+            start_pt=13.5 if (is_cjk_bi and not formula_txt) else (14.0 if not formula_txt else 12.5),
+            min_pt=8.2 if is_cjk_bi else 9.5,
+            line_mult=1.58 if is_cjk_bi else 1.28, pad_x=10.0, pad_y=6.0 if is_cjk_bi else 4.0, bullet_extra=2.2,
+        )
         add_rich_textbox(
             sp_tree, [rx, cur_ry, rw, rem_rh], items, pt=bpt, color_hex=pal["body_fg"], pal=pal,
             bold=False, align="l", anchor="t" if formula_txt else "ctr", bullet=True, bullet_color=accent_hex,
             bold_leadin=True, leadin_color=pal["title_fg"], pad_lr=2.0, pad_tb=1.0,
-            line_spc_pct=118000 if formula_txt else 120000, spc_after_pt=3.0 if formula_txt else 4.0, name=f"{role_name}_body",
+            line_spc_pct=(106000 if formula_txt else 108000) if is_cjk_bi else (118000 if formula_txt else 120000),
+            spc_after_pt=(2.2 if formula_txt else 3.0) if is_cjk_bi else (3.0 if formula_txt else 4.0),
+            name=f"{role_name}_body",
         )
         records.append({"role": role_name, "box": box, "pt": bpt})
     else:
@@ -1175,8 +1403,10 @@ def draw_process_flow(
         for st in items:
             raw_d = st.get("bullets") or st.get("detail") or st.get("points") or []
             d_lines = [raw_d] if isinstance(raw_d, str) else [str(v) for v in raw_d if str(v).strip()]
-            n_ln = _est_wrapped_lines(d_lines, max(40.0, step_w - 20.0), 12.0, pad_x=8.0) if d_lines else 1
-            nat_h = 78.0 + n_ln * 12.0 * 1.32 + max(0, len(d_lines) - 1) * 4.5 + 18.0
+            b_ex_est = 2.2 if len(d_lines) > 1 else 0.0
+            n_ln = _est_wrapped_lines(d_lines, max(40.0, step_w - 20.0), 12.0, pad_x=8.0, bullet_extra=b_ex_est) if d_lines else 1
+            lm_snug = 1.56 if _has_cjk(d_lines) else 1.32
+            nat_h = 78.0 + n_ln * 12.0 * lm_snug + max(0, len(d_lines) - 1) * 4.5 + 18.0
             max_nat_h = max(max_nat_h, nat_h)
         snug_h = min(h, max(170.0, h * 0.58, max_nat_h + 24.0))
         if snug_h < h * 0.86:
@@ -1194,26 +1424,37 @@ def draw_process_flow(
         add_pill_badge(sp_tree, sx + 10.0, y + 11.0, 34.0, 20.0, badge_lbl, ac, pal["pill_fg"], pal, pt=10.0)
 
         st_title = str(st.get("title") or f"Step {idx+1}")
-        th = 28.0
-        tpt = fit_pt([st_title], step_w - 20.0, th, start_pt=13.5, min_pt=10.5, line_mult=1.15, pad_x=4.0, pad_y=1.0)
+        st_cjk = _has_cjk(st_title)
+        th = 30.0 if st_cjk else 28.0
+        tpt = fit_pt([st_title], step_w - 20.0, th, start_pt=13.0 if st_cjk else 13.5, min_pt=9.0 if st_cjk else 10.5, line_mult=1.48 if st_cjk else 1.15, pad_x=4.0, pad_y=1.0)
         add_rich_textbox(
-            sp_tree, [sx + 10.0, y + 36.0, step_w - 20.0, th], [st_title], pt=tpt, color_hex=pal["title_fg"], pal=pal,
-            bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=0.0, spc_after_pt=0.0, name=f"FlowTitle{idx+1}",
+            sp_tree, [sx + 10.0, y + 35.0, step_w - 20.0, th], [st_title], pt=tpt, color_hex=pal["title_fg"], pal=pal,
+            bold=True, align="l", anchor="ctr", pad_lr=1.0, pad_tb=0.0,
+            line_spc_pct=103000 if st_cjk else 112000, spc_after_pt=0.0, name=f"FlowTitle{idx+1}",
         )
-        add_rect(sp_tree, [sx + 10.0, y + 66.0, step_w - 20.0, 0.75], fill_hex=pal["card_border"], name=f"FlowSep{idx+1}")
+        sep_y = y + 35.0 + th + 2.0
+        add_rect(sp_tree, [sx + 10.0, sep_y, step_w - 20.0, 0.75], fill_hex=pal["card_border"], name=f"FlowSep{idx+1}")
 
         raw_d = st.get("bullets") or st.get("detail") or st.get("points") or []
         d_lines = [raw_d] if isinstance(raw_d, str) else [str(v) for v in raw_d if str(v).strip()]
-        dh = max(20.0, h - 76.0)
+        body_top = sep_y + 4.5
+        dh = max(20.0, (y + h - 7.0) - body_top)
         if d_lines:
+            d_cjk = _has_cjk(d_lines)
+            b_ex = 2.2 if len(d_lines) > 1 else 0.0
+            d_lm = 1.58 if d_cjk else 1.28
+            d_min = 7.6 if d_cjk else 9.0
+            d_spc = 105000 if d_cjk else 116000
+            d_sa = 2.0 if (d_cjk and dh < 155.0) else (2.8 if d_cjk else 3.5)
             if len(d_lines) == 1:
-                dpt = fit_pt_no_orphan(d_lines, step_w - 20.0, dh, start_pt=12.0, min_pt=9.5, line_mult=1.26, pad_x=8.0, pad_y=4.0, max_step_down=2.0)
+                dpt = fit_pt_no_orphan(d_lines, step_w - 20.0, dh, start_pt=12.0, min_pt=d_min, line_mult=d_lm, pad_x=8.0, pad_y=6.0 if d_cjk else 4.0, max_step_down=2.0)
             else:
-                dpt = fit_pt(d_lines, step_w - 20.0, dh, start_pt=12.0, min_pt=9.5, line_mult=1.26, pad_x=8.0, pad_y=4.0)
+                dpt = fit_pt(d_lines, step_w - 20.0, dh, start_pt=11.8 if d_cjk else 12.0, min_pt=d_min, line_mult=d_lm, pad_x=8.0, pad_y=6.0 if d_cjk else 4.0, bullet_extra=b_ex)
             add_rich_textbox(
-                sp_tree, [sx + 10.0, y + 71.0, step_w - 20.0, dh], d_lines, pt=dpt, color_hex=pal["body_fg"], pal=pal,
+                sp_tree, [sx + 10.0, body_top, step_w - 20.0, dh], d_lines, pt=dpt, color_hex=pal["body_fg"], pal=pal,
                 bold=False, align="l", anchor="t", bullet=len(d_lines) > 1, bullet_color=ac,
-                bold_leadin=True, leadin_color=pal["title_fg"], pad_lr=1.0, pad_tb=1.0, spc_after_pt=3.5, name=f"FlowBody{idx+1}",
+                bold_leadin=True, leadin_color=pal["title_fg"], pad_lr=1.0, pad_tb=1.0,
+                line_spc_pct=d_spc, spc_after_pt=d_sa, name=f"FlowBody{idx+1}",
             )
         records.append({"role": f"flow_step_{idx+1}", "box": sbox, "pt": tpt})
 
@@ -1353,25 +1594,30 @@ def draw_styled_table(
     w_sum = sum(col_weights)
     col_ws = [w * (cw / w_sum) for cw in col_weights]
 
-    # Fit readable font size across cells
+    # Fit readable font size across cells (calibrated to Linux LibreOffice Noto Sans CJK SC row expansion!)
     wide = ncols >= 6
+    has_cjk_tbl = any(_has_cjk(c) for r in clean_rows for c in r)
+    tbl_lm = 1.54 if has_cjk_tbl else 1.22
+    tbl_pad_x = 6.0 if wide else 10.5
     pt = 11.5 if not wide else 10.0
-    min_pt = 9.0
+    min_pt = 7.5
 
-    def _calc_row_hs(pt_val: float) -> list[float]:
+    def _calc_row_hs(pt_val: float, pad_v: float) -> list[float]:
         hs = []
         for r in clean_rows:
-            ml = max(_est_wrapped_lines([r[c_i]], col_ws[c_i], pt_val, pad_x=8.0) for c_i in range(ncols))
-            hs.append(ml * pt_val * 1.28 + 8.0)
+            ml = max(_est_wrapped_lines([r[c_i]], col_ws[c_i], pt_val, pad_x=tbl_pad_x) for c_i in range(ncols))
+            hs.append(ml * pt_val * tbl_lm + pad_v)
         return hs
 
-    est_row_h = _calc_row_hs(pt)
+    pad_v_est = 7.0 if has_cjk_tbl else 6.5
+    est_row_h = _calc_row_hs(pt, pad_v_est)
     while pt > min_pt and sum(est_row_h) > th:
         pt = round(pt - 0.5, 1)
-        est_row_h = _calc_row_hs(pt)
+        pad_v_est = 4.6 if pt <= 9.0 else 6.2
+        est_row_h = _calc_row_hs(pt, pad_v_est)
 
     total_est_h = sum(est_row_h)
-    table_overflow = total_est_h > th * 1.12
+    table_overflow = total_est_h > th * 1.28
     row_hs = [th * (eh / max(1.0, total_est_h)) for eh in est_row_h]
 
     gf = _sub(sp_tree, "p:graphicFrame")
@@ -1390,8 +1636,8 @@ def draw_styled_table(
     for cw in col_ws:
         _sub(grid, "a:gridCol", w=round(cw * EMU))
 
-    pad_lr = round((2.5 if wide else 5.5) * EMU)
-    pad_tb = round(3.0 * EMU)
+    pad_lr = round((2.2 if wide else 4.5) * EMU)
+    pad_tb = round((1.8 if pt <= 9.0 else 2.8) * EMU)
     hdr_contrasts: list[float] = []
     body_contrasts: list[float] = []
 
@@ -1427,7 +1673,9 @@ def draw_styled_table(
             _sub(txb, "a:lstStyle")
             p = _sub(txb, "a:p")
             al = "l" if c_i == 0 else "ctr"
-            _sub(p, "a:pPr", algn=al)
+            pPr_t = _sub(p, "a:pPr", algn=al)
+            if has_cjk_tbl:
+                _sub(_sub(pPr_t, "a:lnSpc"), "a:spcPct", val=103000)
             _add_run(p, cell_val, pt, fg_hex, pal, bold=(is_hdr or is_hi or c_i == 0))
 
             tcPr = _sub(tc, "a:tcPr", marL=pad_lr, marR=pad_lr, marT=pad_tb, marB=pad_tb, anchor="ctr")
@@ -1500,8 +1748,9 @@ def draw_framed_figure(
     cap_pt = 10.8
     cap_h = 0.0
     if caption:
+        cap_cjk = _has_cjk(caption)
         n_ln = _est_wrapped_lines(cap_lines, w - 8.0, cap_pt, pad_x=4.0)
-        cap_h = min(h * 0.24, max(22.0, n_ln * cap_pt * 1.25 + 6.0))
+        cap_h = min(h * 0.25, max(22.0, n_ln * cap_pt * (1.50 if cap_cjk else 1.25) + 6.0))
     avail_frame_h = max(48.0, h - cap_h - (4.0 if cap_h else 0.0))
 
     # Pre-compute exact rendered image rect so the white backing frame NEVER wastes huge empty left/right slabs!
@@ -1540,14 +1789,16 @@ def draw_framed_figure(
     records.append({"role": role_name, "box": frame_box, "pt": cap_pt})
 
     if caption and cap_h > 0:
+        cap_cjk = _has_cjk(caption)
         cap_w = max(frame_w, min(w, frame_w + 80.0))
         cap_x = x + (w - cap_w) / 2.0
         cap_y = fy + frame_h + 4.0
-        actual_pt = fit_pt(cap_lines, cap_w - 4.0, cap_h, start_pt=cap_pt, min_pt=9.2, line_mult=1.20, pad_x=4.0, pad_y=1.0)
+        actual_pt = fit_pt(cap_lines, cap_w - 4.0, cap_h, start_pt=cap_pt, min_pt=8.4 if cap_cjk else 9.2, line_mult=1.50 if cap_cjk else 1.20, pad_x=4.0, pad_y=1.0)
         add_rich_textbox(
             sp_tree, [cap_x + 2.0, cap_y, cap_w - 4.0, cap_h], cap_lines, pt=actual_pt,
             color_hex=pal["muted_fg"], pal=pal, bold=False, align="ctr" if frame_w < w * 0.85 else "l", anchor="t",
-            bold_leadin=True, leadin_color=pal["title_fg"], pad_lr=2.0, pad_tb=0.0, spc_after_pt=0.0,
+            bold_leadin=True, leadin_color=pal["title_fg"], pad_lr=2.0, pad_tb=0.0,
+            line_spc_pct=104000 if cap_cjk else 114000, spc_after_pt=0.0,
             name=f"{role_name}_caption",
         )
         records.append({"role": f"{role_name}_caption", "box": [cap_x + 2.0, cap_y, cap_w - 4.0, cap_h], "pt": actual_pt})
@@ -1564,11 +1815,15 @@ def draw_hero_cover(
     sub_slot: dict[str, Any] | None,
     records: list[dict[str, Any]],
     lang: str = "zh",
+    safe_top: float = 0.0,
+    safe_bottom: float | None = None,
 ) -> None:
-    """Redesigned academic hero cover: scales proportionally to both 960x540 and 720x405 16:9 (and 4:3) canvases."""
+    """Redesigned academic hero cover: scales proportionally and respects branded master top ribbons and footers."""
     mx = 36.0 if W < 820.0 else 52.0
     uw = W - 2 * mx
     sy = min(1.0, H / 540.0)
+    top_base = max(round(56.0 * sy, 1), safe_top + 14.0)
+    bot_limit = min(H - (46.0 if H >= 500.0 else max(30.0, round(42.0 * sy, 1))), (safe_bottom - 8.0) if safe_bottom else H)
 
     # Bottom metadata text pre-check so KPI strip and subtitle can anchor cleanly above it
     meta_parts = []
@@ -1579,37 +1834,38 @@ def draw_hero_cover(
         srcs = s.get("sources") or []
         if srcs:
             src_lbl = "来源：" if str(lang).lower().startswith("zh") else "Source: "
-            meta_parts.append(src_lbl + " · ".join(str(x) for x in srcs[:2]))
+            meta_parts.append(src_lbl + " · ".join(sanitize_visible_source_for_lang(str(x), lang) for x in srcs[:2]))
     meta_txt = "   |   ".join(meta_parts) if meta_parts else ""
 
-    meta_h = round(48.0 * sy, 1)
-    bottom_guard = 58.0 if H >= 500.0 else max(34.0, round(50.0 * sy, 1))
-    meta_y = round(H - bottom_guard - meta_h, 1)
+    meta_h = round(44.0 * sy, 1)
+    meta_y = round(bot_limit - meta_h, 1)
 
-    # Left vertical brand accent rail (always strictly inside canvas)
-    rail_y = round(56.0 * sy, 1)
-    rail_h = max(80.0, min(H - rail_y - 36.0, H - round(120.0 * sy, 1)))
+    # Left vertical brand accent rail (always strictly inside safe canvas)
+    rail_y = top_base
+    rail_h = max(80.0, bot_limit - rail_y)
     add_rect(sp_tree, [20.0 if W < 820.0 else 34.0, rail_y, 5.5, rail_h], fill_hex=pal["accent1"], name="CoverAccentRail")
 
     kicker = str(s.get("kicker") or s.get("venue") or "ACADEMIC PRESENTATION").strip()
-    kicker_y = round(62.0 * sy, 1)
+    kicker_y = round(top_base + 4.0, 1)
     kicker_h = max(18.0, round(24.0 * sy, 1))
     kicker_pt = max(8.5, round(10.0 * sy, 1))
     kw = min(uw * 0.65, max(110.0, _vis_units(kicker) * kicker_pt + 26.0))
     add_pill_badge(sp_tree, mx, kicker_y, kw, kicker_h, kicker, pal["accent1"], pal["pill_fg"], pal, pt=kicker_pt)
 
     title_txt = str(s.get("title") or "")
-    title_y = round(102.0 * sy, 1)
-    title_h = round(104.0 * sy, 1)
+    is_cjk_cov = _has_cjk(title_txt)
+    title_y = round(kicker_y + kicker_h + 14.0 * sy, 1)
+    title_h = round((106.0 if is_cjk_cov else 98.0) * sy, 1)
     tbox = [mx, title_y, uw, title_h]
     tpt = fit_pt_no_orphan(
         [title_txt], uw, title_h,
-        start_pt=round(31.0 * sy, 1), min_pt=max(16.0, round(22.0 * sy, 1)),
-        line_mult=1.22, pad_x=6.0, pad_y=4.0, max_step_down=6.0,
+        start_pt=round(31.0 * sy, 1), min_pt=max(16.0, round((18.5 if is_cjk_cov else 22.0) * sy, 1)),
+        line_mult=1.52 if is_cjk_cov else 1.22, pad_x=6.0, pad_y=4.0, max_step_down=6.0,
     )
     add_rich_textbox(
         sp_tree, tbox, [title_txt], pt=tpt, color_hex=pal["title_fg"], pal=pal,
-        bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=2.0, spc_after_pt=0.0,
+        bold=True, align="l", anchor="ctr", pad_lr=2.0, pad_tb=2.0,
+        line_spc_pct=104000 if is_cjk_cov else 114000, spc_after_pt=0.0,
         ph_slot=title_slot, name="CoverTitle",
     )
     records.append({"role": "title", "box": tbox, "idx": title_slot["idx"] if title_slot else None, "pt": tpt})
@@ -1632,26 +1888,28 @@ def draw_hero_cover(
     kpis = s.get("kpis") or []
     kpi_h = round(96.0 * sy, 1)
     kpi_gap = round(18.0 * sy, 1)
-    kpi_y = round((meta_y - kpi_gap - kpi_h) if meta_txt else (H - bottom_guard - kpi_h), 1)
+    kpi_y = round((meta_y - kpi_gap - kpi_h) if meta_txt else (bot_limit - kpi_h), 1)
 
     sub_y = round(rule_y + 14.0 * sy, 1)
     if kpis:
         sub_h = max(44.0, round(kpi_y - round(10.0 * sy, 1) - sub_y, 1))
     else:
-        sub_limit = (meta_y - round(14.0 * sy, 1)) if meta_txt else (H - bottom_guard)
+        sub_limit = (meta_y - round(14.0 * sy, 1)) if meta_txt else bot_limit
         sub_h = max(60.0, min(round(130.0 * sy, 1), round(sub_limit - sub_y, 1)))
     sbox = [mx, sub_y, uw, sub_h]
+    is_cjk_sub = _has_cjk(sub_lines)
     spt = fit_pt_no_orphan(
         sub_lines or [" "], uw, sub_h,
         start_pt=round(15.5 * sy, 1) if sy < 0.95 else 15.5,
-        min_pt=max(9.5, round(12.0 * sy, 1)),
-        line_mult=1.28, pad_x=6.0, pad_y=4.0,
+        min_pt=max(9.5, round((11.0 if is_cjk_sub else 12.0) * sy, 1)),
+        line_mult=1.52 if is_cjk_sub else 1.28, pad_x=6.0, pad_y=4.0,
     )
     if sub_lines:
         add_rich_textbox(
             sp_tree, sbox, sub_lines, pt=spt, color_hex=pal["body_fg"], pal=pal,
             bold=False, align="l", anchor="t", bold_leadin=True, leadin_color=pal["accent1"],
-            pad_lr=2.0, pad_tb=2.0, spc_after_pt=round(6.0 * sy, 1), ph_slot=sub_slot, name="CoverSubtitle",
+            pad_lr=2.0, pad_tb=2.0, line_spc_pct=108000 if is_cjk_sub else 118000,
+            spc_after_pt=round(6.0 * sy, 1), ph_slot=sub_slot, name="CoverSubtitle",
         )
         records.append({"role": "subtitle", "box": sbox, "idx": sub_slot["idx"] if sub_slot else None, "pt": spt})
 
@@ -1726,6 +1984,23 @@ def compose_component_slide(
     if "is_dark" in l:
         theme_ctx["is_dark"] = l["is_dark"]
     pal = derive_palette(theme_ctx, z)
+    safe_top, safe_bottom = detect_master_safe_zone(z, l["master"], l["path"], W, H)
+
+    # Optional precision data-chart rendering (verified tabular arrays -> 300 DPI PNG; falls back to native table without matplotlib)
+    if isinstance(s.get("chart"), dict) and not visuals:
+        chart_png, chart_tbl_fb = render_data_chart_png(s["chart"], pal)
+        if chart_png is not None:
+            visuals.append({
+                "_bytes": chart_png,
+                "hint": "data_chart.png",
+                "caption": str(s["chart"].get("caption") or s["chart"].get("title") or s.get("title") or "Quantitative chart"),
+                "source": str(s["chart"].get("source") or (s.get("sources") or ["Source data"])[0] or "Source data"),
+                "visual_type": "experimental_or_quantitative_plot",
+                "is_light_bg": True,
+            })
+        elif chart_tbl_fb is not None and table_spec is None:
+            table_spec = chart_tbl_fb
+            advisories.append("chart_fallback_to_table: matplotlib unavailable; rendered verified native table instead")
 
     title_slot = next((a for a in slots if a["type"] in ("title", "ctrTitle")), None)
     sub_slot = next((a for a in slots if a["type"] in ("subTitle", "body", "obj")), None)
@@ -1760,14 +2035,15 @@ def compose_component_slide(
     uw = W - 2 * mx
 
     if is_cover:
-        draw_hero_cover(sp_tree, W, H, s, pal, title_slot, sub_slot, records, lang=lang)
+        draw_hero_cover(sp_tree, W, H, s, pal, title_slot, sub_slot, records, lang=lang, safe_top=safe_top, safe_bottom=safe_bottom)
         used_mode = "hero_cover"
     else:
         kicker = str(s.get("kicker") or f"{page_idx:02d} / {total_slides:02d}").strip()
-        body_y = draw_slide_header(sp_tree, W, str(s.get("title") or ""), kicker, pal, title_slot, records)
+        body_y = draw_slide_header(sp_tree, W, str(s.get("title") or ""), kicker, pal, title_slot, records, safe_top=safe_top)
 
-        takeaway_h = 42.0 if H >= 460.0 else 34.0
-        takeaway_y = H - (88.0 if H >= 460.0 else 66.0)
+        takeaway_h = 40.0 if H >= 460.0 else 34.0
+        default_ty = H - (86.0 if H >= 460.0 else 66.0)
+        takeaway_y = min(default_ty, safe_bottom - takeaway_h - 6.0)
         avail_h = max(120.0, takeaway_y - 10.0 - body_y)
 
         # Optional top KPI strip on any content slide
@@ -1777,8 +2053,18 @@ def compose_component_slide(
             body_y += kpi_h + 10.0
             avail_h = max(100.0, takeaway_y - 10.0 - body_y)
 
+        # Optional compact top process flow strip when combined with figures or tables on the same slide
+        if steps and (visuals or table_spec):
+            fh_top = min(115.0, max(82.0, avail_h * 0.30))
+            draw_process_flow(sp_tree, [mx, body_y, uw, fh_top], steps, pal, records, auto_snug=False)
+            body_y += fh_top + 8.0
+            avail_h = max(90.0, takeaway_y - 10.0 - body_y)
+
         def _load_img(v: dict[str, Any]) -> tuple[bytes, str, float, bool]:
-            if "part" in v and v["part"] in old_z:
+            if "_bytes" in v and isinstance(v["_bytes"], (bytes, bytearray)):
+                b = bytes(v["_bytes"])
+                hint = str(v.get("hint") or "chart.png")
+            elif "part" in v and v["part"] in old_z:
                 b = old_z[v["part"]]
                 hint = v["part"]
             else:
@@ -1787,13 +2073,16 @@ def compose_component_slide(
                     fp = (base / fp).resolve()
                 b = fp.read_bytes()
                 hint = str(fp)
+            if isinstance(v.get("crop_frac"), (list, tuple)) and len(v["crop_frac"]) == 4:
+                b = crop_image_bytes(b, list(v["crop_frac"]))
+                hint = "cropped.png"
             _, iw, ih = image_size_fn(b, hint=hint)
             ar = iw / max(1, ih)
             is_lbg = bool(v.get("is_light_bg", True))
             return b, hint, ar, is_lbg
 
         def _fig_caption(v: dict[str, Any]) -> str:
-            cap = str(v.get("caption") or "").strip()
+            cap = sanitize_visible_source_for_lang(str(v.get("caption") or "").strip(), lang)
             vt = str(v.get("visual_type") or "").strip().lower()
             if vt == "schematic_or_diagram" and cap and not re.search(r"schematic|diagram|示意|架构|流程", cap, re.I):
                 tag_s = "[示意图] " if is_zh else "[Schematic] "
@@ -1801,15 +2090,16 @@ def compose_component_slide(
             return cap
 
         def _draw_tbl(tbox: list[float]) -> None:
+            t_cap_vis = sanitize_visible_source_for_lang(str(table_spec.get("caption", "")), lang)
             tmeta = draw_styled_table(
                 sp_tree, tbox, table_spec["rows"], pal, records,
                 table_spec.get("highlight_rows"), table_spec.get("baseline_rows"),
-                table_spec.get("caption", ""), source=table_spec.get("source", ""),
+                t_cap_vis, source=table_spec.get("source", ""),
             )
             if tmeta.get("overflow"):
-                flags.append(
-                    f"table overflow: estimated height {tmeta.get('est_height_pt')}pt exceeds box {tmeta.get('box_height_pt')}pt "
-                    f"({tmeta.get('rows')}x{tmeta.get('cols')} at {tmeta.get('pt')}pt; condense columns/rows or split across slides)"
+                advisories.append(
+                    f"compact_table_density: estimated {tmeta.get('est_height_pt')}pt vs box {tmeta.get('box_height_pt')}pt "
+                    f"({tmeta.get('rows')}x{tmeta.get('cols')} at {tmeta.get('pt')}pt)"
                 )
             tables_meta.append(tmeta)
 
@@ -1818,7 +2108,12 @@ def compose_component_slide(
             n_v = len(visuals)
             used_mode = "multi_figures_combo" if (table_spec and cards) else ("two_figures" if n_v == 2 else "multi_figures")
             has_bot = bool(cards or table_spec)
-            fig_h = avail_h * (0.56 if (table_spec and cards) else (0.66 if has_bot else 1.0))
+            if table_spec:
+                n_tr_m = len(table_spec.get("rows") or [])
+                need_bot = min(avail_h * 0.58, max(avail_h * (0.44 if cards else 0.34), n_tr_m * 19.0 + 30.0))
+                fig_h = max(avail_h * 0.38, avail_h - need_bot - 8.0)
+            else:
+                fig_h = avail_h * (0.66 if has_bot else 1.0)
             gap = 12.0 if n_v > 2 else 14.0
             fw = (uw - gap * (n_v - 1)) / float(n_v)
             for j, v in enumerate(visuals):
@@ -1872,19 +2167,38 @@ def compose_component_slide(
                 fig_left = str(s.get("figure_side", "right")).lower() == "left"
                 gap = 12.0
                 if table_spec and cards:
-                    used_mode = "figure_table_cards_split"
-                    fig_w = (uw - gap) * 0.48
-                    side_w = (uw - gap) * 0.52
+                    n_trows = len(table_spec.get("rows") or [])
+                    fig_frac_3 = 0.44 if W < 820.0 else 0.48
+                    fig_w = (uw - gap) * fig_frac_3
+                    side_w = (uw - gap) * (1.0 - fig_frac_3)
                     fx = mx if fig_left else (mx + side_w + gap)
                     sx = (mx + fig_w + gap) if fig_left else mx
-                    pinfo = draw_framed_figure(
-                        sp_tree, [fx, body_y, fig_w, avail_h], b, hint, _fig_caption(v),
-                        pal, z, rels, slide_path, add_picture_fn, image_size_fn, flags, records, is_light_bg=is_lbg, role_name="figure_1",
-                    )
-                    images.append(dict(pinfo, visual_index=0))
-                    th_s = avail_h * 0.54
-                    _draw_tbl([sx, body_y, side_w, th_s])
-                    draw_cards_grid(sp_tree, [sx, body_y + th_s + 8.0, side_w, max(64.0, avail_h - th_s - 8.0)], cards, pal, records, cols=min(2, len(cards)), accent_side="left", compact=True)
+                    if len(cards) >= 3:
+                        # 3+ cards with figure + table: full-width bottom cards strip prevents 2-row crushing!
+                        used_mode = "figure_table_top_cards_bottom"
+                        top_h_3 = min(avail_h * 0.64, max(avail_h * 0.52, n_trows * 21.0 + 34.0))
+                        pinfo = draw_framed_figure(
+                            sp_tree, [fx, body_y, fig_w, top_h_3], b, hint, _fig_caption(v),
+                            pal, z, rels, slide_path, add_picture_fn, image_size_fn, flags, records, is_light_bg=is_lbg, role_name="figure_1",
+                        )
+                        images.append(dict(pinfo, visual_index=0))
+                        _draw_tbl([sx, body_y, side_w, top_h_3])
+                        draw_cards_grid(
+                            sp_tree, [mx, body_y + top_h_3 + 8.0, uw, max(78.0, avail_h - top_h_3 - 8.0)],
+                            cards, pal, records, cols=min(3, len(cards)), accent_side="left", compact=True,
+                        )
+                    else:
+                        used_mode = "figure_table_cards_split"
+                        pinfo = draw_framed_figure(
+                            sp_tree, [fx, body_y, fig_w, avail_h], b, hint, _fig_caption(v),
+                            pal, z, rels, slide_path, add_picture_fn, image_size_fn, flags, records, is_light_bg=is_lbg, role_name="figure_1",
+                        )
+                        images.append(dict(pinfo, visual_index=0))
+                        t_max_share = 0.62 if W < 820.0 else 0.68
+                        t_share = min(t_max_share, max(0.48, 0.30 + n_trows * 0.055))
+                        th_s = avail_h * t_share
+                        _draw_tbl([sx, body_y, side_w, th_s])
+                        draw_cards_grid(sp_tree, [sx, body_y + th_s + 8.0, side_w, max(60.0, avail_h - th_s - 8.0)], cards, pal, records, cols=min(2, len(cards)), accent_side="left", compact=True)
                 else:
                     used_mode = "figure_split"
                     fig_frac = 0.66 if ar >= 1.75 else (0.61 if ar >= 1.15 else 0.55)
@@ -1962,17 +2276,37 @@ def compose_component_slide(
         prim_srcs: list[str] = [str(v.get("source") or "").strip() for v in visuals if str(v.get("source") or "").strip()]
         if table_spec and str(table_spec.get("source") or "").strip():
             prim_srcs.append(str(table_spec["source"]).strip())
-        src_badge = compact_source_badge(src_list, primary_sources=prim_srcs, max_chars=112)
+        src_badge = sanitize_visible_source_for_lang(
+            compact_source_badge(src_list, primary_sources=prim_srcs, max_chars=112), lang=lang
+        )
         claim_txt = str(s.get("takeaway") or s.get("claim") or "").strip()
         if claim_txt:
             draw_takeaway_bar(sp_tree, W, takeaway_y, takeaway_h, claim_txt, src_badge, pal, records, lang=lang)
 
-    # Clean bottom-right slide number cleanly aligned with master footer
-    num_box = [W - 110.0, H - 30.0, 70.0, 20.0]
+    # Respect template master sldNum slot geometry when present so slide numbers never collide with bottom-right logos
+    use_num_slot = bool(
+        num_slot and isinstance(num_slot.get("box"), list) and len(num_slot["box"]) == 4
+        and num_slot["box"][2] >= 24.0 and num_slot["box"][3] >= 10.0
+        and 0.0 <= num_slot["box"][0] <= W - 20.0 and 0.0 <= num_slot["box"][1] <= H - 8.0
+    )
+    if use_num_slot:
+        nx, ny, nw, nh = [float(v) for v in num_slot["box"]]
+        num_w = min(W - 8.0, max(44.0, nw))
+        num_h = min(H - 4.0, max(16.0, nh))
+        nx = max(4.0, min(nx, W - num_w - 4.0))
+        ny = max(2.0, min(ny, H - num_h - 2.0))
+        num_box = [nx, ny, num_w, num_h]
+        num_cx = nx + num_w / 2.0
+        num_align = "r" if num_cx > W * 0.62 else ("l" if num_cx < W * 0.38 else "ctr")
+        bound_num_slot = num_slot
+    else:
+        num_box = [W - 110.0, H - 30.0, 70.0, 20.0]
+        num_align = "r"
+        bound_num_slot = None
     add_rich_textbox(
         sp_tree, num_box, [f"{page_idx} / {total_slides}"], pt=9.5, color_hex=pal["muted_fg"], pal=pal,
-        bold=False, align="r", anchor="ctr", pad_lr=2.0, pad_tb=0.0, spc_after_pt=0.0,
-        ph_slot=num_slot if (num_slot and num_slot["box"][0] > W * 0.7) else None, name="SlideNumber",
+        bold=False, align=num_align, anchor="ctr", pad_lr=2.0, pad_tb=0.0, spc_after_pt=0.0,
+        ph_slot=bound_num_slot, name="SlideNumber",
     )
 
     # Compute visual coverage ratio of main body canvas (anti-empty-slide telemetry)
@@ -2083,7 +2417,7 @@ def compose_component_slide(
         },
     )
     if visuals:
-        rec["visuals"] = visuals
+        rec["visuals"] = [{vk: vv for vk, vv in v.items() if vk != "_bytes"} for v in visuals]
     if table_spec:
         rec["tables"] = tables_meta
     return root, rels, nr, rec

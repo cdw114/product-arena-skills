@@ -1,51 +1,74 @@
-# `paper-to-academic-ppt` (v6) — 论文转学术 PPT 提交说明
+# `paper-to-academic-ppt` (v7) — 论文转学术 PPT 提交说明
 
 ## 一、好任务：解决什么真实科研痛点？
 
-论文是连续的线性文本，而学术汇报 PPT 是页级的离散主张与视觉证据表达。在真实科研场景下，基础 Agent 或传统转 PPT 脚本普遍面临六大顽疾：
+论文是连续的线性文本，而学术汇报 PPT 是页级的离散主张与视觉证据表达。在真实科研汇报与跨格式模板适配中，基础 Agent 或传统转 PPT 脚本普遍面临六大顽疾：
 1. **按段落切块搬运、主线丢失**：直接截取摘要和正文段落塞进白板页，标题停留在 `"Introduction"` / `"Results"`，缺少“问题 → 方法 → 定量证明 → 对比/消融 → 局限与结论”的汇报叙事骨架。
-2. **图表提取失效或张冠李戴**：遇到 *Nature* 竖线图注（`Fig. 1 |`）或 *Science* 跨栏排版时漏提原图、整页截图或把双栏作者栏误抽成假表；甚至把机理示意图当作实验定量证据展示、把基线数据与本文结果混为一谈。
-3. **模板破坏与起始稿适配损坏**：面对 `.potx` 模板直接崩溃；在 `starting-deck.pptx` 上删插页面时 `python-pptx` 产生重名 `ppt/slides/slideN.xml` ZIP 条目导致 LibreOffice 与 PowerPoint 拒开。
-4. **静默内容截断与数据失真**：单页同时包含图、表与解读卡时静默丢弃元素；表格把数值 `0` / `0.0` 误清空为空白；暗底模板对比度不足或英文输出泄漏中文标签。
-5. **讲稿缺失或沦为复读机**：备注空白或原样复读页面要点，缺乏口头过渡、强调点、实验条件限定、问答备答与时长分配。
-6. **16K 截断与轮次耗尽**：臃肿脚本与低信噪比中间产物迫使推理模型耗费几十轮反复手写裁图脚本和读源码，最终触发 64 轮上限仍未交付成品。
+2. **图表提取失效或张冠李戴**：遇到 *Nature* 竖线图注（`Fig. 1 |`）或跨栏排版时漏提原图、把示意图当作定量数据、或被多 PDF（正文 + 补充材料 + 作者更正）与中英混杂文件名干扰，导致英文页泄露非拉丁文件名或漏报勘误。
+3. **模板破坏、顶栏重叠与 4:3 适配死锁**：面对 `.potx` 模板、带顶部品牌丝带/页脚的会议母版、或 4:3 紧凑画布三区图+表+卡排版时，极易发生元素压盖母版丝带、表格溢出阻断死循环，或 `starting-deck.pptx` 保留页产生重名 ZIP 条目。
+4. **严格嵌套契约与异常拒收失灵**：遇到 `additionalProperties: false` 嵌套对象契约、额外非标交付文件（如 `talk_outline.md`）、自定义拒收枚举（如 `cannot_deliver`）或页树截断的破损 PDF 时，容易多出非法键、漏交付、或被破损 PDF 诱导凭空编造幻灯片。
+5. **讲稿缺失或沦为复读机**：备注空白或原样复读页面要点，缺乏过渡、口头强调点、实验条件限定、问答备答与时长分配。
+6. **高轮次损耗与产出膨胀**：多步手工拼接命令、反复窥读脚本源码与重复回检，导致平均工具调用膨胀至 40–60+ 轮甚至耗尽 64 轮上限，`result.json` 出现冗余重复字段膨胀到 60+ KB。
 
 ---
 
-## 二、好作品：核心架构、使用方式与适用条件
+## 二、好作品：v7 核心架构、正交原语与使用方式
 
-`paper-to-academic-ppt` v6 采用 **「一步高信噪比探针 + 大模型亲撰紧凑科学规格 + 纯标准库 OOXML 学术组件引擎 + 独立契约/渲染核验」** 四模块架构（共 15 个纯文本 UTF-8 文件，零二进制附件、零外部联网、零硬编码答案，兼容 Python ≥ 3.9）：
+`paper-to-academic-ppt` v7 采用 **「一步高信噪比探针 + 大模型自主科学推理与紧凑规格编写 + 纯标准库 OOXML 视觉引擎与一步 `deliver` 交付 + 独立契约/保真核验」** 四模块架构（15 个纯文本 UTF-8 文件，零二进制、零联网、零硬编码论文答案，脚本只提供通用正交工具原语，具体科学判断完全交给 Agent 推理）：
 
-### 1. 4 个核心脚本与分工
-- **`probe.py`（一步全量情报探针）**：单次调用提取物理页码正文 `sources/pages.txt`、高信噪比摘要 `paper_digest.md`、全部 **300 DPI 无图注自裁剪论文真图**（自动区分 `schematic_or_diagram` 与 `experimental_or_quantitative_plot`，全量索引写入 `case_brief.json`）、物理 y 坐标 1-to-1 对齐真表（全量保存 `tables.json`，过滤森林图重复误检与首页双栏作者栏假表）；原生隔离多 PDF（`doc_001:` / `doc_002:`）、自动告警 `Author Correction / Erratum` 伴随勘误、解析 `.xml`/`.docx`/`.csv`/`.md` 非 PDF 材料；遇到加密或损坏主 PDF 时诚实写入受契约枚举约束的拒绝状态且零伪造幻灯片；遇到纯扫描低文本 PDF 且无替代文本材料时标记 `extract_status="partial"` 并沿构建/终结链传递。
-- **`visual_components.py`（9 类原生 OOXML 视觉组件引擎）**：提供 `cover`、`kpi_cards`、`two_col_cards`、`three_col_cards`、`stacked_rows`（含独立公式条支持）、`process_flow`、`figure_split`、`two_figures`、`table_split` 以及三区复合 `figure_table_cards_split` / `figure_top_table_cards`；覆盖图形/表格/卡片/步骤/KPI/公式完整性核验，支持自动深浅色 WCAG AA ≥ 4.5:1 对比度校准、表格与 KPI 数值 `0`/`0.0`/`False` 保真、边界安全的化学/数学上下标（如 `x^2+y^2`, `CO₂`, `10⁻³`, `cm⁻²`）、`960×540` 与 `720×405` 16:9 / 4:3 等比封面排版与画布越界拦截、`[示意图]`/`[Schematic]` 视觉标识与英文零中文泄漏。
-- **`deck.py`（纯标准库 OOXML 构建与科学红线门禁）**：
-  - 统一 `case.json` 与 `slide-workorder.json` 有效契约解析，支持 `.pptx`/`.potx` 目标母版 SHA-256 字节级继承、无模板内置 16:9 学术母版、以及 `starting-deck.pptx` 跨模板迁移与 `keep_existing_slide` 顺序零重名保留（保留原外部超链接关系并按重排映射改写内部页间跳转，所有对象共享页内唯一 `cNvPr/@id` 分配器）；
-  - 内置学术红线门禁：阻断空泛目录标题、幽灵图号/表号引用、跨文档图源错引、示意图误标定量实验图、讲稿复读（>82% token 重叠）、超容量 KPI、占位词与低密度白板页；
-  - 一次性落盘并递归交付全套同步核验件（支持嵌套交付路径如 `reports/talk.pptx`）：主 PPTX、可选 PDF+`preview-*.png`（仅在真实 `soffice` 成功时生成，缺渲染器时诚实记 `renderer_unavailable`）、同步终态的 `evidence_map.md`/`json`、`speaker_notes.md`、`render_and_version_log.json`、`validation.json` 与契约投影 `result.json`。
-- **`verify.py`（独立终验审计）**：校验合并后的有效契约字段（含 `minItems`/`maxItems`/枚举/严格白名单）、零重名 ZIP 条目、逐页 `cNvPr/@id` 唯一性、自建元素画布边界、母版/版式/主题 SHA-256 继承链、PPTX XML `<a:tbl>`/`<p:pic>` 回读完整性、WCAG AA 对比度、伴随交付件完备性、以及枚举映射下的诚实拒绝验证。
+### 1. 4 个核心模块与 v7 关键升级
+- **`probe.py`（一步全量情报探针 + 局部精裁与整页渲染原语）**：
+  - 提取带物理页码的正文 `sources/pages.txt`、`paper_digest.md`、300 DPI 无图注自裁剪原图（修正多子图底部横轴坐标标签贴近图注时的防裁切边界）与 y 坐标对齐真表（`tables.json`），支持多 PDF 隔离（`doc_001:` / `doc_002:`）、伴随 `Author Correction / Erratum` 展开告警、可选容器 `tesseract` OCR 兜底（纯扫描 PDF），以及 `.xml` / `.docx` / `.csv` / `.md` / `.tex`（LaTeX）原生解析；
+  - 提供 `probe.py crop --pdf ... --page N --bbox x0,y0,x1,y1 --out ...`（300 DPI 子面板或乱码公式精裁）与 `probe.py page --pdf ... --page N --out ...`（整页渲染）原语；
+  - 完整解析并打印严格/嵌套 `output_contract`（含 `CUSTOM_CONTRACT_FIELDS`、`status_enum`、`expected_files`），并在 `source_digest.md` 中完整展开 `starting-deck.pptx` 每页旧表格与旧讲稿备注；支持对任意命名的单个或多个 `.pptx`/`.potx` 依内容自动识别模板与起始稿；
+  - 增强 MuPDF 致命告警与 0 文本/0 图形破损页树检测，遇到破损/加密主 PDF 按自定义拒收枚举（如 `cannot_deliver`）输出零伪造幻灯片的诚实拒收结果；同时前置校验 `input_dir` 存在性，杜绝误传路径污染输出目录。
+- **`visual_components.py`（原生 OOXML 学术组件引擎）**：
+  - 提供 9+ 类学术视觉版式（`cover`、`kpi_cards`、`two_col_cards`、`three_col_cards`、`stacked_rows`、`process_flow`、`figure_split`、`two_figures`、`table_split` 及三区复合图+表+卡）且零静默截断；
+  - **母版安全区与槽位自动适配（`detect_master_safe_zone` + `sldNum` 槽位继承）**：自动识别 `slideMaster`/`slideLayout` 顶部会议丝带/Logo、底部页脚与页码槽位真实坐标并避让，防止与机构标识重叠；紧凑单行卡片标题折行至 2 行时自动增高标题区并垂直居中徽章，避免压线；
+  - **紧凑 4:3 与密集表格平滑自适应**：表格字号平滑下探至 `7.5pt`、三区表格高度按行数动态分配，避免 4:3 画布误触发溢出阻断；
+  - **视觉原语扩展**：支持单图 `crop_frac: [x0,y0,x1,y1]` 局部缩放与基于核实数据的 `chart` 原语（300 DPI 绘图，无 `matplotlib` 时自动无损回退原生三线表）；
+  - **英文页可见脚标语言净化**：当英文汇报引用含非拉丁字符的伴随文件名时，可见幻灯片脚标自动转为规范英文标签，同时在 `evidence_map.md` 与 `result.json` 保留真实文件名。
+- **`deck.py`（纯标准库 OOXML 构建、逐字引文核验、条件视觉复核与一步 `deliver`）**：
+  - 一步命令 **`deck.py deliver DECK_SPEC CASE_JSON REV_DIR OUT_DIR [--existing-pdf PATH]`**，原子串行执行 `build → render → finalize --deliver → verify.py`，输出单条结构化验收回执（含 `STOP_NOW`、`visual_qa_recommended`、`preview_pngs`、`verify_py_passed`、`contract_ok`、`template_fidelity_ok`、`slide_count`、`total_seconds`、`en_visible_cjk_chars`、`quote_grounding`、`delivered_files`、`result_keys`）；
+  - **结构化逐字引文核验（`evidence[]` + `quote_grounding`）**：自动将每页声明的短逐字原文摘录与 `pages.txt` / `source_digest.md` 跨格式核对，在 `evidence_map.md` 中完整输出引文、定位与局限并在 `result.json` 中以精炼格式落盘；
+  - **渲染后真实 PDF 几何与字体自动化闭环核验（`_audit_rendered_pdf_geometry` + `_parse_pdffonts_audit`）**：在 Linux LibreOffice 导出 `presentation.pdf` 后，自动读取实际渲染坐标与 `pdffonts` 嵌入清单，实时检测画布溢出、正文/表格撞穿底栏、文本垂直压盖、中文单字孤立折行及字体未嵌入/缺失问题，即使在纯文本 Agent 环境下也能精准定位异常页并触发 `rev2` 修复；同时支持 `keep_existing_slide` 配合 `text_replacements` 原位修正保留页文字而不破坏原生图表；
+  - 支持 `deck_spec.json` 声明 `extra_result_fields`（递归投影并严格执行嵌套 `additionalProperties: false`）与 `extra_files`（原子落盘如 `talk_outline.md` 等非标交付件），并在 `SKILL.md` 中明确非实证论文类型适配、统计陷阱（`% vs pp`、不显著≠等价、相关≠因果、CI 跨零）、原文内部数值冲突显式并列披露与旧稿逐项事实审计规范。
+- **`verify.py`（独立终验审计）**：
+  - 支持 `--work-dir REV_DIR` 及基于 `deck_sha256` 的自动定位，无缝核验精简交付目录并透出 `quote_grounding` 覆盖率；
+  - 递归校验嵌套对象契约（`required`、`properties`、`additionalProperties: false`、`const`、`enum`、`type`、`minItems`、`maxItems`）及嵌套路径字段存在性；
+  - 核查零重名 ZIP 条目、页内 `cNvPr/@id` 唯一性、画布边界、母版/版式/主题 SHA-256 继承、XML `<a:tbl>`/`<p:pic>` 与备注回读一致性、实时输入文件哈希、自定义枚举诚实拒收，并消除新建绿地稿上的无意义 `missing changes` / `missing uncertainty` 噪警告。
 
-### 2. 标准 3 步调用
+### 2. 标准 3 步极简工作流
 ```bash
-S=/skills/weekly-skill
-python3 -B "$S/probe.py" /input /app/work --out /app/output
-# 阅读 /app/work/paper_digest.md，亲撰 3–6 KB /app/work/deck_spec.json
-python3 -B "$S/deck.py" build /app/work/deck_spec.json /app/work/rev1 --case /input/case.json && \
-python3 -B "$S/deck.py" finalize /input/case.json /app/work/rev1 --render --deliver /app/output && \
-python3 -B "$S/verify.py" /input/case.json /app/output
+S="${SKILL_DIR:-/skills/weekly-skill}"
+mkdir -p "${WORK_DIR:-/app/work}" "${OUTPUT_DIR:-/app/output}"
+python3 -B "$S/probe.py" "${INPUT_DIR:-/input}" "${WORK_DIR:-/app/work}" --out "${OUTPUT_DIR:-/app/output}"
+# 阅读 paper_digest.md（或 source_digest.md），亲撰紧凑 deck_spec.json（3–10 KB）
+python3 -B "$S/deck.py" deliver "${WORK_DIR:-/app/work}/deck_spec.json" "${INPUT_DIR:-/input}/case.json" "${WORK_DIR:-/app/work}/rev1" "${OUTPUT_DIR:-/app/output}"
 ```
 
 ### 3. 适用范围与限制
-- **适用**：科研论文（PDF/JATS XML/DOCX/CSV/MD）转学术组会/会议/同行评审 PPT，支持中英双语、16:9 与 4:3、深浅色 `.pptx`/`.potx` 模板、无模板独立成稿、起始稿迁移/保留、以及含补充材料/作者更正的多文档场景。
-- **限制**：纯扫描图片型 PDF 若容器未安装 OCR 工具将诚实标记 `partial` 与 `cannot_determine`；无 LibreOffice 时诚实交付可编辑 `.pptx` 并标注 `renderer_unavailable`，绝不伪造 PDF/PNG 预览。
+- **适用**：科研论文（PDF / JATS XML / DOCX / LaTeX `.tex` / CSV / MD）转学术汇报 PPT，支持中英双语、16:9 与 4:3、带顶栏/页脚的 `.pptx`/`.potx` 模板、无模板独立成稿、`starting-deck.pptx` 迁移与保留、多 PDF 伴随 SI/勘误、严格嵌套契约与破损源诚实拒收。
+- **限制**：纯扫描图片型 PDF 若容器未安装 `tesseract` 仍诚实标注 `partial` 与 `cannot_determine`；容器无 LibreOffice 时诚实交付可编辑 `.pptx` 并标注 `renderer_unavailable`，绝不伪造 PDF/PNG 预览。
 
 ---
 
-## 三、好效果：真实对比验证与极限回归证据
+## 三、好效果：离线边界测试与 Base vs v6.4 vs v7 实弹对照证据
 
-（以下指标基于完全独立的本地验证集与同模型 `deepseek-reasoner` 64 轮 / 16K Token 对照实测，全部案例为独立公开学术论文与合成边界测试，不冒充平台隐藏正式题。）
+（以下指标均来自独立本地盲测集与真实论文/逆向对抗用例实测，不冒充平台隐藏正式题。）
 
-- **26/26 离线边界审计与回归测试全绿（15/15 定向边界复核 + 11/11 回归测试）**：覆盖 Python 3.11 语法兼容、多图页对象 ID 唯一性、KPI 与表格 `0`/`0.0`/`False` 保真、`stacked_rows` 公式条与 `x^2+y^2` 上标边界、`slide-workorder.json` 严格契约合并、嵌套路径交付（`reports/talk.pptx`）、跨文档出处错引拦截、低文本扫描 PDF 保持 `partial`、`keep_existing_slide` 外部超链接保留与重排内部跳转改写、`minItems` 校验、枚举映射诚实拒绝、`720×405 pt` 16:9 封面缩放不越界、无模板内置 16:9 与 4:3 `.potx` 转换、三区图+表+卡共存、以及空泛标题/幽灵图号/示意图误标/讲稿复读四大科学红线阻断。
-- **同模型 `deepseek-reasoner` 端到端对照实测**（离线容器单次响应 16K token 上限、64 次工具调用上限）：
-  - `CoPc-CO2` 跨比例迁移案：旧版因 `visual_registry` 漏提（0 张图）在 64 次调用内未产出 `.pptx`；v6 自动提取 5/5 张 300 DPI 原图与定量表，产出 8 页可编辑 PPTX 与配套核验文件，PowerPoint COM 实渲 8/8 页通过。
-  - *Nature* Willow 三文档英文案（正文 + 2026 作者更正 + 27 页补充材料）：v6 在 `32/64` 次工具调用（单次响应零 16K 截断）内产出 9 页全英文 PPTX（25/25 模板部件 SHA-256 匹配，准确提取 SI `TABLE S1` 并披露作者更正），PowerPoint COM 实渲 9/9 页通过。
+### 1. 离线单元测试与回归套件全通
+- **v7 核心压力单测（7/7 模块、0 失败）+ 特性单测（0 失败）**：覆盖最小示例一步 `deliver` + 独立 `verify.py`、内置模板字体净化、C5 截断破损 PDF 退出码 `2` + 自定义 `cannot_deliver` 拒收、C4 顶部丝带安全区（`min y=30.5pt > 24.5pt`）+ 嵌套 `additionalProperties: false` 自动裁剪 + `crop_frac` / `chart` / `talk_outline.md`、C3 4:3 `.potx` 三区密集表+图+卡、英文页中文件名可见文本 0 中文泄露、LaTeX `.tex` 原生解析、Willow Fig. 2 底部坐标轴防裁切与 `probe.py page`、`evidence[]` 逐字引文核验（`2/2`）、`--existing-pdf` 条件式视觉复核（`rev1` 返回 `visual_qa_recommended: true`，`rev2` 强制 `STOP_NOW: true` 并自动记录 `revision_history`）。
+- **历史回归测试集（11/11 全通，零回归）**：多图 ID 唯一性、`0`/`0.0` 表格保真、`keep_existing_slide` 零重名 ZIP、4:3 `.potx` 解析、多 PDF 歧义与错引阻断、三区零丢弃、四大科学红线门禁（空泛标题/幽灵图号/示意图误标/讲稿复读）及多篇真实论文图表提取精度。
+
+### 2. 6 题本地盲测同题实弹 PK（`deepseek-chat`，64 轮 / 16K Token 上限）
+覆盖 6 类高难/逆向场景：**C1** *The Lancet* RECOVERY 中文临床 RCT + 象牙/深红 16:9 模板、**C2** *Nature* Willow 三 PDF（正文 + 2026 作者更正 + 27 页 SI）英文案、**C3** 非 PDF（JATS XML + CSV）+ 16:9 旧稿迁移 4:3 `.potx` 模板、**C4** *Attention Is All You Need* + 顶部品牌丝带模板 + 严格嵌套 `additionalProperties: false` 契约 + 额外 `talk_outline.md`、**C5** 161 字节截断破损 PDF + 诱导标题 + 自定义 `cannot_deliver` 拒收枚举、**C6** 旧稿预埋 3 类统计/事实错误（`% vs pp`、温度张冠李戴、`p=0.081` 不显著、`p=0.41` 非等价、`r=0.79` 相关非因果、实验边界夸大）+ 原文摘要与 Table 2/CSV 数值冲突审计：
+
+| 组别 | HardPass | 科学检查点 | 正常收工 (`completed`) | 契约合规 | 平均工具调用 | 平均耗时 | 平均 `result.json` | 逐字引文核验 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Base（裸模型）** | `1/6` | `43/55 (78.2%)` | `2/6`（4 题撞 64 轮上限） | `2/6` | `55.0` | `147.4 s` | `5.2 KB` | — |
+| **v6.4（上一版）** | `3/6` | `46/55 (83.6%)` | `5/6`（C3 撞 64 轮，C6 漏判统计误区） | `5/6` | `37.8` | `100.8 s` | `30.7 KB` | — |
+| **v7（当前版）** | **`6/6`** | **`55/55 (100.0%)`** | **`6/6`（零截断、零触顶）** | **`6/6`** | **`18.2`** | **`83.3 s`** | **`16.1 KB`** | **`85/85 (100.0%)`** |
+
+- **跨模型复核（`deepseek-reasoner` 抽检最难的 C2 勘误三 PDF + C4 严格嵌套契约 + C6 冲突与旧稿审计）**：`32/32 (100.0%)` 科学检查点、`3/3 completed`、`3/3 ContractOK`、`0` 次源码窥读、平均 `16.0` 次工具调用（C6 仅 `11` 轮、C2 仅 `16` 轮）。同时在 C4 真实论文 *Attention Is All You Need* 上，模型自主发现并并列标注了正文 §6.1（41.0 BLEU）与 Table 2/Abstract（41.8 BLEU）的原论文内部数值冲突。
+- **Linux `LibreOffice 24.2` + `poppler-utils` 容器级真实视觉渲染验收**：在纯 Linux 无桌面环境（`LibreOffice 24.2` + `Carlito` + `Noto Sans CJK SC` + `pdftoppm`/`pdffonts`/`pdftotext`，并额外覆盖零 `PyMuPDF`/`PIL` 纯 Poppler 提图模式）对中文 4:3 `.potx` 密集三区（C3）、中文三 PDF Nature + 2026 勘误 + 44 页 SI、以及英文纯矢量图论文逐页导出 PNG 目视复核，确认中文多行标题与封面横杠零压线、紧凑卡片与四步流程卡底边零溢出、列表符号不孤立断行、多子图坐标轴无裁切、英文页零非拉丁字符泄露且字体正确嵌入。

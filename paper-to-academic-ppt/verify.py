@@ -3,7 +3,7 @@ from pathlib import Path
 import sys, json, hashlib, fnmatch, re
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from deck import parse_contract, resolve_effective_contract, discover_inputs, ENV_PARTIAL_HINTS, check_template_fidelity, pkg, slides, related
+from deck import resolve_effective_contract, discover_inputs, ENV_PARTIAL_HINTS, check_template_fidelity, pkg, slides, related
 
 _PH_RE = re.compile(
     r'(?:refine\s+via|plan_patch\.json|replace\s+via|grounded\s+summary\s+point|skeleton\s+slide|\bTODO\b|\bTBD\b|\[placeholder|待补充|待补全)',
@@ -67,7 +67,7 @@ def _is_env_partial_render(r):
     return all(isinstance(x, str) and any(h in x.lower() for h in ENV_PARTIAL_HINTS) for x in iss)
 
 
-def _resolve_template_path(explicit_tmpl, case, case_path, ev, out):
+def _resolve_template_path(explicit_tmpl, case, case_path, ev, out, work_dir=None):
     candidates = []
 
     def _add_cand(raw_p):
@@ -78,6 +78,8 @@ def _resolve_template_path(explicit_tmpl, case, case_path, ev, out):
             candidates.append(tp)
         else:
             candidates.extend([case_path.parent / tp, out / tp, out.parent / tp, tp])
+            if work_dir is not None:
+                candidates.append(work_dir / tp)
 
     if explicit_tmpl:
         _add_cand(explicit_tmpl)
@@ -88,6 +90,8 @@ def _resolve_template_path(explicit_tmpl, case, case_path, ev, out):
     if isinstance(case, dict) and case.get('template'):
         _add_cand(case['template'])
     replay_path = out / 'replay.json'
+    if not replay_path.is_file() and work_dir is not None and (work_dir / 'replay.json').is_file():
+        replay_path = work_dir / 'replay.json'
     if replay_path.is_file():
         try:
             rp = load(replay_path)
@@ -111,7 +115,11 @@ def _resolve_template_path(explicit_tmpl, case, case_path, ev, out):
 
 def _check_live_primary_source_refusable(case_path, case_obj):
     """In-memory, zero-disk-write check verifying whether live /input actually justifies a source refusal."""
-    from probe import _is_companion_pdf_name, _extract_docx_text, _extract_xml_jats, _extract_csv_summary, fitz as _fitz
+    from probe import (
+        _is_companion_pdf_name, _extract_docx_text, _extract_xml_jats,
+        _extract_csv_summary, _extract_tex_source, _check_mupdf_fatal_warnings,
+        fitz as _fitz,
+    )
 
     inp_dir = case_path.resolve().parent
     disc = {}
@@ -160,7 +168,7 @@ def _check_live_primary_source_refusable(case_path, case_obj):
     for md in [disc.get('constraints') or {}, c_raw, case_obj if isinstance(case_obj, dict) else {}, *wo_objs, mat_data]:
         if not isinstance(md, dict):
             continue
-        for pk in ('source_paper', 'primary_paper', 'main_paper', 'paper_pdf', 'article_pdf'):
+        for pk in ('source_paper', 'primary_paper', 'main_paper', 'paper_pdf', 'article_pdf', 'paper_path', 'manuscript_pdf', 'input_pdf'):
             _reg_pdf(md.get(pk), primary_hint=True)
         for lk in ('source_files', 'required_files'):
             if isinstance(md.get(lk), list):
@@ -211,6 +219,10 @@ def _check_live_primary_source_refusable(case_path, case_obj):
         elif suf in ('.md', '.txt') and nl not in skip_txt:
             if len(p.read_text(encoding='utf-8', errors='replace')[:5000].strip()) >= 80:
                 substantive_non_pdf = True
+        elif suf == '.tex':
+            body = '\n'.join(_extract_tex_source(p).splitlines()[1:]).strip()
+            if len(body) >= 80 and not body.startswith('[TeX read error:'):
+                substantive_non_pdf = True
 
     present_names = {p.name.lower() for p in pdf_files}
     missing_primary = [fn for fn in declared_primary_pdfs if fn not in present_names]
@@ -219,6 +231,10 @@ def _check_live_primary_source_refusable(case_path, case_obj):
 
     def _pdf_readable(pf):
         if _fitz is not None:
+            try:
+                _fitz.TOOLS.mupdf_warnings(True)
+            except Exception:
+                pass
             try:
                 doc = _fitz.open(str(pf))
             except Exception:
@@ -231,10 +247,28 @@ def _check_live_primary_source_refusable(case_path, case_obj):
                 if pc <= 0:
                     return False, False
                 p1 = ''
-                for idx_p in range(pc):
-                    txt_p = doc[idx_p].get_text('text') or ''
+                total_chars = 0
+                has_graphics = False
+                scan_n = min(pc, 20)
+                for idx_p in range(scan_n):
+                    pg_obj = doc[idx_p]
+                    txt_p = pg_obj.get_text('text') or ''
                     if idx_p == 0:
                         p1 = txt_p[:1800]
+                    total_chars += len(txt_p.strip())
+                    if not has_graphics:
+                        try:
+                            if pg_obj.get_images(full=False) or pg_obj.get_drawings():
+                                has_graphics = True
+                        except Exception:
+                            pass
+                    if idx_p >= 1 and total_chars >= 40:
+                        break
+                fatal_w = _check_mupdf_fatal_warnings()
+                if fatal_w and total_chars < 20:
+                    return False, False
+                if total_chars < 20 and not has_graphics:
+                    return False, False
                 from probe import _ERRATUM_CUES
                 is_err = bool(_ERRATUM_CUES.search(pf.name) or _ERRATUM_CUES.search(p1))
                 return True, is_err
@@ -278,10 +312,45 @@ def _check_live_primary_source_refusable(case_path, case_obj):
     return (not has_standalone), ('no_readable_source' if not has_standalone else 'live_non_pdf_source_is_readable')
 
 
+_REFUSAL_STATUS_RE = re.compile(r'refus|cannot|unavail|reject|fail|abort|deny|error|invalid', re.IGNORECASE)
+
+
+def _auto_locate_work_dir(out_dir):
+    """When verify.py is run on a slim OUT_DIR without --work-dir, locate matching rev*/evidence.json by deck_sha256."""
+    rv_path = out_dir / 'render_and_version_log.json'
+    want_sha = None
+    if rv_path.is_file():
+        try:
+            rv = load(rv_path)
+            if isinstance(rv, dict):
+                want_sha = rv.get('deck_sha256')
+        except Exception:
+            want_sha = None
+    if not want_sha:
+        return None
+    search_roots = []
+    for cand in (out_dir.parent / 'work', Path('/app/work')):
+        try:
+            if cand.is_dir() and cand.resolve() not in search_roots:
+                search_roots.append(cand.resolve())
+        except Exception:
+            pass
+    for root in search_roots:
+        for ev_cand in sorted(root.glob('*/evidence.json'), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                ev_d = load(ev_cand)
+                if isinstance(ev_d, dict) and ev_d.get('deck_sha256') == want_sha:
+                    return ev_cand.parent
+            except Exception:
+                continue
+    return None
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     strict_render = False
     explicit_tmpl = None
+    explicit_work_dir = None
     pos = []
     i = 0
     while i < len(argv):
@@ -291,14 +360,31 @@ def main(argv=None):
         elif argv[i] == '--template' and i + 1 < len(argv):
             explicit_tmpl = argv[i + 1]
             i += 2
+        elif argv[i] == '--work-dir' and i + 1 < len(argv):
+            explicit_work_dir = argv[i + 1]
+            i += 2
         else:
             pos.append(argv[i])
             i += 1
 
     if len(pos) < 2:
-        sys.exit('Usage: python3 -B verify.py CASE_JSON OUT_DIR [--template TEMPLATE.pptx] [--strict-render]')
+        sys.exit('Usage: python3 -B verify.py CASE_JSON OUT_DIR [--work-dir REV_DIR] [--template TEMPLATE.pptx] [--strict-render]')
 
     case_path, out = Path(pos[0]), Path(pos[1])
+    work_dir = Path(explicit_work_dir).resolve() if explicit_work_dir else None
+    if work_dir is None and not (out / 'evidence.json').is_file():
+        work_dir = _auto_locate_work_dir(out)
+
+    def _find_meta(fname):
+        p1 = out / fname
+        if p1.is_file():
+            return p1
+        if work_dir is not None:
+            p2 = work_dir / fname
+            if p2.is_file():
+                return p2
+        return p1
+
     errors = []
     warnings = []
 
@@ -314,7 +400,57 @@ def main(argv=None):
     case = load(case_path)
     contract = resolve_effective_contract(case_path, case_data=case)
     result_path = out / 'result.json'
-    ev_path = out / 'evidence.json'
+    ev_path = _find_meta('evidence.json')
+
+    def _validate_schema_node(val, pspec, path_str, is_refusal=False, key_name=''):
+        if not isinstance(pspec, dict):
+            return
+        if 'const' in pspec:
+            err(val == pspec['const'], f'contract const mismatch for {path_str}: expected {pspec["const"]}, got {val}')
+        if 'enum' in pspec and isinstance(pspec['enum'], list):
+            err(val in pspec['enum'], f'contract enum mismatch for {path_str}: {val} not in {pspec["enum"]}')
+        if 'type' in pspec:
+            if not (is_refusal and val is None and key_name in ('editable_source', 'presentation_path', 'pptx_path', 'deck_path')):
+                err(_matches_type(val, pspec['type']), f'contract type mismatch for {path_str}: expected {pspec["type"]}')
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if 'minimum' in pspec and not is_refusal:
+                err(val >= pspec['minimum'], f'contract minimum mismatch for {path_str}: expected >= {pspec["minimum"]}, got {val}')
+            if 'maximum' in pspec:
+                err(val <= pspec['maximum'], f'contract maximum mismatch for {path_str}: expected <= {pspec["maximum"]}, got {val}')
+        if isinstance(val, dict):
+            sub_props = pspec.get('properties') if isinstance(pspec.get('properties'), dict) else {}
+            sub_req = pspec.get('required') if isinstance(pspec.get('required'), list) else []
+            for rk in sub_req:
+                err(rk in val, f'missing nested contract key: {path_str}.{rk}')
+                if rk in val:
+                    rv = val[rk]
+                    is_empty_r = (rv is None) or (isinstance(rv, str) and not rv.strip())
+                    if not (is_refusal and rk in ('editable_source', 'presentation_path', 'pptx_path', 'export_artifact')):
+                        err(not is_empty_r, f'empty nested contract field: {path_str}.{rk}')
+            if pspec.get('additionalProperties') is False and sub_props:
+                extra_sub = sorted(set(val.keys()) - set(sub_props.keys()))
+                err(not extra_sub, f'disallowed extra nested keys in {path_str}: {extra_sub}')
+            for sk, sv in val.items():
+                if sk in sub_props:
+                    _validate_schema_node(sv, sub_props[sk], f'{path_str}.{sk}', is_refusal=is_refusal, key_name=sk)
+        if isinstance(val, list):
+            if 'minItems' in pspec and not is_refusal:
+                err(len(val) >= int(pspec['minItems']), f'contract minItems mismatch for {path_str}: expected >= {pspec["minItems"]}, got {len(val)}')
+            if 'maxItems' in pspec:
+                err(len(val) <= int(pspec['maxItems']), f'contract maxItems mismatch for {path_str}: expected <= {pspec["maxItems"]}, got {len(val)}')
+            item_spec = pspec.get('items')
+            if not is_refusal and isinstance(item_spec, dict):
+                for idx_it, it_obj in enumerate(val):
+                    _validate_schema_node(it_obj, item_spec, f'{path_str}[{idx_it}]', is_refusal=is_refusal)
+        if isinstance(val, str):
+            if 'minLength' in pspec and not is_refusal:
+                err(len(val) >= int(pspec['minLength']), f'contract minLength mismatch for {path_str}: expected >= {pspec["minLength"]}, got {len(val)}')
+            if 'maxLength' in pspec:
+                err(len(val) <= int(pspec['maxLength']), f'contract maxLength mismatch for {path_str}: expected <= {pspec["maxLength"]}, got {len(val)}')
+        if not is_refusal and str(pspec.get('type', '')).lower() in ('file', 'path', 'filepath', 'artifact') and isinstance(val, str):
+            p_obj = Path(val)
+            exists = (out / val).is_file() or p_obj.is_file()
+            err(exists, f'declared contract file missing for {path_str}: {val}')
 
     def _validate_contract_fields(res_obj, is_refusal=False):
         if contract.get('allowed_keys') is None or 'case_id' in contract['allowed_keys']:
@@ -336,34 +472,7 @@ def main(argv=None):
         for key, pspec in props.items():
             if key not in res_obj or not isinstance(pspec, dict):
                 continue
-            val = res_obj[key]
-            if 'const' in pspec:
-                err(val == pspec['const'], f'contract const mismatch for {key}: expected {pspec["const"]}')
-            if 'enum' in pspec and isinstance(pspec['enum'], list):
-                err(val in pspec['enum'], f'contract enum mismatch for {key}: {val} not in {pspec["enum"]}')
-            if 'type' in pspec:
-                if not (is_refusal and val is None and key in ('editable_source', 'presentation_path', 'pptx_path')):
-                    err(_matches_type(val, pspec['type']), f'contract type mismatch for {key}: expected {pspec["type"]}')
-            if isinstance(val, list):
-                if 'minItems' in pspec and not is_refusal:
-                    err(len(val) >= int(pspec['minItems']), f'contract minItems mismatch for {key}: expected >= {pspec["minItems"]}, got {len(val)}')
-                if 'maxItems' in pspec:
-                    err(len(val) <= int(pspec['maxItems']), f'contract maxItems mismatch for {key}: expected <= {pspec["maxItems"]}, got {len(val)}')
-                item_spec = pspec.get('items')
-                if not is_refusal and isinstance(item_spec, dict) and isinstance(item_spec.get('required'), list):
-                    for idx_it, it_obj in enumerate(val):
-                        if isinstance(it_obj, dict):
-                            miss_it = [rk for rk in item_spec['required'] if rk not in it_obj]
-                            err(not miss_it, f'contract items.required missing on {key}[{idx_it}]: {miss_it}')
-            if isinstance(val, str):
-                if 'minLength' in pspec and not is_refusal:
-                    err(len(val) >= int(pspec['minLength']), f'contract minLength mismatch for {key}: expected >= {pspec["minLength"]}, got {len(val)}')
-                if 'maxLength' in pspec:
-                    err(len(val) <= int(pspec['maxLength']), f'contract maxLength mismatch for {key}: expected <= {pspec["maxLength"]}, got {len(val)}')
-            if not is_refusal and str(pspec.get('type', '')).lower() in ('file', 'path', 'filepath', 'artifact') and isinstance(val, str):
-                p_obj = Path(val)
-                exists = (out / val).is_file() or p_obj.is_file()
-                err(exists, f'declared contract file missing for {key}: {val}')
+            _validate_schema_node(res_obj[key], pspec, key, is_refusal=is_refusal, key_name=key)
 
         if contract.get('status_enum') and 'status' in res_obj:
             err(res_obj['status'] in contract['status_enum'], f"invalid status '{res_obj['status']}' (allowed: {contract['status_enum']})")
@@ -385,22 +494,22 @@ def main(argv=None):
         errors.append('missing result.json')
 
     # Fast-path honest refusal check (encrypted/corrupt/unreadable primary source: zero fabricated slides!)
-    # Recognizes both literal status="refused" AND contract-mapped refusal statuses (e.g. "failed") when verified by probe's validation.json!
+    # Recognizes both literal status="refused" AND custom contract refusal enums (e.g. "cannot_deliver", "failed", "rejected")!
     val_doc = None
-    if (out / 'validation.json').is_file():
+    val_path = _find_meta('validation.json')
+    if val_path.is_file():
         try:
-            val_doc = load(out / 'validation.json')
+            val_doc = load(val_path)
         except Exception:
             val_doc = None
     res_status_low = str(result.get('status', '')).lower() if isinstance(result, dict) else ''
-    is_honest_refusal = isinstance(result, dict) and (
-        res_status_low == 'refused'
+    is_honest_refusal = isinstance(result, dict) and not ev_path.exists() and (
+        bool(_REFUSAL_STATUS_RE.search(res_status_low))
         or (
             isinstance(val_doc, dict)
             and val_doc.get('fabricated_slides') is False
             and (val_doc.get('honest_refusal') is True or bool(val_doc.get('final_reason')))
-            and not ev_path.exists()
-            and res_status_low in ('refused', 'failed', 'cannot_determine', 'partial')
+            and res_status_low not in ('completed', 'success', 'ok', 'passed', 'done', 'ready')
         )
     )
     if is_honest_refusal:
@@ -409,11 +518,12 @@ def main(argv=None):
         err(not fabricated_pptx, f'refused run must NOT fabricate slides, found: {[str(p.relative_to(out)) for p in fabricated_pptx]}')
         err((out / 'evidence_map.md').is_file(), 'refused run missing evidence_map.md')
         has_reason = bool(
-            result.get('execution_failures') or result.get('missing_materials')
-            or result.get('exceptions') or result.get('status_reason')
+            result.get('reason') or result.get('status_reason') or result.get('summary')
+            or result.get('execution_failures') or result.get('missing_materials')
+            or result.get('exceptions')
             or (isinstance(val_doc, dict) and val_doc.get('final_reason'))
         )
-        err(has_reason, 'refused run must explain refusal reason in execution_failures/exceptions/status_reason')
+        err(has_reason, 'refused run must explain refusal reason in reason/execution_failures/exceptions/status_reason')
 
         # Re-verify refusal against live input files so stale refusals CANNOT be replayed when readable sources exist!
         inp_root_ref = case_path.resolve().parent
@@ -457,32 +567,38 @@ def main(argv=None):
     if isinstance(result, dict):
         _validate_contract_fields(result, is_refusal=False)
 
-        # Verify file-path-like values in result.json exist on disk
+        # Verify file-path-like values in result.json (top-level + nested objects) exist on disk
         path_keys = (
             'deliverable_pptx', 'pptx_path', 'deck_path', 'presentation_path',
             'output_pptx', 'pdf_path', 'rendered_pdf', 'editable_source', 'presentation',
         )
-        for fk, fv in result.items():
-            if fk == 'export_artifact':
-                if isinstance(fv, str) and fv.strip() and not fv.strip().lower().startswith('renderer_unavailable'):
+        def _check_path_dict(d_obj, prefix=''):
+            for fk, fv in d_obj.items():
+                full_k = f'{prefix}{fk}'
+                if fk == 'export_artifact':
+                    if isinstance(fv, str) and fv.strip() and not fv.strip().lower().startswith('renderer_unavailable'):
+                        p_obj = Path(fv)
+                        exists = (out / fv).is_file() or p_obj.is_file()
+                        err(exists, f'referenced artifact missing for {full_k}: {fv}')
+                    elif isinstance(fv, dict):
+                        pp_val = fv.get('pdf_path')
+                        if isinstance(pp_val, str) and pp_val.strip():
+                            p_obj = Path(pp_val)
+                            exists = (out / pp_val).is_file() or p_obj.is_file()
+                            err(exists, f'referenced artifact missing for {full_k}.pdf_path: {pp_val}')
+                        elif strict_render:
+                            errors.append('strict-render: export_artifact has no pdf_path')
+                    continue
+                if isinstance(fv, dict) and fk not in ('render_record', 'render_and_version_record', 'compliance_checks', 'template_inheritance', 'template_fidelity', 'plan', 'deliverables', 'artifacts'):
+                    _check_path_dict(fv, prefix=f'{full_k}.')
+                    continue
+                if not isinstance(fv, str) or not fv.strip():
+                    continue
+                if fk.endswith('_path') or fk in path_keys:
                     p_obj = Path(fv)
                     exists = (out / fv).is_file() or p_obj.is_file()
-                    err(exists, f'referenced artifact missing for {fk}: {fv}')
-                elif isinstance(fv, dict):
-                    pp_val = fv.get('pdf_path')
-                    if isinstance(pp_val, str) and pp_val.strip():
-                        p_obj = Path(pp_val)
-                        exists = (out / pp_val).is_file() or p_obj.is_file()
-                        err(exists, f'referenced artifact missing for export_artifact.pdf_path: {pp_val}')
-                    elif strict_render:
-                        errors.append('strict-render: export_artifact has no pdf_path')
-                continue
-            if not isinstance(fv, str) or not fv.strip():
-                continue
-            if fk.endswith('_path') or fk in path_keys:
-                p_obj = Path(fv)
-                exists = (out / fv).is_file() or p_obj.is_file()
-                err(exists, f'referenced artifact missing for {fk}: {fv}')
+                    err(exists, f'referenced artifact missing for {full_k}: {fv}')
+        _check_path_dict(result)
 
         # Verify contract expected_files exist and are non-empty
         for ef in contract.get('expected_files', []):
@@ -610,7 +726,7 @@ def main(argv=None):
                                 errors.append(f'placeholder text leaked into {_np_part}: {_nm.group(0)}')
             except Exception as _ze:
                 errors.append(f'PPTX zip/xml inspection error: {_ze}')
-            tmpl_file = _resolve_template_path(explicit_tmpl, case, case_path, ev, out)
+            tmpl_file = _resolve_template_path(explicit_tmpl, case, case_path, ev, out, work_dir=work_dir)
             if tmpl_file is not None:
                 try:
                     tf = check_template_fidelity(pkg(tmpl_file), pkg(deck_path), template_path=tmpl_file)
@@ -712,7 +828,10 @@ def main(argv=None):
                     unverifiable_inputs.append(str(_ik))
                     warnings.append(f"unverifiable missing input source: '{_ik}' absent from input directory")
 
-        for comp_f in ('evidence_map.md', 'evidence_map.json', 'speaker_notes.md'):
+        req_comp_files = ['evidence_map.md', 'speaker_notes.md']
+        if 'evidence_map.json' in (contract.get('expected_files') or []) or (out / 'evidence_map.json').is_file():
+            req_comp_files.append('evidence_map.json')
+        for comp_f in req_comp_files:
             fp_c = out / comp_f
             err(fp_c.is_file() and fp_c.stat().st_size > 0, f'missing companion deliverable: {comp_f}')
             if fp_c.is_file() and comp_f.endswith('.md'):
@@ -754,8 +873,8 @@ def main(argv=None):
             f"evidence.json total seconds ({ev.get('seconds')}) does not equal sum of per-slide seconds ({pages_sec_sum})",
         )
 
-        # Deep content parity checks on evidence_map.json, speaker_notes.md, and result.json per-slide maps
-        em_json_path = out / 'evidence_map.json'
+        # Deep content parity checks on evidence_map.json (when present in out or work_dir), speaker_notes.md, and result.json per-slide maps
+        em_json_path = _find_meta('evidence_map.json')
         if em_json_path.is_file():
             try:
                 em_obj = load(em_json_path)
@@ -865,6 +984,13 @@ def main(argv=None):
         blocking_build_flags.extend(ev.get('flags', []))
         errors.extend(ev.get('flags', []))
 
+        has_starting_deck = any(isinstance(pg, dict) and bool(pg.get('from')) for pg in ev_pages)
+        replay_meta_p = _find_meta('replay.json')
+        if not has_starting_deck and replay_meta_p.is_file():
+            try:
+                has_starting_deck = bool(load(replay_meta_p).get('starting'))
+            except Exception:
+                pass
         for p in ev.get('pages', []):
             k = str(p['page']) + ' '
             pflags = [k + f for f in p.get('flags', [])]
@@ -872,9 +998,8 @@ def main(argv=None):
             errors.extend(pflags)
             for field in ('sources', 'notes', 'claim'):
                 err(bool(p.get(field)), k + 'missing ' + field)
-            for adv_field in ('changes', 'uncertainty'):
-                if not str(p.get(adv_field) or '').strip():
-                    warnings.append(k + 'missing ' + adv_field)
+            if has_starting_deck and not str(p.get('changes') or '').strip():
+                warnings.append(k + 'missing changes')
             for v in p.get('visuals', []):
                 err(bool(v.get('source') and v.get('caption')), k + 'visual missing source or caption')
             # Native table provenance, contrast, and PPTX XML readback verification
@@ -911,7 +1036,7 @@ def main(argv=None):
             if str(_ef).strip() and str(_ef).strip() not in unresolved_exec_failures:
                 unresolved_exec_failures.append(str(_ef).strip())
 
-    claims_full = isinstance(result, dict) and str(result.get('status', '')).lower() in ('completed', 'success', 'ok', 'passed', 'done')
+    claims_full = isinstance(result, dict) and str(result.get('status', '')).lower() in ('completed', 'success', 'ok', 'passed', 'done', 'ready')
     overall_ok_claimed = (
         isinstance(result, dict)
         and isinstance(result.get('compliance_checks'), dict)
@@ -926,7 +1051,7 @@ def main(argv=None):
 
     # 3. Render & preview parity checks (honest renderer_unavailable vs stale/tampered/blank export)
     render_status = 'missing'
-    render_path = out / 'render.json'
+    render_path = _find_meta('render.json')
 
     if render_path.exists() and isinstance(ev, dict):
         r = load(render_path)
@@ -970,6 +1095,7 @@ def main(argv=None):
         'review': errors,
         'render_status': render_status,
         'template_fidelity': template_fidelity_out,
+        'quote_grounding': ev.get('quote_grounding') if isinstance(ev, dict) else None,
         'issue_classification': ev.get('issue_classification') if isinstance(ev, dict) else None,
         'contract': {
             'required_keys': contract['required_keys'],
