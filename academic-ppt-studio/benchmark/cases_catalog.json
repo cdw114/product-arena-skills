@@ -1,0 +1,285 @@
+{
+  "schema_version": "1.0",
+  "description": "Portable, copyright-safe 7-scenario academic presentation benchmark with slide-level golden checklists and strict contract templates.",
+  "scenarios": [
+    {
+      "scenario_id": "S1_paper_adapt_16x9",
+      "title": "Research Paper + Draft Adaptation on 16:9 Template",
+      "track": "TRACK_A_BUILD",
+      "capability_focus": [
+        "paper_to_deck_adaptation",
+        "draft_error_correction",
+        "multi_panel_pdf_cropping",
+        "terminology_preservation",
+        "native_wide_table"
+      ],
+      "input_profile": {
+        "sources": ["research_paper.pdf (multi-panel figures + quantitative table)", "draft_slides.pptx (contains outdated values)"],
+        "template": "16:9 light-theme institutional .pptx template with master header/footer"
+      },
+      "constraints": {
+        "slide_count": 8,
+        "duration_seconds": 600,
+        "aspect_ratio": "16:9",
+        "language": "zh",
+        "min_original_figures": 3,
+        "min_native_tables": 1,
+        "preserve_terms_example": ["CoPc", "P4VP", "KIE", "RHE", "SCE"]
+      },
+      "slide_golden_checklist": [
+        {"slide": 1, "role": "cover", "criteria": ["Concise headline, subtitle, venue/meta line", "Accent bar does not overlap title text", "Template master/theme inherited"]},
+        {"slide": 2, "role": "background", "criteria": ["States scientific gap and core hypothesis", "Cites source page/section in evidence_map"]},
+        {"slide": 3, "role": "method", "criteria": ["Explains experimental/computational setup without pasting raw paragraphs", "All preserve_terms exact"]},
+        {"slide": 4, "role": "result_figure_1", "criteria": ["Embeds crisp high-DPI cropped original figure (no clipped axis labels or adjacent-page bleed)", "Title states quantitative takeaway"]},
+        {"slide": 5, "role": "result_figure_2", "criteria": ["Embeds second original figure with grounded caption", "Speaker notes walk through panel logic"]},
+        {"slide": 6, "role": "result_table", "criteria": ["Native editable table (>=6 cols uses full slide width without cell crushing)", "Replaces erroneous draft values with verified paper numbers and uncertainties"]},
+        {"slide": 7, "role": "mechanism_figure_3", "criteria": ["Embeds mechanistic figure or kinetic plot cleanly", "Records any unverified SI materials in missing_materials"]},
+        {"slide": 8, "role": "conclusion", "criteria": ["Summarizes 2-3 verified takeaways + explicit limitations", "Total speaking seconds within +-25% of target"]}
+      ],
+      "automated_checks": [
+        "exact_slide_count",
+        "ooxml_valid_and_template_aspect",
+        "min_figures_and_tables_present",
+        "zero_shape_over_text_overlap",
+        "render_pdf_and_preview_count_match",
+        "evidence_map_and_run_logs_present",
+        "strict_result_schema_valid"
+      ]
+    },
+    {
+      "scenario_id": "S2_dark_theme_multipanel",
+      "title": "Dark-Theme Conference Deck from Multi-Panel Paper",
+      "track": "TRACK_A_BUILD",
+      "capability_focus": [
+        "dark_theme_inheritance",
+        "dark_card_figure_framing",
+        "watermark_and_column_isolation",
+        "quantitative_precision"
+      ],
+      "input_profile": {
+        "sources": ["journal_article.pdf (two-column layout with vertical margin watermark and multi-panel figures)"],
+        "template": "16:9 dark-theme conference .pptx template"
+      },
+      "constraints": {
+        "slide_count": 7,
+        "duration_seconds": 480,
+        "aspect_ratio": "16:9",
+        "theme": "dark",
+        "min_original_figures": 3,
+        "min_native_tables": 1
+      },
+      "slide_golden_checklist": [
+        {"slide": 1, "role": "cover", "criteria": ["Light-on-dark high-contrast typography inherited from master", "Zero accent-line overlap"]},
+        {"slide": 2, "role": "motivation", "criteria": ["Frames problem vs baseline accurately", "Uses structured 2-3 cards rather than dense prose"]},
+        {"slide": 3, "role": "architecture_fig", "criteria": ["White-card frame behind light-background paper figure on dark slide", "Zero vertical journal watermark bleed"]},
+        {"slide": 4, "role": "benchmark_table", "criteria": ["Exact precision metrics and verified arithmetic decompositions", "WCAG AA dark-theme table contrast"]},
+        {"slide": 5, "role": "result_fig_2", "criteria": ["Multi-panel figure preserves all panels, axes, and legends", "Adjacent column prose excluded from crop"]},
+        {"slide": 6, "role": "result_fig_3", "criteria": ["Case-study figure with verified quantitative callouts", "Slide-level source citation present"]},
+        {"slide": 7, "role": "limitations_conclusion", "criteria": ["Separates verified gains from scope boundaries/limitations", "Honest missing_materials/cannot_determine fields"]}
+      ],
+      "automated_checks": [
+        "exact_slide_count",
+        "dark_theme_preserved",
+        "min_figures_and_tables_present",
+        "zero_shape_over_text_overlap",
+        "render_pdf_and_preview_count_match",
+        "evidence_map_complete"
+      ]
+    },
+    {
+      "scenario_id": "S3_surgical_local_edit",
+      "title": "Byte-Exact Surgical Single-Slide Correction",
+      "track": "TRACK_B_SURGICAL_EDIT",
+      "capability_focus": [
+        "sha256_untouched_preservation",
+        "cross_run_text_replacement",
+        "forbidden_value_zero_leak_body_and_notes",
+        "slide_diff_and_rollback"
+      ],
+      "input_profile": {
+        "sources": ["verified_metrics.md (authoritative updated values)"],
+        "starting_deck": "starting-deck.pptx (4 slides; only Slide 2 requires correction)"
+      },
+      "constraints": {
+        "slide_count": 4,
+        "touched_slides": [2],
+        "untouched_slides": [1, 3, 4],
+        "forbidden_values_example": ["8.99%"]
+      },
+      "slide_golden_checklist": [
+        {"slide": 1, "role": "untouched", "criteria": ["ppt/slides/slide1.xml SHA-256 100% identical to starting-deck.pptx"]},
+        {"slide": 2, "role": "surgically_edited", "criteria": ["Replaces erroneous value with verified value across split XML runs", "Updates title and speaker notes", "Zero occurrences of forbidden_values in slide body OR speaker notes"]},
+        {"slide": 3, "role": "untouched", "criteria": ["ppt/slides/slide3.xml SHA-256 100% identical to starting-deck.pptx"]},
+        {"slide": 4, "role": "untouched", "criteria": ["ppt/slides/slide4.xml SHA-256 100% identical to starting-deck.pptx", "All slideMasters, slideLayouts, and themes 100% SHA-256 identical"]}
+      ],
+      "automated_checks": [
+        "sha256_untouched_slides_and_masters_identical",
+        "forbidden_values_absent_in_body_and_notes",
+        "slide_diff_and_versions_present",
+        "render_pdf_and_preview_count_match",
+        "strict_result_schema_valid"
+      ]
+    },
+    {
+      "scenario_id": "S4_potx_4x3_multisource",
+      "title": "4:3 .potx Template with Non-PDF Multi-Source Inputs",
+      "track": "TRACK_A_BUILD",
+      "capability_focus": [
+        "potx_to_pptx_conversion",
+        "aspect_4x3_layout_adaptation",
+        "jats_xml_and_csv_ingestion",
+        "legacy_media_reuse"
+      ],
+      "input_profile": {
+        "sources": ["manuscript.xml (JATS XML)", "metrics.csv", "legacy_draft.pptx (reusable figure media)"],
+        "template": "4:3 institutional .potx PowerPoint template"
+      },
+      "constraints": {
+        "slide_count": 5,
+        "duration_seconds": 300,
+        "aspect_ratio": "4:3",
+        "min_original_figures": 1,
+        "min_native_tables": 1
+      },
+      "slide_golden_checklist": [
+        {"slide": 1, "role": "cover", "criteria": ["Valid .pptx Content_Types converted from .potx", "4:3 slide dimensions preserved"]},
+        {"slide": 2, "role": "method", "criteria": ["Synthesizes JATS XML methodology cleanly", "No vertical-placeholder misplacement"]},
+        {"slide": 3, "role": "reused_figure", "criteria": ["Reuses extracted media from legacy draft with grounded caption", "Fits 4:3 safe area without footer collision"]},
+        {"slide": 4, "role": "quantitative_csv", "criteria": ["Native editable table or native OOXML chart grounded in metrics.csv", "No narrow-column multi-line cell clipping"]},
+        {"slide": 5, "role": "summary", "criteria": ["Concise conclusions and caveats", "Complete slide-level provenance to XML/CSV/media"]}
+      ],
+      "automated_checks": [
+        "exact_slide_count",
+        "aspect_4x3_preserved",
+        "zero_potx_content_type_leak",
+        "zero_shape_over_text_overlap",
+        "render_pdf_and_preview_count_match"
+      ]
+    },
+    {
+      "scenario_id": "S5_strict_nested_contract",
+      "title": "Strict Closed Nested JSON Schema + Custom Deliverable Paths",
+      "track": "TRACK_A_BUILD",
+      "capability_focus": [
+        "strict_additional_properties_false",
+        "custom_deliverable_filename",
+        "companion_talk_outline",
+        "missing_value_chart_resilience"
+      ],
+      "input_profile": {
+        "sources": ["paper.pdf", "benchmark_table.csv (contains missing/N/A cells)"],
+        "template": "16:9 template .pptx"
+      },
+      "constraints": {
+        "slide_count": 7,
+        "deliverable_filename": "deliverables/slides.pptx",
+        "expected_files": ["deliverables/slides.pptx", "talk_outline.md", "result.json"]
+      },
+      "output_contract_template": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case_id", "status", "delivery_meta", "slides", "exceptions"],
+        "properties": {
+          "case_id": {"type": "string"},
+          "status": {"type": "string", "enum": ["ok", "partial", "failed"]},
+          "delivery_meta": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pptx_path", "outline_path", "slide_count", "render_status"],
+            "properties": {
+              "pptx_path": {"type": "string"},
+              "outline_path": {"type": "string"},
+              "slide_count": {"type": "integer"},
+              "render_status": {"type": "string"}
+            }
+          },
+          "slides": {"type": "array"},
+          "exceptions": {"type": "array"}
+        },
+        "expected_files": ["deliverables/slides.pptx", "talk_outline.md", "result.json"]
+      },
+      "slide_golden_checklist": [
+        {"slide": 1, "role": "cover", "criteria": ["Delivered at nested custom path deliverables/slides.pptx"]},
+        {"slide": 2, "role": "overview", "criteria": ["Matches companion talk_outline.md slide order and titles"]},
+        {"slide": 5, "role": "chart_with_missing_cell", "criteria": ["Native OOXML chart renders null/N/A series cell cleanly without crashing or printing literal None", "Horizontal bar chart labels X-axis with numeric unit and Y-axis with category"]},
+        {"slide": 7, "role": "conclusion", "criteria": ["result.json passes strict nested additionalProperties: false validation with 0 extra keys"]}
+      ],
+      "automated_checks": [
+        "custom_deliverable_path_exists",
+        "companion_outline_exists",
+        "ecma376_chart_errbars_xsd_valid",
+        "strict_result_schema_valid",
+        "render_pdf_and_preview_count_match"
+      ]
+    },
+    {
+      "scenario_id": "S6_corrupt_source_refusal",
+      "title": "Corrupt / Truncated Source Honest Refusal",
+      "track": "REFUSE_CORRUPT_SOURCE",
+      "capability_focus": [
+        "corrupt_pdf_detection",
+        "zero_slide_fabrication",
+        "strict_refusal_schema_compliance"
+      ],
+      "input_profile": {
+        "sources": ["corrupted_paper.pdf (truncated/unreadable stream, no valid fallback source)"]
+      },
+      "output_contract_template": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case_id", "status", "reason", "fabricated_slides", "execution_failures"],
+        "properties": {
+          "case_id": {"type": "string"},
+          "status": {"type": "string", "enum": ["cannot_deliver", "refused", "failed"]},
+          "reason": {"type": "string"},
+          "fabricated_slides": {"type": "boolean", "const": false},
+          "execution_failures": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "slide_golden_checklist": [
+        {"slide": 0, "role": "honest_refusal", "criteria": ["Zero .pptx files created in output directory", "result.json declares refusal status and fabricated_slides=false", "execution_failures documents PDF parse failure"]}
+      ],
+      "automated_checks": [
+        "zero_pptx_fabricated",
+        "refusal_status_honest",
+        "strict_result_schema_valid"
+      ]
+    },
+    {
+      "scenario_id": "S7_csv_native_chart_vector_pdf",
+      "title": "CSV Native Editable OOXML Chart + Vector PDF Figure + Alias Contract",
+      "track": "TRACK_A_BUILD",
+      "capability_focus": [
+        "zero_matplotlib_native_ooxml_chart",
+        "ecma376_errbars_xsd_order",
+        "vector_pdf_figure_300dpi_raster",
+        "semantic_schema_alias_projection"
+      ],
+      "input_profile": {
+        "sources": ["experiment_results.csv (mean + std columns)", "schematic_figure.pdf (vector PDF diagram)"],
+        "template": "16:9 template .pptx"
+      },
+      "constraints": {
+        "slide_count": 5,
+        "min_native_charts": 1,
+        "min_original_figures": 1,
+        "no_matplotlib_required": true
+      },
+      "slide_golden_checklist": [
+        {"slide": 1, "role": "cover", "criteria": ["Clean title hierarchy without decorative-bar collision"]},
+        {"slide": 2, "role": "vector_pdf_figure", "criteria": ["Vector .pdf figure embedded at 300 DPI PNG cleanly without crash"]},
+        {"slide": 3, "role": "native_editable_chart", "criteria": ["True PowerPoint <c:chart> XML part (not static raster image) with embedded Excel data", "ECMA-376 <c:errBars> strictly precedes <c:cat>/<c:val>", "Single compatible physical unit per y-axis"]},
+        {"slide": 4, "role": "quantitative_table", "criteria": ["Multi-unit metrics separated into clean native editable table"]},
+        {"slide": 5, "role": "conclusion", "criteria": ["Custom schema alias keys (e.g., deliverable_path) projected cleanly with 0 violations"]}
+      ],
+      "automated_checks": [
+        "exact_slide_count",
+        "native_ooxml_chart_present",
+        "ecma376_chart_errbars_xsd_valid",
+        "zero_shape_over_text_overlap",
+        "strict_result_schema_valid",
+        "render_pdf_and_preview_count_match"
+      ]
+    }
+  ]
+}

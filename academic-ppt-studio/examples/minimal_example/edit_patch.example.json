@@ -1,41 +1,22 @@
 {
-  "case_id": "illustrative-minimal-example",
-  "summary": "Switch Slide 2 tone to reviewer focus and condense bullets while keeping Slides 1 & 3 untouched",
-  "audience": "项目评审专家",
-  "language": "zh-CN",
-  "locked_terms": ["Proto-A", "Table 1"],
-  "locked_symbols": ["alpha = 0.25", "78.6", "14.5"],
+  "locked_terms": ["Proto-A", "Raman", "350 K"],
   "operations": [
     {
-      "op": "update_title",
+      "op": "set_title",
       "slide": 2,
-      "text": "评审关键指标：Proto-A 提速 3.31 倍（14.5 h）且收率 78.6%",
-      "reason": "Lead with quantitative headline for reviewers"
+      "text": "Proto-A Achieves 78.6% Yield in 14.5 h (3.31x Faster)"
     },
     {
-      "op": "replace_body",
+      "op": "set_notes",
       "slide": 2,
-      "paragraphs": [
-        "**核心方案**：在线拉曼 + 贝叶斯选样（alpha = 0.25，6 通道）",
-        "**主结果（Table 1）**：收率 78.6 ± 0.9 %（基线 74.2 ± 1.4 %），耗时 14.5 h（基线 48.0 h）"
-      ],
-      "bullet_style": true,
-      "min_pt": 14,
-      "reason": "Condense from 3 bullets to 2 executive points without altering locked numbers"
-    },
-    {
-      "op": "update_notes",
-      "slide": 2,
-      "mode": "replace",
-      "notes": "面向评审口径：直接给出 Table 1 对比结果——耗时由 48.0 h 降至 14.5 h（3.31 倍提速），收率 78.6 ± 0.9 %，强调为 3 次重复实验统计。",
-      "reason": "Align speaker script with reviewer audience"
+      "text": "Updated concise delivery cue: emphasize 78.6 ± 0.9% yield and 3.31x latency drop."
     }
   ],
-  "slide_evidence_updates": {
+  "slide_sources": {
     "2": {
-      "claim": "面向评审突出 Table 1 核心效率与收率对照",
-      "sources": ["sample_paper.md Section 2", "sample_paper.md Section 3 Table 1"],
-      "changes": "局部压缩第 2 页正文并更新评审备注，第 1、3 页与母版零改动"
+      "claim": "Proto-A achieves 78.6 ± 0.9% yield in 14.5 h vs 48.0 h baseline.",
+      "sources": ["sample_paper.md Table 1"],
+      "changes": "Tightened Slide 2 headline and speaker notes; Slides 1 & 3 preserved byte-identically."
     }
   }
 }

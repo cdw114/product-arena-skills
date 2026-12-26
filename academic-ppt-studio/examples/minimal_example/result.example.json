@@ -1,42 +1,38 @@
 {
-  "illustrative_example": true,
-  "note": "ILLUSTRATIVE OUTPUT ONLY — demonstrates structured output fields; real runs populate actual /input/case.json case_id and output_contract fields.",
-  "case_id": "illustrative-minimal-example",
+  "case_id": "SYNTHETIC-EXAMPLE-01",
   "status": "completed",
-  "deliverables": {
-    "editable_deck": "/app/output/deck.pptx",
-    "rendered_pdf": "/app/output/deck.pdf",
-    "slide_previews": [
-      "/app/output/preview-001.png",
-      "/app/output/preview-002.png",
-      "/app/output/preview-003.png"
-    ],
-    "speaker_notes": "/app/output/speaker_notes.md",
-    "evidence_map": "/app/output/evidence_map.json",
-    "render_report": "/app/output/render_report.json",
-    "diff_report": "/app/output/diff_from_prev.json",
-    "versions": "/app/output/versions.json",
-    "audit_report": "/app/output/audit_report.json"
-  },
-  "evidence_summary": [
-    {"slide": 1, "role": "cover", "sources": ["sample_paper.md Section 1"]},
-    {"slide": 2, "role": "result", "sources": ["sample_paper.md Section 2", "sample_paper.md Section 3 Table 1"]},
-    {"slide": 3, "role": "limitation", "sources": ["sample_paper.md Section 1", "sample_paper.md Section 4"]}
-  ],
-  "change_records": [
+  "editable_source": "presentation.pptx",
+  "export_artifact": "presentation.pdf",
+  "content_map": [
     {
-      "rev": "rev001",
-      "mode": "build",
-      "summary": "Initial 3-slide build from sample_paper.md"
+      "slide_number": 1,
+      "role": "cover",
+      "title": "Adaptive Micro-Reactor Catalyst Screening",
+      "claim": "Inline Raman telemetry cuts batch latency 3.31x while raising conversion yield",
+      "seconds": 45,
+      "sources": ["sample_paper.md Section 1"]
     },
     {
-      "rev": "rev002",
-      "mode": "edit",
-      "parent": "rev001",
-      "summary": "Surgical edit on Slide 2 for reviewer audience; Slides 1 & 3 and master preserved byte-identically."
+      "slide_number": 2,
+      "role": "content",
+      "title": "Proto-A Cuts Latency from 48.0 h to 14.5 h (+4.4 pp Yield)",
+      "claim": "Bayesian batch selection over a 6-channel micro-array improves both speed and yield.",
+      "seconds": 75,
+      "sources": ["sample_paper.md Section 2–3", "sample_paper.md Table 1"]
+    },
+    {
+      "slide_number": 3,
+      "role": "conclusion",
+      "title": "Scope & Operational Boundaries",
+      "claim": "Validated strictly for aqueous oxidation below 400 K.",
+      "seconds": 60,
+      "sources": ["sample_paper.md Section 4"]
     }
   ],
-  "uncertainty": [
-    "Illustrative synthetic paper omits statistical p-values for Table 1 comparison."
-  ]
+  "compliance_checks": {
+    "overall_ok": true,
+    "slide_count_ok": true,
+    "render_status": "ok"
+  },
+  "exceptions": []
 }
